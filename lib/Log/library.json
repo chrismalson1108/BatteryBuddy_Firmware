@@ -1,0 +1,7 @@
+{
+  "name": "Log",
+  "version": "0.1.0",
+  "description": "Tiny variadic Serial logger: LOG(text, var, var, ...) space-joined, newline-terminated, no printf format strings.",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}
