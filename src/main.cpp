@@ -1,18 +1,17 @@
 // Battery Buddy - firmware entry point.
 //
 // One module per IC: each device's comms + helpers live in its own translation
-// unit (TempSense, Ble, LEDInterface, ...). This file owns the pin map and the
+// unit (TempSense, Ble, StatusLed, ...). This file owns the pin map and the
 // config constants, wires the modules together in setup(), and in loop() does
-// nothing but pump each module and set the status-LED colour from their state.
+// nothing but pump each module.
 //
 // BLE: advertises as BLE_NAME. Connect with nRF Connect or LightBlue.
 //   * Battery Service (0x180F) — Battery Level (placeholder ramp until the ADC)
 //   * write the custom RX characteristic; the ESP echoes it on TX and Serial
 //
-// Status LED (RGB): green = nominal, blink blue = phone connected,
-//   blink red = a subsystem reports a fault (e.g. temp sensor not responding).
-//   Each change flashes the new colour a few times as a cue, then settles.
-//   The colour policy (colour, rate, cue count) is updateStatusLed() below.
+// Status LED (RGB): green = nominal, blue = phone connected, red = a module
+//   raised a fault. Behaviour and thresholds live in StatusLed / lib/Fault, not
+//   here - modules report their own health and the LED follows.
 //
 //   pio run              build
 //   pio run -t upload    flash
@@ -21,10 +20,9 @@
 #include <Arduino.h>
 #include <Log.h>            // LOG(...) variadic serial logger (lib/Log)
 #include <Ble.h>            // BLE GATT server (lib/Ble)
-#include <Fault.h>          // shared fault registry -> Fault.any() (lib/Fault)
 
 #include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
-#include "LEDInterface.h"   // RGB status LED -> LED.solid()/blink()/blinkTimes()
+#include "StatusLed.h"      // RGB status-LED policy -> StatusLed.update()
 
 // =====================================================================
 //  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
@@ -86,71 +84,13 @@ constexpr uint32_t I2C_FREQ_HZ  = 400000UL;
 // 0x48..0x4F (datasheet Table 4, rows 9-16). Was 0x4F when the straps were VDD.
 constexpr uint8_t  TEMP_ADDR    = 0x48;
 
-// status LED: steady indication per state, plus a short cue-flash on each change
-constexpr uint16_t LED_FAULT_MS  = 120;   // fast red blink = fault
-constexpr uint16_t LED_BLE_MS    = 500;   // slow blue blink = phone connected
-constexpr uint16_t LED_CUE_MS    = 100;   // cue-flash half-period
-constexpr uint8_t  LED_FAULT_CUE = 3;     // cue flashes: fault
-constexpr uint8_t  LED_BLE_CUE   = 2;     //              connected
-constexpr uint8_t  LED_OK_CUE    = 1;     //              nominal
-
-// =====================================================================
-//  status LED policy - the one place that maps system state to the LED.
-//  Priority: a fault beats "connected" beats "nominal". On a change the new
-//  colour is flashed a few times (cue), then it drops into the steady pattern.
-//  Any module that raises a Fault bit (see lib/Fault) turns the LED red.
-// =====================================================================
-enum class Status : uint8_t { Nominal, Connected, Fault };
-
-static Status currentStatus() {
-  if (Fault.any())       return Status::Fault;   // any module reported an error
-  if (BLE.isConnected()) return Status::Connected;
-  return Status::Nominal;
-}
-
-static LedColor statusColor(Status s) {
-  switch (s) {
-    case Status::Fault:     return LedColor::Red;
-    case Status::Connected: return LedColor::Blue;
-    default:                return LedColor::Green;
-  }
-}
-
-static void updateStatusLed() {
-  static Status shown = Status::Nominal;
-  static bool   have_shown = false;
-  static bool   settled = false;
-
-  const Status s = currentStatus();
-
-  if (!have_shown || s != shown) {          // transition -> play the cue
-    have_shown = true;
-    shown = s;
-    settled = false;
-    const uint8_t cue = (s == Status::Fault) ? LED_FAULT_CUE
-                      : (s == Status::Connected) ? LED_BLE_CUE
-                                                 : LED_OK_CUE;
-    LED.blinkTimes(statusColor(s), cue, LED_CUE_MS);
-    return;
-  }
-
-  if (!settled && !LED.busy()) {            // cue done -> steady indication
-    settled = true;
-    switch (s) {
-      case Status::Fault:     LED.blink(LedColor::Red, LED_FAULT_MS); break;
-      case Status::Connected: LED.blink(LedColor::Blue, LED_BLE_MS);  break;
-      case Status::Nominal:   LED.solid(LedColor::Green);             break;
-    }
-  }
-}
-
 // =====================================================================
 //  Arduino entry points
 // =====================================================================
 
 void setup() {
   LOG.begin(SERIAL_BAUD);
-  LED.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
+  StatusLed.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
 
   LOG();
   LOG("Battery Buddy - boot");
@@ -163,8 +103,7 @@ void setup() {
 
 void loop() {
   BLE.poll();          // BLE housekeeping (advertising restart, placeholder SoC)
-  TempSense.poll();    // ~1 Hz sensor read + online/offline tracking
-  updateStatusLed();   // map module state -> LED colour (policy above)
-  LED.update();        // drive the LED, non-blocking
+  TempSense.poll();    // ~1 Hz sensor read + fault reporting
+  StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)
   delay(20);           // yield to the BLE stack
 }
