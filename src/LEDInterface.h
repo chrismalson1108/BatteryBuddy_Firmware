@@ -11,12 +11,12 @@
 //
 //   LED.solid(c)                 steady on
 //   LED.blink(c, period)         blink forever, 50% duty
-//   LED.blinkTimes(c, n, period) blink n times, then the LED goes dark
+//   LED.blinkTimes(c, n, period) blink n times, then hold solid c
 //   LED.off()                    dark
 //
-// busy() is true while a blinkTimes() run is still going, so the caller can
-// sequence a short cue before a steady command. The status *policy* (which
-// colour means what) lives in main.cpp.
+// busy() is true while a blinkTimes() run is still flashing (before it settles
+// to solid), so the caller can sequence a short cue before a steady command.
+// The status *policy* (which colour means what) lives in main.cpp.
 
 #pragma once
 #include <Arduino.h>
@@ -34,10 +34,10 @@ class LEDInterface {
 
   void solid(LedColor c);
   void blink(LedColor c, uint16_t period_ms = 500);
-  void blinkTimes(LedColor c, uint8_t count, uint16_t period_ms = 200);
+  void blinkTimes(LedColor c, uint8_t count, uint16_t period_ms = 200);  // ...then holds solid c
   void off();
 
-  bool busy() const;   // true while a blinkTimes() run is still in progress
+  bool busy() const;   // true while a blinkTimes() run is still flashing
   void update();        // drive the LED - call once per loop()
 
  private:

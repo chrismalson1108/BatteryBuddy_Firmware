@@ -109,10 +109,11 @@ void LEDInterface::update() {
   chG->loop();
   chB->loop();
 
-  // a blinkTimes() run ends with the LED dark - reflect that so busy() clears
+  // when the counted flashes finish, hold solid at the same colour (busy() clears)
   if (mode_ == Mode::BlinkTimes && litChannelsIdle()) {
-    mode_  = Mode::Off;
-    color_ = LedColor::Off;
-    count_ = 0;
+    mode_ = Mode::Solid;
+    applyChannel(chR, wantsRed(color_));
+    applyChannel(chG, wantsGreen(color_));
+    applyChannel(chB, wantsBlue(color_));
   }
 }
