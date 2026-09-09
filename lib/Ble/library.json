@@ -1,0 +1,7 @@
+{
+  "name": "Ble",
+  "version": "0.1.0",
+  "description": "ESP32 BLE GATT server: advertise, accept a phone connection, expose battery level + a writable test characteristic.",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}
