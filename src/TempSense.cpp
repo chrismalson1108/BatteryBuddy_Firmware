@@ -36,9 +36,12 @@ constexpr uint8_t CONF_OS = 0x80;
 
 const uint16_t kConvMs[4] = {28, 55, 110, 220};   // R1:R0 -> conversion time
 
-// logChanges() reprints the block when |TempC - last printed| >= this.
+// poll() reprints the block when |TempC - last printed| >= this.
 // Set to 0.0f to log every 0.0625 C step (noisy near a bit boundary).
 constexpr float kLogDeadbandC = 0.1f;
+
+// poll() touches the I2C bus at most this often, however fast loop() spins.
+constexpr uint32_t kPollIntervalMs = 1000;
 
 const char* const kRule = "----------------------------------------";
 
@@ -85,6 +88,10 @@ bool TempSenseClass::isPresent() {
 
 bool TempSenseClass::isOnline() const {
   return online_;
+}
+
+bool TempSenseClass::hasFault() const {
+  return !online_;
 }
 
 bool TempSenseClass::ok() {
@@ -210,18 +217,20 @@ void TempSenseClass::printStatus() {
   lastLogC_ = c;
 }
 
-void TempSenseClass::logChanges() {
-  if (dev_ == nullptr)
+void TempSenseClass::poll() {
+  const uint32_t now = millis();
+  if (now - lastPollMs_ < kPollIntervalMs)
     return;
+  lastPollMs_ = now;
 
-  if (!dev_->ping()) {
-    if (online_) {          // just dropped offline - report the transition once
-      online_ = false;
-      printStatus();
-    }
-    return;
+  const bool up = (dev_ != nullptr) && dev_->ping();
+
+  if (up != online_) {          // report either transition once
+    online_ = up;
+    printStatus();
   }
-  online_ = true;
+  if (!up)                      // offline - nothing to read
+    return;
 
   const float c = dev_->temp();
   if (isnan(lastLogC_) || fabsf(c - lastLogC_) >= kLogDeadbandC)

@@ -23,6 +23,10 @@ static volatile bool      g_connected   = false;
 static volatile bool      g_need_adv    = false;
 static uint8_t            g_battery_pct = 100;
 
+// placeholder SoC ramp - see poll(). Delete once the ADC drives setBatteryLevel().
+static uint32_t           g_fake_ms     = 0;
+static uint8_t            g_fake_soc    = 100;
+
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override {
     g_connected = true;
@@ -87,10 +91,20 @@ void Ble::begin(const char *device_name) {
 }
 
 void Ble::poll() {
-  if (!g_need_adv) return;
-  g_need_adv = false;
-  startAdvertising();
-  LOG("BLE advertising");
+  if (g_need_adv) {
+    g_need_adv = false;
+    startAdvertising();
+    LOG("BLE advertising");
+  }
+
+  // Placeholder SoC ramp so a BLE scanner shows a moving Battery Level until the
+  // ADC / fuel gauge is wired. Delete this block when real data drives it.
+  const uint32_t now = millis();
+  if (now - g_fake_ms >= 2000) {
+    g_fake_ms = now;
+    setBatteryLevel(g_fake_soc);
+    g_fake_soc = (g_fake_soc == 0) ? 100 : static_cast<uint8_t>(g_fake_soc - 1);
+  }
 }
 
 bool Ble::isConnected() const {

@@ -1,12 +1,18 @@
 // Battery Buddy - firmware entry point.
 //
-// One module per IC: each device's comms + helpers live in its own .cpp
-// (e.g. TempSense.cpp). This file owns the pin map and config constants and
-// wires the modules together in setup()/loop().
+// One module per IC: each device's comms + helpers live in its own translation
+// unit (TempSense, Ble, LEDInterface, ...). This file owns the pin map and the
+// config constants, wires the modules together in setup(), and in loop() does
+// nothing but pump each module and set the status-LED colour from their state.
 //
 // BLE: advertises as BLE_NAME. Connect with nRF Connect or LightBlue.
-//   * Battery Service (0x180F) — Battery Level (placeholder, counts 100→0)
-//   * write to the custom RX characteristic; the ESP echoes it on TX and Serial
+//   * Battery Service (0x180F) — Battery Level (placeholder ramp until the ADC)
+//   * write the custom RX characteristic; the ESP echoes it on TX and Serial
+//
+// Status LED (RGB): green = nominal, blink blue = phone connected,
+//   blink red = a subsystem reports a fault (e.g. temp sensor not responding).
+//   Each change double-blinks the new colour as a cue, then settles.
+//   The colour policy is updateStatusLed() below - edit it there.
 //
 //   pio run              build
 //   pio run -t upload    flash
@@ -17,6 +23,7 @@
 #include <Ble.h>            // BLE GATT server (lib/Ble)
 
 #include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
+#include "LEDInterface.h"   // RGB status LED -> LED.solid()/blink()/update()
 
 // =====================================================================
 //  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
@@ -44,10 +51,6 @@
 //   L18 GPIO11  (SPI flash - unusable)R18 GPIO7    (SPI flash - unusable)
 //   L19 5V / VIN  (+5V_ESP)           R19 GPIO6    (SPI flash - unusable)
 // =====================================================================
-
-// -- onboard LED (GPIO2, R15). Doubles as the BLE link indicator:
-//    solid while a phone is connected, blink while advertising. --
-constexpr uint8_t PIN_LED_ONBOARD = 2;
 
 // -- RGB status LED: common cathode (C1/C3/C2 -> GND), anodes driven HIGH
 //    through 270R by nets R / G / B --
@@ -82,9 +85,22 @@ constexpr uint32_t I2C_FREQ_HZ  = 400000UL;
 // 0x48..0x4F (datasheet Table 4, rows 9-16). Was 0x4F when the straps were VDD.
 constexpr uint8_t  TEMP_ADDR    = 0x48;
 
-// how often loop() prints the temp debug block / pushes a BLE battery notify
-constexpr uint32_t TEMP_LOG_MS  = 1000;
-constexpr uint32_t BLE_NOTIFY_MS = 2000;
+// status-LED blink rates
+constexpr uint16_t LED_FAULT_MS = 120;   // fast red = look here
+constexpr uint16_t LED_BLE_MS   = 500;   // slow blue = phone connected
+
+// =====================================================================
+//  status LED policy - the one place that maps system state to a colour.
+//  Priority: a fault beats "connected" beats "idle".
+// =====================================================================
+static void updateStatusLed() {
+  if (TempSense.hasFault())
+    LED.blink(LedColor::Red, LED_FAULT_MS);
+  else if (BLE.isConnected())
+    LED.blink(LedColor::Blue, LED_BLE_MS);
+  else
+    LED.solid(LedColor::Green);
+}
 
 // =====================================================================
 //  Arduino entry points
@@ -92,12 +108,7 @@ constexpr uint32_t BLE_NOTIFY_MS = 2000;
 
 void setup() {
   LOG.begin(SERIAL_BAUD);
-
-  // onboard + RGB status LEDs off (start defined; RGB status logic not wired yet)
-  pinMode(PIN_LED_ONBOARD, OUTPUT);  digitalWrite(PIN_LED_ONBOARD, LOW);
-  pinMode(PIN_LED_R, OUTPUT);        digitalWrite(PIN_LED_R, LOW);
-  pinMode(PIN_LED_G, OUTPUT);        digitalWrite(PIN_LED_G, LOW);
-  pinMode(PIN_LED_B, OUTPUT);        digitalWrite(PIN_LED_B, LOW);
+  LED.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
 
   LOG();
   LOG("Battery Buddy - boot");
@@ -109,36 +120,9 @@ void setup() {
 }
 
 void loop() {
-  BLE.poll();
-
-  // onboard LED: solid while a phone is connected, blink while advertising.
-  if (BLE.isConnected()) {
-    digitalWrite(PIN_LED_ONBOARD, HIGH);
-  } else {
-    digitalWrite(PIN_LED_ONBOARD, HIGH);
-    delay(80);
-    digitalWrite(PIN_LED_ONBOARD, LOW);
-    delay(420);
-  }
-
-  const uint32_t now = millis();
-
-  // temp sensor: print the debug block only when TempC changes, polled at TEMP_LOG_MS
-  static uint32_t last_temp_ms = 0;
-  if (now - last_temp_ms >= TEMP_LOG_MS) {
-    last_temp_ms = now;
-    TempSense.logChanges();
-  }
-
-  // Placeholder SoC so nRF Connect shows a changing Battery Level until real ADC is wired.
-  static uint8_t fake_soc = 100;
-  static uint32_t last_notify_ms = 0;
-  if (now - last_notify_ms >= BLE_NOTIFY_MS) {
-    last_notify_ms = now;
-    BLE.setBatteryLevel(fake_soc);
-    if (fake_soc == 0) fake_soc = 100;
-    else --fake_soc;
-  }
-
-  delay(20);  // let the BLE stack run
+  BLE.poll();          // BLE housekeeping (advertising restart, placeholder SoC)
+  TempSense.poll();    // ~1 Hz sensor read + online/offline tracking
+  updateStatusLed();   // map module state -> LED colour (policy above)
+  LED.update();        // drive the LED, non-blocking
+  delay(20);           // yield to the BLE stack
 }

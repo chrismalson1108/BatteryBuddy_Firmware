@@ -6,7 +6,7 @@
 // them in.
 //
 //   void setup() { TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR); }
-//   void loop()  { TempSense.logChanges(); }
+//   void loop()  { TempSense.poll(); }
 //
 // The P3T1755 ALERT pin is NOT wired on the Battery Buddy board, so the alert
 // side of the chip (T_LOW/T_HIGH limits, comparator/interrupt mode, polarity,
@@ -35,6 +35,7 @@ class TempSenseClass {
 
   bool isPresent();          // ping the bus right now
   bool isOnline() const;     // result of the most recent probe/read
+  bool hasFault() const;     // true when the sensor isn't responding (drives the status LED)
 
   // ---- temperature -------------------------------------------------------
   float readCelsius();       // NAN if not configured / not responding
@@ -53,10 +54,13 @@ class TempSenseClass {
   uint16_t readRegister16(uint8_t pointer);          // 0=Temp 2=T_LOW 3=T_HIGH
   void     writeRegister16(uint8_t pointer, uint16_t value);
 
-  // ---- logging (-> LOG) --------------------------------------------
+  // ---- loop service + logging (-> LOG) -----------------------------
+  // Call every loop(). Self-rate-limited (~1 Hz) so it's cheap to call often:
+  // pings the sensor, tracks online/offline (hasFault()), and reprints the
+  // status block when TempC moves or the link state changes. Quiet otherwise.
+  void poll();
+
   void printStatus();        // the ---- separated debug block, unconditional
-  void logChanges();         // call in loop(): prints the block only when TempC
-                             //   moved since the last print (quiet otherwise)
   void printConfig();        // decode the Conf register
 
  private:
@@ -64,6 +68,7 @@ class TempSenseClass {
   uint8_t  addr_   = 0;
   bool     online_ = false;
   float    lastLogC_ = NAN;   // last temperature printStatus() reported
+  uint32_t lastPollMs_ = 0;   // poll() rate-limit clock
 
   bool ok();                  // dev_ != null && ping(); updates online_
   uint16_t convDelayMs();     // wait for one conversion, from the R1:R0 bits
