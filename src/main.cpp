@@ -11,8 +11,8 @@
 //
 // Status LED (RGB): green = nominal, blink blue = phone connected,
 //   blink red = a subsystem reports a fault (e.g. temp sensor not responding).
-//   Each change double-blinks the new colour as a cue, then settles.
-//   The colour policy is updateStatusLed() below - edit it there.
+//   Each change flashes the new colour a few times as a cue, then settles.
+//   The colour policy (colour, rate, cue count) is updateStatusLed() below.
 //
 //   pio run              build
 //   pio run -t upload    flash
@@ -85,9 +85,12 @@ constexpr uint32_t I2C_FREQ_HZ  = 400000UL;
 // 0x48..0x4F (datasheet Table 4, rows 9-16). Was 0x4F when the straps were VDD.
 constexpr uint8_t  TEMP_ADDR    = 0x48;
 
-// status-LED blink rates
-constexpr uint16_t LED_FAULT_MS = 120;   // fast red = look here
-constexpr uint16_t LED_BLE_MS   = 500;   // slow blue = phone connected
+// status-LED steady blink rates, and the cue-flash count on each transition
+constexpr uint16_t LED_FAULT_MS     = 120;   // fast red = look here
+constexpr uint16_t LED_BLE_MS       = 500;   // slow blue = phone connected
+constexpr uint8_t  LED_FAULT_BLINKS = 3;
+constexpr uint8_t  LED_BLE_BLINKS   = 2;
+constexpr uint8_t  LED_OK_BLINKS    = 1;
 
 // =====================================================================
 //  status LED policy - the one place that maps system state to a colour.
@@ -95,11 +98,11 @@ constexpr uint16_t LED_BLE_MS   = 500;   // slow blue = phone connected
 // =====================================================================
 static void updateStatusLed() {
   if (TempSense.hasFault())
-    LED.blink(LedColor::Red, LED_FAULT_MS);
+    LED.blink(LedColor::Red, LED_FAULT_MS, LED_FAULT_BLINKS);
   else if (BLE.isConnected())
-    LED.blink(LedColor::Blue, LED_BLE_MS);
+    LED.blink(LedColor::Blue, LED_BLE_MS, LED_BLE_BLINKS);
   else
-    LED.solid(LedColor::Green);
+    LED.solid(LedColor::Green, LED_OK_BLINKS);
 }
 
 // =====================================================================
