@@ -1,7 +1,8 @@
 // Battery Buddy - firmware entry point.
 //
-// Scaffold only: setup()/loop() wired to the Serial logger, nothing implemented yet.
-// Pins and config constants live as constexpr at the top of this file - edit those first.
+// One module per IC: each device's comms + helpers live in its own .cpp
+// (e.g. TempSense.cpp). This file owns the pin map and config constants and
+// wires the modules together in setup()/loop().
 //
 //   pio run              build
 //   pio run -t upload    flash
@@ -10,9 +11,66 @@
 #include <Arduino.h>
 #include <Log.h>            // LOG(...) variadic serial logger (lib/Log)
 
-// ---- configuration ----
-constexpr uint8_t  LED_PIN     = 2;        // onboard LED on most esp32dev boards
-constexpr uint32_t SERIAL_BAUD = 115200;   // must match monitor_speed in platformio.ini
+#include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
+
+// =====================================================================
+//  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
+//  (header photo). "L##" / "R##" below = physical pin number on the left /
+//  right header, counting from the 3V3 / GND end (top of the schematic symbol).
+//
+//  Left header                       Right header
+//   L1  3V3                           R1  GND
+//   L2  EN                            R2  GPIO23   ADC_MOSI
+//   L3  GPIO36  (in only)             R3  GPIO22   TEMP_SCL
+//   L4  GPIO39  (in only)             R4  GPIO1    UART0 TX  (console)
+//   L5  GPIO34  (in only)             R5  GPIO3    UART0 RX  (console)
+//   L6  GPIO35  (in only)             R6  GPIO21   TEMP_SDA
+//   L7  GPIO32                        R7  GND
+//   L8  GPIO33                        R8  GPIO19   ADC_MISO
+//   L9  GPIO25  ADC_CLKIN             R9  GPIO18   ADC_SCLK
+//   L10 GPIO26  LED_R                 R10 GPIO5    ADC_CS   (boot-strap: HIGH)
+//   L11 GPIO27                        R11 GPIO17
+//   L12 GPIO14                        R12 GPIO16   LED_B
+//   L13 GPIO12  (boot-strap: LOW)     R13 GPIO4    ADC_READY
+//   L14 GPIO13  LED_G                 R14 GPIO0    (BOOT btn, boot-strap)
+//   L15 GND                           R15 GPIO2    onboard LED (boot-strap)
+//   L16 GPIO9   (SPI flash - unusable)R16 GPIO15   (boot-strap)
+//   L17 GPIO10  (SPI flash - unusable)R17 GPIO8    (SPI flash - unusable)
+//   L18 GPIO11  (SPI flash - unusable)R18 GPIO7    (SPI flash - unusable)
+//   L19 5V / VIN  (+5V_ESP)           R19 GPIO6    (SPI flash - unusable)
+// =====================================================================
+
+// -- RGB status LED: common cathode (C1/C3/C2 -> GND), anodes driven HIGH
+//    through 270R by nets R / G / B --
+constexpr uint8_t PIN_LED_R     = 26;   // L10, net R
+constexpr uint8_t PIN_LED_G     = 13;   // L14, net G
+constexpr uint8_t PIN_LED_B     = 16;   // R12, net B
+
+// -- P3T1755 temperature sensor (I2C, on-board 2.2k pull-ups to 3V3) --
+//    NOTE: the P3T1755 ALERT pin is NOT wired to the ESP32 on this board, so
+//    threshold/alert config is inert - do temperature limits in firmware.
+constexpr uint8_t PIN_TEMP_SDA  = 21;   // R6,  net TEMP_SDA
+constexpr uint8_t PIN_TEMP_SCL  = 22;   // R3,  net TEMP_SCL
+
+// -- external ADC (SPI + generated clock + data-ready), driver TODO --
+constexpr uint8_t PIN_ADC_MOSI  = 23;   // R2,  net ADC_MOSI  (33R series)
+constexpr uint8_t PIN_ADC_MISO  = 19;   // R8,  net ADC_MISO  (33R series)
+constexpr uint8_t PIN_ADC_SCLK  = 18;   // R9,  net ADC_SCLK  (33R series)
+constexpr uint8_t PIN_ADC_CS    =  5;   // R10, net ADC_CS    (10k pull-up to 3V3)
+constexpr uint8_t PIN_ADC_READY =  4;   // R13, net "GPIO 4 (ADC Ready)"
+constexpr uint8_t PIN_ADC_CLKIN = 25;   // L9,  net ADC_CLKIN (33R series)
+
+// =====================================================================
+//  configuration
+// =====================================================================
+constexpr uint32_t SERIAL_BAUD  = 115200;    // must match monitor_speed in platformio.ini
+// P3T1755 tolerates I2C up to 3.4 MHz (Hs-mode), but the ESP32 Wire peripheral
+// tops out near 1 MHz and a slow temp sensor gains nothing from a fast bus.
+// 400 kHz (fast-mode) is the safe, conservative choice with the 2.2k pull-ups.
+constexpr uint32_t I2C_FREQ_HZ  = 400000UL;
+// P3T1755DP target address. A2/A1/A0 -> GND gives 0x48; straight-binary range is
+// 0x48..0x4F (datasheet Table 4, rows 9-16). Was 0x4F when the straps were VDD.
+constexpr uint8_t  TEMP_ADDR    = 0x48;
 
 // =====================================================================
 //  Arduino entry points
@@ -20,16 +78,22 @@ constexpr uint32_t SERIAL_BAUD = 115200;   // must match monitor_speed in platfo
 
 void setup() {
   LOG.begin(SERIAL_BAUD);
-  pinMode(LED_PIN, OUTPUT);
+
+  // RGB status LED off (start defined; no status logic wired yet)
+  pinMode(PIN_LED_R, OUTPUT);  digitalWrite(PIN_LED_R, LOW);
+  pinMode(PIN_LED_G, OUTPUT);  digitalWrite(PIN_LED_G, LOW);
+  pinMode(PIN_LED_B, OUTPUT);  digitalWrite(PIN_LED_B, LOW);
+
   LOG();
   LOG("Battery Buddy - boot");
-  // TODO: init battery monitor / ADC / comms here
+
+  TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
+
+  // TODO: init external ADC / battery monitor / comms here
 }
 
 void loop() {
-  // TODO: sampling + reporting loop
-  digitalWrite(LED_PIN, HIGH);
-  delay(500);
-  digitalWrite(LED_PIN, LOW);
-  delay(500);
+  TempSense.logChanges();   // prints the debug block only when TempC changes
+
+  delay(1000); // don't spin the I2C bus flat-out
 }
