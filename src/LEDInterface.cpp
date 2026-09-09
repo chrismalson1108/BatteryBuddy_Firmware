@@ -1,11 +1,8 @@
 // LEDInterface - see LEDInterface.h.
 //
 // Three ezLED channels, one per RGB anode. ezLED does the non-blocking on/off
-// and blink timing in its loop(); this class maps a LedColor onto the three
-// channels and runs the two-phase "cue then steady" transition:
-//
-//   change requested -> blank all channels, blinkNumberOfTimes(new colour, 2)
-//   cue channels go idle -> apply the steady pattern (turnON / blink-forever)
+// and blink timing in its loop(); this class just maps a LedColor onto the
+// three channels and remembers the last command so re-issuing it is free.
 
 #include "LEDInterface.h"
 
@@ -21,10 +18,6 @@ namespace {
 ezLED* chR = nullptr;
 ezLED* chG = nullptr;
 ezLED* chB = nullptr;
-
-// the cue: quick flashes of the new colour before it settles (count is per-call)
-constexpr unsigned long kCueOnMs  = 90;
-constexpr unsigned long kCueOffMs = 110;
 
 bool wantsRed(LedColor c) {
   return c == LedColor::Red || c == LedColor::Yellow ||
@@ -54,71 +47,59 @@ void LEDInterface::begin(uint8_t r_pin, uint8_t g_pin, uint8_t b_pin) {
   chB->turnOFF();
 }
 
-void LEDInterface::solid(LedColor c, uint8_t cue_blinks) {
-  request(c, /*do_blink=*/false, /*period_ms=*/0, cue_blinks);
+void LEDInterface::solid(LedColor c) {
+  arm(Mode::Solid, c, /*period_ms=*/0, /*count=*/0);
 }
 
-void LEDInterface::blink(LedColor c, uint16_t period_ms, uint8_t cue_blinks) {
-  request(c, /*do_blink=*/true, period_ms, cue_blinks);
+void LEDInterface::blink(LedColor c, uint16_t period_ms) {
+  arm(Mode::Blink, c, period_ms, /*count=*/0);
+}
+
+void LEDInterface::blinkTimes(LedColor c, uint8_t count, uint16_t period_ms) {
+  arm(Mode::BlinkTimes, c, period_ms, count);
 }
 
 void LEDInterface::off() {
-  request(LedColor::Off, /*do_blink=*/false, /*period_ms=*/0, /*cue_blinks=*/0);
+  arm(Mode::Off, LedColor::Off, /*period_ms=*/0, /*count=*/0);
 }
 
-void LEDInterface::request(LedColor c, bool do_blink, uint16_t period_ms,
-                           uint8_t cue_blinks) {
+void LEDInterface::arm(Mode mode, LedColor c, uint16_t period_ms, uint8_t count) {
   if (!begun_)
     return;
-  if (haveTarget_ && c == color_ && do_blink == blinking_ && period_ms == periodMs_)
-    return;   // no real change - don't restart the cue
+  if (mode == mode_ && c == color_ && period_ms == periodMs_ && count == count_)
+    return;   // same command already running - don't restart it
+  mode_     = mode;
+  color_    = c;
+  periodMs_ = period_ms;
+  count_    = count;
 
-  color_      = c;
-  blinking_   = do_blink;
-  periodMs_   = period_ms;
-  cueBlinks_  = cue_blinks;
-  haveTarget_ = true;
-
-  if (c == LedColor::Off || cue_blinks == 0) {   // no cue - go to the steady state now
-    applySteady();
-    return;
-  }
-  startCue();
+  applyChannel(chR, wantsRed(c));
+  applyChannel(chG, wantsGreen(c));
+  applyChannel(chB, wantsBlue(c));
 }
 
-void LEDInterface::startCue() {
-  // blank everything, then flash the channels of the new colour cueBlinks_ times.
+void LEDInterface::applyChannel(ezLED* ch, bool lit) {
   // turnOFF() first so ezLED is idle and re-inits the blink counter cleanly.
-  chR->turnOFF();
-  chG->turnOFF();
-  chB->turnOFF();
-  if (wantsRed(color_))   chR->blinkNumberOfTimes(kCueOnMs, kCueOffMs, cueBlinks_);
-  if (wantsGreen(color_)) chG->blinkNumberOfTimes(kCueOnMs, kCueOffMs, cueBlinks_);
-  if (wantsBlue(color_))  chB->blinkNumberOfTimes(kCueOnMs, kCueOffMs, cueBlinks_);
-  phase_ = Phase::Cue;
+  ch->turnOFF();
+  if (!lit)
+    return;
+  switch (mode_) {
+    case Mode::Off:                                                    break;
+    case Mode::Solid:      ch->turnON();                               break;
+    case Mode::Blink:      ch->blink(periodMs_, periodMs_);            break;
+    case Mode::BlinkTimes: ch->blinkNumberOfTimes(periodMs_, periodMs_, count_); break;
+  }
 }
 
-bool LEDInterface::cueChannelsIdle() {
+bool LEDInterface::litChannelsIdle() {
   if (wantsRed(color_)   && chR->getState() != LED_IDLE) return false;
   if (wantsGreen(color_) && chG->getState() != LED_IDLE) return false;
   if (wantsBlue(color_)  && chB->getState() != LED_IDLE) return false;
   return true;
 }
 
-void LEDInterface::applySteadyChannel(ezLED* ch, bool lit) {
-  if (!lit)
-    ch->turnOFF();
-  else if (blinking_)
-    ch->blink(periodMs_, periodMs_);
-  else
-    ch->turnON();
-}
-
-void LEDInterface::applySteady() {
-  applySteadyChannel(chR, wantsRed(color_));
-  applySteadyChannel(chG, wantsGreen(color_));
-  applySteadyChannel(chB, wantsBlue(color_));
-  phase_ = Phase::Steady;
+bool LEDInterface::busy() const {
+  return mode_ == Mode::BlinkTimes;
 }
 
 void LEDInterface::update() {
@@ -128,6 +109,10 @@ void LEDInterface::update() {
   chG->loop();
   chB->loop();
 
-  if (phase_ == Phase::Cue && cueChannelsIdle())
-    applySteady();
+  // a blinkTimes() run ends with the LED dark - reflect that so busy() clears
+  if (mode_ == Mode::BlinkTimes && litChannelsIdle()) {
+    mode_  = Mode::Off;
+    color_ = LedColor::Off;
+    count_ = 0;
+  }
 }

@@ -23,7 +23,7 @@
 #include <Ble.h>            // BLE GATT server (lib/Ble)
 
 #include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
-#include "LEDInterface.h"   // RGB status LED -> LED.solid()/blink()/update()
+#include "LEDInterface.h"   // RGB status LED -> LED.solid()/blink()/blinkTimes()
 
 // =====================================================================
 //  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
@@ -85,24 +85,61 @@ constexpr uint32_t I2C_FREQ_HZ  = 400000UL;
 // 0x48..0x4F (datasheet Table 4, rows 9-16). Was 0x4F when the straps were VDD.
 constexpr uint8_t  TEMP_ADDR    = 0x48;
 
-// status-LED steady blink rates, and the cue-flash count on each transition
-constexpr uint16_t LED_FAULT_MS     = 120;   // fast red = look here
-constexpr uint16_t LED_BLE_MS       = 500;   // slow blue = phone connected
-constexpr uint8_t  LED_FAULT_BLINKS = 3;
-constexpr uint8_t  LED_BLE_BLINKS   = 2;
-constexpr uint8_t  LED_OK_BLINKS    = 1;
+// status LED: steady indication per state, plus a short cue-flash on each change
+constexpr uint16_t LED_FAULT_MS  = 120;   // fast red blink = fault
+constexpr uint16_t LED_BLE_MS    = 500;   // slow blue blink = phone connected
+constexpr uint16_t LED_CUE_MS    = 100;   // cue-flash half-period
+constexpr uint8_t  LED_FAULT_CUE = 3;     // cue flashes: fault
+constexpr uint8_t  LED_BLE_CUE   = 2;     //              connected
+constexpr uint8_t  LED_OK_CUE    = 1;     //              nominal
 
 // =====================================================================
-//  status LED policy - the one place that maps system state to a colour.
-//  Priority: a fault beats "connected" beats "idle".
+//  status LED policy - the one place that maps system state to the LED.
+//  Priority: a fault beats "connected" beats "nominal". On a change the new
+//  colour is flashed a few times (cue), then it drops into the steady pattern.
 // =====================================================================
+enum class Status : uint8_t { Nominal, Connected, Fault };
+
+static Status currentStatus() {
+  if (TempSense.hasFault()) return Status::Fault;
+  if (BLE.isConnected())    return Status::Connected;
+  return Status::Nominal;
+}
+
+static LedColor statusColor(Status s) {
+  switch (s) {
+    case Status::Fault:     return LedColor::Red;
+    case Status::Connected: return LedColor::Blue;
+    default:                return LedColor::Green;
+  }
+}
+
 static void updateStatusLed() {
-  if (TempSense.hasFault())
-    LED.blink(LedColor::Red, LED_FAULT_MS, LED_FAULT_BLINKS);
-  else if (BLE.isConnected())
-    LED.blink(LedColor::Blue, LED_BLE_MS, LED_BLE_BLINKS);
-  else
-    LED.solid(LedColor::Green, LED_OK_BLINKS);
+  static Status shown = Status::Nominal;
+  static bool   have_shown = false;
+  static bool   settled = false;
+
+  const Status s = currentStatus();
+
+  if (!have_shown || s != shown) {          // transition -> play the cue
+    have_shown = true;
+    shown = s;
+    settled = false;
+    const uint8_t cue = (s == Status::Fault) ? LED_FAULT_CUE
+                      : (s == Status::Connected) ? LED_BLE_CUE
+                                                 : LED_OK_CUE;
+    LED.blinkTimes(statusColor(s), cue, LED_CUE_MS);
+    return;
+  }
+
+  if (!settled && !LED.busy()) {            // cue done -> steady indication
+    settled = true;
+    switch (s) {
+      case Status::Fault:     LED.blink(LedColor::Red, LED_FAULT_MS); break;
+      case Status::Connected: LED.blink(LedColor::Blue, LED_BLE_MS);  break;
+      case Status::Nominal:   LED.solid(LedColor::Green);             break;
+    }
+  }
 }
 
 // =====================================================================

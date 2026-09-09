@@ -1,18 +1,22 @@
-// LEDInterface - the RGB status LED as colour primitives, with a change cue.
+// LEDInterface - the RGB status LED as colour primitives.
 //
 // Wraps three ezLED channels (one per anode of the common-cathode RGB LED) so
 // the rest of the firmware works in colours, not pins, and never blocks.
 //
 //   setup(): LED.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
-//   loop():  LED.update();                 // pumps the ezLED state machines
-//   policy:  LED.blink(LedColor::Blue, 500);   // set-and-forget; idempotent
+//   loop():  LED.update();                    // pumps the ezLED state machines
 //
-// Every time the requested colour/pattern changes, the LED first blanks and
-// flashes the new colour cue_blinks times as a "something happened" cue, then
-// settles into the steady indication (solid, or a blink at the given period).
-// Pass cue_blinks = 0 to jump straight to steady. Re-requesting the same thing
-// every loop() does nothing - the cue only fires on a real change. The status
-// *policy* (which colour means what, how many cue blinks) lives in main.cpp.
+// Four commands, each one set-and-forget and idempotent (re-issuing the same
+// one every loop() is a no-op):
+//
+//   LED.solid(c)                 steady on
+//   LED.blink(c, period)         blink forever, 50% duty
+//   LED.blinkTimes(c, n, period) blink n times, then the LED goes dark
+//   LED.off()                    dark
+//
+// busy() is true while a blinkTimes() run is still going, so the caller can
+// sequence a short cue before a steady command. The status *policy* (which
+// colour means what) lives in main.cpp.
 
 #pragma once
 #include <Arduino.h>
@@ -28,28 +32,26 @@ class LEDInterface {
   // Common-cathode RGB LED: each pin drives one anode, HIGH = lit.
   void begin(uint8_t r_pin, uint8_t g_pin, uint8_t b_pin);
 
-  void solid(LedColor c, uint8_t cue_blinks = 2);                        // cue, then steady colour
-  void blink(LedColor c, uint16_t period_ms = 500, uint8_t cue_blinks = 2);  // cue, then 50% blink
-  void off();                                                           // straight to dark, no cue
+  void solid(LedColor c);
+  void blink(LedColor c, uint16_t period_ms = 500);
+  void blinkTimes(LedColor c, uint8_t count, uint16_t period_ms = 200);
+  void off();
 
-  void update();   // drive the LED - call once per loop()
+  bool busy() const;   // true while a blinkTimes() run is still in progress
+  void update();        // drive the LED - call once per loop()
 
  private:
-  enum class Phase : uint8_t { Steady, Cue };
+  enum class Mode : uint8_t { Off, Solid, Blink, BlinkTimes };
 
-  void request(LedColor c, bool do_blink, uint16_t period_ms, uint8_t cue_blinks);
-  void startCue();
-  void applySteady();
-  void applySteadyChannel(ezLED* ch, bool lit);
-  bool cueChannelsIdle();
+  void arm(Mode mode, LedColor c, uint16_t period_ms, uint8_t count);
+  void applyChannel(ezLED* ch, bool lit);
+  bool litChannelsIdle();
 
-  LedColor color_     = LedColor::Off;
-  bool     blinking_  = false;
-  uint16_t periodMs_  = 0;
-  uint8_t  cueBlinks_ = 0;
-  Phase    phase_     = Phase::Steady;
-  bool     haveTarget_ = false;
-  bool     begun_      = false;
+  Mode     mode_     = Mode::Off;
+  LedColor color_    = LedColor::Off;
+  uint16_t periodMs_ = 0;
+  uint8_t  count_    = 0;
+  bool     begun_    = false;
 };
 
 extern LEDInterface LED;   // the one shared instance
