@@ -4,12 +4,17 @@
 // (e.g. TempSense.cpp). This file owns the pin map and config constants and
 // wires the modules together in setup()/loop().
 //
+// BLE: advertises as BLE_NAME. Connect with nRF Connect or LightBlue.
+//   * Battery Service (0x180F) — Battery Level (placeholder, counts 100→0)
+//   * write to the custom RX characteristic; the ESP echoes it on TX and Serial
+//
 //   pio run              build
 //   pio run -t upload    flash
 //   pio device monitor   serial console
 
 #include <Arduino.h>
 #include <Log.h>            // LOG(...) variadic serial logger (lib/Log)
+#include <Ble.h>            // BLE GATT server (lib/Ble)
 
 #include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
 
@@ -40,6 +45,10 @@
 //   L19 5V / VIN  (+5V_ESP)           R19 GPIO6    (SPI flash - unusable)
 // =====================================================================
 
+// -- onboard LED (GPIO2, R15). Doubles as the BLE link indicator:
+//    solid while a phone is connected, blink while advertising. --
+constexpr uint8_t PIN_LED_ONBOARD = 2;
+
 // -- RGB status LED: common cathode (C1/C3/C2 -> GND), anodes driven HIGH
 //    through 270R by nets R / G / B --
 constexpr uint8_t PIN_LED_R     = 26;   // L10, net R
@@ -64,6 +73,7 @@ constexpr uint8_t PIN_ADC_CLKIN = 25;   // L9,  net ADC_CLKIN (33R series)
 //  configuration
 // =====================================================================
 constexpr uint32_t SERIAL_BAUD  = 115200;    // must match monitor_speed in platformio.ini
+constexpr const char *BLE_NAME  = "BatteryBuddy";
 // P3T1755 tolerates I2C up to 3.4 MHz (Hs-mode), but the ESP32 Wire peripheral
 // tops out near 1 MHz and a slow temp sensor gains nothing from a fast bus.
 // 400 kHz (fast-mode) is the safe, conservative choice with the 2.2k pull-ups.
@@ -72,6 +82,10 @@ constexpr uint32_t I2C_FREQ_HZ  = 400000UL;
 // 0x48..0x4F (datasheet Table 4, rows 9-16). Was 0x4F when the straps were VDD.
 constexpr uint8_t  TEMP_ADDR    = 0x48;
 
+// how often loop() prints the temp debug block / pushes a BLE battery notify
+constexpr uint32_t TEMP_LOG_MS  = 1000;
+constexpr uint32_t BLE_NOTIFY_MS = 2000;
+
 // =====================================================================
 //  Arduino entry points
 // =====================================================================
@@ -79,21 +93,52 @@ constexpr uint8_t  TEMP_ADDR    = 0x48;
 void setup() {
   LOG.begin(SERIAL_BAUD);
 
-  // RGB status LED off (start defined; no status logic wired yet)
-  pinMode(PIN_LED_R, OUTPUT);  digitalWrite(PIN_LED_R, LOW);
-  pinMode(PIN_LED_G, OUTPUT);  digitalWrite(PIN_LED_G, LOW);
-  pinMode(PIN_LED_B, OUTPUT);  digitalWrite(PIN_LED_B, LOW);
+  // onboard + RGB status LEDs off (start defined; RGB status logic not wired yet)
+  pinMode(PIN_LED_ONBOARD, OUTPUT);  digitalWrite(PIN_LED_ONBOARD, LOW);
+  pinMode(PIN_LED_R, OUTPUT);        digitalWrite(PIN_LED_R, LOW);
+  pinMode(PIN_LED_G, OUTPUT);        digitalWrite(PIN_LED_G, LOW);
+  pinMode(PIN_LED_B, OUTPUT);        digitalWrite(PIN_LED_B, LOW);
 
   LOG();
   LOG("Battery Buddy - boot");
 
+  BLE.begin(BLE_NAME);
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
-  // TODO: init external ADC / battery monitor / comms here
+  // TODO: init external ADC / battery monitor here
 }
 
 void loop() {
-  TempSense.logChanges();   // prints the debug block only when TempC changes
+  BLE.poll();
 
-  delay(1000); // don't spin the I2C bus flat-out
+  // onboard LED: solid while a phone is connected, blink while advertising.
+  if (BLE.isConnected()) {
+    digitalWrite(PIN_LED_ONBOARD, HIGH);
+  } else {
+    digitalWrite(PIN_LED_ONBOARD, HIGH);
+    delay(80);
+    digitalWrite(PIN_LED_ONBOARD, LOW);
+    delay(420);
+  }
+
+  const uint32_t now = millis();
+
+  // temp sensor: print the debug block only when TempC changes, polled at TEMP_LOG_MS
+  static uint32_t last_temp_ms = 0;
+  if (now - last_temp_ms >= TEMP_LOG_MS) {
+    last_temp_ms = now;
+    TempSense.logChanges();
+  }
+
+  // Placeholder SoC so nRF Connect shows a changing Battery Level until real ADC is wired.
+  static uint8_t fake_soc = 100;
+  static uint32_t last_notify_ms = 0;
+  if (now - last_notify_ms >= BLE_NOTIFY_MS) {
+    last_notify_ms = now;
+    BLE.setBatteryLevel(fake_soc);
+    if (fake_soc == 0) fake_soc = 100;
+    else --fake_soc;
+  }
+
+  delay(20);  // let the BLE stack run
 }
