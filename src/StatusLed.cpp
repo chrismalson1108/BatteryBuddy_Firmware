@@ -27,7 +27,7 @@ constexpr uint8_t  kOkFlash    = 1;
 }  // namespace
 
 void StatusLedClass::begin(uint8_t r_pin, uint8_t g_pin, uint8_t b_pin) {
-  LED.begin(r_pin, g_pin, b_pin);
+  LED.begin(r_pin, g_pin, b_pin);   // LED starts off; loop()'s first update() shows the real status
 }
 
 StatusLedClass::State StatusLedClass::read() {

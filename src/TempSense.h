@@ -55,8 +55,8 @@ class TempSenseClass {
 
   // ---- loop service + logging (-> LOG) -----------------------------
   // Call every loop(). Self-rate-limited (~1 Hz) so it's cheap to call often:
-  // pings the sensor, raises/clears Fault::TempSense, and reprints the status
-  // block when TempC moves or the link state changes. Quiet otherwise.
+  // pings the sensor, raises/clears Fault(FaultId::TempSense), and reprints the
+  // status block when TempC moves or the link state changes. Quiet otherwise.
   void poll();
 
   void printStatus();        // the ---- separated debug block, unconditional

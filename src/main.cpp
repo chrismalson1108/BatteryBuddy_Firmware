@@ -90,7 +90,7 @@ constexpr uint8_t  TEMP_ADDR    = 0x48;
 
 void setup() {
   LOG.begin(SERIAL_BAUD);
-  StatusLed.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
+  StatusLed.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);   // RGB LED starts off
 
   LOG();
   LOG("Battery Buddy - boot");

@@ -222,13 +222,14 @@ void TempSenseClass::poll() {
   lastPollMs_ = now;
 
   const bool up = (dev_ != nullptr) && dev_->ping();
-  Fault.set(FaultId::TempSense, !up);   // red status LED while the sensor is dark
 
   if (up != online_) {          // report either transition once
     online_ = up;
-    printStatus();
+    printStatus();              // re-probes; leaves online_ authoritative
   }
-  if (!up)                      // offline - nothing to read
+  Fault.set(FaultId::TempSense, !online_);   // red status LED matches what we logged
+
+  if (!online_)                 // offline - nothing to read
     return;
 
   const float c = dev_->temp();

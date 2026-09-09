@@ -42,9 +42,15 @@ void LEDInterface::begin(uint8_t r_pin, uint8_t g_pin, uint8_t b_pin) {
   chG = &g;
   chB = &b;
   begun_ = true;
+
+  // start dark - all three anodes driven LOW - until the first solid()/blink()
   chR->turnOFF();
   chG->turnOFF();
   chB->turnOFF();
+  mode_ = Mode::Off;
+  color_ = LedColor::Off;
+  periodMs_ = 0;
+  count_ = 0;
 }
 
 void LEDInterface::solid(LedColor c) {
@@ -111,7 +117,9 @@ void LEDInterface::update() {
 
   // when the counted flashes finish, hold solid at the same colour (busy() clears)
   if (mode_ == Mode::BlinkTimes && litChannelsIdle()) {
-    mode_ = Mode::Solid;
+    mode_     = Mode::Solid;
+    periodMs_ = 0;
+    count_    = 0;   // cached state now == solid(color_), so a matching solid() no-ops
     applyChannel(chR, wantsRed(color_));
     applyChannel(chG, wantsGreen(color_));
     applyChannel(chB, wantsBlue(color_));
