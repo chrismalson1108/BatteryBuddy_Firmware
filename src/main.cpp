@@ -21,6 +21,7 @@
 #include <Arduino.h>
 #include <Log.h>            // LOG(...) variadic serial logger (lib/Log)
 #include <Ble.h>            // BLE GATT server (lib/Ble)
+#include <Fault.h>          // shared fault registry -> Fault.any() (lib/Fault)
 
 #include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
 #include "LEDInterface.h"   // RGB status LED -> LED.solid()/blink()/blinkTimes()
@@ -97,12 +98,13 @@ constexpr uint8_t  LED_OK_CUE    = 1;     //              nominal
 //  status LED policy - the one place that maps system state to the LED.
 //  Priority: a fault beats "connected" beats "nominal". On a change the new
 //  colour is flashed a few times (cue), then it drops into the steady pattern.
+//  Any module that raises a Fault bit (see lib/Fault) turns the LED red.
 // =====================================================================
 enum class Status : uint8_t { Nominal, Connected, Fault };
 
 static Status currentStatus() {
-  if (TempSense.hasFault()) return Status::Fault;
-  if (BLE.isConnected())    return Status::Connected;
+  if (Fault.any())       return Status::Fault;   // any module reported an error
+  if (BLE.isConnected()) return Status::Connected;
   return Status::Nominal;
 }
 

@@ -5,6 +5,7 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <Log.h>
+#include <Fault.h>
 #include <string>
 
 // Standard Bluetooth SIG Battery Service
@@ -67,6 +68,11 @@ void Ble::begin(const char *device_name) {
   BLEDevice::init(device_name);
 
   g_server = BLEDevice::createServer();
+  if (g_server == nullptr) {                 // stack didn't come up - flag it red
+    Fault.set(FaultId::Ble, true);
+    LOG("BLE: createServer() failed");
+    return;
+  }
   g_server->setCallbacks(new ServerCallbacks());
 
   BLEService *battery_svc = g_server->createService(BATTERY_SERVICE_UUID);
@@ -87,6 +93,7 @@ void Ble::begin(const char *device_name) {
   bb_svc->start();
 
   startAdvertising();
+  Fault.set(FaultId::Ble, false);
   LOG("BLE advertising as", device_name);
 }
 

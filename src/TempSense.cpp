@@ -23,6 +23,7 @@
 #include <math.h>
 #include <Wire.h>
 #include <Log.h>
+#include <Fault.h>
 #include <P3T1755.h>
 
 TempSenseClass TempSense;   // the shared instance declared in TempSense.h
@@ -78,6 +79,7 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
   // No register writes: the P3T1755 powers up in continuous 12-bit mode, which
   // is what we want. printStatus() does the probe and reports the result.
   printStatus();
+  Fault.set(FaultId::TempSense, !online_);
   return online_;
 }
 
@@ -88,10 +90,6 @@ bool TempSenseClass::isPresent() {
 
 bool TempSenseClass::isOnline() const {
   return online_;
-}
-
-bool TempSenseClass::hasFault() const {
-  return !online_;
 }
 
 bool TempSenseClass::ok() {
@@ -224,6 +222,7 @@ void TempSenseClass::poll() {
   lastPollMs_ = now;
 
   const bool up = (dev_ != nullptr) && dev_->ping();
+  Fault.set(FaultId::TempSense, !up);   // red status LED while the sensor is dark
 
   if (up != online_) {          // report either transition once
     online_ = up;

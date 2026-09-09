@@ -35,7 +35,6 @@ class TempSenseClass {
 
   bool isPresent();          // ping the bus right now
   bool isOnline() const;     // result of the most recent probe/read
-  bool hasFault() const;     // true when the sensor isn't responding (drives the status LED)
 
   // ---- temperature -------------------------------------------------------
   float readCelsius();       // NAN if not configured / not responding
@@ -56,8 +55,8 @@ class TempSenseClass {
 
   // ---- loop service + logging (-> LOG) -----------------------------
   // Call every loop(). Self-rate-limited (~1 Hz) so it's cheap to call often:
-  // pings the sensor, tracks online/offline (hasFault()), and reprints the
-  // status block when TempC moves or the link state changes. Quiet otherwise.
+  // pings the sensor, raises/clears Fault::TempSense, and reprints the status
+  // block when TempC moves or the link state changes. Quiet otherwise.
   void poll();
 
   void printStatus();        // the ---- separated debug block, unconditional
