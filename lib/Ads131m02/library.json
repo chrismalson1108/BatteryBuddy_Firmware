@@ -1,0 +1,7 @@
+{
+  "name": "Ads131m02",
+  "version": "0.1.0",
+  "description": "SPI driver for the TI ADS131M02 24-bit 2-channel simultaneous-sampling ADC (battery current-sense + voltage-divider channels).",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}
