@@ -169,7 +169,8 @@ void ConsoleClass::help() const {
   LOG("temp           P3T1755 status block");
   LOG("zero           re-zero current (no current flowing!)");
   LOG("standby | wake ADC low-power state");
-  LOG("led r|g|b|off  drive one RGB channel hard, to compare brightness");
+  LOG("led r|g|b|off  one channel hard, or 'off' to hold it DARK for meter work");
+  LOG("led auto       give the LED back to StatusLed (faults light up again)");
   LOG("mon on|off     pause/resume the 1 Hz background logging");
   LOG("scan           I2C bus scan");
   LOG("faults         current fault flags");
@@ -185,11 +186,23 @@ void ConsoleClass::help() const {
 void ConsoleClass::doLed(const char *arg) {
   if (r_ == 0 && g_ == 0 && b_ == 0) { LOG("Console: LED pins not set"); return; }
 
-  if (is(arg, "off")) {
+  // 'off' means OFF. It used to release the pins back to StatusLed, which on a
+  // board with a raised fault means the red channel immediately resumes
+  // flashing - so the one command whose name promises darkness was the one that
+  // guaranteed the opposite. That matters more than it sounds: a bright red
+  // flash beside a 0.65 mm pin is the difference between reading a meter and
+  // guessing at it, and this bring-up is nothing but meter readings.
+  if (is(arg, "off") || is(arg, "dark")) {
+    led_override_ = true;               // main() stops calling StatusLed.update()
     pinMode(r_, OUTPUT); pinMode(g_, OUTPUT); pinMode(b_, OUTPUT);
     digitalWrite(r_, LOW); digitalWrite(g_, LOW); digitalWrite(b_, LOW);
+    LOG("LED dark and held dark - 'led auto' gives it back to StatusLed");
+    return;
+  }
+
+  if (is(arg, "auto")) {
     led_override_ = false;
-    LOG("LED released back to StatusLed");
+    LOG("LED released back to StatusLed (it will resume showing faults)");
     return;
   }
 
@@ -197,7 +210,7 @@ void ConsoleClass::doLed(const char *arg) {
   if      (is(arg, "r") || is(arg, "red"))   pin = r_;
   else if (is(arg, "g") || is(arg, "green")) pin = g_;
   else if (is(arg, "b") || is(arg, "blue"))  pin = b_;
-  else { LOG("usage: led r | led g | led b | led off"); return; }
+  else { LOG("usage: led r | led g | led b | led off | led auto"); return; }
 
   led_override_ = true;                 // main() stops calling StatusLed.update()
   pinMode(r_, OUTPUT); pinMode(g_, OUTPUT); pinMode(b_, OUTPUT);
