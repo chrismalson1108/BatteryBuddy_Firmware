@@ -1,0 +1,91 @@
+// AdcSense - TI ADS131M02-Q1 external ADC: battery voltage + shunt current.
+//
+// One module per IC, same shape as TempSense: `AdcSenseClass` is the type,
+// `AdcSense` the shared instance. main.cpp owns the pin numbers and passes
+// them in.
+//
+//   void setup() { AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
+//                                     PIN_ADC_CS, PIN_ADC_READY, PIN_ADC_CLKIN); }
+//   void loop()  { AdcSense.poll(); }
+//
+// WHAT IT MEASURES (both channels sampled SIMULTANEOUSLY - that is the whole
+// reason this part is on the board rather than the ESP32's own SAR ADC):
+//
+//   CH0  current  AIN0P = MAX40056U OUT, AIN0N = MAX40056U REF
+//                 The amplifier outputs REF + gain x Vshunt, and the ADC
+//                 measures OUT - REF, so wherever REF sits cancels out.
+//   CH1  voltage  AIN1P = battery through the R4/R5 divider, AIN1N = AGND
+//                 through R6. R6 (931R) is there to match the divider's
+//                 933R source impedance, NOT to divide - see kVoltsPerCount.
+//
+// ⚠️ CLKIN MUST BE RUNNING BEFORE THE FIRST SPI BYTE. The ADS131M02-Q1 clocks
+// its serial interface from CLKIN ("An LVCMOS clock must be provided at the
+// CLKIN pin continuously when the device is running in normal operation",
+// datasheet 8.3.5). With no clock the part is not slow or wrong, it is mute -
+// every read comes back 0x0000 or 0xFFFF and it looks like a dead chip or a
+// wiring fault. configure() therefore starts the LEDC clock first, always.
+//
+// Datasheet: ADS131M02-Q1, SBASAE7, August 2022.
+
+#pragma once
+#include <Arduino.h>
+
+class AdcSenseClass {
+ public:
+  // ---- one-time setup -----------------------------------------------------
+  // Starts CLKIN, brings up SPI, resets the ADC and verifies it answered.
+  // Returns true when the device acknowledged the reset AND reported a
+  // plausible ID. Call once from setup().
+  bool configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_pin,
+                 uint8_t cs_pin, uint8_t drdy_pin, uint8_t clkin_pin);
+
+  bool isOnline() const { return online_; }
+
+  // ---- measurements -------------------------------------------------------
+  // sample() reads one conversion frame. Returns false if DRDY never asserted
+  // within the timeout (which is the symptom of a stopped CLKIN). volts() and
+  // amps() return the most recent good frame, or NAN before there is one.
+  bool  sample();
+  float volts() const;        // battery volts at the connector
+  float amps() const;         // shunt current, + into the battery (charging)
+  float shuntMillivolts() const;   // raw drop across the shunt, for sanity checks
+
+  int32_t rawCurrentCounts() const { return raw_i_; }   // signed 24-bit
+  int32_t rawVoltageCounts() const { return raw_v_; }
+
+  // ---- calibration --------------------------------------------------------
+  // Average n frames with NO current flowing and keep the result as the zero.
+  // The amplifier's own offset plus the ADC's is worth real amps once divided
+  // by a 100 uOhm shunt, so this is measured, never assumed.
+  bool  zeroCurrent(uint16_t n = 256);
+  void  setCurrentZeroCounts(int32_t counts) { i_zero_ = counts; }
+  int32_t currentZeroCounts() const { return i_zero_; }
+
+  // ---- raw register access ------------------------------------------------
+  uint16_t readRegister(uint8_t addr);
+  bool     writeRegister(uint8_t addr, uint16_t value);   // verifies by reading back
+
+  // ---- loop service + logging (-> LOG) ------------------------------------
+  // Call every loop(). Self-rate-limited (~1 Hz): takes a frame, raises or
+  // clears Fault(FaultId::Adc), and reprints the status block when a reading
+  // moves or the link state changes.
+  void poll();
+
+  void printStatus();      // the ---- separated debug block, unconditional
+  void printRegisters();   // ID / STATUS / MODE / CLOCK / GAIN1, decoded
+
+ private:
+  bool    frame(const uint8_t *tx, uint8_t *rx);      // one 4-word SPI frame
+  uint16_t transact(uint16_t cmd);                    // command, then read its response
+  bool    waitDrdy(uint32_t timeout_us);
+
+  uint8_t cs_ = 0, drdy_ = 0, clkin_ = 0;
+  bool    online_   = false;
+  bool    haveData_ = false;
+  int32_t raw_i_ = 0, raw_v_ = 0;
+  int32_t i_zero_ = 0;            // counts at zero current, from zeroCurrent()
+  float   lastLogV_ = NAN;        // last voltage printStatus() reported
+  uint32_t lastPollMs_ = 0;       // poll() rate-limit clock
+};
+
+extern AdcSenseClass AdcSense;   // the one shared instance

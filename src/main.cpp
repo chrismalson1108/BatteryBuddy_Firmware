@@ -7,6 +7,10 @@
 //
 // BLE: advertises as BLE_NAME. Connect with nRF Connect or LightBlue.
 //   * Battery Service (0x180F) — Battery Level (placeholder ramp until the ADC)
+//
+// ADC: AdcSense reads battery voltage and shunt current from the ADS131M02-Q1,
+//   both channels sampled simultaneously. Readings are logged at ~1 Hz; they
+//   are not on BLE yet.
 //   * write the custom RX characteristic; the ESP echoes it on TX and Serial
 //
 // Status LED (RGB): green = nominal, blue = phone connected, red = a module
@@ -23,6 +27,7 @@
 
 #include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
 #include "StatusLed.h"      // RGB status-LED policy -> StatusLed.update()
+#include "AdcSense.h"       // ADS131M02-Q1 battery V + shunt I -> AdcSense.<command>()
 
 // =====================================================================
 //  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
@@ -63,7 +68,9 @@ constexpr uint8_t PIN_LED_B     = 13;   // R12, net B
 constexpr uint8_t PIN_TEMP_SDA  = 21;   // R6,  net TEMP_SDA
 constexpr uint8_t PIN_TEMP_SCL  = 22;   // R3,  net TEMP_SCL
 
-// -- external ADC (SPI + generated clock + data-ready), driver TODO --
+// -- ADS131M02-Q1 external ADC (SPI + generated clock + data-ready) --
+//    CLKIN is an LEDC-generated 8 MHz square wave, not a crystal, and the
+//    part is mute without it - AdcSense.configure() starts it first.
 constexpr uint8_t PIN_ADC_MOSI  = 23;   // R2,  net ADC_MOSI  (33R series)
 constexpr uint8_t PIN_ADC_MISO  = 19;   // R8,  net ADC_MISO  (33R series)
 constexpr uint8_t PIN_ADC_SCLK  = 18;   // R9,  net ADC_SCLK  (33R series)
@@ -98,12 +105,21 @@ void setup() {
   BLE.begin(BLE_NAME);
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
-  // TODO: init external ADC / battery monitor here
+  AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
+                     PIN_ADC_CS, PIN_ADC_READY, PIN_ADC_CLKIN);
+  if (AdcSense.isOnline()) {
+    AdcSense.printRegisters();
+    // Capture the current zero while nothing is drawing from the shunt.
+    // If the vehicle is live at boot this is wrong - re-run it from a
+    // command once you have one.
+    AdcSense.zeroCurrent();
+  }
 }
 
 void loop() {
   BLE.poll();          // BLE housekeeping (advertising restart, placeholder SoC)
   TempSense.poll();    // ~1 Hz sensor read + fault reporting
+  AdcSense.poll();     // ~1 Hz battery V / shunt I read + fault reporting
   StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)
   delay(20);           // yield to the BLE stack
 }
