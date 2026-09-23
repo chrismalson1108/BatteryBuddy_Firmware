@@ -70,6 +70,21 @@ class AdcSenseClass {
   bool wake();
   bool isAwake() const { return awake_; }
 
+  // ---- frame integrity ------------------------------------------------------
+  // The device CRCs every output frame and it cannot be turned off. Until the
+  // driver checked it, a garbled frame read as a plausible measurement - which
+  // on a board with mis-wired SPI or a stopped CLKIN is the worst thing this
+  // code could do. configure() probes which CRC variant the part is actually
+  // using and only then arms enforcement; an unproven CRC never blocks bring-up.
+  uint32_t crcOkCount()  const { return crcOk_; }
+  uint32_t crcBadCount() const { return crcBad_; }
+  uint32_t crcWorstRun() const { return crcWorst_; }
+  bool     crcProven()   const { return crcProven_; }
+  bool     crcEnforced() const { return crcEnforce_; }
+  void     setCrcEnforce(bool on) { crcEnforce_ = on; }
+  bool     lastFailWasCrc() const { return lastFailCrc_; }
+  void     printCrc();
+
   // ---- raw register access ------------------------------------------------
   uint16_t readRegister(uint8_t addr);
   bool     writeRegister(uint8_t addr, uint16_t value);   // verifies by reading back
@@ -84,6 +99,7 @@ class AdcSenseClass {
   void printRegisters();   // ID / STATUS / MODE / CLOCK / GAIN1, decoded
 
  private:
+  void    probeCrc();                                 // learn the part's CRC variant
   bool    frame(const uint8_t *tx, uint8_t *rx);      // one 4-word SPI frame
   uint16_t transact(uint16_t cmd);                    // command, then read its response
   bool    waitDrdy(uint32_t timeout_us);
@@ -94,6 +110,17 @@ class AdcSenseClass {
   bool    haveData_ = false;
   int32_t raw_i_ = 0, raw_v_ = 0;
   int32_t i_zero_ = 0;            // counts at zero current, from zeroCurrent()
+  uint16_t crcPoly_     = 0x1021; // CCITT; probeCrc() may adopt ANSI
+  uint8_t  crcCover_    = 9;      // bytes of the frame the CRC covers
+  bool     crcEnforce_  = false;  // armed ONLY by a frame the part actually sent
+  bool     crcProven_   = false;
+  uint32_t crcOk_       = 0;
+  uint32_t crcBad_      = 0;
+  uint32_t crcRun_      = 0;      // current consecutive-bad run
+  uint32_t crcWorst_    = 0;      // worst run seen
+  uint16_t crcLastRx_   = 0;
+  uint16_t crcLastCalc_ = 0;
+  bool     lastFailCrc_ = false;  // last sample() failure was CRC, not DRDY
   float   lastLogV_ = NAN;        // last voltage printStatus() reported
   uint32_t lastPollMs_ = 0;       // poll() rate-limit clock
 };

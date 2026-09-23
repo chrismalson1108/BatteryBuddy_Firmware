@@ -68,6 +68,55 @@ constexpr uint8_t kRegGain1  = 0x04;
 
 constexpr uint8_t kIdHighByte = 0x22;    // ID resets to 0x22xx on this part
 
+/* ------------------------------ frame CRC -------------------------------
+ * The device appends a CRC to EVERY output frame and it cannot be disabled
+ * (datasheet 8.3.12: "The output CRC cannot be disabled and always appears at
+ * the end of the output frame"). Until now sample() threw it away, so on a
+ * board where SPI is mis-wired or CLKIN is wrong a garbled frame read as a
+ * plausible measurement. That is the worst failure this driver can have.
+ *
+ * CRC-16/CCITT-FALSE: poly 0x1021, seed 0xFFFF, not reflected, no final XOR.
+ * MODE.CRC_TYPE (bit 11) selects CCITT (0, the reset default) or ANSI (1).
+ * RX_CRC_EN and REG_CRC_EN are the host-input and register-map CRCs, both
+ * default off, and we leave them off.
+ *
+ * Coverage is bytes 0..8 - the STATUS word and both channels, including the
+ * zero-pad bits of the 24-bit words. The CRC itself is the top 16 bits of
+ * word 3, so rx[9..10]; rx[11] is pad and is NOT part of the value. */
+constexpr uint16_t kCrcCcitt = 0x1021;
+constexpr uint16_t kCrcAnsi  = 0x8005;
+
+// Table-free: 9 bytes x 8 bits is ~2 us at 240 MHz against a 48 us frame, and
+// costs ~100 bytes of flash instead of a 512-byte table.
+uint16_t crc16(const uint8_t *data, size_t len, uint16_t poly) {
+  uint16_t crc = 0xFFFF;
+  for (size_t i = 0; i < len; ++i) {
+    crc = static_cast<uint16_t>(crc ^ (static_cast<uint16_t>(data[i]) << 8));
+    for (uint8_t b = 0; b < 8; ++b)
+      crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1) ^ poly)
+                            : static_cast<uint16_t>(crc << 1);
+  }
+  return crc;
+}
+
+// The CRC the device sent: top 16 bits of word 3.
+uint16_t frameCrc(const uint8_t *rx) {
+  return static_cast<uint16_t>((static_cast<uint16_t>(rx[kFrameLen - 3]) << 8) |
+                                static_cast<uint16_t>(rx[kFrameLen - 2]));
+}
+
+// cover = 9 is the datasheet reading (every bit of words 0..2). cover = 8 is
+// the hedge with word 0's pad byte dropped. Both are byte-aligned, which is the
+// only reason a byte-wise CRC can test either.
+uint16_t frameCalc(const uint8_t *rx, uint8_t cover, uint16_t poly) {
+  if (cover == 9) return crc16(rx, 9, poly);
+  const uint8_t alt[8] = { rx[0], rx[1], rx[3], rx[4], rx[5], rx[6], rx[7], rx[8] };
+  return crc16(alt, 8, poly);
+}
+
+static_assert(kWords == 4, "frameCrc/frameCalc assume a 4-word frame; a "
+                           "multi-register RREG lengthens it and moves the CRC");
+
 // =============================================================================
 //  SCALE FACTORS - the two numbers that turn counts into engineering units.
 //  Both are checked against the V1 schematic; both are worth confirming on the
@@ -122,10 +171,19 @@ constexpr uint32_t kDrdyTimeoutUs  = 5000;    // ~19 sample periods at 3906 SPS
 
 const char* const kRule = "----------------------------------------";
 
+// Four rotating buffers, NOT one. LOG() evaluates every argument before it
+// prints anything, so two hex16() calls in one line both returned the same
+// pointer and printed the same value. Both live call sites pass three - and one
+// of them is the reset diagnostic, the single most important line on a board
+// whose ADC does not answer. It reported the ack, the wanted ack and the ID as
+// identical, which makes a mismatch look like a match. Anything past four
+// hex16() calls in one LOG line still collides.
 const char* hex16(uint16_t v) {
-  static char buf[8];
-  snprintf(buf, sizeof(buf), "0x%04X", v);
-  return buf;
+  static char bufs[4][8];
+  static uint8_t next = 0;
+  char *b = bufs[next++ & 3u];
+  snprintf(b, sizeof(bufs[0]), "0x%04X", v);
+  return b;
 }
 
 // Lay the NULL command into the first word of a frame. NULL is 0x0000, so the
@@ -246,6 +304,8 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
   const bool id_ok  = ((id >> 8) == kIdHighByte);
   online_ = ack_ok && id_ok;
 
+  if (online_) probeCrc();
+
   printStatus();
   if (!online_) {
     LOG("AdcSense: reset ack", hex16(ack), "(want", hex16(kRstAck), ") id", hex16(id),
@@ -255,6 +315,75 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
   }
   Fault.set(FaultId::Adc, !online_);
   return online_;
+}
+
+// ---------------------------------------------------------------------------
+//  frame CRC
+// ---------------------------------------------------------------------------
+
+// Learn which CRC the part is actually producing, from frames it actually
+// sent, rather than asserting the datasheet reading and enforcing it blind.
+// Four candidates: CCITT or ANSI, pad bits in or out. Enforcement is armed only
+// if exactly one candidate matches every probe frame - if the answer is
+// ambiguous or nothing matches, we count mismatches but never reject a reading.
+void AdcSenseClass::probeCrc() {
+  struct Cand { uint16_t poly; uint8_t cover; const char *name; };
+  static const Cand kC[4] = {
+    { kCrcCcitt, 9, "CCITT, pad bits included" },
+    { kCrcCcitt, 8, "CCITT, pad bits excluded" },
+    { kCrcAnsi,  9, "ANSI, pad bits included"  },
+    { kCrcAnsi,  8, "ANSI, pad bits excluded"  },
+  };
+  const uint8_t kProbeFrames = 8;
+  uint8_t hits[4] = {0, 0, 0, 0};
+  uint8_t got = 0;
+
+  for (uint8_t n = 0; n < kProbeFrames; ++n) {
+    if (!waitDrdy(kDrdyTimeoutUs)) break;
+    uint8_t tx[kFrameLen] = {0};
+    uint8_t rx[kFrameLen] = {0};
+    writeNull(tx);
+    frame(tx, rx);
+    ++got;
+    const uint16_t sent = frameCrc(rx);
+    for (uint8_t c = 0; c < 4; ++c)
+      if (frameCalc(rx, kC[c].cover, kC[c].poly) == sent) ++hits[c];
+  }
+
+  uint8_t winners = 0, which = 0;
+  for (uint8_t c = 0; c < 4; ++c)
+    if (got && hits[c] == got) { ++winners; which = c; }
+
+  if (winners == 1) {
+    crcPoly_ = kC[which].poly;
+    crcCover_ = kC[which].cover;
+    crcProven_ = true;
+    crcEnforce_ = true;
+    LOG("AdcSense: frame CRC verified -", kC[which].name, "- enforcing");
+  } else if (winners > 1) {
+    // Several agree, so we cannot tell them apart from this data. Keep the
+    // datasheet default and count, but do not reject anything.
+    LOG("AdcSense: frame CRC ambiguous (", winners, "variants fit ", got,
+        "frames ) - counting only, not enforcing");
+  } else {
+    LOG("AdcSense: frame CRC did NOT verify over", got,
+        "frames - counting only, not enforcing");
+    LOG("          readings are still delivered; check `crc` if they look wrong");
+  }
+}
+
+void AdcSenseClass::printCrc() {
+  LOG(kRule);
+  LOG("Frame CRC:", crcProven_ ? "verified" : "NOT verified",
+      crcEnforce_ ? "- enforcing (bad frames rejected)"
+                  : "- counting only (bad frames still delivered)");
+  LOG("  poly", hex16(crcPoly_), " coverage", crcCover_, "bytes");
+  LOG("  ok", crcOk_, " bad", crcBad_, " worst consecutive bad", crcWorst_);
+  LOG("  last frame: device sent", hex16(crcLastRx_), " we computed", hex16(crcLastCalc_));
+  LOG("  NOTE a passing CRC proves the twelve bytes arrived intact.");
+  LOG("       It says nothing about whether they mean the right thing -");
+  LOG("       kShuntOhms is still an unverified placeholder.");
+  LOG(kRule);
 }
 
 // ---------------------------------------------------------------------------
@@ -290,17 +419,43 @@ bool AdcSenseClass::wake() {
 // ---------------------------------------------------------------------------
 
 bool AdcSenseClass::sample() {
-  if (!online_ || !awake_) return false;
-  if (!waitDrdy(kDrdyTimeoutUs)) return false;
+  // Clearing the flag here matters: without it, `standby` then `read` reports
+  // "CRC mismatch" from a stale flag when the truth is "the ADC is asleep".
+  if (!online_ || !awake_) { lastFailCrc_ = false; return false; }
 
-  uint8_t tx[kFrameLen] = {0};
-  uint8_t rx[kFrameLen] = {0};
-  writeNull(tx);
-  frame(tx, rx);                      // a NULL frame clocks out the conversion
-  raw_i_ = word24(&rx[3]);            // word 1 = CH0 = current
-  raw_v_ = word24(&rx[6]);            // word 2 = CH1 = voltage
-  haveData_ = true;
-  return true;
+  // Two attempts. A one-off corrupted frame at 1 Hz should not red-LED the
+  // board; a real wiring fault fails both and is reported. Every mismatch is
+  // counted either way, so `crc` still shows the truth.
+  for (uint8_t attempt = 0; attempt < 2; ++attempt) {
+    if (!waitDrdy(kDrdyTimeoutUs)) { lastFailCrc_ = false; return false; }
+
+    uint8_t tx[kFrameLen] = {0};
+    uint8_t rx[kFrameLen] = {0};
+    writeNull(tx);
+    frame(tx, rx);                      // a NULL frame clocks out the conversion
+
+    crcLastRx_   = frameCrc(rx);
+    crcLastCalc_ = frameCalc(rx, crcCover_, crcPoly_);
+    const bool ok = (crcLastRx_ == crcLastCalc_);
+
+    if (ok) { ++crcOk_; crcRun_ = 0; }
+    else {
+      ++crcBad_; ++crcRun_;
+      if (crcRun_ > crcWorst_) crcWorst_ = crcRun_;
+    }
+
+    // An unproven CRC must never block bring-up - if probeCrc() could not work
+    // out the variant, we still hand the reading over and just count.
+    if (ok || !crcEnforce_) {
+      raw_i_ = word24(&rx[3]);          // word 1 = CH0 = current
+      raw_v_ = word24(&rx[6]);          // word 2 = CH1 = voltage
+      haveData_    = true;
+      lastFailCrc_ = false;
+      return true;
+    }
+  }
+  lastFailCrc_ = true;
+  return false;   // raw_i_/raw_v_ deliberately UNTOUCHED - no stale republish
 }
 
 float AdcSenseClass::volts() const {
@@ -394,17 +549,27 @@ void AdcSenseClass::poll() {
 
   if (!awake_) { Fault.set(FaultId::Adc, !online_); return; }
 
-  const bool up = online_ && sample();
+  const bool fresh = online_ && sample();
 
-  if (up != online_) {              // report either transition once
-    online_ = up;
+  // A CRC-rejected frame is NOT an absent device: twelve bytes and a DRDY edge
+  // arrived. online_ must stay true for two reasons. "OFFLINE - did not answer"
+  // would be a false statement about a part that did answer; and this branch is
+  // a ONE-WAY LATCH - `online_ && sample()` short-circuits, so once online_ goes
+  // false poll() never calls sample() again and the board stays dead until
+  // reboot. Only a DRDY timeout may take it off the air.
+  const bool answered = fresh || lastFailCrc_;
+
+  if (answered != online_) {        // report either transition once
+    online_ = answered;
     Fault.set(FaultId::Adc, !online_);
     printStatus();
     return;
   }
-  Fault.set(FaultId::Adc, !online_);
+  // Rejected frames still raise the fault - the reading cannot be trusted - but
+  // it clears by itself the moment good frames return.
+  Fault.set(FaultId::Adc, !online_ || !fresh);
 
-  if (!online_) return;
+  if (!online_ || !fresh) return;   // never republish a stale reading as new
   const float v = volts();
   if (isnan(lastLogV_) || fabsf(v - lastLogV_) >= kLogDeadbandV)
     printStatus();

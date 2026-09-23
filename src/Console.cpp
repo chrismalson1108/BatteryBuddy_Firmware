@@ -61,12 +61,24 @@ void ConsoleClass::dispatch(char *line) {
         " I:", AdcSense.rawCurrentCounts(),
         " zero:", AdcSense.currentZeroCounts(),
         " shunt:", AdcSense.shuntMillivolts(), "mV");
-    if (!fresh) LOG("  (no fresh frame - ADC asleep, or DRDY never asserted)");
+    if (!fresh) {
+      if (AdcSense.lastFailWasCrc())
+        LOG("  (frame REJECTED - CRC mismatch; values above are the last GOOD frame)");
+      else
+        LOG("  (no fresh frame - ADC asleep, or DRDY never asserted)");
+    }
     LOG(kRule);
     return;
   }
 
   if (is(line, "adc"))     { AdcSense.printRegisters(); return; }
+
+  if (is(line, "crc")) {
+    if (arg && is(arg, "on"))       { AdcSense.setCrcEnforce(true);  LOG("CRC enforcement ON"); }
+    else if (arg && is(arg, "off")) { AdcSense.setCrcEnforce(false); LOG("CRC enforcement OFF - bad frames will be delivered"); }
+    AdcSense.printCrc();
+    return;
+  }
   if (is(line, "temp"))    { TempSense.printStatus();   return; }
 
   if (is(line, "zero")) {
@@ -112,6 +124,7 @@ void ConsoleClass::help() const {
   LOG(kRule);
   LOG("read           volts / amps / temperature, one shot");
   LOG("adc            ADS131M02 register dump");
+  LOG("crc [on|off]   frame-CRC status and counters");
   LOG("temp           P3T1755 status block");
   LOG("zero           re-zero current (no current flowing!)");
   LOG("standby | wake ADC low-power state");
