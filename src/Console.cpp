@@ -1,0 +1,169 @@
+// Console - serial command line for bring-up (see Console.h).
+
+#include "Console.h"
+
+#include <string.h>
+#include <Wire.h>
+#include <Log.h>
+#include <Fault.h>
+
+#include "AdcSense.h"
+#include "TempSense.h"
+
+ConsoleClass Console;
+
+namespace {
+const char* const kRule = "----------------------------------------";
+
+// Case-insensitive whole-word compare; the input is already NUL-terminated.
+bool is(const char *a, const char *b) { return strcasecmp(a, b) == 0; }
+}  // namespace
+
+void ConsoleClass::begin(uint8_t r_pin, uint8_t g_pin, uint8_t b_pin) {
+  r_ = r_pin; g_ = g_pin; b_ = b_pin;
+  len_ = 0;
+  buf_[0] = '\0';
+  LOG("Console: ready - type 'help' and press Enter");
+}
+
+void ConsoleClass::poll() {
+  while (Serial.available() > 0) {
+    const int c = Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      buf_[len_] = '\0';
+      if (len_ > 0) dispatch(buf_);
+      len_ = 0;
+      continue;
+    }
+    if (c == 8 || c == 127) {                 // backspace / delete
+      if (len_ > 0) len_--;
+      continue;
+    }
+    if (len_ < sizeof(buf_) - 1) buf_[len_++] = static_cast<char>(c);
+    // Silently drop anything past the buffer rather than splitting one command
+    // into two - a half-command that happens to parse is worse than none.
+  }
+}
+
+void ConsoleClass::dispatch(char *line) {
+  char *arg = strchr(line, ' ');
+  if (arg) { *arg = '\0'; ++arg; while (*arg == ' ') ++arg; }
+
+  if (is(line, "help") || is(line, "?")) { help(); return; }
+
+  if (is(line, "read")) {
+    const bool fresh = AdcSense.sample();
+    LOG(kRule);
+    LOG("Volts:", AdcSense.volts(), " Amps:", AdcSense.amps(),
+        " TempC:", TempSense.readCelsius());
+    LOG("  counts V:", AdcSense.rawVoltageCounts(),
+        " I:", AdcSense.rawCurrentCounts(),
+        " zero:", AdcSense.currentZeroCounts(),
+        " shunt:", AdcSense.shuntMillivolts(), "mV");
+    if (!fresh) LOG("  (no fresh frame - ADC asleep, or DRDY never asserted)");
+    LOG(kRule);
+    return;
+  }
+
+  if (is(line, "adc"))     { AdcSense.printRegisters(); return; }
+  if (is(line, "temp"))    { TempSense.printStatus();   return; }
+
+  if (is(line, "zero")) {
+    LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
+    AdcSense.zeroCurrent();
+    return;
+  }
+
+  if (is(line, "standby")) {
+    LOG(AdcSense.standby() ? "ADC -> standby (analog 1.8 mA -> 0.3 uA)"
+                           : "ADC standby failed");
+    return;
+  }
+  if (is(line, "wake")) {
+    LOG(AdcSense.wake() ? "ADC -> awake" : "ADC wake failed");
+    return;
+  }
+
+  if (is(line, "led")) { doLed(arg ? arg : "off"); return; }
+
+  if (is(line, "mon")) {
+    if (arg && is(arg, "off")) monitor_ = false;
+    else if (arg && is(arg, "on")) monitor_ = true;
+    else { LOG("usage: mon on | mon off"); return; }
+    LOG("Background 1 Hz logging:", monitor_ ? "on" : "off");
+    return;
+  }
+
+  if (is(line, "scan")) { scanI2c(); return; }
+
+  if (is(line, "faults")) {
+    LOG("Fault mask:", Hex(Fault.mask()),
+        " TempSense:", Fault.raised(FaultId::TempSense),
+        " Ble:", Fault.raised(FaultId::Ble),
+        " Adc:", Fault.raised(FaultId::Adc));
+    return;
+  }
+
+  LOG("unknown command:", line, "- type 'help'");
+}
+
+void ConsoleClass::help() const {
+  LOG(kRule);
+  LOG("read           volts / amps / temperature, one shot");
+  LOG("adc            ADS131M02 register dump");
+  LOG("temp           P3T1755 status block");
+  LOG("zero           re-zero current (no current flowing!)");
+  LOG("standby | wake ADC low-power state");
+  LOG("led r|g|b|off  drive one RGB channel hard, to compare brightness");
+  LOG("mon on|off     pause/resume the 1 Hz background logging");
+  LOG("scan           I2C bus scan");
+  LOG("faults         current fault flags");
+  LOG(kRule);
+}
+
+// Drives one channel with a plain digitalWrite, at whatever the GPIO can
+// deliver through the 270R ballast. That is the point: red forwards near 2.0 V
+// and green/blue near 3.0-3.2 V, so from a 3.3 V pin red gets several mA while
+// green and blue may get almost nothing. Run `led r`, `led g`, `led b` in turn
+// and look - if green and blue are much dimmer than red, that is the ballast,
+// not the firmware, and V2 needs to address it.
+void ConsoleClass::doLed(const char *arg) {
+  if (r_ == 0 && g_ == 0 && b_ == 0) { LOG("Console: LED pins not set"); return; }
+
+  if (is(arg, "off")) {
+    pinMode(r_, OUTPUT); pinMode(g_, OUTPUT); pinMode(b_, OUTPUT);
+    digitalWrite(r_, LOW); digitalWrite(g_, LOW); digitalWrite(b_, LOW);
+    led_override_ = false;
+    LOG("LED released back to StatusLed");
+    return;
+  }
+
+  uint8_t pin;
+  if      (is(arg, "r") || is(arg, "red"))   pin = r_;
+  else if (is(arg, "g") || is(arg, "green")) pin = g_;
+  else if (is(arg, "b") || is(arg, "blue"))  pin = b_;
+  else { LOG("usage: led r | led g | led b | led off"); return; }
+
+  led_override_ = true;                 // main() stops calling StatusLed.update()
+  pinMode(r_, OUTPUT); pinMode(g_, OUTPUT); pinMode(b_, OUTPUT);
+  digitalWrite(r_, LOW); digitalWrite(g_, LOW); digitalWrite(b_, LOW);
+  digitalWrite(pin, HIGH);
+  LOG("LED channel", arg, "on GPIO", pin, "driven high - 'led off' to release");
+}
+
+void ConsoleClass::scanI2c() {
+  LOG(kRule);
+  LOG("I2C scan");
+  uint8_t found = 0;
+  for (uint8_t a = 0x08; a < 0x78; ++a) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      LOG("  device at", Hex(a), a == 0x48 ? "(P3T1755, expected)" : "");
+      ++found;
+    }
+  }
+  if (found == 0)
+    LOG("  nothing responded - check the 2.2k pull-ups (R18/R19) and 3V3");
+  LOG(kRule);
+}

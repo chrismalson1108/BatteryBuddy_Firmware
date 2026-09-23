@@ -28,6 +28,7 @@
 #include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
 #include "StatusLed.h"      // RGB status-LED policy -> StatusLed.update()
 #include "AdcSense.h"       // ADS131M02-Q1 battery V + shunt I -> AdcSense.<command>()
+#include "Console.h"        // serial command line for bring-up -> Console.poll()
 
 // =====================================================================
 //  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
@@ -114,12 +115,22 @@ void setup() {
     // command once you have one.
     AdcSense.zeroCurrent();
   }
+
+  Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
 }
 
 void loop() {
-  BLE.poll();          // BLE housekeeping (advertising restart, placeholder SoC)
-  TempSense.poll();    // ~1 Hz sensor read + fault reporting
-  AdcSense.poll();     // ~1 Hz battery V / shunt I read + fault reporting
-  StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)
-  delay(20);           // yield to the BLE stack
+  BLE.poll();            // BLE housekeeping (advertising restart, placeholder SoC)
+  Console.poll();        // serial command line; non-blocking
+
+  // `mon off` pauses the background pollers so command output stays readable,
+  // and `led r|g|b` takes the pins so StatusLed must stand down while it does.
+  if (Console.monitorEnabled()) {
+    TempSense.poll();    // ~1 Hz sensor read + fault reporting
+    AdcSense.poll();     // ~1 Hz battery V / shunt I read + fault reporting
+  }
+  if (!Console.ledOverride())
+    StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)
+
+  delay(20);             // yield to the BLE stack
 }

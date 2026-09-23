@@ -61,6 +61,15 @@ class AdcSenseClass {
   void  setCurrentZeroCounts(int32_t counts) { i_zero_ = counts; }
   int32_t currentZeroCounts() const { return i_zero_; }
 
+  // ---- power ---------------------------------------------------------------
+  // STANDBY drops the analog supply from 1.8 mA to 0.3 uA and the digital from
+  // 270 uA to 1 uA. On a parked car that is not a rounding error: the whole
+  // board is about 13 mA off the battery, which is 9.4 Ah over a 30-day park.
+  // Conversions stop while in standby; wake() resumes them.
+  bool standby();
+  bool wake();
+  bool isAwake() const { return awake_; }
+
   // ---- raw register access ------------------------------------------------
   uint16_t readRegister(uint8_t addr);
   bool     writeRegister(uint8_t addr, uint16_t value);   // verifies by reading back
@@ -81,6 +90,7 @@ class AdcSenseClass {
 
   uint8_t cs_ = 0, drdy_ = 0, clkin_ = 0;
   bool    online_   = false;
+  bool    awake_    = true;
   bool    haveData_ = false;
   int32_t raw_i_ = 0, raw_v_ = 0;
   int32_t i_zero_ = 0;            // counts at zero current, from zeroCurrent()

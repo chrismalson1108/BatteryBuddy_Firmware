@@ -52,9 +52,11 @@ constexpr uint8_t  kClkinBits    = 2;   // 80 MHz / 8 MHz leaves ~3 bits; 2 is s
 constexpr uint8_t  kClkinChannel = 0;   // LEDC channel
 
 // ---- commands / registers --------------------------------------------------
-constexpr uint16_t kCmdNull  = 0x0000;
-constexpr uint16_t kCmdReset = 0x0011;
-constexpr uint16_t kRstAck   = 0xFF22;   // the device's "I reset" acknowledgement
+constexpr uint16_t kCmdNull    = 0x0000;
+constexpr uint16_t kCmdReset   = 0x0011;
+constexpr uint16_t kCmdStandby = 0x0022;   // echoes itself on success
+constexpr uint16_t kCmdWakeup  = 0x0033;   // likewise
+constexpr uint16_t kRstAck     = 0xFF22;   // the device's "I reset" acknowledgement
 constexpr uint16_t kCmdRreg  = 0xA000;
 constexpr uint16_t kCmdWreg  = 0x6000;
 
@@ -256,11 +258,39 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
 }
 
 // ---------------------------------------------------------------------------
+//  power
+// ---------------------------------------------------------------------------
+
+// STANDBY and WAKEUP each echo their own command word back as the response,
+// which is how we know the part heard it rather than assuming it did.
+bool AdcSenseClass::standby() {
+  if (!online_ || !awake_) return !awake_;
+  const uint16_t r = transact(kCmdStandby);
+  awake_ = (r != kCmdStandby);
+  if (awake_) LOG("AdcSense: STANDBY refused, got", hex16(r));
+  return !awake_;
+}
+
+bool AdcSenseClass::wake() {
+  if (!online_) return false;
+  if (awake_) return true;
+  const uint16_t r = transact(kCmdWakeup);
+  awake_ = (r == kCmdWakeup);
+  if (!awake_) { LOG("AdcSense: WAKEUP refused, got", hex16(r)); return false; }
+  // The digital filter needs to refill before the first conversion is valid;
+  // at OSR 1024 and 3906 SPS that is a few milliseconds. Throw the first
+  // frames away rather than publishing a settling reading as a measurement.
+  delay(5);
+  for (int i = 0; i < 4; ++i) sample();
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 //  measurements
 // ---------------------------------------------------------------------------
 
 bool AdcSenseClass::sample() {
-  if (!online_) return false;
+  if (!online_ || !awake_) return false;
   if (!waitDrdy(kDrdyTimeoutUs)) return false;
 
   uint8_t tx[kFrameLen] = {0};
@@ -361,6 +391,8 @@ void AdcSenseClass::poll() {
   if (now - lastPollMs_ < kPollIntervalMs)
     return;
   lastPollMs_ = now;
+
+  if (!awake_) { Fault.set(FaultId::Adc, !online_); return; }
 
   const bool up = online_ && sample();
 
