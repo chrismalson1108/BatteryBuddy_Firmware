@@ -92,14 +92,15 @@ constexpr float kVoltageScale =
 // Headroom check: 1.2 V x 15 = 18 V, comfortably over a 14.4 V charging rail.
 
 // --- CH0, shunt current -----------------------------------------------------
-// ⚠️ TWO NUMBERS HERE ARE NOT YET CONFIRMED ON THIS BOARD. Both are one bench
-// measurement away, and until they are made every amp reading is provisional.
+// ⚠️ ONE NUMBER HERE IS NOT KNOWN FROM THE DESIGN FILES - the shunt. Until it
+// is set to whatever is actually bolted on, every amp reading is provisional.
 //
-// 1. Amplifier gain. The board fits a MAX40056U (IC1 = MAX40056UAUA+). The
-//    family splits F = 50 V/V, T = 20 V/V, U = 10 V/V, so this should be 10 -
-//    but the older ESP-IDF firmware in the app repo has 20 with a comment
-//    claiming that is the U gain, and 20 is the T. One of the two is wrong and
-//    the error is a clean factor of 2. Settle it with a known load, below.
+// 1. Amplifier gain: 10 V/V. CONFIRMED from the MAX40056 datasheet's Electrical
+//    Characteristics table, which lists nominal gain by part suffix -
+//    GU (MAX40056U) = 10, GT = 20, GF = 50 - and the board fits a
+//    MAX40056UAUA+. Note the older ESP-IDF firmware in the app repo uses 20
+//    with a comment claiming that is the U gain; 20 is the T. That firmware
+//    reads every current exactly 2x high.
 constexpr float kCsaGainVperV = 10.0f;
 
 // 2. Shunt resistance. THE SHUNT IS NOT ON THIS PCB - H1/H2 ("Shunt+/Shunt-")
@@ -107,10 +108,9 @@ constexpr float kCsaGainVperV = 10.0f;
 //    schematic. Set it to whatever is actually bolted in.
 constexpr float kShuntOhms = 0.000100f;   // 100 uOhm - CHANGE TO MATCH YOUR SHUNT
 
-// To settle both at once: pass a known, steady current (a headlamp bulb and a
-// clamp meter is plenty) and compare amps() with the meter. A constant ratio of
-// exactly 2 means the gain above is wrong; any other constant ratio means the
-// shunt value is. Fix the constant, do not add a fudge factor.
+// To check: pass a known, steady current (a headlamp bulb and a clamp meter is
+// plenty) and compare amps() with the meter. Any constant ratio means kShuntOhms
+// is wrong. Fix the constant, do not add a fudge factor.
 constexpr float kAmpsPerVolt = 1.0f / (kCsaGainVperV * kShuntOhms);
 
 // ---- logging ---------------------------------------------------------------

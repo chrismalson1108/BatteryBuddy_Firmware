@@ -48,8 +48,8 @@
 //   L11 GPIO27                        R11 GPIO17
 //   L12 GPIO14                        R12 GPIO16   LED_B
 //   L13 GPIO12  (boot-strap: LOW)     R13 GPIO4    ADC_READY
-//   L14 GPIO13  LED_G                 R14 GPIO0    (BOOT btn, boot-strap)
-//   L15 GND                           R15 GPIO2    onboard LED (boot-strap)
+//   L14 GND                           R14 GPIO0    (BOOT btn, boot-strap)
+//   L15 GPIO13  LED_G                 R15 GPIO2    onboard LED (boot-strap)
 //   L16 GPIO9   (SPI flash - unusable)R16 GPIO15   (boot-strap)
 //   L17 GPIO10  (SPI flash - unusable)R17 GPIO8    (SPI flash - unusable)
 //   L18 GPIO11  (SPI flash - unusable)R18 GPIO7    (SPI flash - unusable)
