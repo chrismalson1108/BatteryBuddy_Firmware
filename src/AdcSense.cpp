@@ -28,6 +28,7 @@
 #include "AdcSense.h"
 
 #include <math.h>
+#include <string.h>
 #include <SPI.h>
 #include <Log.h>
 #include <Fault.h>
@@ -271,6 +272,9 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
   cs_    = cs_pin;
   drdy_  = drdy_pin;
   clkin_ = clkin_pin;
+  miso_  = miso_pin;      // kept so selfTest()/bitBangId() can take the bus back
+  mosi_  = mosi_pin;
+  sclk_  = sclk_pin;
 
   // CS idles high. GPIO5 is a boot-strap pin that must be high at reset and
   // carries a 10k pull-up on the board, so this agrees with the strap.
@@ -316,8 +320,9 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
   if (!online_) {
     LOG("AdcSense: reset ack", hex16(ack), "(want", hex16(kRstAck), ") id", hex16(id),
         "(want 0x22xx)");
-    LOG("AdcSense: 0x0000/0xFFFF on both usually means CLKIN is not running,");
-    LOG("          or MISO/CS is not reaching the part - scope GPIO", clkin_, "first.");
+    LOG("AdcSense: 0x0000 on both means MISO was low for every clock; 0xFFFF");
+    LOG("          means it floated high. Run 'selftest' - it says which net is");
+    LOG("          at fault and whether the part is alive at all.");
   }
   Fault.set(FaultId::Adc, !online_);
   return online_;
@@ -616,4 +621,245 @@ void AdcSenseClass::poll() {
   const float v = volts();
   if (isnan(lastLogV_) || fabsf(v - lastLogV_) >= kLogDeadbandV)
     printStatus();
+}
+
+// =============================================================================
+//  BRING-UP DIAGNOSTICS
+//
+//  Every way this link can fail reads the same in the log: 0x0000. The part
+//  with no supply at its own pins, the part held in reset, the dead die, the
+//  lifted DOUT joint and the solder bridge to ground are five different repairs
+//  and one symptom. These three tools separate them, and they do it with
+//  nothing but the ESP32 and a multimeter - there is no scope on this bench.
+// =============================================================================
+
+namespace {
+
+// Let the ESP32's own internal pull-up and pull-down fight whatever else is on
+// the wire. About 45k either way, against a 33R series resistor, so the pulls
+// lose to any real driver and win against nothing at all.
+//
+//   pull-up 1, pull-down 0   nothing is driving the net
+//   both 0                   something is holding it LOW
+//   both 1                   something is holding it HIGH
+//
+// This is the whole trick: it distinguishes "no answer" from "answer of zero",
+// which is exactly the distinction the failing log cannot make.
+char netCharacter(uint8_t pin) {
+  pinMode(pin, INPUT_PULLUP);
+  delayMicroseconds(500);
+  const int up = digitalRead(pin);
+  pinMode(pin, INPUT_PULLDOWN);
+  delayMicroseconds(500);
+  const int dn = digitalRead(pin);
+  pinMode(pin, INPUT);
+  if (up == HIGH && dn == LOW)  return 'Z';
+  if (up == LOW  && dn == LOW)  return '0';
+  if (up == HIGH && dn == HIGH) return '1';
+  return '?';        // pull-up reads low and pull-down reads high: not physical
+}
+
+const char *netWord(char c) {
+  switch (c) {
+    case 'Z': return "FLOATING - nothing is driving it";
+    case '0': return "HELD LOW by something";
+    case '1': return "DRIVEN HIGH";
+    default:  return "inconsistent - retry";
+  }
+}
+
+}  // namespace
+
+void AdcSenseClass::selfTest() {
+  LOG(kRule);
+  LOG("ADC self-test. Nothing to plug in - this reads the board as it sits.");
+
+  SPI.end();                     // the peripheral owns MISO; take the pin back
+
+  // --- 1. MISO, deselected and then selected -------------------------------
+  // A live ADS131M02 puts DOUT in high-Z while CS is high and DRIVES it while
+  // CS is low (datasheet 8.5.1). So the second reading is the one that counts:
+  // a part that leaves MISO floating with CS low is not answering because it
+  // cannot, not because we asked wrongly.
+  digitalWrite(cs_, HIGH);
+  delayMicroseconds(500);
+  const char miso_idle = netCharacter(miso_);
+
+  digitalWrite(cs_, LOW);
+  delayMicroseconds(500);
+  const char miso_sel = netCharacter(miso_);
+  digitalWrite(cs_, HIGH);
+
+  LOG("  MISO GPIO", miso_, "(U2 pin 15 through R15)");
+  LOG("     CS high:", netWord(miso_idle));
+  LOG("     CS low :", netWord(miso_sel), "   <- this is the telling one");
+
+  // --- 2. DRDY -------------------------------------------------------------
+  // The better witness of the two: a different pin on a different net, and a
+  // converting part pulses it at fCLKIN/2/OSR = 3906 Hz whether or not anybody
+  // reads SPI. So DRDY says whether the DIE is running; MISO says whether its
+  // answer can get back to us. Two independent facts, two different repairs.
+  const char drdy_chr = netCharacter(drdy_);
+  pinMode(drdy_, INPUT);
+  uint32_t edges = 0;
+  int last = digitalRead(drdy_);
+  const uint32_t t0 = millis();
+  while (millis() - t0 < 100) {
+    const int now = digitalRead(drdy_);
+    if (now != last) { ++edges; last = now; }
+  }
+  pinMode(drdy_, INPUT_PULLUP);
+  LOG("  DRDY GPIO", drdy_, "(U2 pin 13):", netWord(drdy_chr));
+  LOG("     ", edges, "edges in 100 ms - a converting part gives about 780");
+
+  SPI.begin(sclk_, miso_, mosi_, -1);
+
+  // --- verdict -------------------------------------------------------------
+  const bool converting = edges > 100;
+  LOG("");
+  if (converting && miso_sel != 'Z') {
+    LOG("  VERDICT: the part is ALIVE and converting, and it is driving MISO.");
+    LOG("           The fault is in the SPI transfer itself, not the board.");
+    LOG("           Run 'bitbang' next - it clocks a frame by hand at 60 kHz.");
+  } else if (converting) {
+    LOG("  VERDICT: the part is ALIVE - DRDY is pulsing - but its DOUT never");
+    LOG("           reaches GPIO", miso_, ". The fault is on the MISO net alone:");
+    LOG("           U2 pin 15, R15, or the ESP32 header joint at GPIO", miso_, ".");
+    LOG("           Continuity from U2 pin 15 to the GPIO", miso_, "header pin.");
+  } else if (drdy_chr == '1') {
+    LOG("  VERDICT: U2 has power and drives DRDY high, but it is NOT converting.");
+    LOG("           Its output stage works, so the die is not dead. Look at the");
+    LOG("           two inputs that stop conversions:");
+    LOG("             CLKIN  - 'clkin off' then 'clkin', DMM GPIO", clkin_,
+        "and U2 pin 17");
+    LOG("                      (about 1.6 V running, 0 V stopped)");
+    LOG("             SYNC/RESET - U2 pin 11 must sit at 3.3 V through R12.");
+  } else if (drdy_chr == 'Z' && miso_sel == 'Z') {
+    LOG("  VERDICT: U2 drives NEITHER output. It has no supply at its own pins,");
+    LOG("           or the die is dead. This board had a 3.3 V short traced to");
+    LOG("           this package, so measure before replacing anything:");
+    LOG("             U2 pin 1  AVDD -> 3.3 V against pin 2  AGND");
+    LOG("             U2 pin 20 DVDD -> 3.3 V against pin 19 DGND");
+    LOG("           A rail that is good at the test point and absent at the pin");
+    LOG("           is a lifted joint, which is the likely damage from the");
+    LOG("           rework - not a dead part.");
+  } else if (miso_sel == '0' || miso_idle == '0') {
+    LOG("  VERDICT: something is holding MISO low even with the part deselected,");
+    LOG("           which a working ADS131M02 never does. Look for a solder");
+    LOG("           bridge from U2 pin 15 to pin 14 (SCLK idles low) or to the");
+    LOG("           ground pour, before suspecting the die.");
+  } else {
+    LOG("  VERDICT: inconsistent. Re-run it; if it repeats, note both lines above.");
+  }
+  LOG(kRule);
+}
+
+// One frame clocked by hand, about 60 kHz, mode 1 (CPOL 0 / CPHA 1: the clock
+// idles low, data changes on the rising edge and is sampled on the falling
+// one). This exists to rule out the SPI peripheral and the 2 MHz rate. If the
+// hardware frame is silent and this one is not, nothing is wrong with the
+// board.
+uint16_t AdcSenseClass::bitBangFrame(uint16_t cmd, uint8_t *rx_out) {
+  SPI.end();
+  pinMode(sclk_, OUTPUT); digitalWrite(sclk_, LOW);
+  pinMode(mosi_, OUTPUT); digitalWrite(mosi_, LOW);
+  pinMode(miso_, INPUT);
+
+  uint8_t tx[kFrameLen] = {0};
+  uint8_t rx[kFrameLen] = {0};
+  tx[0] = static_cast<uint8_t>(cmd >> 8);
+  tx[1] = static_cast<uint8_t>(cmd & 0xFF);
+
+  // Two frames, as everywhere else in this driver: the command rides the first
+  // and its answer comes back in the second.
+  for (uint8_t pass = 0; pass < 2; ++pass) {
+    digitalWrite(cs_, LOW);
+    delayMicroseconds(10);
+    for (size_t i = 0; i < kFrameLen; ++i) {
+      const uint8_t out = (pass == 0) ? tx[i] : 0x00;
+      uint8_t in = 0;
+      for (int8_t b = 7; b >= 0; --b) {
+        digitalWrite(sclk_, HIGH);
+        digitalWrite(mosi_, (out >> b) & 1u);
+        delayMicroseconds(8);
+        digitalWrite(sclk_, LOW);
+        in = static_cast<uint8_t>((in << 1) | (digitalRead(miso_) & 1));
+        delayMicroseconds(8);
+      }
+      rx[i] = in;
+    }
+    digitalWrite(cs_, HIGH);
+    delayMicroseconds(50);
+  }
+
+  if (rx_out) memcpy(rx_out, rx, kFrameLen);
+  SPI.begin(sclk_, miso_, mosi_, -1);
+  return static_cast<uint16_t>((static_cast<uint16_t>(rx[0]) << 8) | rx[1]);
+}
+
+uint16_t AdcSenseClass::bitBangId() {
+  uint8_t rx[kFrameLen] = {0};
+  LOG(kRule);
+  LOG("Bit-banged frame at ~60 kHz - the SPI peripheral is not involved.");
+
+  const uint16_t ack = bitBangFrame(kCmdReset, rx);
+  delay(2);
+  const uint16_t id  = bitBangFrame(static_cast<uint16_t>(kCmdRreg |
+                         (static_cast<uint16_t>(kRegId & 0x3F) << 7)), rx);
+
+  char line[64]; int n = 0;
+  for (size_t i = 0; i < kFrameLen; ++i)
+    n += snprintf(line + n, sizeof(line) - n, "%02X ", rx[i]);
+  LOG("  reset ack", hex16(ack), "(want", hex16(kRstAck), ")  id", hex16(id),
+      "(want 0x22xx)");
+  LOG("  last frame:", line);
+  if (id != 0 && (id >> 8) == kIdHighByte) {
+    LOG("  The part answers when clocked slowly. The board is fine - the fault");
+    LOG("  is in the hardware SPI setup or its rate. Drop kSpiHz and retest.");
+  } else if (ack == 0 && id == 0) {
+    LOG("  Silent here too. Not a peripheral problem - run 'selftest'.");
+  }
+  LOG(kRule);
+  return id;
+}
+
+// Hold each net the ESP32 drives at a known level, long enough to get a meter
+// on the far end. This is how a joint is proven without a scope: the firmware
+// states what it is driving, you measure at the chip, and a disagreement names
+// the broken connection exactly.
+void AdcSenseClass::probeNets() {
+  struct Net { uint8_t pin; const char *name; const char *where; };
+  const Net nets[] = {
+    { cs_,    "CS",   "U2 pin 12 (no series resistor)" },
+    { mosi_,  "DIN",  "U2 pin 16, far side of R16" },
+    { sclk_,  "SCLK", "U2 pin 14, far side of R14" },
+    { clkin_, "CLKIN","U2 pin 17, far side of R13" },
+  };
+
+  LOG(kRule);
+  LOG("Net probe. Put the DMM on DC volts, black lead on a ground test point.");
+  LOG("Each net is held LOW for 6 s, then HIGH for 6 s. Measure at the CHIP:");
+  LOG("if the ESP32 says HIGH and the chip pin reads 0 V, that joint is open.");
+
+  SPI.end();
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcDetach(clkin_);
+#else
+  ledcDetachPin(clkin_);
+#endif
+
+  for (const Net &n : nets) {
+    pinMode(n.pin, OUTPUT);
+    for (uint8_t level = 0; level < 2; ++level) {
+      digitalWrite(n.pin, level ? HIGH : LOW);
+      LOG("  ", n.name, "GPIO", n.pin, "->", level ? "HIGH (expect 3.3 V at" :
+          "LOW  (expect 0 V at", n.where);
+      delay(6000);
+    }
+  }
+
+  LOG("Restoring CLKIN and SPI.");
+  digitalWrite(cs_, HIGH);
+  configure(mosi_, miso_, sclk_, cs_, drdy_, clkin_);
+  LOG(kRule);
 }

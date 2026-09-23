@@ -75,6 +75,15 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "raw"))  { AdcSense.printRawFrame(); return; }
 
+  if (is(line, "selftest")) { AdcSense.selfTest(); return; }
+  if (is(line, "bitbang"))  { AdcSense.bitBangId(); return; }
+  if (is(line, "probe")) {
+    LOG("This holds each SPI net at a fixed level for 6 s, 48 s in total.");
+    LOG("Get the meter ready - it starts now.");
+    AdcSense.probeNets();
+    return;
+  }
+
   if (is(line, "clkin")) {
     if (arg && is(arg, "off")) AdcSense.setClkin(false);
     else                       AdcSense.setClkin(true);
@@ -135,6 +144,9 @@ void ConsoleClass::help() const {
   LOG("crc [on|off]   frame-CRC status and counters");
   LOG("raw            dump one SPI frame verbatim, 12 bytes");
   LOG("clkin [off]    start/stop CLKIN - prove the clock with a DMM");
+  LOG("selftest       is the ADC alive? which net is broken? START HERE");
+  LOG("bitbang        clock one frame by hand, bypassing the SPI peripheral");
+  LOG("probe          hold each SPI net high/low so you can meter it (48 s)");
   LOG("temp           P3T1755 status block");
   LOG("zero           re-zero current (no current flowing!)");
   LOG("standby | wake ADC low-power state");

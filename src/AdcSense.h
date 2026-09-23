@@ -87,6 +87,21 @@ class AdcSenseClass {
   void     setClkin(bool on);   // stop/start CLKIN, to prove it with a DMM
   void     printRawFrame();     // dump the 12 received bytes verbatim
 
+  // ---- bring-up diagnostics --------------------------------------------------
+  // "The ADC did not answer" has several causes that all read 0x0000, and the
+  // log cannot tell them apart. These three separate them with no scope, no
+  // probe and no extra hardware - which is the whole constraint on this bench.
+  //
+  //   selfTest()   asks the two nets the PART drives (MISO, DRDY) whether
+  //                anything is driving them, and prints a verdict.
+  //   bitBangId()  clocks a frame by hand at ~60 kHz, bypassing the SPI
+  //                peripheral, to rule the peripheral itself in or out.
+  //   probeNets()  holds each net the ESP32 drives at a known level, long
+  //                enough to get a multimeter on the far end at the chip.
+  void     selfTest();
+  uint16_t bitBangId();
+  void     probeNets();
+
   // ---- raw register access ------------------------------------------------
   uint16_t readRegister(uint8_t addr);
   bool     writeRegister(uint8_t addr, uint16_t value);   // verifies by reading back
@@ -106,7 +121,10 @@ class AdcSenseClass {
   uint16_t transact(uint16_t cmd);                    // command, then read its response
   bool    waitDrdy(uint32_t timeout_us);
 
+  uint16_t bitBangFrame(uint16_t cmd, uint8_t *rx_out);
+
   uint8_t cs_ = 0, drdy_ = 0, clkin_ = 0;
+  uint8_t miso_ = 0, mosi_ = 0, sclk_ = 0;   // kept for the diagnostics above
   bool    online_   = false;
   bool    awake_    = true;
   bool    haveData_ = false;
