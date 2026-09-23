@@ -723,7 +723,15 @@ void AdcSenseClass::selfTest() {
   // converting part pulses it at fCLKIN/2/OSR = 3906 Hz whether or not anybody
   // reads SPI. So DRDY says whether the DIE is running; MISO says whether its
   // answer can get back to us. Two independent facts, two different repairs.
-  const char drdy_chr = netCharacter(drdy_);
+  // DRDY is NOT chip-select gated - the datasheet's high-impedance rule is
+  // about DOUT alone (8.5.1.1, and 9.3.2 on sharing a bus) - so a powered part
+  // drives DRDY high at idle whether or not it is selected. Measure it in both
+  // states anyway: the first cut of this test looked only with CS high, which
+  // left it unable to say whether a floating result meant anything at all.
+  const char drdy_hi = netCharacter(drdy_);
+  digitalWrite(cs_, LOW);
+  delayMicroseconds(500);
+  const char drdy_lo = netCharacter(drdy_);
   pinMode(drdy_, INPUT);
   uint32_t edges = 0;
   int last = digitalRead(drdy_);
@@ -732,48 +740,80 @@ void AdcSenseClass::selfTest() {
     const int now = digitalRead(drdy_);
     if (now != last) { ++edges; last = now; }
   }
+  digitalWrite(cs_, HIGH);
   pinMode(drdy_, INPUT_PULLUP);
-  LOG("  DRDY GPIO", drdy_, "(U2 pin 13):", netWord(drdy_chr));
+  LOG("  DRDY GPIO", drdy_, "(U2 pin 13)");
+  LOG("     CS high:", netWord(drdy_hi));
+  LOG("     CS low :", netWord(drdy_lo));
   LOG("     ", edges, "edges in 100 ms - a converting part gives about 780");
 
   SPI.begin(sclk_, miso_, mosi_, -1);
 
   // --- verdict -------------------------------------------------------------
+  // The decisive fact is whether MISO CHANGES with CS. Datasheet 8.5.1.1: "The
+  // device ignores any communication and DOUT is high impedance when CS is held
+  // high." So high-Z when deselected and driven when selected is not merely
+  // consistent with a working part, it IS the part's documented behaviour - and
+  // no solder bridge can imitate it, because a bridge does not know where CS is.
+  //
+  // The first version of this verdict read a low on the CS-LOW line as "held low
+  // by something, which a working part never does" and sent the repair hunting a
+  // bridge that the bridge test had already ruled out. It had the two CS states
+  // the wrong way round. That mistake is the reason this comment is here.
   const bool converting = edges > 100;
+  const bool driven_sel = (miso_sel == '0' || miso_sel == '1');
+  const bool responds   = (miso_idle == 'Z' && driven_sel);
+
   LOG("");
-  if (converting && miso_sel != 'Z') {
-    LOG("  VERDICT: the part is ALIVE and converting, and it is driving MISO.");
-    LOG("           The fault is in the SPI transfer itself, not the board.");
-    LOG("           Run 'bitbang' next - it clocks a frame by hand at 60 kHz.");
-  } else if (converting) {
-    LOG("  VERDICT: the part is ALIVE - DRDY is pulsing - but its DOUT never");
-    LOG("           reaches GPIO", miso_, ". The fault is on the MISO net alone:");
-    LOG("           U2 pin 15, R15, or the ESP32 header joint at GPIO", miso_, ".");
-    LOG("           Continuity from U2 pin 15 to the GPIO", miso_, "header pin.");
-  } else if (drdy_chr == '1') {
-    LOG("  VERDICT: U2 has power and drives DRDY high, but it is NOT converting.");
-    LOG("           Its output stage works, so the die is not dead. Look at the");
-    LOG("           two inputs that stop conversions:");
-    LOG("             CLKIN  - 'clkin off' then 'clkin', DMM GPIO", clkin_,
-        "and U2 pin 17");
-    LOG("                      (about 1.6 V running, 0 V stopped)");
-    LOG("             SYNC/RESET - U2 pin 11 must sit at 3.3 V through R12.");
-  } else if (drdy_chr == 'Z' && miso_sel == 'Z') {
-    LOG("  VERDICT: U2 drives NEITHER output. It has no supply at its own pins,");
-    LOG("           or the die is dead. This board had a 3.3 V short traced to");
-    LOG("           this package, so measure before replacing anything:");
-    LOG("             U2 pin 1  AVDD -> 3.3 V against pin 2  AGND");
-    LOG("             U2 pin 20 DVDD -> 3.3 V against pin 19 DGND");
-    LOG("           A rail that is good at the test point and absent at the pin");
-    LOG("           is a lifted joint, which is the likely damage from the");
-    LOG("           rework - not a dead part.");
-  } else if (miso_sel == '0' || miso_idle == '0') {
-    LOG("  VERDICT: something is holding MISO low even with the part deselected,");
-    LOG("           which a working ADS131M02 never does. Look for a solder");
-    LOG("           bridge from U2 pin 15 to pin 14 (SCLK idles low) or to the");
-    LOG("           ground pour, before suspecting the die.");
+  if (responds && converting) {
+    LOG("  VERDICT: the part is ALIVE, converting, and answering chip select.");
+    LOG("           The fault is in the SPI transfer itself. Run 'bitbang'.");
+  } else if (responds) {
+    LOG("  VERDICT: THE PART IS ALIVE. DOUT is high-Z with CS high and driven");
+    LOG("           with CS low - datasheet 8.5.1.1, and exactly what a working");
+    LOG("           ADS131M02 does. A bridge cannot imitate that, because a");
+    LOG("           bridge does not know where CS is. So U2 has its digital");
+    LOG("           supply, its output driver works, and it sees chip select.");
+    LOG("           It is not dead, and it is not bridged.");
+    LOG("");
+    LOG("           But it drives ZEROS and DRDY is not pulsing, so it is alive");
+    LOG("           without RUNNING. Two inputs stop a live part running, and");
+    LOG("           each is one meter reading:");
+    LOG("");
+    LOG("             U2 pin 11 SYNC/RESET must sit at 3.3 V. Held low is a");
+    LOG("             permanent reset - 8.4.1.2: 'The device maintains a reset");
+    LOG("             state until SYNC/RESET is returned high.' Probe R12's");
+    LOG("             chip-side pad instead of the pin: same net, bigger target.");
+    LOG("");
+    LOG("             U2 pin 17 CLKIN must read about 1.65 V DC, the mean of the");
+    LOG("             8 MHz square wave. We have proved the clock LEAVES GPIO", clkin_);
+    LOG("             - this proves it ARRIVES. Probe R13's chip-side pad.");
+    LOG("             With no clock the part is mute by design - 8.3.5.");
+  } else if (miso_idle == '0') {
+    LOG("  VERDICT: MISO is held low even with CS HIGH, where 8.5.1.1 says DOUT");
+    LOG("           must be high-impedance. Something other than the part is");
+    LOG("           pulling that net down. 'bridge' covers pins 12-17, so if it");
+    LOG("           found nothing, look for a bridge to the ground pour at pin 15.");
+  } else if (miso_idle == 'Z' && miso_sel == 'Z') {
+    LOG("  VERDICT: DOUT stays high-impedance even with CS asserted, which a");
+    LOG("           powered part never does. Either U2 has no supply at its own");
+    LOG("           pins, CS never reaches pin 12, or the die is gone. Measure,");
+    LOG("           in this order:");
+    LOG("             C22 outer pad to GND = U2 pin 18 CAP, expect about 1.8 V");
+    LOG("                 (the internal core LDO; 0 V means no digital core)");
+    LOG("             U2 pin 1 AVDD and pin 20 DVDD, expect 3.3 V AT THE PIN");
+    LOG("             U2 pin 12 while 'probe' holds CS low, expect 0 V");
   } else {
-    LOG("  VERDICT: inconsistent. Re-run it; if it repeats, note both lines above.");
+    LOG("  VERDICT: inconsistent. Re-run; if it repeats, report both MISO lines.");
+  }
+
+  if (responds && drdy_hi == 'Z' && drdy_lo == 'Z') {
+    LOG("");
+    LOG("  Note: DRDY floats while DOUT drives. DRDY is not CS-gated, so a");
+    LOG("        powered part should hold it HIGH at idle. Either pin 13's joint");
+    LOG("        is open - it runs straight to the header with no series resistor");
+    LOG("        - or a part held in reset does not drive it. Settle the reset");
+    LOG("        and clock questions above first, then re-run this.");
   }
   LOG(kRule);
 }
