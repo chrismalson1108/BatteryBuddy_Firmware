@@ -863,3 +863,126 @@ void AdcSenseClass::probeNets() {
   configure(mosi_, miso_, sclk_, cs_, drdy_, clkin_);
   LOG(kRule);
 }
+
+// ---------------------------------------------------------------------------
+//  bridgeTest - find solder bridges without a meter
+// ---------------------------------------------------------------------------
+//
+// Two independent checks, because they fail in different ways.
+//
+// A. PIN-INTERACTION MATRIX. Drive one net hard and leave every other net as an
+//    input with the OPPOSITE internal pull, then read them. A net that follows
+//    the driven one is tied to it. Doing it in both directions is what makes
+//    this trustworthy: R17 is a 10k pull-up on CS, which beats the ESP32's ~45k
+//    internal pull-down and makes CS read high no matter what, so a one-
+//    direction test would report CS as bridged to everything. Requiring
+//    agreement high AND low throws that away, along with leakage and coupling.
+//
+//    DRDY and DOUT are the PART's outputs and are never driven here. A live
+//    chip would be fighting the ESP32 through no series resistance at all on
+//    pin 13, and this test exists to find a fault, not to make one.
+//
+// B. SPI LOOPBACK. Send twelve bytes of a pattern nothing could produce by
+//    accident and see whether they come straight back. This is aimed at one
+//    specific bridge, pin 15 DOUT to pin 16 DIN, because that bridge explains
+//    the observed symptom EXACTLY: transact() sends all zeros in the frame that
+//    carries the answer, so a DOUT-DIN short returns our own zeros and reads as
+//    0x0000 for the reset acknowledgement and for the ID alike - which is
+//    precisely what the board prints.
+void AdcSenseClass::bridgeTest() {
+  struct BusPin { uint8_t gpio; const char *name; uint8_t chip; bool drive; };
+  const BusPin bus[] = {
+    { cs_,    "CS",    12, true  },
+    { drdy_,  "DRDY",  13, false },   // chip output - sense only
+    { sclk_,  "SCLK",  14, true  },
+    { miso_,  "DOUT",  15, false },   // chip output - sense only
+    { mosi_,  "DIN",   16, true  },
+    { clkin_, "CLKIN", 17, true  },
+  };
+  const uint8_t kN = sizeof(bus) / sizeof(bus[0]);
+
+  LOG(kRule);
+  LOG("Bridge test on U2 (TSSOP-20). Nothing to plug in, nothing to measure.");
+  LOG("Pins 12-17 are six consecutive pins and the six the ESP32 can reach,");
+  LOG("so every adjacent pair in that run is covered.");
+
+  // ---- B first, while SPI is still up --------------------------------------
+  static const uint8_t kPat[12] = { 0xA5, 0x5A, 0x3C, 0xC3, 0x0F, 0xF0,
+                                    0x81, 0x18, 0x7E, 0xE7, 0x24, 0x42 };
+  uint8_t tx[kFrameLen], rx[kFrameLen];
+  memcpy(tx, kPat, kFrameLen);
+  frame(tx, rx);
+  uint8_t echoed = 0;
+  for (size_t i = 0; i < kFrameLen; ++i) if (rx[i] == tx[i]) ++echoed;
+  char line[64]; int n = 0;
+  for (size_t i = 0; i < kFrameLen; ++i)
+    n += snprintf(line + n, sizeof(line) - n, "%02X ", rx[i]);
+  LOG("");
+  LOG("  Loopback: sent A5 5A 3C C3 0F F0 81 18 7E E7 24 42");
+  LOG("            got ", line);
+  const bool loopback = (echoed == kFrameLen);
+  if (loopback) {
+    LOG("  *** DOUT IS SHORTED TO DIN - U2 pin 15 to pin 16. ***");
+    LOG("      Every byte came back exactly as sent. The ADC is not talking to");
+    LOG("      us at all; we are reading our own transmit line. This alone");
+    LOG("      explains reset ack 0x0000 and id 0x0000: the frame that carries");
+    LOG("      the answer transmits zeros, so zeros are what comes back.");
+  } else {
+    LOG("  ", echoed, "of 12 bytes matched - not a DOUT-DIN short.");
+  }
+
+  // ---- A: the matrix -------------------------------------------------------
+  SPI.end();
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcDetach(clkin_);
+#else
+  ledcDetachPin(clkin_);
+#endif
+
+  LOG("");
+  LOG("  Pin-interaction matrix (a net that follows a driven net is tied to it):");
+  bool found = false;
+  for (uint8_t d = 0; d < kN; ++d) {
+    if (!bus[d].drive) continue;
+    uint8_t agree[8] = {0};
+    for (uint8_t pass = 0; pass < 2; ++pass) {
+      const int level = pass ? LOW : HIGH;
+      for (uint8_t o = 0; o < kN; ++o)
+        if (o != d) pinMode(bus[o].gpio, level == HIGH ? INPUT_PULLDOWN : INPUT_PULLUP);
+      pinMode(bus[d].gpio, OUTPUT);
+      digitalWrite(bus[d].gpio, level);
+      delay(3);
+      for (uint8_t o = 0; o < kN; ++o)
+        if (o != d && digitalRead(bus[o].gpio) == level) ++agree[o];
+      pinMode(bus[d].gpio, INPUT);
+      delay(1);
+    }
+    for (uint8_t o = 0; o < kN; ++o) {
+      if (o == d || agree[o] != 2) continue;
+      found = true;
+      LOG("    BRIDGE: U2 pin", bus[d].chip, bus[d].name, "<-> pin", bus[o].chip,
+          bus[o].name, " (GPIO", bus[d].gpio, "and GPIO", bus[o].gpio, ")");
+    }
+  }
+  if (!found)
+    LOG("    none - no two of pins 12,13,14,15,16,17 are tied together.");
+
+  // ---- the pairs firmware cannot see --------------------------------------
+  LOG("");
+  LOG("  Two adjacent pairs this cannot reach. Check them with the meter:");
+  LOG("    pin 11 SYNC/RESET <-> pin 12 CS : 'probe', hold CS LOW, and measure");
+  LOG("        pin 11. It must stay at 3.3 V. If it follows CS down, the part");
+  LOG("        is being reset by every transaction and can never answer.");
+  LOG("    pin 17 CLKIN <-> pin 18 CAP : type 'clkin off', then measure pin 18.");
+  LOG("        CAP is the internal 1.8 V core LDO and must hold about 1.8 V");
+  LOG("        whatever CLKIN does. If pin 18 moves with CLKIN, they are tied.");
+  LOG("  And the one measurement worth more than any of this: pin 18 (CAP) to");
+  LOG("  pin 19 (DGND) should read about 1.8 V on a healthy part. 0 V there");
+  LOG("  means the digital core has no supply and nothing else will work.");
+
+  LOG("");
+  LOG("Restoring CLKIN and SPI.");
+  digitalWrite(cs_, HIGH);
+  configure(mosi_, miso_, sclk_, cs_, drdy_, clkin_);
+  LOG(kRule);
+}

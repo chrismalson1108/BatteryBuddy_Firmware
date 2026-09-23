@@ -102,6 +102,14 @@ class AdcSenseClass {
   uint16_t bitBangId();
   void     probeNets();
 
+  // bridgeTest() hunts SOLDER BRIDGES electrically. U2 is a TSSOP-20 on 0.65 mm
+  // pitch, hand-soldered and then reworked, and pins 12..17 - CS, DRDY, SCLK,
+  // DOUT, DIN, CLKIN - are six CONSECUTIVE pins that are also exactly the six
+  // the ESP32 can reach. So every adjacent pair in the highest-risk run is
+  // testable from firmware, and the test works even if the die is dead: it is
+  // measuring copper and solder, not silicon.
+  void     bridgeTest();
+
   // ---- raw register access ------------------------------------------------
   uint16_t readRegister(uint8_t addr);
   bool     writeRegister(uint8_t addr, uint16_t value);   // verifies by reading back

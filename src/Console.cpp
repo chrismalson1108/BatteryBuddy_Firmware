@@ -76,6 +76,7 @@ void ConsoleClass::dispatch(char *line) {
   if (is(line, "raw"))  { AdcSense.printRawFrame(); return; }
 
   if (is(line, "selftest")) { AdcSense.selfTest(); return; }
+  if (is(line, "bridge"))   { AdcSense.bridgeTest(); return; }
   if (is(line, "bitbang"))  { AdcSense.bitBangId(); return; }
   if (is(line, "probe")) {
     LOG("This holds each SPI net at a fixed level for 6 s, 48 s in total.");
@@ -145,6 +146,7 @@ void ConsoleClass::help() const {
   LOG("raw            dump one SPI frame verbatim, 12 bytes");
   LOG("clkin [off]    start/stop CLKIN - prove the clock with a DMM");
   LOG("selftest       is the ADC alive? which net is broken? START HERE");
+  LOG("bridge         hunt solder bridges on U2 pins 12-17, and DOUT<->DIN");
   LOG("bitbang        clock one frame by hand, bypassing the SPI peripheral");
   LOG("probe          hold each SPI net high/low so you can meter it (48 s)");
   LOG("temp           P3T1755 status block");
