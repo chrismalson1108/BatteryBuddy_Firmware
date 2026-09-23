@@ -776,19 +776,48 @@ void AdcSenseClass::selfTest() {
     LOG("           supply, its output driver works, and it sees chip select.");
     LOG("           It is not dead, and it is not bridged.");
     LOG("");
-    LOG("           But it drives ZEROS and DRDY is not pulsing, so it is alive");
-    LOG("           without RUNNING. Two inputs stop a live part running, and");
-    LOG("           each is one meter reading:");
-    LOG("");
-    LOG("             U2 pin 11 SYNC/RESET must sit at 3.3 V. Held low is a");
-    LOG("             permanent reset - 8.4.1.2: 'The device maintains a reset");
-    LOG("             state until SYNC/RESET is returned high.' Probe R12's");
-    LOG("             chip-side pad instead of the pin: same net, bigger target.");
-    LOG("");
-    LOG("             U2 pin 17 CLKIN must read about 1.65 V DC, the mean of the");
-    LOG("             8 MHz square wave. We have proved the clock LEAVES GPIO", clkin_);
-    LOG("             - this proves it ARRIVES. Probe R13's chip-side pad.");
-    LOG("             With no clock the part is mute by design - 8.3.5.");
+    if (drdy_hi == 'Z' && drdy_lo == 'Z') {
+      // DRDY carries NO information when its own pin is disconnected, and
+      // saying "DRDY is not pulsing, so the part is not converting" from a
+      // floating pin is circular. The part may be converting perfectly.
+      LOG("           DRDY is floating in BOTH CS states, so pin 13 is almost");
+      LOG("           certainly not connected - and that means DRDY tells us");
+      LOG("           NOTHING about whether the part is converting. Do not read");
+      LOG("           a quiet DRDY as a stopped part when the pin is open.");
+      LOG("");
+      LOG("           So the live question is why a part that drives DOUT sends");
+      LOG("           only zeros. The answer that fits every reading is that it");
+      LOG("           is never SHIFTED. DOUT is driven from the first bit of the");
+      LOG("           frame the moment CS falls, and that bit is the MSB of");
+      LOG("           STATUS, which resets to 0x0500 - so bit 23 is 0. With no");
+      LOG("           SCLK reaching pin 14 the part holds that 0 for the whole");
+      LOG("           frame, and 'CS low: HELD LOW' above IS that zero.");
+      LOG("");
+      LOG("           Pin 14 SCLK idles low, so a meter cannot tell an open pin");
+      LOG("           from a healthy idle one. Test it UNPOWERED, on continuity:");
+      LOG("");
+      LOG("             R14 chip-side pad <-> U2 pin 14   expect about 0 ohm");
+      LOG("             R16 chip-side pad <-> U2 pin 16   expect about 0 ohm");
+      LOG("             J2 pin 13         <-> U2 pin 13   expect about 0 ohm");
+      LOG("");
+      LOG("           Each pair is one net with nothing in between, so anything");
+      LOG("           but a short IS the fault. Pins 13 and 14 are neighbours;");
+      LOG("           one lifted corner takes both.");
+    } else {
+      LOG("           But it drives ZEROS while DRDY is connected and quiet, so");
+      LOG("           it is alive without RUNNING. Two inputs stop a live part,");
+      LOG("           and each is one meter reading:");
+      LOG("");
+      LOG("             U2 pin 11 SYNC/RESET must sit at 3.3 V. Held low is a");
+      LOG("             permanent reset - 8.4.1.2: 'The device maintains a reset");
+      LOG("             state until SYNC/RESET is returned high.' Probe R12's");
+      LOG("             chip-side pad instead of the pin: same net, bigger target.");
+      LOG("");
+      LOG("             U2 pin 17 CLKIN must read about 1.65 V DC, the mean of the");
+      LOG("             8 MHz square wave. We have proved the clock LEAVES GPIO", clkin_);
+      LOG("             - this proves it ARRIVES. Probe R13's chip-side pad.");
+      LOG("             With no clock the part is mute by design - 8.3.5.");
+    }
   } else if (miso_idle == '0') {
     LOG("  VERDICT: MISO is held low even with CS HIGH, where 8.5.1.1 says DOUT");
     LOG("           must be high-impedance. Something other than the part is");
@@ -807,14 +836,6 @@ void AdcSenseClass::selfTest() {
     LOG("  VERDICT: inconsistent. Re-run; if it repeats, report both MISO lines.");
   }
 
-  if (responds && drdy_hi == 'Z' && drdy_lo == 'Z') {
-    LOG("");
-    LOG("  Note: DRDY floats while DOUT drives. DRDY is not CS-gated, so a");
-    LOG("        powered part should hold it HIGH at idle. Either pin 13's joint");
-    LOG("        is open - it runs straight to the header with no series resistor");
-    LOG("        - or a part held in reset does not drive it. Settle the reset");
-    LOG("        and clock questions above first, then re-run this.");
-  }
   LOG(kRule);
 }
 
