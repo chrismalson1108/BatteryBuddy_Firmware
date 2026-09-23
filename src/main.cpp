@@ -53,9 +53,9 @@
 
 // -- RGB status LED: common cathode (C1/C3/C2 -> GND), anodes driven HIGH
 //    through 270R by nets R / G / B --
-constexpr uint8_t PIN_LED_R     = 26;   // L10, net R
-constexpr uint8_t PIN_LED_G     = 13;   // L14, net G
-constexpr uint8_t PIN_LED_B     = 16;   // R12, net B
+constexpr uint8_t PIN_LED_R     = 16;   // L10, net R
+constexpr uint8_t PIN_LED_G     = 26;   // L14, net G
+constexpr uint8_t PIN_LED_B     = 13;   // R12, net B
 
 // -- P3T1755 temperature sensor (I2C, on-board 2.2k pull-ups to 3V3) --
 //    NOTE: the P3T1755 ALERT pin is NOT wired to the ESP32 on this board, so
