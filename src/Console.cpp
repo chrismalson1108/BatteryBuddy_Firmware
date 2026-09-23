@@ -73,6 +73,14 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "adc"))     { AdcSense.printRegisters(); return; }
 
+  if (is(line, "raw"))  { AdcSense.printRawFrame(); return; }
+
+  if (is(line, "clkin")) {
+    if (arg && is(arg, "off")) AdcSense.setClkin(false);
+    else                       AdcSense.setClkin(true);
+    return;
+  }
+
   if (is(line, "crc")) {
     if (arg && is(arg, "on"))       { AdcSense.setCrcEnforce(true);  LOG("CRC enforcement ON"); }
     else if (arg && is(arg, "off")) { AdcSense.setCrcEnforce(false); LOG("CRC enforcement OFF - bad frames will be delivered"); }
@@ -125,6 +133,8 @@ void ConsoleClass::help() const {
   LOG("read           volts / amps / temperature, one shot");
   LOG("adc            ADS131M02 register dump");
   LOG("crc [on|off]   frame-CRC status and counters");
+  LOG("raw            dump one SPI frame verbatim, 12 bytes");
+  LOG("clkin [off]    start/stop CLKIN - prove the clock with a DMM");
   LOG("temp           P3T1755 status block");
   LOG("zero           re-zero current (no current flowing!)");
   LOG("standby | wake ADC low-power state");

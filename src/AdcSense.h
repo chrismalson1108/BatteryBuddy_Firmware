@@ -84,6 +84,8 @@ class AdcSenseClass {
   void     setCrcEnforce(bool on) { crcEnforce_ = on; }
   bool     lastFailWasCrc() const { return lastFailCrc_; }
   void     printCrc();
+  void     setClkin(bool on);   // stop/start CLKIN, to prove it with a DMM
+  void     printRawFrame();     // dump the 12 received bytes verbatim
 
   // ---- raw register access ------------------------------------------------
   uint16_t readRegister(uint8_t addr);

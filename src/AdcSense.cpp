@@ -286,8 +286,14 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
   const uint32_t actual = ledcSetup(kClkinChannel, kClkinHz, kClkinBits);
   ledcAttachPin(clkin_, kClkinChannel);
   ledcWrite(kClkinChannel, 1u << (kClkinBits - 1));     // 50% duty
+  // Always report it. Without a clock the part is mute, so "is CLKIN running?"
+  // is the first question when it does not answer - and silence on success
+  // leaves that unanswerable from the log alone.
   if (actual == 0)
     LOG("AdcSense: WARNING - LEDC could not make", kClkinHz, "Hz on GPIO", clkin_);
+  else
+    LOG("AdcSense: CLKIN", actual, "Hz requested", kClkinHz, "on GPIO", clkin_,
+        "- a DMM on that pin should read about half of 3V3");
 #endif
   delay(5);   // let the clock settle before the part sees a chip select
 
@@ -370,6 +376,43 @@ void AdcSenseClass::probeCrc() {
         "frames - counting only, not enforcing");
     LOG("          readings are still delivered; check `crc` if they look wrong");
   }
+}
+
+// A 50% square wave reads as roughly half the rail on a DC multimeter, so
+// toggling the clock and watching that pin move between ~1.65 V and 0 V proves
+// the clock exists without a scope. This is the first thing to check when the
+// part does not answer.
+void AdcSenseClass::setClkin(bool on) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(clkin_, on ? (1u << (kClkinBits - 1)) : 0u);
+#else
+  ledcWrite(kClkinChannel, on ? (1u << (kClkinBits - 1)) : 0u);
+#endif
+  LOG("CLKIN on GPIO", clkin_, on ? "RUNNING - DMM should read about 1.6 V"
+                                  : "STOPPED - DMM should read about 0 V");
+}
+
+// Dump one frame exactly as it arrived. If every byte is 00 the ADC is not
+// driving MISO at all; if every byte is FF the line is floating high.
+void AdcSenseClass::printRawFrame() {
+  uint8_t tx[kFrameLen] = {0};
+  uint8_t rx[kFrameLen] = {0};
+  writeNull(tx);
+  const bool drdy = waitDrdy(kDrdyTimeoutUs);
+  frame(tx, rx);
+  LOG(kRule);
+  LOG("Raw frame (DRDY", drdy ? "asserted" : "NEVER asserted", ")");
+  char line[64]; int n = 0;
+  for (size_t i = 0; i < kFrameLen; ++i)
+    n += snprintf(line + n, sizeof(line) - n, "%02X ", rx[i]);
+  LOG(" ", line);
+  LOG("  word0 STATUS", hex16((uint16_t)((rx[0]<<8)|rx[1])),
+      " word3 CRC", hex16((uint16_t)((rx[9]<<8)|rx[10])));
+  bool allz = true, allf = true;
+  for (size_t i = 0; i < kFrameLen; ++i) { if (rx[i]) allz = false; if (rx[i] != 0xFF) allf = false; }
+  if (allz) LOG("  ALL ZERO - the part is not driving MISO. Check CLKIN, then MISO/CS continuity.");
+  if (allf) LOG("  ALL ONES - MISO is floating high. The part is not driving it.");
+  LOG(kRule);
 }
 
 void AdcSenseClass::printCrc() {
