@@ -58,10 +58,21 @@
 // =====================================================================
 
 // -- RGB status LED: common cathode (C1/C3/C2 -> GND), anodes driven HIGH
-//    through 270R by nets R / G / B --
-constexpr uint8_t PIN_LED_R     = 16;   // L10, net R
-constexpr uint8_t PIN_LED_G     = 26;   // L14, net G
-constexpr uint8_t PIN_LED_B     = 13;   // R12, net B
+//    through 270R --
+//
+// ⚠️ These do NOT match the schematic's net names, and that is deliberate.
+// The board wires LED1's anodes like this:
+//      net "R" -> R7  -> J1.10 = GPIO26
+//      net "G" -> R21 -> J1.15 = GPIO13
+//      net "B" -> R22 -> J2.12 = GPIO16
+// but driving them that way produces the wrong colours, so the assignment
+// below is rotated by one. That means the schematic's A1/A2/A3 -> R/G/B
+// mapping does not match the physical die order inside the LRTBGVSR package.
+// The firmware is compensating for a schematic error - fix the schematic in
+// V2 and rotate these back, rather than carrying the workaround forever.
+constexpr uint8_t PIN_LED_R     = 16;   // J2.12, the net the schematic calls B
+constexpr uint8_t PIN_LED_G     = 26;   // J1.10, the net the schematic calls R
+constexpr uint8_t PIN_LED_B     = 13;   // J1.15, the net the schematic calls G
 
 // -- P3T1755 temperature sensor (I2C, on-board 2.2k pull-ups to 3V3) --
 //    NOTE: the P3T1755 ALERT pin is NOT wired to the ESP32 on this board, so
