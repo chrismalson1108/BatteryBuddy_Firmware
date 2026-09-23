@@ -24,25 +24,42 @@ void ConsoleClass::begin(uint8_t r_pin, uint8_t g_pin, uint8_t b_pin) {
   len_ = 0;
   buf_[0] = '\0';
   LOG("Console: ready - type 'help' and press Enter");
+  LOG("  (what you type is echoed back; if you see nothing, the link is one-way)");
 }
 
 void ConsoleClass::poll() {
   while (Serial.available() > 0) {
     const int c = Serial.read();
-    if (c == '\r') continue;
-    if (c == '\n') {
+
+    // Terminate on EITHER carriage return or line feed, and swallow the second
+    // character of a CRLF pair by ignoring empty lines. Which one arrives is
+    // the terminal's choice, not ours: miniterm sends CRLF by default, screen
+    // and most Linux terminals send LF, PuTTY and the Arduino IDE's "Carriage
+    // return" setting send CR alone. Accepting only LF made this console
+    // silently deaf to a whole class of terminal, and a deaf console during
+    // bring-up reads as a dead board - which is the exact confusion this
+    // module exists to prevent.
+    if (c == '\r' || c == '\n') {
       buf_[len_] = '\0';
-      if (len_ > 0) dispatch(buf_);
+      if (len_ > 0) { Serial.println(); dispatch(buf_); }
       len_ = 0;
       continue;
     }
+
     if (c == 8 || c == 127) {                 // backspace / delete
-      if (len_ > 0) len_--;
+      if (len_ > 0) { len_--; Serial.print("\b \b"); }
       continue;
     }
-    if (len_ < sizeof(buf_) - 1) buf_[len_++] = static_cast<char>(c);
-    // Silently drop anything past the buffer rather than splitting one command
-    // into two - a half-command that happens to parse is worse than none.
+
+    if (len_ < sizeof(buf_) - 1) {
+      buf_[len_++] = static_cast<char>(c);
+      // Echo. A terminal that does not echo locally otherwise shows nothing at
+      // all while you type, so there is no way to tell a command that was not
+      // understood from one that never arrived.
+      Serial.write(static_cast<char>(c));
+    }
+    // Anything past the buffer is dropped rather than split into two commands -
+    // half a command that happens to parse is worse than none.
   }
 }
 

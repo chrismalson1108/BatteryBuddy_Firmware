@@ -18,6 +18,15 @@
 //                 through R6. R6 (931R) is there to match the divider's
 //                 933R source impedance, NOT to divide - see kVoltsPerCount.
 //
+// ⚠️ 0x0000 IS NOT EVIDENCE OF A SHORT. There is no pull-up on ADC_MISO (the
+// net is R15.2 and U2.15 only, through a 33R series resistor) and the ESP32
+// disables its internal pulls on a pin handed to SPI.begin(). So a floating
+// MISO cannot read 0xFFFF here, and every high-impedance fault - open DOUT
+// joint, CS not arriving, unpowered digital core, dead die - reads 0x0000
+// exactly like a genuine short to ground does. Use selfTest(), which applies
+// its own pull-up and pull-down and CAN tell those apart. V2 should carry a
+// 100k pull-up on ADC_MISO so that the distinction means something.
+//
 // ⚠️ CLKIN MUST BE RUNNING BEFORE THE FIRST SPI BYTE. The ADS131M02-Q1 clocks
 // its serial interface from CLKIN ("An LVCMOS clock must be provided at the
 // CLKIN pin continuously when the device is running in normal operation",

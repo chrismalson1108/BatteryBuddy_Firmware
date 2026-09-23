@@ -320,9 +320,18 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
   if (!online_) {
     LOG("AdcSense: reset ack", hex16(ack), "(want", hex16(kRstAck), ") id", hex16(id),
         "(want 0x22xx)");
-    LOG("AdcSense: 0x0000 on both means MISO was low for every clock; 0xFFFF");
-    LOG("          means it floated high. Run 'selftest' - it says which net is");
-    LOG("          at fault and whether the part is alive at all.");
+    // NOT "0x0000 means held low". There is no pull-up anywhere on ADC_MISO -
+    // the net is R15.2 and U2.15 and nothing else, R15 being a 33R SERIES
+    // resistor - and SPI.begin() routes MISO through pinMode(miso, INPUT),
+    // which DISABLES both internal pulls. So an undriven MISO cannot read
+    // 0xFFFF on this board, and 0x0000 is what an open joint, an unasserted
+    // CS, an unpowered core, a dead die and a genuine short to ground ALL
+    // produce. It does not discriminate, and reading it as "held low" sent
+    // this bring-up looking for a bridge when it had no evidence of one.
+    LOG("AdcSense: 0x0000 says only that nothing drove MISO - it does NOT say");
+    LOG("          the net is held low. There is no pull-up on ADC_MISO, so an");
+    LOG("          open joint reads zero here too. Run 'selftest': it applies");
+    LOG("          its own pulls and can tell open from held-low.");
   }
   Fault.set(FaultId::Adc, !online_);
   return online_;
@@ -415,8 +424,23 @@ void AdcSenseClass::printRawFrame() {
       " word3 CRC", hex16((uint16_t)((rx[9]<<8)|rx[10])));
   bool allz = true, allf = true;
   for (size_t i = 0; i < kFrameLen; ++i) { if (rx[i]) allz = false; if (rx[i] != 0xFF) allf = false; }
-  if (allz) LOG("  ALL ZERO - the part is not driving MISO. Check CLKIN, then MISO/CS continuity.");
-  if (allf) LOG("  ALL ONES - MISO is floating high. The part is not driving it.");
+  // All-zero is PROOF that nothing drove DOUT, and the proof is arithmetic
+  // rather than intuition: the output CRC cannot be disabled (datasheet
+  // 8.3.12), so every frame a live part sends carries one. Over nine zero
+  // bytes that CRC is 0x1872 for CCITT and 0x500F for ANSI, and 0x313E /
+  // 0x02D0 for the two pad-excluded variants this driver also considers. All
+  // four are nonzero, so a part that is driving CANNOT emit twelve zeros. A
+  // live part's NULL response is the STATUS register, which resets to 0x0500.
+  if (allz) {
+    LOG("  ALL ZERO - nothing drove MISO. A live part cannot send this: its");
+    LOG("  CRC over nine zero bytes would be 0x1872, and STATUS resets to 0x0500.");
+    LOG("  It does NOT tell you whether the net is open or held low - 'selftest'");
+    LOG("  does, by applying its own pull-up and pull-down.");
+  }
+  if (allf) {
+    LOG("  ALL ONES - something is driving MISO high. Note this is NOT a float:");
+    LOG("  nothing pulls ADC_MISO up, so a floating net cannot read all ones.");
+  }
   LOG(kRule);
 }
 
