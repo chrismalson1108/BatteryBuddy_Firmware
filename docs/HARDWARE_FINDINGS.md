@@ -78,7 +78,29 @@ CH0 is current, CH1 is voltage.
 - SYNC/RESET pulled high through R12 10 kΩ, so reset is the SPI command ✓
 - ADS131M02 CAP pin 220 nF ✓, AVDD/DVDD 1 µF each ✓
 
-## 5. Things the firmware assumes that are NOT true
+## 5. Why the temperature reading looks wrong
+
+It is probably correct, and measuring the wrong thing. The P3T1755 is on the
+PCB, a few millimetres from the LM1117, the buck and the ESP32, so it reports
+**board** temperature. Battery state-of-charge and CCA depend on **electrolyte**
+temperature. Expect a reading that is several degrees high and that climbs after
+power-up as the regulators warm.
+
+Do not "calibrate" that away with an offset — it is not an offset, it is
+self-heating that varies with load. Either state plainly that the figure is
+board temperature, or V2 brings out a header for an external sensor on a lead.
+See §6 of `V2-CHANGES.md`.
+
+## 6. A cheap power win available today
+
+The ADS131M02 draws 1.8 mA AVDD + 0.27 mA DVDD in high-resolution mode and
+**0.3 µA + 1 µA in standby**. The `STANDBY` (0x0022) and `WAKEUP` (0x0033)
+commands are already in `AdcSense.cpp`'s command table. On a parked car the
+whole board is about 13 mA off the battery — 9.4 Ah over a 30-day park — so
+every milliamp is real. The MAX40056 is the bigger load at 6 mA typical and has
+no shutdown pin; V2 addresses that with a switchable LDO.
+
+## 7. Things the firmware assumes that are NOT true
 
 - `main.cpp`'s pin table had **L14/L15 swapped** (GND and GPIO13). The pin
   *constants* were right and the board is right; only the comment was wrong.
