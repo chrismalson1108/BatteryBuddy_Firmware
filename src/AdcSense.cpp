@@ -233,10 +233,30 @@ constexpr float kShuntOhms = 0.000100f;   // 100 uOhm, chosen 2026-09-24
 // To check: pass a known, steady current (a headlamp bulb and a clamp meter is
 // plenty) and compare amps() with the meter. Any constant ratio means kShuntOhms
 // is wrong. Fix the constant, do not add a fudge factor.
+// ⚠️ CURRENT POLARITY. The contract is explicit - "amps, signed: + = current
+// INTO the battery (charging)" - and this board reads the opposite way round.
+// Confirmed on a vehicle 2026-09-24: with the alternator running the app
+// reported -16.5 A "discharging", and the crank - the largest DISCHARGE a
+// battery ever sees - produced an upward spike on the current trace. Both
+// backwards.
+//
+// The cause is physical: which way round the two Kelvin sense leads land on the
+// shunt decides the sign, and H1/H2 are unlabelled bare pads. Flipping it here
+// rather than swapping the leads was the owner's call, made with the board
+// already installed on a car.
+//
+// ⚠️ V2 SHOULD FIX THIS IN COPPER, NOT IN CODE, and then this constant goes
+// back to +1. A board whose sense leads are the right way round reads correctly
+// with no firmware convention to remember, and a silkscreen that says which pad
+// is which is what stops the next person getting it wrong.
+constexpr float kCurrentSign = -1.0f;
+
 // Runtime, not constexpr: the shunt lives in Calib so it can be set in the
 // field with `cal shunt` without a rebuild. kShuntOhms above is only the
 // default Calib falls back to.
-inline float ampsPerVolt() { return 1.0f / (kCsaGainVperV * Calib.shuntOhms()); }
+inline float ampsPerVolt() {
+  return kCurrentSign / (kCsaGainVperV * Calib.shuntOhms());
+}
 
 // ---- logging ---------------------------------------------------------------
 constexpr float    kLogDeadbandV   = 0.05f;   // reprint when volts move this far
@@ -639,7 +659,10 @@ float AdcSenseClass::volts() const {
 
 float AdcSenseClass::shuntMillivolts() const {
   if (!haveData_) return NAN;
-  return ((raw_i_ - zeroNow_) * kVoltsPerCount / kCsaGainVperV) * 1000.0f;
+  // Same polarity as amps(), or the two would disagree about which way current
+  // is flowing and the raw number would stop being a check on the scaled one.
+  return ((raw_i_ - zeroNow_) * kVoltsPerCount / kCsaGainVperV)
+         * 1000.0f * kCurrentSign;
 }
 
 float AdcSenseClass::amps() const {
