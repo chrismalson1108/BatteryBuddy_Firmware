@@ -21,6 +21,7 @@ constexpr const char *kKeyShunt  = "shunt";
 constexpr const char *kKeyIZero  = "izero";
 constexpr const char *kKeyIZeroC = "izeroc";
 constexpr const char *kKeyITc    = "itc";
+constexpr const char *kKeyZeroed = "izset";
 constexpr const char *kKeyMagic  = "magic";
 
 // Bumped only if the stored layout changes meaning. A board carrying an older
@@ -60,78 +61,131 @@ void CalibClass::load() {
   i_zero_   = prefs.getInt  (kKeyIZero,  i_zero_);
   i_zero_c_ = prefs.getFloat(kKeyIZeroC, i_zero_c_);
   i_tc_     = prefs.getFloat(kKeyITc,    i_tc_);
+  zeroed_   = prefs.getUChar(kKeyZeroed, 0) != 0;
 }
 
-void CalibClass::save() {
-  prefs.putUInt (kKeyMagic,  kMagic);
-  prefs.putFloat(kKeyVGain,  v_gain_);
-  prefs.putFloat(kKeyVOff,   v_off_);
-  prefs.putFloat(kKeyShunt,  shunt_);
-  prefs.putInt  (kKeyIZero,  i_zero_);
-  prefs.putFloat(kKeyIZeroC, i_zero_c_);
-  prefs.putFloat(kKeyITc,    i_tc_);
-  stored_ = true;
+// ⚠️ THE MAGIC KEY IS WRITTEN LAST, AND THAT ORDERING IS THE WHOLE POINT.
+// Every Preferences put() commits INDIVIDUALLY, so there is no transaction: if
+// the magic goes first and a later write fails - or the board browns out
+// mid-crank, which is a thing this product is specifically built to sit
+// through - the next boot finds a valid magic, declares the store good, and
+// silently substitutes compiled defaults for whatever did not land. A lost
+// `cal shunt` would revert to 100 uOhm while print() reports it as loaded from
+// NVS, and the shunt scales every amp reading. Writing the magic last makes a
+// half-written store look like NO store, which is recoverable and honest.
+bool CalibClass::save() {
+  // Short-circuit on the first failure rather than piling writes onto a store
+  // that is full or closed.
+  bool ok = prefs.putFloat(kKeyVGain,  v_gain_)
+         && prefs.putFloat(kKeyVOff,   v_off_)
+         && prefs.putFloat(kKeyShunt,  shunt_)
+         && prefs.putInt  (kKeyIZero,  i_zero_)
+         && prefs.putFloat(kKeyIZeroC, i_zero_c_)
+         && prefs.putFloat(kKeyITc,    i_tc_)
+         && prefs.putUChar(kKeyZeroed, zeroed_ ? 1 : 0);
+
+  // Read one value back before stamping the magic. A commit can report success
+  // and still not land; this costs a single NVS read on a path that only runs
+  // when a human types a command.
+  if (ok && prefs.getInt(kKeyIZero, INT32_MIN) != i_zero_) {
+    LOG("Calib: NVS read-back did not match - NOT marking the store valid");
+    ok = false;
+  }
+
+  ok = ok && prefs.putUInt(kKeyMagic, kMagic);   // LAST. See above.
+
+  if (!ok) LOG("Calib: SAVE FAILED - this calibration will be lost on reboot");
+  stored_ = ok;
+  return ok;
 }
 
-void CalibClass::reset() {
+bool CalibClass::reset() {
   v_gain_   = 1.0f;
   v_off_    = 0.0f;
-  shunt_    = 0.000100f;
+  shunt_    = kDefaultShuntOhms;
   i_zero_   = 0;
   i_zero_c_ = NAN;
   i_tc_     = 0.0f;
-  prefs.clear();
-  save();
-  LOG("Calib: reset to defaults and saved");
+  zeroed_   = false;
+  // A failed clear followed by a successful magic is the worst of both, so
+  // both halves are checked.
+  const bool cleared = prefs.clear();
+  const bool saved   = save();
+  if (cleared && saved) LOG("Calib: reset to defaults and saved");
+  else LOG("Calib: reset in RAM but NVS did not cooperate (clear", cleared,
+           "save", saved, ") - defaults are live but will not persist");
+  return cleared && saved;
 }
 
 // Each setter saves immediately. The alternative - edit now, `cal save` later -
 // reads as safer and is not: the one thing a person does after calibrating is
 // unplug the board, and a calibration that has to be confirmed is a
 // calibration that gets lost. Every change says so in the log instead.
-void CalibClass::setVoltGain(float g) {
+bool CalibClass::setVoltGain(float g) {
   if (!(g > 0.5f && g < 2.0f)) {        // also rejects NAN
     LOG("Calib: refusing a voltage gain of", g, "- expected near 1.0.");
     LOG("       A trim this large means the DIVIDER constant is wrong, not the");
     LOG("       calibration. Check kDividerTopOhms against the fitted R4.");
-    return;
+    return false;
   }
-  v_gain_ = g; save();
-  LOG("Calib: voltage gain =", v_gain_, "(saved)");
+  v_gain_ = g;
+  const bool ok = save();
+  LOG("Calib: voltage gain =", v_gain_, ok ? "(saved)" : "(NOT SAVED)");
+  return ok;
 }
 
-void CalibClass::setVoltOffset(float v) {
-  if (isnan(v) || fabsf(v) > 1.0f) {
+bool CalibClass::setVoltOffset(float v) {
+  if (!isfinite(v) || fabsf(v) > 1.0f) {
     LOG("Calib: refusing a voltage offset of", v, "V - expected well under 1 V");
-    return;
+    return false;
   }
-  v_off_ = v; save();
-  LOG("Calib: voltage offset =", v_off_, "V (saved)");
+  v_off_ = v;
+  const bool ok = save();
+  LOG("Calib: voltage offset =", v_off_, ok ? "V (saved)" : "V (NOT SAVED)");
+  return ok;
 }
 
-void CalibClass::setShuntOhms(float r) {
-  if (!(r > 0.0f) || r > 1.0f) {
+bool CalibClass::setShuntOhms(float r) {
+  if (!isfinite(r) || !(r > 0.0f) || r > 1.0f) {
     LOG("Calib: refusing a shunt of", r, "ohm - expected something like 0.0001");
-    return;
+    return false;
   }
-  shunt_ = r; save();
-  LOG("Calib: shunt =", r * 1e6f, "uOhm (saved) - full scale is now",
-      1.2f / (10.0f * r), "A");
+  shunt_ = r;
+  const bool ok = save();
+  LOG("Calib: shunt =", r * 1e6f, ok ? "uOhm (saved)" : "uOhm (NOT SAVED)",
+      "- full scale is now", 1.2f / (10.0f * r), "A");
+  return ok;
 }
 
-void CalibClass::setCurrentZero(int32_t counts, float tempC) {
-  i_zero_ = counts;
-  i_zero_c_ = tempC;
-  save();
+// The one setter that had no validation at all, guarding the one number this
+// whole module exists to protect. A zero far outside the amplifier's possible
+// offset is not an offset - it is current flowing while somebody typed `zero`.
+bool CalibClass::setCurrentZero(int32_t counts, float tempC) {
+  if (counts > kMaxPlausibleZeroCounts || counts < -kMaxPlausibleZeroCounts) {
+    LOG("Calib: refusing a current zero of", counts, "counts - the amplifier's");
+    LOG("       worst-case offset is about 1400 counts, so this is real current");
+    LOG("       flowing through the shunt. Disconnect the load and zero again.");
+    return false;
+  }
+  i_zero_   = counts;
+  // Only a REAL temperature is stored as the stamp. A garbage reading from a
+  // half-dead sensor would poison every later drift correction, so anything
+  // outside the automotive range is recorded as "no stamp" instead.
+  i_zero_c_ = (isfinite(tempC) && tempC > -45.0f && tempC < 130.0f) ? tempC : NAN;
+  zeroed_   = true;            // separate from the stamp, deliberately
+  return save();
 }
 
-void CalibClass::setCurrentTcCountsPerC(float c) {
-  if (isnan(c) || fabsf(c) > 1000.0f) {
+bool CalibClass::setCurrentTcCountsPerC(float c) {
+  if (!isfinite(c) || fabsf(c) > 1000.0f) {
     LOG("Calib: refusing a tempco of", c, "counts/degC - expected tens");
-    return;
+    return false;
   }
-  i_tc_ = c; save();
-  LOG("Calib: current tempco =", i_tc_, "counts/degC (saved)");
+  i_tc_ = c;
+  const bool ok = save();
+  LOG("Calib: current tempco =", i_tc_,
+      ok ? "counts/degC (saved)" : "counts/degC (NOT SAVED)");
+  return ok;
 }
 
 void CalibClass::print() const {
@@ -139,8 +193,11 @@ void CalibClass::print() const {
   LOG("Calibration", stored_ ? "(loaded from NVS)" : "(DEFAULTS - nothing stored yet)");
   LOG("  voltage gain  ", v_gain_, "   offset", v_off_, "V");
   LOG("  shunt         ", shunt_ * 1e6f, "uOhm");
-  if (isnan(i_zero_c_))
+  if (!zeroed_)
     LOG("  current zero   ", i_zero_, "counts   - NEVER ZEROED, run 'zero'");
+  else if (isnan(i_zero_c_))
+    LOG("  current zero   ", i_zero_, "counts   - zeroed, but no temperature was",
+        "recorded (sensor offline), so drift cannot be corrected");
   else
     LOG("  current zero   ", i_zero_, "counts   taken at", i_zero_c_, "degC");
   if (i_tc_ == 0.0f)

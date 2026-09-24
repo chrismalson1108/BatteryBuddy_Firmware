@@ -31,7 +31,6 @@
 #include "Calib.h"          // NVS-backed calibration -> Calib.<command>()
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 
-#include <math.h>           // isnan() for the never-zeroed check below
 
 // =====================================================================
 //  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
@@ -131,7 +130,7 @@ void setup() {
     // record 30 A as "no current" and every reading afterwards would be that
     // much out, silently, with the board perfectly confident. The zero now
     // comes from NVS, and is re-measured only when somebody types `zero`.
-    if (isnan(Calib.currentZeroTempC()))
+    if (!Calib.hasZero())
       LOG("AdcSense: current channel has NEVER been zeroed - run 'zero' with no "
           "current flowing before trusting an amp reading");
   }

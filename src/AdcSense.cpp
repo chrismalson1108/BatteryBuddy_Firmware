@@ -366,6 +366,7 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
 
   if (online_) probeCrc();
   zeroNow_ = Calib.currentZeroCounts();   // from NVS; NOT measured at boot
+  updateZeroForTemp();                    // and correct it straight away
 
   printStatus();
   if (!online_) {
@@ -611,8 +612,13 @@ void AdcSenseClass::updateZeroForTemp() {
   const float   tc = Calib.currentTcCountsPerC();
   const float   t0 = Calib.currentZeroTempC();
   if (tc == 0.0f || isnan(t0)) { zeroNow_ = z; return; }   // correction disabled
+  // isnan() alone is not enough. TempSense::readCelsius() returns NAN only when
+  // the address-only ping fails; a sensor that ACKs and then returns rubbish on
+  // the data phase yields a finite, wrong number - which is the likelier
+  // in-car failure, and would extrapolate the zero somewhere absurd. Bound it
+  // to a range a car can actually be in and fall back to the uncorrected zero.
   const float now = TempSense.readCelsius();
-  if (isnan(now)) { zeroNow_ = z; return; }                // no sensor, no guess
+  if (!isfinite(now) || now < -45.0f || now > 130.0f) { zeroNow_ = z; return; }
   zeroNow_ = z + static_cast<int32_t>(lroundf((now - t0) * tc));
 }
 
@@ -632,16 +638,24 @@ bool AdcSenseClass::zeroCurrent(uint16_t n) {
   const int32_t zero = static_cast<int32_t>(sum / got);
   const float   t    = TempSense.readCelsius();   // stamp it: the zero drifts
 
-  Calib.setCurrentZero(zero, t);
-  zeroNow_ = zero;
-
-  LOG("AdcSense: current zero =", zero, "counts  (",
+  // Report what was measured BEFORE deciding whether to keep it, so a refusal
+  // still tells the operator the number that caused it.
+  LOG("AdcSense: measured", zero, "counts  (",
       zero * kVoltsPerCount * 1000.0f, "mV at the ADC,",
-      zero * kVoltsPerCount * ampsPerVolt(), "A apparent ) - saved");
-  if (isnan(t))
-    LOG("  no board temperature available, so drift cannot be corrected later");
+      zero * kVoltsPerCount * ampsPerVolt(), "A apparent )");
+
+  if (!Calib.setCurrentZero(zero, t)) {
+    LOG("  zero NOT stored - the previous one is still in use.");
+    return false;
+  }
+  zeroNow_ = Calib.currentZeroCounts();
+
+  if (isnan(Calib.currentZeroTempC()))
+    LOG("  saved, but with no usable board temperature - drift cannot be",
+        "corrected later. Re-zero once the temp sensor is answering.");
   else
-    LOG("  taken at", t, "degC. Re-zero if the board moves far from that.");
+    LOG("  saved at", Calib.currentZeroTempC(),
+        "degC. Re-zero if the board moves far from that.");
   return true;
 }
 
@@ -667,14 +681,20 @@ bool AdcSenseClass::calibrateVolts(float applied, uint16_t n) {
   // The divider is 0.05% + 0.01% thin film, so anything past a few tenths of a
   // percent is not the divider being imperfect - it is a wrong constant, a
   // wrong resistor, or a reference worse than the thing it is calibrating.
+  // ⚠️ REFUSE, do not narrate. This block used to print the warning and then
+  // fall straight through to setVoltGain() - so the commit message claimed the
+  // function "refuses a correction over 1%" while the code only explained
+  // itself and applied it anyway. A warning nobody can act on before the write
+  // has already happened is not a guard.
   if (fabsf(err) > 1.0f) {
     LOG("cal: that is more than 1% and the divider's own tolerance is 0.06%.");
-    LOG("     Something is wrong that a gain trim should not paper over -");
-    LOG("     check kDividerTopOhms against the fitted R4, and check that your");
-    LOG("     reference is better than a handheld DMM before trusting this.");
+    LOG("     NOT APPLIED. Something is wrong that a gain trim should not paper");
+    LOG("     over - check kDividerTopOhms against the fitted R4, and check that");
+    LOG("     your reference is better than a handheld DMM, which at");
+    LOG("     +/-(0.5% + 2 digits) is ten times worse than these resistors.");
+    return false;
   }
-  Calib.setVoltGain(gain);
-  return true;
+  return Calib.setVoltGain(gain);
 }
 
 // ---------------------------------------------------------------------------

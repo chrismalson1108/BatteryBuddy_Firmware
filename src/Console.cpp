@@ -16,6 +16,22 @@ ConsoleClass Console;
 namespace {
 const char* const kRule = "----------------------------------------";
 
+// ⚠️ NOT atof(). atof("abc") and atof("") both return 0.0 and cannot be told
+// from a real "0", so `cal itc banana` silently stored 0 and switched the
+// temperature correction off while reporting success. strtod plus its endptr
+// is the difference between a rejected typo and a calibration quietly undone.
+bool parseNumber(const char *txt, double *out) {
+  if (!txt || !*txt) return false;
+  char *end = nullptr;
+  const double v = strtod(txt, &end);
+  if (end == txt) return false;                 // nothing numeric at all
+  while (*end == ' ' || *end == '\t') ++end;    // trailing spaces are fine
+  if (*end != '\0') return false;               // trailing junk is not
+  if (!isfinite(v)) return false;               // "nan", "inf"
+  *out = v;
+  return true;
+}
+
 // Case-insensitive whole-word compare; the input is already NUL-terminated.
 bool is(const char *a, const char *b) { return strcasecmp(a, b) == 0; }
 }  // namespace
@@ -71,6 +87,7 @@ void ConsoleClass::dispatch(char *line) {
   if (is(line, "help") || is(line, "?")) { help(); return; }
 
   if (is(line, "read")) {
+    AdcSense.refreshZeroForTemperature();   // poll() may be off via `mon off`
     const bool fresh = AdcSense.sample();
     LOG(kRule);
     LOG("Volts:", AdcSense.volts(), " Amps:", AdcSense.amps(),
@@ -123,15 +140,19 @@ void ConsoleClass::dispatch(char *line) {
     char *val = strchr(arg, ' ');
     if (val) { *val = '\0'; ++val; while (*val == ' ') ++val; }
 
+    double num = 0.0;
     if (is(arg, "volts")) {
-      if (!val) { LOG("usage: cal volts 12.600   (apply a KNOWN voltage first)"); return; }
-      AdcSense.calibrateVolts(atof(val));
+      if (!parseNumber(val, &num)) {
+        LOG("usage: cal volts 12.600   (apply a KNOWN voltage first)");
+        return;
+      }
+      AdcSense.calibrateVolts(static_cast<float>(num));
       Calib.print();
       return;
     }
     if (is(arg, "shunt")) {
-      if (!val) { LOG("usage: cal shunt 0.0001   (ohms)"); return; }
-      Calib.setShuntOhms(atof(val));
+      if (!parseNumber(val, &num)) { LOG("usage: cal shunt 0.0001   (ohms)"); return; }
+      Calib.setShuntOhms(static_cast<float>(num));
       return;
     }
     if (is(arg, "itc")) {
@@ -146,7 +167,11 @@ void ConsoleClass::dispatch(char *line) {
         LOG("  count per degC.");
         return;
       }
-      Calib.setCurrentTcCountsPerC(atof(val));
+      if (!parseNumber(val, &num)) {
+        LOG("cal: '", val, "' is not a number - nothing changed.");
+        return;
+      }
+      Calib.setCurrentTcCountsPerC(static_cast<float>(num));
       return;
     }
     if (is(arg, "reset")) { Calib.reset(); Calib.print(); return; }

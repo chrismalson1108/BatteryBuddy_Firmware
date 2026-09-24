@@ -81,6 +81,12 @@ class AdcSenseClass {
   // the correction it computes is larger than the divider's own tolerance.
   bool  calibrateVolts(float applied_volts, uint16_t n = 64);
 
+  // Re-derive the temperature-corrected zero now. poll() does this at 1 Hz, but
+  // poll() only runs while `mon` is on - so `mon off`, a documented bring-up
+  // mode, used to freeze the correction silently and leave every `read` using
+  // a stale zero. Any path that reports a current outside poll() calls this.
+  void  refreshZeroForTemperature() { updateZeroForTemp(); }
+
   // ---- power ---------------------------------------------------------------
   // STANDBY drops the analog supply from 1.8 mA to 0.3 uA and the digital from
   // 270 uA to 1 uA. On a parked car that is not a rounding error: the whole

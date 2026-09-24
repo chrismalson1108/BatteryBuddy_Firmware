@@ -23,14 +23,29 @@
 #pragma once
 #include <Arduino.h>
 
+// The shunt's default, defined ONCE. It used to exist twice - as kShuntOhms in
+// AdcSense.cpp and again as a literal in Calib - and the AdcSense copy was
+// dead: every amp reading came from Calib's. Two literals for one physical
+// part is how a "fixed" value goes stale in the half nobody edits.
+//
+// 100 uOhm bolt-down shunt, chosen 2026-09-24. With the MAX40056U's 10 V/V and
+// a +/-1.2 V ADC input that is +/-1200 A full scale and 143.05 uA per count.
+inline constexpr float kDefaultShuntOhms = 0.000100f;
+
 class CalibClass {
  public:
   // Opens NVS and loads whatever is stored. Missing keys take the defaults
   // below, so a virgin board comes up working rather than reading zero.
   void begin();
 
-  void save();      // write everything back to NVS
-  void reset();     // defaults, then save
+  // ⚠️ RETURNS FALSE IF THE WRITE DID NOT LAND, and callers must say so. Every
+  // Preferences put() returns 0 on failure - a closed store, a read-only
+  // handle, a full partition - and the library's own log_e is compiled out at
+  // the default CORE_DEBUG_LEVEL of 0, so an unchecked write fails in total
+  // silence. The first version of this file dropped all seven return values
+  // and printed "(saved)" regardless.
+  bool save();
+  bool reset();     // defaults, then save
   void print() const;
   bool stored() const { return stored_; }   // was anything found in NVS?
 
@@ -40,16 +55,32 @@ class CalibClass {
   // AdcSense where it is derived from the fitted resistors.
   float voltGain()   const { return v_gain_; }
   float voltOffset() const { return v_off_; }
-  void  setVoltGain(float g);
-  void  setVoltOffset(float v);
+  bool  setVoltGain(float g);
+  bool  setVoltOffset(float v);
 
   // ---- current channel -----------------------------------------------------
   float shuntOhms() const { return shunt_; }
-  void  setShuntOhms(float r);
+  bool  setShuntOhms(float r);
 
   int32_t currentZeroCounts() const { return i_zero_; }
+
+  // ⚠️ THESE TWO ARE DIFFERENT QUESTIONS AND MUST NOT BE CONFLATED.
+  // hasZero() is "did somebody run `zero`". currentZeroTempC() is "and was a
+  // temperature recorded with it", which is NAN when the temp sensor was not
+  // answering at the time. The first version used isnan(temp) to mean both, so
+  // a perfectly good zero taken with a dead sensor reported itself as "NEVER
+  // ZEROED" - advice that, followed in a car with the engine running, records
+  // the alternator's current as zero. That is the exact failure this module
+  // was written to prevent, reintroduced by an overloaded sentinel.
+  bool    hasZero()           const { return zeroed_; }
   float   currentZeroTempC()  const { return i_zero_c_; }
-  void    setCurrentZero(int32_t counts, float tempC);
+  bool    setCurrentZero(int32_t counts, float tempC);
+
+  // Worst-case MAX40056U offset is +/-20 uV, which through gain 10 is
+  // +/-1398 counts. A real zero cannot be far outside that, so anything past
+  // this band is current flowing through the shunt while somebody typed
+  // `zero` - not an offset.
+  static constexpr int32_t kMaxPlausibleZeroCounts = 2000;
 
   // Offset drift, in ADC COUNTS per degree C. Counts rather than amps on
   // purpose: the MAX40056's 500 nV/degC is referred to its input, so it scales
@@ -62,16 +93,17 @@ class CalibClass {
   // remove. Measure it on the bench (zero cold, warm the board, read the
   // apparent current, divide) and set it with `cal itc`.
   float currentTcCountsPerC() const { return i_tc_; }
-  void  setCurrentTcCountsPerC(float c);
+  bool  setCurrentTcCountsPerC(float c);
 
  private:
   void load();
 
   float   v_gain_   = 1.0f;
   float   v_off_    = 0.0f;
-  float   shunt_    = 0.000100f;   // 100 uOhm, the fitted part
+  float   shunt_    = kDefaultShuntOhms;
   int32_t i_zero_   = 0;
-  float   i_zero_c_ = NAN;         // NAN = never zeroed
+  float   i_zero_c_ = NAN;         // NAN = no temperature recorded with the zero
+  bool    zeroed_   = false;       // did anyone ever actually run `zero`?
   float   i_tc_     = 0.0f;        // counts/degC, 0 = correction off
   bool    stored_   = false;
 };
