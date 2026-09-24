@@ -46,6 +46,17 @@ struct WaveformPoint {
 struct CrankRecord {
   uint32_t seq;
   uint32_t uptime_ms;
+  // ⚠️ WHEN THE CRANK HAPPENED, STAMPED AT CAPTURE. This did not exist, and
+  // packCrank filled the wire field with Store.epochNow() AT TRANSFER TIME
+  // instead - so every record in one download carried the same second, which
+  // was the moment the phone asked for them rather than the moment the engine
+  // turned. The app's baselineFromCranks sorts on that field to find the
+  // EARLIEST cranks as its lifetime health anchor; with every key identical the
+  // sort is a no-op and it anchored on the NEWEST instead, which is the most
+  // worn. 0 means the board had never been time-synced when this was captured,
+  // which is what the contract's "0 = no time sync at capture" already promises
+  // - it is deliberately NOT back-dated from a later sync.
+  uint32_t epoch_s;
   float    v_rest;        // V immediately before the dip
   float    v_min;         // V at the bottom
   float    i_peak;        // A, most negative
@@ -130,6 +141,19 @@ class SamplerClass {
   // the starter and the weather.
   void setTrigger(float v_trigger, float v_release, uint32_t hold_ms);
   void setDipVolts(float v);
+
+  // Drop the rest tracker onto the present reading. The contract's
+  // Command.ForceOcv; the app's diagnostics screen has always offered the
+  // button and the firmware had no case for the opcode, so it logged
+  // "unhandled command" and the button did nothing.
+  void forceOcv();
+
+  // Command.ZeroCoulomb carries a u16 soc_permille - "anchor AT this state of
+  // charge" - which the firmware used to discard. Nothing computes SoC yet, so
+  // this is recorded rather than acted on, and reported so the value the app
+  // sent is visible instead of silently dropped.
+  void setSocAnchorPermille(uint16_t permille);
+  uint16_t socAnchorPermille() const { return soc_anchor_permille_; }
   float triggerVolts() const { return v_trigger_; }
   float dipVolts()     const { return dip_v_; }
 
@@ -148,6 +172,7 @@ class SamplerClass {
   float    dip_v_     = 0.4f;    // fall of the fast average below the slow one
   float    v_release_ = 12.0f;
   uint32_t hold_ms_   = 500;
+  uint16_t soc_anchor_permille_ = 0;
 };
 
 extern SamplerClass Sampler;

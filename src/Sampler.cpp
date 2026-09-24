@@ -87,6 +87,34 @@ volatile float g_deepest_dip = 0.0f;
 volatile float g_deepest_v   = NAN;
 uint32_t       g_last_miss_ms = 0;
 
+// ⚠️ THE THREE QUALITY FLAGS WERE DECLARED AND NEVER SET, AND THE APP TRUSTS
+// THEM. isMeasurementGrade() in the app refuses a crank carrying NO_START or
+// REST_UNCERTAIN, and the comment above it says "the firmware is the authority
+// here - it can see the crank, we only see the summary". It was not answering:
+// every record came through with both bits clear, so a second attempt straight
+// after a failed one - measured against a rest voltage still depressed by the
+// first - counted as a clean reading and inflated the battery's apparent
+// internal resistance. Fail-open on a quality bit reads as "all good", never as
+// "not measured".
+//
+// When the rest tracker last had nothing to recover from. Its own time constant
+// is about 3 s, so it needs roughly 3 tau of quiet before the average it
+// reports is the battery's actual resting voltage rather than the tail of the
+// last event.
+uint32_t       g_rest_quiet_since_ms = 0;
+constexpr uint32_t kRestSettleMs = 10000;
+
+// A crank that never recovered - it closed because the waveform buffer ran out
+// rather than because the voltage came back - is an engine that did not catch.
+constexpr uint32_t kLongCrankMs = 3000;
+
+// Full scale for the ADC's signed 24-bit output. A reading pinned at the rail
+// is a lower bound on the real current, not a measurement of it, and dV/dI
+// computed from a clipped peak understates the internal resistance - which
+// makes a tired battery look healthy, the one direction that matters.
+constexpr int32_t kAdcClipCounts = 8380000;
+bool g_clipped_this_crank = false;
+
 void IRAM_ATTR drdyIsr() {
   BaseType_t hp = pdFALSE;
   if (g_task) vTaskNotifyGiveFromISR(g_task, &hp);
@@ -113,6 +141,24 @@ void finishCrank() {
   g_live.uptime_ms    = millis();
   g_live.seq          = ++g_seq;
   g_live.flags       |= kCflagWaveformStored;
+
+  // ⚠️ THE CRANK'S OWN TIME, TAKEN NOW - not at transfer. See CrankRecord.
+  g_live.epoch_s      = Store.epochNow();
+
+  // Closed by running out of buckets, or simply long: the starter kept turning
+  // and the engine did not catch.
+  const bool never_recovered = (g_bucket >= kWaveformPoints);
+  if (never_recovered || g_live.duration_ms >= kLongCrankMs)
+    g_live.flags |= kCflagNoStart;
+
+  // The rest voltage this record is measured against is only as good as the
+  // quiet that preceded it. A re-crank seconds after a failed attempt is the
+  // case this exists for.
+  if (g_rest_quiet_since_ms == 0 ||
+      (millis() - g_rest_quiet_since_ms) < kRestSettleMs)
+    g_live.flags |= kCflagRestUncertain;
+
+  if (g_clipped_this_crank) g_live.flags |= kCflagCurrentClipped;
 
   // Internal resistance from SIMULTANEOUS samples - this is the measurement the
   // board's whole architecture exists for. dV/dI is only meaningful because V
@@ -196,7 +242,7 @@ static void samplerTask(void *) {
     // with it.
     if (isnan(g_v_fast)) g_v_fast = v;
     else g_v_fast += (v - g_v_fast) * kFastAlpha;
-    if (isnan(g_v_rest)) g_v_rest = v;
+    if (isnan(g_v_rest)) { g_v_rest = v; g_rest_quiet_since_ms = millis(); }
     else if (!g_in_crank) g_v_rest += (v - g_v_rest) * 0.000085f;
 
     // ---- crank state machine ------------------------------------------------
@@ -234,6 +280,7 @@ static void samplerTask(void *) {
         g_live.i_peak = a;
         g_live.temp_c = NAN;
         g_live.r_int  = NAN;
+        g_clipped_this_crank = false;
         LOG("CRANK: triggered at", v, "V (rest", g_live.v_rest, "V)");
       } else if (!isnan(g_v_rest) && (g_v_rest - v) > 0.3f) {
         // A NEAR MISS, reported once every few seconds so a real crank that
@@ -256,6 +303,9 @@ static void samplerTask(void *) {
       if (v < g_live.v_min) g_live.v_min = v;
       if (a < g_live.i_peak) g_live.i_peak = a;   // most negative = discharge
       ++g_live.sample_count;
+      const int32_t raw_i = AdcSense.rawCurrentCounts();
+      if (raw_i >= kAdcClipCounts || raw_i <= -kAdcClipCounts)
+        g_clipped_this_crank = true;
 
       if (isnan(g_bucket_vmin) || v < g_bucket_vmin) { g_bucket_vmin = v; g_bucket_i = a; }
       if (now_us - g_bucket_start_us >= kBucketUs) {
@@ -278,6 +328,9 @@ static void samplerTask(void *) {
       if (recovered || full) {
         g_in_crank = false;
         finishCrank();
+        // The rest tracker starts converging again from here, so the next
+        // crank's REST_UNCERTAIN is timed from this moment.
+        g_rest_quiet_since_ms = millis();
       }
     }
   }
@@ -411,6 +464,29 @@ void SamplerClass::setDipVolts(float v) {
   dip_v_ = v;
   LOG("Sampler: a crank is now a fall of more than", dip_v_,
       "V of the 80 ms average below the 3 s average");
+}
+
+void SamplerClass::forceOcv() {
+  // Snap the 3 s tracker onto the present reading instead of waiting it out.
+  // The quiet clock is NOT restarted: the value is now current but it has had
+  // no settling time at all, so the next crank is honestly REST_UNCERTAIN.
+  portENTER_CRITICAL(&g_mux);
+  const float v = g_volts;
+  portEXIT_CRITICAL(&g_mux);
+  if (isfinite(v)) {
+    g_v_rest = v;
+    g_v_fast = v;
+    g_rest_quiet_since_ms = millis();
+    LOG("Sampler: rest voltage re-anchored to", v, "V");
+  } else {
+    LOG("Sampler: no finite reading yet - rest voltage left alone");
+  }
+}
+
+void SamplerClass::setSocAnchorPermille(uint16_t permille) {
+  soc_anchor_permille_ = permille;
+  LOG("Sampler: SoC anchor recorded at", permille,
+      "permille (nothing computes SoC yet - this is stored, not applied)");
 }
 
 void SamplerClass::printStatus() const {

@@ -3,6 +3,7 @@
 #include "Store.h"
 
 #include <LittleFS.h>
+#include <Preferences.h>
 #include <math.h>
 #include <Log.h>
 
@@ -18,7 +19,6 @@ const char *const kLogFs   = "/log.bin";
 
 // Ring bounds. A log that can grow without limit fills the partition and then
 // fails silently at the worst possible moment, so both files wrap.
-constexpr uint16_t kMaxCranksOnDisk = 32;
 constexpr uint32_t kMaxLogRows      = 20000;     // 240 KB, ~14 days at 1/min
 
 // Both files are ring buffers with a tiny header so the wrap position survives
@@ -29,7 +29,16 @@ struct RingHeader {
   uint32_t head;      // next slot to write
   uint32_t used;      // how many slots hold data
 };
-constexpr uint32_t kCrankMagic = 0x424243524e4bULL & 0xFFFFFFFF;
+// ⚠️ THE MAGIC CARRIES sizeof(CrankRecord) ON PURPOSE. The ring stores the
+// struct as raw bytes, so ANY change to its layout makes every record already
+// on flash garbage - and the failure is silent: the old bytes still parse, they
+// just mean something else. Folding the size in means a struct change
+// invalidates the ring automatically instead of relying on whoever edits
+// Sampler.h remembering to bump a constant here. Adding epoch_s is exactly that
+// change, and this is what stops the records written before it from being read
+// back with their fields shifted.
+constexpr uint32_t kCrankMagic =
+    (0x424243524e4bULL & 0xFFFFFFFF) ^ (uint32_t)sizeof(CrankRecord);
 constexpr uint32_t kLogMagic   = 0x42424c4f47;
 
 bool readHeader(const char *path, RingHeader *h, uint32_t magic) {
@@ -52,6 +61,20 @@ bool writeHeader(const char *path, const RingHeader &h) {
 
 }  // namespace
 
+namespace {
+// ⚠️ A SEPARATE NVS NAMESPACE FROM Calib. Sharing one would put a value written
+// every ten minutes next to the calibration, on a store whose whole risk is a
+// partial write losing the zero.
+const char *const kClockNs  = "bbclock";
+const char *const kClockKey = "last_epoch";
+Preferences clock_prefs;
+bool clock_ns_open = false;
+
+void openClockNs() {
+  if (!clock_ns_open) clock_ns_open = clock_prefs.begin(kClockNs, false);
+}
+}  // namespace
+
 bool StoreClass::begin() {
   // format-on-fail: a board with a fresh or corrupted partition should come up
   // logging rather than silently not logging.
@@ -72,6 +95,24 @@ bool StoreClass::begin() {
   if (!readHeader(kLogFs, &l, kLogMagic)) {
     l = {kLogMagic, 0, 0};
     writeHeader(kLogFs, l);
+  }
+
+  // ⚠️ RESTORE THE CLOCK AS A FLOOR. epoch_at_boot_ was a plain RAM member, so
+  // every reboot put the device back to epoch 0 - and the app's samples table
+  // is PRIMARY KEY (device_id, epoch_s) with INSERT OR IGNORE, so EVERY log row
+  // written before the next sync collapsed onto one another and all but the
+  // first was thrown away. There is no RTC here, so the time cannot be
+  // recovered exactly; what can be guaranteed is that it never goes BACKWARDS
+  // and is never 0 once the board has been synced even once. The next SetTime
+  // from the app corrects it to the real thing.
+  openClockNs();
+  if (clock_ns_open) {
+    const uint32_t last = clock_prefs.getUInt(kClockKey, 0);
+    if (last) {
+      epoch_at_boot_ = last;
+      LOG("Store: clock restored to a floor of", last,
+          "- timestamps are at least this recent until the app re-syncs");
+    }
   }
 
   LOG("Store: LittleFS mounted,", (uint32_t)(LittleFS.totalBytes() / 1024), "KB total,",
@@ -149,6 +190,16 @@ void StoreClass::clearCranks() {
 // ---------------------------------------------------------------------------
 
 void StoreClass::poll() {
+  // Keep the persisted floor moving even when nothing else is happening, so an
+  // unexpected reboot loses minutes rather than however long the board has been
+  // up. Ten minutes is a compromise against NVS write wear - the alternative,
+  // saving on every log row, is 1440 writes a day for no real gain.
+  if (epoch_at_boot_ && clock_ns_open &&
+      (millis() - last_clock_save_ms_) > 600000u) {
+    last_clock_save_ms_ = millis();
+    clock_prefs.putUInt(kClockKey, epochNow());
+  }
+
   if (!mounted_ || log_interval_s_ == 0) return;
   const uint32_t now = millis();
   if (now - last_log_ms_ < (uint32_t)log_interval_s_ * 1000u) return;
@@ -178,6 +229,15 @@ void StoreClass::poll() {
   l.head = (l.head + 1) % kMaxLogRows;
   if (l.used < kMaxLogRows) ++l.used;
   writeHeader(kLogFs, l);
+}
+
+void StoreClass::setEpochAtBoot(uint32_t e) {
+  epoch_at_boot_ = e;
+  openClockNs();
+  if (clock_ns_open && e) {
+    clock_prefs.putUInt(kClockKey, epochNow());
+    last_clock_save_ms_ = millis();
+  }
 }
 
 void StoreClass::setLogInterval(uint16_t seconds) {

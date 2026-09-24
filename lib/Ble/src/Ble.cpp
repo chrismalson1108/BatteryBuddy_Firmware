@@ -6,6 +6,7 @@
 #include <BLE2902.h>
 #include <esp_bt_device.h>
 #include <esp_system.h>
+#include <Preferences.h>
 #include <math.h>
 #include <string.h>
 #include <Log.h>
@@ -66,6 +67,7 @@ static uint32_t           g_epoch_at_boot = 0;   // 0 = never synced
 // stack's own callback thread starves the very connection it is sending over.
 static volatile uint8_t  g_bulk_op   = 0;
 static volatile uint32_t g_bulk_a0   = 0;
+static volatile uint32_t g_bulk_a1   = 0;   // Samples: untilEpoch. Was never read.
 static volatile uint16_t g_xfer_id   = 0;
 
 enum : uint8_t { BULK_LIST_CRANKS = 0x01, BULK_CRANK_WAVEFORM = 0x02,
@@ -137,7 +139,11 @@ static void packCrank(const CrankRecord &c, uint8_t *b) {
   memset(b, 0, 44);
   put_u32(b, 0,  c.seq);
   put_u32(b, 4,  c.uptime_ms);
-  put_u32(b, 8,  Store.epochNow());
+  // ⚠️ THE CRANK'S CAPTURE TIME, NOT epochNow(). This read Store.epochNow() -
+  // the clock at the moment of the DOWNLOAD - so every record in one transfer
+  // carried the same second and the app's "sort by time, take the earliest"
+  // health anchor silently became "take the newest".
+  put_u32(b, 8,  c.epoch_s);
   put_i32(b, 12, micros_of(c.v_rest));
   put_i32(b, 16, micros_of(c.v_min));
   put_i32(b, 20, micros_of(c.i_peak));
@@ -149,6 +155,103 @@ static void packCrank(const CrankRecord &c, uint8_t *b) {
   put_u16(b, 38, c.flags);
   seal(b, 44);
 }
+
+// ---- commissioning ---------------------------------------------------------
+// ⚠️ CHR_CONFIG WAS CREATED WITH PROPERTY_WRITE AND NO CALLBACK. The BLE stack
+// accepts such a write, stores the bytes in the characteristic's own value and
+// tells the app it succeeded - so commission.tsx wrote the battery's chemistry,
+// rated CCA, rated Ah and install date, got no error, and the device learned
+// nothing. Worse, the next publishConfig() overwrote those bytes, so even the
+// read-back stopped agreeing with what the app had just sent.
+struct Commissioning {
+  uint8_t  chemistry   = 0;
+  uint16_t rated_cca   = 0;
+  uint16_t rated_ah    = 0;
+  uint16_t reserve_min = 0;
+  uint32_t installed_at = 0;
+};
+static Commissioning g_comm;
+static Preferences   g_comm_prefs;
+static bool          g_comm_ns = false;
+
+static void loadCommissioning() {
+  g_comm_ns = g_comm_prefs.begin("bbcomm", false);
+  if (!g_comm_ns) return;
+  g_comm.chemistry    = g_comm_prefs.getUChar("chem", 0);
+  g_comm.rated_cca    = g_comm_prefs.getUShort("cca", 0);
+  g_comm.rated_ah     = g_comm_prefs.getUShort("ah", 0);
+  g_comm.reserve_min  = g_comm_prefs.getUShort("rc", 0);
+  g_comm.installed_at = g_comm_prefs.getUInt("inst", 0);
+  if (g_comm.installed_at)
+    LOG("BLE: commissioned battery -", g_comm.rated_cca, "CCA,", g_comm.rated_ah,
+        "Ah, installed", g_comm.installed_at);
+}
+
+static void saveCommissioning() {
+  if (!g_comm_ns) return;
+  g_comm_prefs.putUChar ("chem", g_comm.chemistry);
+  g_comm_prefs.putUShort("cca",  g_comm.rated_cca);
+  g_comm_prefs.putUShort("ah",   g_comm.rated_ah);
+  g_comm_prefs.putUShort("rc",   g_comm.reserve_min);
+  g_comm_prefs.putUInt  ("inst", g_comm.installed_at);
+}
+
+static BLECharacteristic *g_config_chr = nullptr;
+
+static void publishConfig() {
+  // ⚠️ Holds the characteristic pointer rather than looking the service up by
+  // UUID: begin() calls this BEFORE svc->start(), and getServiceByUUID does not
+  // find an unstarted service - so a lookup here would silently publish
+  // nothing and the app's first read would throw "Empty read from ...".
+  BLECharacteristic *chr = g_config_chr;
+  if (!chr) return;
+  uint8_t b[SIZE_CONFIG] = {0};
+  put_u8 (b, 0, CONTRACT_VERSION);
+  put_u8 (b, 1, g_comm.chemistry);
+  put_u16(b, 2, g_comm.rated_cca);
+  put_u16(b, 4, g_comm.rated_ah);
+  put_u16(b, 6, g_comm.reserve_min);
+  put_u32(b, 8, g_comm.installed_at);      // 0 = uncommissioned
+  // ⚠️ THE CALIBRATION FIELDS ARE REPORTED, NEVER ACCEPTED. See ConfigCallbacks.
+  put_u32(b, 12, (uint32_t)lroundf(Calib.shuntOhms() * 1e6f));
+  put_i32(b, 16, (int32_t)lroundf((Calib.voltGain() - 1.0f) * 1e6f));
+  put_i32(b, 20, (int32_t)lroundf(Calib.voltOffset() * 1e6f));
+  put_i32(b, 24, 0);
+  put_i32(b, 28, 0);
+  put_u16(b, 32, 0);
+  seal(b, SIZE_CONFIG);
+  chr->setValue(b, SIZE_CONFIG);
+}
+
+class ConfigCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *chr) override {
+    std::string v = chr->getValue();
+    if (v.size() < SIZE_CONFIG) { publishConfig(); return; }
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
+    uint16_t want; memcpy(&want, p + SIZE_CONFIG - 2, 2);
+    if (crc16_ccitt(p, SIZE_CONFIG - 2) != want) {
+      LOG("BLE: config CRC mismatch - write ignored");
+      publishConfig();
+      return;
+    }
+    memcpy(&g_comm.chemistry,   p + 1, 1);
+    memcpy(&g_comm.rated_cca,   p + 2, 2);
+    memcpy(&g_comm.rated_ah,    p + 4, 2);
+    memcpy(&g_comm.reserve_min, p + 6, 2);
+    memcpy(&g_comm.installed_at, p + 8, 4);
+    saveCommissioning();
+    LOG("BLE: commissioned -", g_comm.rated_cca, "CCA,", g_comm.rated_ah,
+        "Ah, chemistry", g_comm.chemistry);
+    // ⚠️ shuntMicroOhm, vGain, vOffset, iGain and iOffset are DELIBERATELY NOT
+    // taken from this write. They are measured on the bench with `cal` against
+    // a known load and a meter; a phone cannot verify any of them, and a wrong
+    // shunt silently rescales every current the board will ever report. The
+    // device is the authority on its own calibration, the app on the battery's
+    // nameplate. Re-publishing immediately means the app's read-back shows
+    // exactly which half was taken instead of implying all of it was.
+    publishConfig();
+  }
+};
 
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override {
@@ -170,9 +273,15 @@ class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
     const uint8_t op = p[0];
     if (op == BULK_ACK) return;          // flow control; we pace ourselves
     if (op == BULK_ABORT) { g_bulk_op = 0; return; }
-    uint32_t a0 = 0;
-    if (v.size() >= 5) memcpy(&a0, p + 1, 4);
+    // encodeBulkRequest is [op u8][u32...][crc16] with NO length byte, so the
+    // first argument really is at p+1 here - unlike CommandCallbacks, which has
+    // one. Samples sends TWO: sinceEpoch and untilEpoch. Only the first was
+    // ever captured, and the responder then ignored that one too.
+    uint32_t a0 = 0, a1 = 0;
+    if (v.size() >= 7)  memcpy(&a0, p + 1, 4);
+    if (v.size() >= 11) memcpy(&a1, p + 5, 4);
     g_bulk_a0 = a0;
+    g_bulk_a1 = a1;
     g_bulk_op = op;                      // poll() picks it up
   }
 };
@@ -180,29 +289,75 @@ class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
 class CommandCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
     std::string v = chr->getValue();
-    if (v.empty()) return;
+    // ⚠️ THE ARGUMENT STARTS AT BYTE 2, NOT BYTE 1, AND READING IT AT BYTE 1
+    // SILENTLY POISONED EVERY TIMESTAMP ON THE BOARD. encodeCommand (codec.ts)
+    // emits [opcode u8][argLen u8][arg...][crc16 u16]; the canonical vector
+    // settles it - cmdSetTime = 01 04 0097f162 0b53, where 04 is the LENGTH.
+    // Reading from p+1 fed the length byte in as the low byte of the epoch, so
+    // a 2026 sync set the clock to 0xf1970004 - November 2065 - and that clock
+    // then stamped every crank record and every slow-log row. The app sends
+    // SetTime on EVERY connect, so this fired on every single session.
+    //
+    // ⚠️ DO NOT "FIX" BulkCtrlCallbacks TO MATCH. A bulk request has NO length
+    // byte (vector bulkReqListCranks = 01 f0000000 1024), so its p+1 is
+    // correct. The two characteristics genuinely differ - which is exactly why
+    // this one read as fine for so long.
+    const size_t n = v.size();
+    if (n < 4) return;                       // opcode + argLen + crc16
     const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
-    const uint8_t op = p[0];
-    const size_t  n  = v.size();
+
+    // A corrupt SetTime is what we just spent a day undoing, so the frame is
+    // checked before it is believed. The app seals every command with the same
+    // CRC-16/CCITT-FALSE this file uses outbound.
+    uint16_t want; memcpy(&want, p + n - 2, 2);
+    if (crc16_ccitt(p, n - 2) != want) {
+      LOG("BLE: command CRC mismatch - frame ignored, opcode", p[0]);
+      return;
+    }
+
+    const uint8_t  op     = p[0];
+    const uint8_t  arglen = p[1];
+    const uint8_t *arg    = p + 2;
+    if (n < (size_t)2 + arglen + 2) {        // argLen lied about the frame
+      LOG("BLE: command", op, "argLen", arglen, "does not fit the frame");
+      return;
+    }
+
     switch (op) {
       case CMD_SET_TIME:
-        if (n >= 5) {
-          uint32_t epoch; memcpy(&epoch, p + 1, 4);
+        if (arglen >= 4) {
+          uint32_t epoch; memcpy(&epoch, arg, 4);
           g_epoch_at_boot = epoch - (millis() / 1000u);
           Store.setEpochAtBoot(g_epoch_at_boot);
           LOG("BLE: time synced, epoch", epoch);
         }
         break;
-      case CMD_ZERO_COULOMB:
+      case CMD_ZERO_COULOMB: {
+        // The contract gives this a u16 soc_permille: "anchor the coulomb
+        // counter AT this state of charge", not "anchor at zero". The app's
+        // diagnostics button sends 1000 (= 100%). Ignoring the argument threw
+        // the only piece of information in the command away.
+        uint16_t permille = 0;
+        if (arglen >= 2) memcpy(&permille, arg, 2);
         Sampler.anchorCoulomb(0.0);
-        LOG("BLE: coulomb counter anchored");
+        Sampler.setSocAnchorPermille(permille);
+        LOG("BLE: coulomb counter anchored at", permille, "permille");
+        break;
+      }
+      case CMD_FORCE_OCV:
+        // Drop the rest tracker back onto the present terminal voltage so the
+        // next crank is measured against a fresh reference instead of a stale
+        // 3 s average. Previously fell through to "unhandled command" while the
+        // app's diagnostics screen offered the button.
+        Sampler.forceOcv();
+        LOG("BLE: rest voltage re-anchored to the present reading");
         break;
       case CMD_CLEAR_CRANKS:
         Sampler.clearCranks();
         Store.clearCranks();
         break;
       case CMD_SET_STREAM_RATE:
-        if (n >= 3) { uint16_t ms; memcpy(&ms, p + 1, 2); BLE.setStreamRateMs(ms); }
+        if (arglen >= 2) { uint16_t ms; memcpy(&ms, arg, 2); BLE.setStreamRateMs(ms); }
         break;
       case CMD_REBOOT:
         LOG("BLE: reboot requested");
@@ -258,8 +413,10 @@ void Ble::begin() {
       CHR_TELEMETRY, BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ);
   g_telemetry->addDescriptor(new BLE2902());
 
-  svc->createCharacteristic(
+  BLECharacteristic *cfg = svc->createCharacteristic(
       CHR_CONFIG, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+  cfg->setCallbacks(new ConfigCallbacks());
+  g_config_chr = cfg;
 
   BLECharacteristic *cmd = svc->createCharacteristic(
       CHR_COMMAND, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
@@ -288,24 +445,10 @@ void Ble::begin() {
     svc->getCharacteristic(CHR_DEVICE_INFO)->setValue(b, SIZE_DEVICE_INFO);
   }
 
-  // ---- Config. Reports the real shunt so the app is not guessing. ---------
-  {
-    uint8_t b[SIZE_CONFIG] = {0};
-    put_u8 (b, 0, CONTRACT_VERSION);
-    put_u8 (b, 1, 0);                      // chemistry: Flooded until commissioned
-    put_u16(b, 2, 0);                      // ratedCca - unknown until the app sets it
-    put_u16(b, 4, 0);                      // ratedAh
-    put_u16(b, 6, 0);                      // reserveCapacityMin
-    put_u32(b, 8, 0);                      // installedAt: 0 = uncommissioned
-    put_u32(b, 12, (uint32_t)lroundf(Calib.shuntOhms() * 1e6f));   // shuntMicroOhm
-    put_i32(b, 16, (int32_t)lroundf((Calib.voltGain() - 1.0f) * 1e6f));  // vGainPpm
-    put_i32(b, 20, (int32_t)lroundf(Calib.voltOffset() * 1e6f));         // vOffsetUv
-    put_i32(b, 24, 0);                     // iGainPpm
-    put_i32(b, 28, 0);                     // iOffsetUa
-    put_u16(b, 32, 0);                     // flags
-    seal(b, SIZE_CONFIG);                  // CRC at 38..39
-    svc->getCharacteristic(CHR_CONFIG)->setValue(b, SIZE_CONFIG);
-  }
+  // ---- Config. Reports the real shunt so the app is not guessing, and the
+  // commissioning fields the app itself set. ------------------------------
+  loadCommissioning();
+  publishConfig();
 
   // ---- Status. Declared but never populated in the first build, and an
   // empty read throws "Empty read from ..." in bleTransport.readChar(). ------
@@ -342,7 +485,14 @@ void Ble::notifyTelemetry() {
   uint8_t flags = 0;
   if (a.cranking)                       flags |= TF_CRANK_IN_PROGRESS;
   if (isfinite(mv) && mv > 13.2f) flags |= TF_CHARGING | TF_ENGINE_RUNNING;
-  else if (isfinite(ma) && fabsf(ma) < 0.5f) flags |= TF_AT_REST;
+  // ⚠️ AT_REST MEANS "ENGINE OFF", NOT "ENGINE OFF AND DRAWING NOTHING". It
+  // used to carry `&& fabsf(ma) < 0.5f`, derived from the very current it is
+  // packed alongside - which made both of the app's current-fault rules
+  // UNSATISFIABLE BY CONSTRUCTION. alerts.ts asks `atRest && t.amps > 2` for a
+  // sensor fault and `atRest && drain > threshold` for parasitic drain, and
+  // neither can ever be true if the flag itself requires |amps| < 0.5. The two
+  // alerts that exist to catch a car being drained overnight could not fire.
+  else if (isfinite(mv))                flags |= TF_AT_REST;
   if (g_epoch_at_boot)                  flags |= TF_TIME_SYNCED;
   // SOC and SOH are deliberately NOT flagged valid. Nothing computes them yet,
   // and the contract makes those bits the app's signal to show a number at all.
@@ -354,7 +504,14 @@ void Ble::notifyTelemetry() {
   put_u32(b, 2, millis());
   put_i32(b, 6,  micros_of(mv));
   put_i32(b, 10, micros_of(ma));
-  put_i16(b, 14, isfinite(t) ? (int16_t)lroundf(t * 100.0f) : 0);
+  // ⚠️ A FAILED TEMPERATURE READ IS NOT 0 DEGREES. Telemetry's flag byte is u8
+  // and all eight bits are spoken for, so there is no TEMP_VALID bit to set the
+  // way a crank record has one. Packing 0 made a dead sensor indistinguishable
+  // from a battery at freezing - on a product whose resistance readings are
+  // temperature-normalised, so a wrong temperature silently biases the health
+  // number rather than showing up as a missing one. INT16_MIN is -327.68 C,
+  // outside anything a battery can be, and the app maps it to null.
+  put_i16(b, 14, isfinite(t) ? (int16_t)lroundf(t * 100.0f) : (int16_t)INT16_MIN);
   put_u16(b, 16, 0);                                   // soc, not valid
   put_u16(b, 18, 0);                                   // soh, not valid
   put_i32(b, 20, (int32_t)lround(a.net_as / 3.6));     // netAh in milli-Ah
@@ -404,20 +561,35 @@ static void serviceBulk() {
   g_bulk_op = 0;
 
   if (op == BULK_LIST_CRANKS) {
-    static uint8_t buf[44 * 16];
+    // ⚠️ THIS SCANNED 16 SLOTS WHILE THE RING HOLDS 32, AND EMITTED THE NEWEST
+    // FIRST. The app syncs with `since = max(seq it already has)`, so emitting
+    // newest-first advanced that watermark straight past every older record it
+    // had not seen - which then became unreachable for ever, because the next
+    // request asks for seq greater than the watermark. A phone that paired
+    // after the sixteenth crank could never download the first sixteen.
+    // Oldest-first makes repeated syncs walk forward instead of skipping, and
+    // the buffer now covers the whole ring so one transfer is normally enough.
+    static uint8_t buf[44 * kMaxCranksOnDisk];
+    // Walk the ring BACKWARDS - loadCrank(0) is the newest, so the highest
+    // index is the oldest. One CrankRecord is about 1 KB because of its
+    // waveform, so they are loaded one at a time; an array of 32 would be 34 KB
+    // of stack on a task that has 4 KB.
+    const uint8_t stored = Store.crankCount() ? (uint8_t)Store.crankCount()
+                                              : Sampler.cranksStored();
     size_t n = 0;
-    for (uint8_t i = 0; i < 16 && n + 44 <= sizeof(buf); ++i) {
+    for (int16_t i = (int16_t)stored - 1; i >= 0 && n + 44 <= sizeof(buf); --i) {
       CrankRecord c;
-      if (!Store.loadCrank(i, &c)) {
-        const CrankRecord *r = Sampler.crank(i);
-        if (!r) break;
+      if (!Store.loadCrank((uint8_t)i, &c)) {
+        const CrankRecord *r = Sampler.crank((uint8_t)i);
+        if (!r) continue;
         c = *r;
       }
-      if (c.seq <= g_bulk_a0) continue;
+      if (c.seq <= g_bulk_a0) continue;      // the app already has this one
       packCrank(c, buf + n);
       n += 44;
     }
-    LOG("BLE: bulk ListCranks ->", (uint32_t)(n / 44), "records");
+    LOG("BLE: bulk ListCranks ->", (uint32_t)(n / 44), "records (oldest first,"
+        " newer than seq", g_bulk_a0, ")");
     sendBulkBuffer(buf, n);
     return;
   }
@@ -425,10 +597,16 @@ static void serviceBulk() {
   if (op == BULK_CRANK_WAVEFORM) {
     CrankRecord c;
     bool found = false;
-    for (uint8_t i = 0; i < kCrankCapacity; ++i) {
+    // The flash ring is deeper than the RAM ring, so this bound has to be the
+    // bigger of the two or a waveform the app can SEE in the list comes back
+    // "no crank with that seq" - and the app then tells the user the event was
+    // "recorded before the app connected", a cause it never observed.
+    for (uint8_t i = 0; i < kMaxCranksOnDisk; ++i) {
       if (Store.loadCrank(i, &c) && c.seq == g_bulk_a0) { found = true; break; }
-      const CrankRecord *r = Sampler.crank(i);
-      if (r && r->seq == g_bulk_a0) { c = *r; found = true; break; }
+      if (i < kCrankCapacity) {
+        const CrankRecord *r = Sampler.crank(i);
+        if (r && r->seq == g_bulk_a0) { c = *r; found = true; break; }
+      }
     }
     if (!found) {
       LOG("BLE: bulk waveform - no crank with seq", g_bulk_a0);
@@ -445,19 +623,44 @@ static void serviceBulk() {
   if (op == BULK_SAMPLES) {
     static LogSample rows[64];
     static uint8_t   buf[sizeof(rows)];
+    // ⚠️ THE RANGE ARGUMENTS WERE PARSED AND THEN IGNORED - every request
+    // streamed the ENTIRE log from row 0, up to 20000 rows, over a link that
+    // paces at 12 ms per 128-byte frame. That is about 32 minutes of transfer
+    // for a full log when the app asked for the last hour. Rows are written in
+    // time order, so the window is a pair of bounds on the same scan.
+    const uint32_t since = g_bulk_a0;
+    const uint32_t until = g_bulk_a1 ? g_bulk_a1 : 0xFFFFFFFFu;
     const uint32_t total = Store.logRows();
     size_t n = 0;
     uint32_t row = 0;
     ++g_xfer_id;
-    const uint16_t chunks = (uint16_t)((total * sizeof(LogSample) + kBulkPayload - 1) / kBulkPayload);
+    // Count what actually falls inside the window before announcing the chunk
+    // total - the app sizes its progress and its end-of-transfer check on it.
+    uint32_t in_window = 0;
+    {
+      LogSample probe[64];
+      uint32_t r = 0;
+      while (r < total) {
+        const uint16_t got = Store.readLog(r, probe, 64);
+        if (!got) break;
+        for (uint16_t i = 0; i < got; ++i)
+          if (probe[i].epoch_s >= since && probe[i].epoch_s <= until) ++in_window;
+        r += got;
+      }
+    }
+    const uint16_t chunks = (uint16_t)((in_window * sizeof(LogSample) + kBulkPayload - 1) / kBulkPayload);
     sendBulkFrame(FRAME_HEADER, 0, chunks, nullptr, 0);
     uint16_t chunk = 0;
     while (row < total) {
       const uint16_t got = Store.readLog(row, rows, 64);
       if (!got) break;
-      memcpy(buf, rows, got * sizeof(LogSample));
+      uint16_t kept = 0;
+      for (uint16_t i = 0; i < got; ++i)
+        if (rows[i].epoch_s >= since && rows[i].epoch_s <= until) rows[kept++] = rows[i];
+      if (!kept) { row += got; continue; }
+      memcpy(buf, rows, kept * sizeof(LogSample));
       size_t off = 0;
-      const size_t have = got * sizeof(LogSample);
+      const size_t have = kept * sizeof(LogSample);
       while (off < have && chunk < chunks) {
         const uint8_t len = (uint8_t)((have - off > kBulkPayload) ? kBulkPayload : (have - off));
         sendBulkFrame(FRAME_CHUNK, chunk++, chunks, buf + off, len);

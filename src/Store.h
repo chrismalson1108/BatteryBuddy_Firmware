@@ -42,6 +42,12 @@ struct LogSample {
 };
 static_assert(sizeof(LogSample) == 12, "LogSample must match the app's 12-byte LOG_SAMPLE");
 
+// How many crank records the flash ring holds. ⚠️ THIS IS PUBLIC BECAUSE THE
+// BLE LAYER HAS TO AGREE WITH IT. It lived in Store.cpp's anonymous namespace
+// while serviceBulk() hardcoded 16, so the transfer scanned half the ring and
+// the other half was unreachable from the app.
+constexpr uint8_t kMaxCranksOnDisk = 32;
+
 class StoreClass {
  public:
   bool begin();
@@ -76,7 +82,9 @@ class StoreClass {
   void printStatus() const;
 
   // The device's wall clock, set by the app's SetTime command. 0 = never synced.
-  void setEpochAtBoot(uint32_t e) { epoch_at_boot_ = e; }
+  // Persists the resulting time to NVS so a reboot does not drop back to 0 -
+  // see the note in begin().
+  void setEpochAtBoot(uint32_t e);
   uint32_t epochNow() const {
     return epoch_at_boot_ ? (epoch_at_boot_ + millis() / 1000u) : 0;
   }
@@ -86,6 +94,7 @@ class StoreClass {
   uint16_t log_interval_s_ = 60;
   uint32_t last_log_ms_    = 0;
   uint32_t epoch_at_boot_  = 0;
+  uint32_t last_clock_save_ms_ = 0;
 };
 
 extern StoreClass Store;
