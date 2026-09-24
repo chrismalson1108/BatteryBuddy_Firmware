@@ -35,6 +35,18 @@ constexpr uint16_t kWaveformPoints = 256;
 // as DeviceInfo.crankCapacity.
 constexpr uint8_t kCrankCapacity = 8;
 
+// How close to the pre-crank rest voltage counts as recovered. Shared by the
+// state machine's own close condition and by t_recover_ms, so the number the
+// record reports is the number the firmware actually acted on.
+constexpr float kRecoverBandV = 0.4f;
+
+// Current must cross this far POSITIVE (into the battery) to call the engine
+// caught, having first drawn at least kCatchFromA out. Two thresholds rather
+// than a zero crossing because the current rings either side of zero as the
+// starter disengages, and a bare sign test fires on the first wobble.
+constexpr float kCatchAmps  = 5.0f;
+constexpr float kCatchFromA = 50.0f;
+
 // One decimated waveform point. 4 bytes, matching SIZE.WAVEFORM_SAMPLE.
 struct WaveformPoint {
   uint16_t v_mv;    // millivolts at the battery
@@ -59,14 +71,32 @@ struct CrankRecord {
   uint32_t epoch_s;
   float    v_rest;        // V immediately before the dip
   float    v_min;         // V at the bottom
-  float    i_peak;        // A, most negative
+  float    v_max;         // V at the top - the alternator, once the engine caught
+  float    i_peak;        // A, most negative = the biggest draw
+  float    i_max;         // A, most positive = the biggest charge
   uint32_t duration_ms;
+  // ⚠️ THE FOUR TIMES BELOW ARE TAKEN AT FULL RATE AND CANNOT BE RECOVERED FROM
+  // wave[]. The stored waveform is decimated to 8 ms buckets, so reading "when
+  // did the voltage bottom out" off it quantises a 16 ms inrush to the nearest
+  // 8 ms and reads the bucket's minimum rather than the sample's. These are
+  // stamped from the 256 us sample that actually set each extreme.
+  uint32_t t_vmin_ms;     // trigger -> the voltage minimum
+  uint32_t t_ipeak_ms;    // trigger -> the peak draw
+  uint32_t t_recover_ms;  // trigger -> voltage back within kRecoverBandV of rest; 0 = never
+  uint32_t t_catch_ms;    // trigger -> current reversed, i.e. the engine caught; 0 = never
   float    r_int;         // ohms, dV/dI from SIMULTANEOUS samples
   uint16_t cca_est;
   float    temp_c;
   uint16_t sample_count;  // raw samples that went into the record
   uint16_t flags;
   uint16_t points;        // valid entries in wave[]
+  // ⚠️ SPACE FOR THE NEXT FIELD, SO THE NEXT FIELD IS FREE. The flash ring
+  // stores this struct as raw bytes and its magic folds sizeof() in, so every
+  // widening invalidates every record already on a board - twice now, and both
+  // times the records were real cranks off a real vehicle that had to be
+  // migrated rather than lost. Taking the next field out of here keeps sizeof
+  // constant, so it costs a default value and no migration at all.
+  uint8_t  reserved[24];
   WaveformPoint wave[kWaveformPoints];
 };
 

@@ -72,7 +72,29 @@ struct CrankRecordV1 {
   uint16_t points;
   WaveformPoint wave[kWaveformPoints];
 };
+// The layout as it stood between adding epoch_s and adding the summary fields.
+// ⚠️ ONE SNAPSHOT PER SHIPPED LAYOUT, KEPT FOR EVER. A board in a car is not
+// reflashed in lockstep with this repo, so any of these may be what is actually
+// on its flash. CrankRecord now carries reserved[] precisely so this list stops
+// growing - the next field comes out of the reserve and costs no migration.
+struct CrankRecordV2 {
+  uint32_t seq;
+  uint32_t uptime_ms;
+  uint32_t epoch_s;
+  float    v_rest;
+  float    v_min;
+  float    i_peak;
+  uint32_t duration_ms;
+  float    r_int;
+  uint16_t cca_est;
+  float    temp_c;
+  uint16_t sample_count;
+  uint16_t flags;
+  uint16_t points;
+  WaveformPoint wave[kWaveformPoints];
+};
 constexpr uint32_t kCrankMagicV1 = 0x43524e4b;   // the pre-epoch_s magic
+constexpr uint32_t kCrankMagicV2 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV2);
 const char *const kCrankTmp = "/cranks.mig";
 
 bool readHeader(const char *path, RingHeader *h, uint32_t magic) {
@@ -109,12 +131,16 @@ void openClockNs() {
 }
 // Rewrites a v1 crank ring in the current layout. Returns false when there is
 // nothing to migrate, which is the normal case on every boot after the first.
-bool migrateCrankRingV1() {
+bool migrateCrankRing() {
   RingHeader old_h{};
-  if (!readHeader(kCrankFs, &old_h, kCrankMagicV1)) return false;
+  uint8_t from = 0;
+  if      (readHeader(kCrankFs, &old_h, kCrankMagicV1)) from = 1;
+  else if (readHeader(kCrankFs, &old_h, kCrankMagicV2)) from = 2;
+  else return false;
   if (old_h.used == 0) return false;
 
-  LOG("Store: crank ring is the pre-epoch_s layout -", old_h.used,
+  const size_t src_size = (from == 1) ? sizeof(CrankRecordV1) : sizeof(CrankRecordV2);
+  LOG("Store: crank ring is layout v", from, "-", old_h.used,
       "records. Migrating rather than discarding them.");
 
   // Into a temp file, then swap. An in-place rewrite that loses power halfway
@@ -136,9 +162,10 @@ bool migrateCrankRingV1() {
   // One record at a time: a CrankRecordV1 is about 1 KB and two of them plus a
   // CrankRecord will not sit on this task's stack, so they are heap.
   CrankRecordV1 *v1 = (CrankRecordV1 *)malloc(sizeof(CrankRecordV1));
+  CrankRecordV2 *v2s = (CrankRecordV2 *)malloc(sizeof(CrankRecordV2));
   CrankRecord   *v2 = (CrankRecord *)malloc(sizeof(CrankRecord));
   uint32_t moved = 0;
-  if (v1 && v2) {
+  if (v1 && v2s && v2) {
     // ⚠️ WALK THE OLD RING IN ITS OWN ORDER, NOT SLOT ORDER. A ring that has
     // wrapped holds its oldest record at (head - used), not at slot 0, so a
     // linear 0..31 pass would compact them into the wrong sequence - and the
@@ -148,30 +175,55 @@ bool migrateCrankRingV1() {
     const uint32_t first = (old_h.head + kMaxCranksOnDisk - old_h.used) % kMaxCranksOnDisk;
     for (uint32_t k = 0; k < old_h.used && k < kMaxCranksOnDisk; ++k) {
       const uint32_t slot = (first + k) % kMaxCranksOnDisk;
-      const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecordV1);
+      const size_t off = sizeof(RingHeader) + (size_t)slot * src_size;
       if (!in.seek(off)) break;
-      if (in.read((uint8_t *)v1, sizeof(*v1)) != (int)sizeof(*v1)) break;
-      if (v1->seq == 0) continue;                 // never-written slot
+      if (in.read((uint8_t *)(from == 1 ? (void *)v1 : (void *)v2s), src_size)
+            != (int)src_size) break;
 
       memset(v2, 0, sizeof(*v2));
-      v2->seq          = v1->seq;
-      v2->uptime_ms    = v1->uptime_ms;
-      // ⚠️ 0, NOT back-dated from the clock we happen to hold now. The contract
-      // is explicit that 0 means "no time sync at capture", and inventing a
-      // time for a record captured under a board whose clock read 2066 would
-      // put a confident wrong date on a real measurement.
-      v2->epoch_s      = 0;
-      v2->v_rest       = v1->v_rest;
-      v2->v_min        = v1->v_min;
-      v2->i_peak       = v1->i_peak;
-      v2->duration_ms  = v1->duration_ms;
-      v2->r_int        = v1->r_int;
-      v2->cca_est      = v1->cca_est;
-      v2->temp_c       = v1->temp_c;
-      v2->sample_count = v1->sample_count;
-      v2->flags        = v1->flags;
-      v2->points       = (v1->points > kWaveformPoints) ? kWaveformPoints : v1->points;
-      memcpy(v2->wave, v1->wave, sizeof(v2->wave));
+      if (from == 1) {
+        if (v1->seq == 0) continue;               // never-written slot
+        v2->seq          = v1->seq;
+        v2->uptime_ms    = v1->uptime_ms;
+        // ⚠️ 0, NOT back-dated from the clock we happen to hold now. The
+        // contract is explicit that 0 means "no time sync at capture", and
+        // inventing a time for a record captured under a board whose clock read
+        // 2066 would put a confident wrong date on a real measurement.
+        v2->epoch_s      = 0;
+        v2->v_rest       = v1->v_rest;
+        v2->v_min        = v1->v_min;
+        v2->i_peak       = v1->i_peak;
+        v2->duration_ms  = v1->duration_ms;
+        v2->r_int        = v1->r_int;
+        v2->cca_est      = v1->cca_est;
+        v2->temp_c       = v1->temp_c;
+        v2->sample_count = v1->sample_count;
+        v2->flags        = v1->flags;
+        v2->points       = (v1->points > kWaveformPoints) ? kWaveformPoints : v1->points;
+        memcpy(v2->wave, v1->wave, sizeof(v2->wave));
+      } else {
+        if (v2s->seq == 0) continue;
+        v2->seq          = v2s->seq;
+        v2->uptime_ms    = v2s->uptime_ms;
+        v2->epoch_s      = v2s->epoch_s;
+        v2->v_rest       = v2s->v_rest;
+        v2->v_min        = v2s->v_min;
+        v2->i_peak       = v2s->i_peak;
+        v2->duration_ms  = v2s->duration_ms;
+        v2->r_int        = v2s->r_int;
+        v2->cca_est      = v2s->cca_est;
+        v2->temp_c       = v2s->temp_c;
+        v2->sample_count = v2s->sample_count;
+        v2->flags        = v2s->flags;
+        v2->points       = (v2s->points > kWaveformPoints) ? kWaveformPoints : v2s->points;
+        memcpy(v2->wave, v2s->wave, sizeof(v2->wave));
+      }
+      // ⚠️ THE SUMMARY FIELDS STAY AT THEIR ZERO/NaN DEFAULTS FOR A MIGRATED
+      // RECORD, AND THE CONSOLE PRINTS THEM AS "not recorded". They were taken
+      // at 3906 SPS by firmware that did not exist when these were captured, so
+      // the only alternative is to derive them from the 8 ms waveform and
+      // present a quantised guess in the same column as a real measurement.
+      v2->v_max = NAN; v2->i_max = NAN;
 
       out.seek(sizeof(RingHeader) + (size_t)moved * sizeof(CrankRecord));
       if (out.write((const uint8_t *)v2, sizeof(*v2)) != sizeof(*v2)) break;
@@ -180,7 +232,7 @@ bool migrateCrankRingV1() {
   } else {
     LOG("Store: not enough heap to migrate the crank ring - left untouched");
   }
-  free(v1); free(v2);
+  free(v1); free(v2s); free(v2);
   in.close();
 
   if (!moved) { out.close(); LittleFS.remove(kCrankTmp); return false; }
@@ -196,8 +248,12 @@ bool migrateCrankRingV1() {
     LOG("Store: migration rename FAILED - records are in", kCrankTmp);
     return false;
   }
-  LOG("Store: migrated", moved, "crank records to the new layout."
-      " Their timestamps read 0 - they were captured before the clock fix.");
+  LOG("Store: migrated", moved, "crank records from layout v", from,
+      "to the current one.");
+  if (from == 1)
+    LOG("       Their timestamps read 0 - captured before the clock fix.");
+  LOG("       Vmax/Imax and the phase times read 'not recorded' - the firmware"
+      " that captured them did not measure those.");
   return true;
 }
 
@@ -218,7 +274,7 @@ bool StoreClass::begin() {
   if (!readHeader(kCrankFs, &h, kCrankMagic)) {
     // Before giving up and starting an empty ring, check whether what is there
     // is the PREVIOUS layout and can be carried forward.
-    if (!migrateCrankRingV1()) {
+    if (!migrateCrankRing()) {
       h = {kCrankMagic, 0, 0};
       writeHeader(kCrankFs, h);
     } else {

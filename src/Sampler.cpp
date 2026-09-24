@@ -114,6 +114,9 @@ constexpr uint32_t kLongCrankMs = 3000;
 // makes a tired battery look healthy, the one direction that matters.
 constexpr int32_t kAdcClipCounts = 8380000;
 bool g_clipped_this_crank = false;
+// Set once the draw has been real, so the catch test cannot fire on the
+// current ringing either side of zero as the starter disengages.
+bool g_catch_armed = false;
 
 void IRAM_ATTR drdyIsr() {
   BaseType_t hp = pdFALSE;
@@ -277,10 +280,17 @@ static void samplerTask(void *) {
         memset(&g_live, 0, sizeof(g_live));
         g_live.v_rest = isnan(g_v_rest) ? v : g_v_rest;
         g_live.v_min  = v;
+        g_live.v_max  = v;
         g_live.i_peak = a;
+        g_live.i_max  = a;
+        g_live.t_vmin_ms    = 0;
+        g_live.t_ipeak_ms   = 0;
+        g_live.t_recover_ms = 0;
+        g_live.t_catch_ms   = 0;
         g_live.temp_c = NAN;
         g_live.r_int  = NAN;
         g_clipped_this_crank = false;
+        g_catch_armed = false;
         LOG("CRANK: triggered at", v, "V (rest", g_live.v_rest, "V)");
       } else if (!isnan(g_v_rest) && (g_v_rest - v) > 0.3f) {
         // A NEAR MISS, reported once every few seconds so a real crank that
@@ -300,8 +310,27 @@ static void samplerTask(void *) {
         }
       }
     } else {
-      if (v < g_live.v_min) g_live.v_min = v;
-      if (a < g_live.i_peak) g_live.i_peak = a;   // most negative = discharge
+      // Each extreme stamps the time it was set. Taken here, at 3906 SPS, not
+      // read back off the 8 ms waveform buckets - see CrankRecord.
+      const uint32_t since_ms = (now_us - g_crank_start_us) / 1000u;
+      if (v < g_live.v_min)  { g_live.v_min = v;  g_live.t_vmin_ms  = since_ms; }
+      if (v > g_live.v_max)    g_live.v_max = v;
+      if (a < g_live.i_peak) { g_live.i_peak = a; g_live.t_ipeak_ms = since_ms; }
+      if (a > g_live.i_max)    g_live.i_max = a;
+
+      // The engine catching: current crosses from a real draw to a real charge.
+      if (!g_catch_armed && a < -kCatchFromA) g_catch_armed = true;
+      if (g_catch_armed && g_live.t_catch_ms == 0 && a > kCatchAmps)
+        g_live.t_catch_ms = since_ms;
+
+      // First return to within the recovery band of rest. The state machine
+      // needs this held for 500 ms before it closes the record; the RECORD
+      // wants the moment it was first reached, which is the number a human
+      // means by "how long did it take to come back".
+      if (g_live.t_recover_ms == 0 && !isnan(g_v_rest) &&
+          v > (g_v_rest - kRecoverBandV))
+        g_live.t_recover_ms = since_ms;
+
       ++g_live.sample_count;
       const int32_t raw_i = AdcSense.rawCurrentCounts();
       if (raw_i >= kAdcClipCounts || raw_i <= -kAdcClipCounts)
@@ -317,7 +346,7 @@ static void samplerTask(void *) {
       // Recovered = back to within 0.4 V of where it was before the dip. A
       // fixed 12.0 V would never be reached by a battery that was resting at
       // 11.6, so the record would only ever close by running out of buckets.
-      const float back = isnan(g_v_rest) ? 12.0f : (g_v_rest - 0.4f);
+      const float back = isnan(g_v_rest) ? 12.0f : (g_v_rest - kRecoverBandV);
       if (v > back) {
         if (g_above_since_ms == 0) g_above_since_ms = ms;
       } else {
@@ -513,6 +542,89 @@ void SamplerClass::printStatus() const {
   LOG(kRule);
 }
 
+namespace {
+// The phase summary. ⚠️ EVERY NUMBER HERE IS FROM THE FULL-RATE PASS, NOT FROM
+// wave[] - the stored waveform is decimated to 8 ms buckets that preserve the
+// voltage MINIMUM, so re-deriving Vmax or a transition time from it would
+// quantise a 16 ms inrush to the nearest 8 ms and report a bucket's extreme as
+// a sample's. A record migrated from an older layout has no such measurements
+// and says so rather than showing a derived number in the same column.
+void printCrankPhases(const CrankRecord *c) {
+  char b[104];
+  LOG("  --- summary ---------------------------------------------------");
+
+  const float sag = c->v_rest - c->v_min;
+  snprintf(b, sizeof(b), "  voltage   rest %.3f V   min %.3f V   sag %.3f V (%.1f%%)",
+           c->v_rest, c->v_min, sag,
+           (c->v_rest > 0.01f) ? (sag / c->v_rest * 100.0f) : 0.0f);
+  LOG(b);
+  if (isfinite(c->v_max)) {
+    snprintf(b, sizeof(b), "            max  %.3f V%s", c->v_max,
+             (c->v_max > c->v_rest + 0.5f) ? "   (alternator, after the catch)" : "");
+    LOG(b);
+  } else {
+    LOG("            max  not recorded - this record predates the summary fields");
+  }
+
+  snprintf(b, sizeof(b), "  current   peak draw %.1f A", c->i_peak);
+  LOG(b);
+  if (isfinite(c->i_max)) {
+    snprintf(b, sizeof(b), "            peak charge %.1f A", c->i_max);
+    LOG(b);
+  } else {
+    LOG("            peak charge not recorded");
+  }
+  if (c->flags & kCflagCurrentClipped)
+    LOG("            ! CLIPPED - the peak draw is a lower bound, not a measurement");
+
+  // Times. 0 means the event never happened, which is different from "at 0 ms"
+  // - only t_vmin_ms can legitimately be 0, and only if the very first sample
+  // was the minimum.
+  if (c->t_vmin_ms || c->t_ipeak_ms || c->t_recover_ms || c->t_catch_ms) {
+    snprintf(b, sizeof(b), "  timing    voltage bottomed at %lu ms   peak draw at %lu ms",
+             (unsigned long)c->t_vmin_ms, (unsigned long)c->t_ipeak_ms);
+    LOG(b);
+    if (c->t_recover_ms) {
+      snprintf(b, sizeof(b), "            back within %.1f V of rest after %lu ms"
+               "  (%lu ms of recovery)", kRecoverBandV,
+               (unsigned long)c->t_recover_ms,
+               (unsigned long)(c->t_recover_ms - c->t_vmin_ms));
+      LOG(b);
+    } else {
+      LOG("            never came back within the recovery band while recording");
+    }
+    if (c->t_catch_ms) {
+      snprintf(b, sizeof(b), "            engine caught at %lu ms - current reversed,"
+               " alternator up", (unsigned long)c->t_catch_ms);
+      LOG(b);
+      snprintf(b, sizeof(b), "            cranked for %lu ms before it caught",
+               (unsigned long)c->t_catch_ms);
+      LOG(b);
+    } else {
+      LOG("            no catch seen - current never reversed. The engine did NOT start.");
+    }
+  } else {
+    LOG("  timing    not recorded - this record predates the summary fields");
+  }
+
+  snprintf(b, sizeof(b), "  total     %lu ms recorded, %u raw samples at 3906 SPS",
+           (unsigned long)c->duration_ms, c->sample_count);
+  LOG(b);
+
+  if (isfinite(c->r_int)) {
+    snprintf(b, sizeof(b), "  Rint      %.2f mOhm  = %.3f V / %.1f A     CCA est %u A",
+             c->r_int * 1000.0f, c->v_rest - c->v_min, fabsf(c->i_peak), c->cca_est);
+    LOG(b);
+  }
+  // A 12 V battery that cannot hold 9.6 V under the starter is the standard
+  // load-test failure, and it is the one line here a non-engineer can act on.
+  if (c->v_min < 9.6f)
+    LOG("  ! Vmin is below 9.6 V - the load-test floor a healthy 12 V battery holds"
+        " while cranking.");
+  LOG("  ---------------------------------------------------------------");
+}
+}  // namespace
+
 void SamplerClass::printCrank(uint8_t i) const {
   // ⚠️ RAM FIRST, THEN FLASH. This used to read Sampler.crank(i) alone, so only
   // the 8 records still in RAM could be dumped and everything from before the
@@ -535,6 +647,7 @@ void SamplerClass::printCrank(uint8_t i) const {
   if (c->flags & kCflagRestUncertain)  LOG("  ! rest voltage had not settled - Rint is soft");
   if (c->flags & kCflagCurrentClipped) LOG("  ! current CLIPPED - Ipeak is a lower bound");
   LOG("  raw samples", c->sample_count, "  waveform points", c->points);
+  printCrankPhases(c);
 
   // Same markers printCsv uses, so this is a select-and-save rather than a
   // hand-trim. The temperature column is the record's own reading repeated -
@@ -565,7 +678,8 @@ void SamplerClass::printCrankCsv() const {
   LOG(kRule);
   LOG("Copy everything between the markers into a .csv and open it in Excel.");
   LOG("---8<--- BEGIN CSV ---8<---");
-  LOG("seq,epoch_s,uptime_ms,v_rest,v_min,dip_v,i_peak_a,duration_ms,"
+  LOG("seq,epoch_s,uptime_ms,v_rest,v_min,v_max,dip_v,i_peak_a,i_max_a,"
+      "t_vmin_ms,t_ipeak_ms,t_recover_ms,t_catch_ms,duration_ms,"
       "r_int_mohm,cca_est,temp_c,samples,no_start,rest_uncertain,clipped");
   CrankRecord fb;
   for (uint8_t i = 0; i < n; ++i) {
@@ -578,12 +692,23 @@ void SamplerClass::printCrankCsv() const {
     char rint[16];
     if (isfinite(c->r_int)) snprintf(rint, sizeof(rint), "%.3f", c->r_int * 1000.0f);
     else                    rint[0] = '\0';
-    char line[192];
+    // A field that was never measured is left EMPTY, not zero. Zero is a real
+    // reading for every one of these, and a migrated record would otherwise
+    // report a 0 ms inrush and a 0 V maximum as though they had been measured.
+    char vmax[16], imax[16];
+    if (isfinite(c->v_max)) snprintf(vmax, sizeof(vmax), "%.3f", c->v_max);
+    else                    vmax[0] = '\0';
+    if (isfinite(c->i_max)) snprintf(imax, sizeof(imax), "%.2f", c->i_max);
+    else                    imax[0] = '\0';
+    char line[288];
     snprintf(line, sizeof(line),
-             "%lu,%lu,%lu,%.3f,%.3f,%.3f,%.2f,%lu,%s,%u,%s,%u,%d,%d,%d",
+             "%lu,%lu,%lu,%.3f,%.3f,%s,%.3f,%.2f,%s,%lu,%lu,%lu,%lu,%lu,%s,%u,%s,%u,%d,%d,%d",
              (unsigned long)c->seq, (unsigned long)c->epoch_s,
-             (unsigned long)c->uptime_ms, c->v_rest, c->v_min,
-             c->v_rest - c->v_min, c->i_peak, (unsigned long)c->duration_ms,
+             (unsigned long)c->uptime_ms, c->v_rest, c->v_min, vmax,
+             c->v_rest - c->v_min, c->i_peak, imax,
+             (unsigned long)c->t_vmin_ms, (unsigned long)c->t_ipeak_ms,
+             (unsigned long)c->t_recover_ms, (unsigned long)c->t_catch_ms,
+             (unsigned long)c->duration_ms,
              rint, c->cca_est, temp, c->sample_count,
              (c->flags & kCflagNoStart)        ? 1 : 0,
              (c->flags & kCflagRestUncertain)  ? 1 : 0,
