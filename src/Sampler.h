@@ -101,7 +101,11 @@ class SamplerClass {
   void anchorCoulomb(double amp_seconds = 0.0);
 
   // ---- crank capture -------------------------------------------------------
-  uint16_t crankCount() const { return crank_count_; }
+  // TOTAL cranks recorded since boot, not the ring depth. The app compares it
+  // against what it already holds to decide whether to fetch, so it has to keep
+  // counting past the point the ring starts overwriting.
+  uint16_t crankCount() const;
+  uint8_t  cranksStored() const;   // how many are actually retrievable
   // Newest first; index 0 is the most recent. Returns nullptr past the end.
   const CrankRecord *crank(uint8_t index_from_newest) const;
   void clearCranks();
@@ -119,7 +123,6 @@ class SamplerClass {
   float    v_trigger_ = 11.0f;
   float    v_release_ = 12.0f;
   uint32_t hold_ms_   = 500;
-  uint16_t crank_count_ = 0;
 };
 
 extern SamplerClass Sampler;

@@ -241,8 +241,9 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "crank")) {
     if (!arg || is(arg, "list")) {
-      const uint16_t n = Sampler.crankCount();
-      LOG("crank records held:", n ? n : 0);
+      LOG("cranks recorded since boot:", Sampler.crankCount(),
+          "  held in RAM:", Sampler.cranksStored(),
+          "  on flash:", Store.crankCount());
       for (uint8_t i = 0; i < 8; ++i) {
         const CrankRecord *c = Sampler.crank(i);
         if (!c) break;

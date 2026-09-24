@@ -239,6 +239,17 @@ bool SamplerClass::begin() {
   // never fire or fire on someone else's signal. This project has already lost
   // days to exactly that class of silent mismatch.
   attachInterrupt(digitalPinToInterrupt(AdcSense.drdyPin()), drdyIsr, FALLING);
+  // ⚠️ SEED THE SEQUENCE FROM FLASH. g_seq started at 0 every boot, so the
+  // second power cycle handed out seq 1, 2, 3 again for entirely different
+  // events. The app fetches with listCranks(sinceSeq) and holds records by
+  // seq, so after a reboot every new crank looks older than what the phone
+  // already has: nothing is fetched, real events are stranded on the device,
+  // and any record that IS pulled collides with a different crank under the
+  // same id. A monitor that silently loses the events it was fitted to catch
+  // is worse than one that never recorded them.
+  g_seq = Store.highestCrankSeq();
+  if (g_seq) LOG("Sampler: continuing crank numbering from #", g_seq);
+
   resetWindow();
   start();
   LOG("Sampler: running at ~3906 SPS on core 1, DRDY interrupt on GPIO",
@@ -288,6 +299,12 @@ void SamplerClass::anchorCoulomb(double amp_seconds) {
   portEXIT_CRITICAL(&g_mux);
 }
 
+// ⚠️ These were a member that nothing ever incremented, so crankCount() always
+// returned 0 - telemetry told the app there had never been a crank, whatever
+// the board had actually recorded, and the app had no reason to fetch one.
+uint16_t SamplerClass::crankCount() const { return (uint16_t)g_seq; }
+uint8_t  SamplerClass::cranksStored() const { return g_crank_used; }
+
 const CrankRecord *SamplerClass::crank(uint8_t i) const {
   if (i >= g_crank_used) return nullptr;
   const uint8_t slot = (uint8_t)((g_crank_head + kCrankCapacity - 1 - i) % kCrankCapacity);
@@ -297,6 +314,8 @@ const CrankRecord *SamplerClass::crank(uint8_t i) const {
 void SamplerClass::clearCranks() {
   g_crank_used = 0;
   g_crank_head = 0;
+  // g_seq is deliberately NOT reset. It is the app's "is there anything new"
+  // handle; restarting it at zero would make old records look new.
   LOG("Sampler: crank records cleared");
 }
 
@@ -319,7 +338,7 @@ void SamplerClass::printStatus() const {
   LOG("          Imin", a.i_min, " Imax", a.i_max);
   LOG("  charge  ", (float)(a.net_as / 3600.0), "Ah since anchored  (rest V",
       g_v_rest, ")");
-  LOG("  cranks stored", g_crank_used, "of", kCrankCapacity,
+  LOG("  cranks", g_seq, "recorded,", g_crank_used, "held of", kCrankCapacity,
       " trigger below", v_trigger_, "V");
   LOG(kRule);
 }

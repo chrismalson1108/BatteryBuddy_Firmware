@@ -54,6 +54,11 @@ class StoreClass {
   bool loadCrank(uint8_t index_from_newest, CrankRecord *out) const;
   void clearCranks();
 
+  // Highest seq ever written to flash. The Sampler seeds its counter from this
+  // so sequence numbers stay monotonic ACROSS REBOOTS - see the warning in
+  // Sampler::begin().
+  uint32_t highestCrankSeq() const;
+
   // ---- slow log ------------------------------------------------------------
   // Call from loop(); writes a row every intervalSeconds.
   void poll();

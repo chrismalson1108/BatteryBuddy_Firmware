@@ -127,6 +127,16 @@ bool StoreClass::loadCrank(uint8_t i, CrankRecord *out) const {
   return ok;
 }
 
+uint32_t StoreClass::highestCrankSeq() const {
+  RingHeader h{};
+  if (!mounted_ || !readHeader(kCrankFs, &h, kCrankMagic)) return 0;
+  uint32_t best = 0;
+  CrankRecord c;
+  for (uint8_t i = 0; i < h.used && i < kMaxCranksOnDisk; ++i)
+    if (loadCrank(i, &c) && c.seq > best) best = c.seq;
+  return best;
+}
+
 void StoreClass::clearCranks() {
   if (!mounted_) return;
   LittleFS.remove(kCrankFs);
