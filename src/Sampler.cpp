@@ -165,7 +165,16 @@ static void samplerTask(void *) {
 
     // ---- crank state machine ------------------------------------------------
     if (!g_in_crank) {
-      if (v < Sampler.triggerVolts()) {
+      // ⚠️ A LEVEL ALONE IS NOT A CRANK. Triggering purely on "below 11.0 V"
+      // means a battery that RESTS below the threshold - a flat one, which is
+      // precisely the battery this product is bought for - trips the moment the
+      // board boots, never recovers above the release level, and records a
+      // 2-second waveform of nothing every time the buckets fill. The event is
+      // a sudden FALL, so require a real drop below the tracked rest voltage as
+      // well as the absolute level.
+      const bool low  = v < Sampler.triggerVolts();
+      const bool fell = !isnan(g_v_rest) && (v < g_v_rest - 0.8f);
+      if (low && fell) {
         g_in_crank        = true;
         g_crank_start_us  = now_us;
         g_bucket_start_us = now_us;
@@ -193,7 +202,11 @@ static void samplerTask(void *) {
       }
 
       const uint32_t ms = millis();
-      if (v > 12.0f) {
+      // Recovered = back to within 0.4 V of where it was before the dip. A
+      // fixed 12.0 V would never be reached by a battery that was resting at
+      // 11.6, so the record would only ever close by running out of buckets.
+      const float back = isnan(g_v_rest) ? 12.0f : (g_v_rest - 0.4f);
+      if (v > back) {
         if (g_above_since_ms == 0) g_above_since_ms = ms;
       } else {
         g_above_since_ms = 0;

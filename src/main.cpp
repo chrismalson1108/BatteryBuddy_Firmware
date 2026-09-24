@@ -158,7 +158,15 @@ void loop() {
     // ⚠️ AdcSense.poll() is skipped while the Sampler owns the ADC. Two callers
     // driving the same SPI bus corrupts frames, and the Sampler already has
     // every conversion - a second reader would add nothing but collisions.
+    //
+    // But poll() was also the only caller of updateZeroForTemp(), so skipping
+    // it froze the current channel's temperature correction at whatever the
+    // board was when it booted - which on a car warming up is exactly when the
+    // correction is needed. Refresh it here instead: this is the loop thread,
+    // where TempSense's I2C traffic already lives, so the sampler task on core
+    // 1 never touches the bus.
     if (!Sampler.running()) AdcSense.poll();
+    else                    AdcSense.refreshZeroForTemperature();
   }
   Store.poll();          // one slow-log row every log interval
 
