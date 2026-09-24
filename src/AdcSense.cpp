@@ -605,6 +605,33 @@ bool AdcSenseClass::sample() {
   return false;   // raw_i_/raw_v_ deliberately UNTOUCHED - no stale republish
 }
 
+// sample() without the DRDY wait. Kept deliberately close to sample() so the
+// two cannot drift: if the CRC handling changes in one it must change in both.
+bool AdcSenseClass::sampleNoWait() {
+  if (!online_ || !awake_) { lastFailCrc_ = false; return false; }
+
+  uint8_t tx[kFrameLen] = {0};
+  uint8_t rx[kFrameLen] = {0};
+  writeNull(tx);
+  frame(tx, rx);
+
+  crcLastRx_   = frameCrc(rx);
+  crcLastCalc_ = frameCalc(rx, crcCover_, crcPoly_);
+  const bool ok = (crcLastRx_ == crcLastCalc_);
+  if (ok) { ++crcOk_; crcRun_ = 0; }
+  else {
+    ++crcBad_; ++crcRun_;
+    if (crcRun_ > crcWorst_) crcWorst_ = crcRun_;
+  }
+  if (!ok && crcEnforce_) { lastFailCrc_ = true; return false; }
+
+  raw_i_ = word24(&rx[3]);
+  raw_v_ = word24(&rx[6]);
+  haveData_    = true;
+  lastFailCrc_ = false;
+  return true;
+}
+
 float AdcSenseClass::volts() const {
   if (!haveData_) return NAN;
   return raw_v_ * kVoltsPerCount * kVoltageScale * Calib.voltGain() + Calib.voltOffset();

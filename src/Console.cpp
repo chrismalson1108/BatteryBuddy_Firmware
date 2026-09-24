@@ -4,11 +4,13 @@
 
 #include <string.h>
 #include <Wire.h>
+#include <Ble.h>
 #include <Log.h>
 #include <Fault.h>
 
 #include "AdcSense.h"
 #include "Calib.h"
+#include "Sampler.h"
 #include "TempSense.h"
 
 ConsoleClass Console;
@@ -87,6 +89,21 @@ void ConsoleClass::dispatch(char *line) {
   if (is(line, "help") || is(line, "?")) { help(); return; }
 
   if (is(line, "read")) {
+    // ⚠️ While the Sampler owns the ADC, `read` must NOT take a frame of its
+    // own - two masters on one SPI bus corrupt each other's transfers. The
+    // Sampler already has every conversion, so read its snapshot instead.
+    if (Sampler.running()) {
+      const Aggregates a = Sampler.snapshot();
+      LOG(kRule);
+      LOG("Volts:", a.volts, " Amps:", a.amps, " TempC:", TempSense.readCelsius());
+      LOG("  window Vmin", a.v_min, " Vmax", a.v_max, "   Imin", a.i_min,
+          " Imax", a.i_max);
+      LOG("  ", a.samples, "samples,", a.dropped, "dropped,",
+          (float)(a.net_as / 3600.0), "Ah since anchored");
+      if (a.cranking) LOG("  *** CRANK IN PROGRESS ***");
+      LOG(kRule);
+      return;
+    }
     AdcSense.refreshZeroForTemperature();   // poll() may be off via `mon off`
     const bool fresh = AdcSense.sample();
     LOG(kRule);
@@ -110,13 +127,20 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "raw"))  { AdcSense.printRawFrame(); return; }
 
-  if (is(line, "selftest")) { AdcSense.selfTest(); return; }
+  if (is(line, "selftest")) {
+    const bool was = Sampler.running(); if (was) Sampler.stop();
+    AdcSense.selfTest();
+    if (was) Sampler.start();
+    return;
+  }
   if (is(line, "bridge"))   { AdcSense.bridgeTest(); return; }
   if (is(line, "bitbang"))  { AdcSense.bitBangId(); return; }
   if (is(line, "probe")) {
     LOG("This holds each SPI net at a fixed level for 6 s, 48 s in total.");
     LOG("Get the meter ready - it starts now.");
+    const bool was = Sampler.running(); if (was) Sampler.stop();
     AdcSense.probeNets();
+    if (was) Sampler.start();
     return;
   }
 
@@ -146,7 +170,9 @@ void ConsoleClass::dispatch(char *line) {
         LOG("usage: cal volts 12.600   (apply a KNOWN voltage first)");
         return;
       }
+      const bool was = Sampler.running(); if (was) Sampler.stop();
       AdcSense.calibrateVolts(static_cast<float>(num));
+      if (was) Sampler.start();
       Calib.print();
       return;
     }
@@ -182,7 +208,9 @@ void ConsoleClass::dispatch(char *line) {
   if (is(line, "zero")) {
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
     LOG("This is saved to NVS with the board temperature and survives a reflash.");
+    const bool was = Sampler.running(); if (was) Sampler.stop();
     AdcSense.zeroCurrent();
+    if (was) Sampler.start();
     return;
   }
 
@@ -207,6 +235,37 @@ void ConsoleClass::dispatch(char *line) {
   }
 
   if (is(line, "scan")) { scanI2c(); return; }
+
+  if (is(line, "sampler") || is(line, "agg")) { Sampler.printStatus(); return; }
+
+  if (is(line, "crank")) {
+    if (!arg || is(arg, "list")) {
+      const uint16_t n = Sampler.crankCount();
+      LOG("crank records held:", n ? n : 0);
+      for (uint8_t i = 0; i < 8; ++i) {
+        const CrankRecord *c = Sampler.crank(i);
+        if (!c) break;
+        LOG("  [", i, "] #", c->seq, " Vmin", c->v_min, "V  Ipeak", c->i_peak,
+            "A  ", c->duration_ms, "ms  Rint", c->r_int * 1000.0f, "mOhm");
+      }
+      LOG("'crank dump <n>' prints the waveform as CSV; 'crank clear' wipes them");
+      return;
+    }
+    if (is(arg, "clear")) { Sampler.clearCranks(); return; }
+    if (is(arg, "dump")) { LOG("usage: crank dump 0   (0 = most recent)"); return; }
+    // "crank dump N"
+    char *num = strchr(arg, ' ');
+    if (num) { *num = '\0'; ++num; while (*num == ' ') ++num; }
+    if (is(arg, "dump") && num) { Sampler.printCrank((uint8_t)atoi(num)); return; }
+    if (is(arg, "trigger") && num) {
+      Sampler.setTrigger((float)atof(num), 12.0f, 500);
+      return;
+    }
+    LOG("usage: crank [list] | crank dump <n> | crank trigger <volts> | crank clear");
+    return;
+  }
+
+  if (is(line, "ble")) { BLE.printStatus(); return; }
 
   if (is(line, "faults")) {
     LOG("Fault mask:", Hex(Fault.mask()),
@@ -238,6 +297,9 @@ void ConsoleClass::help() const {
   LOG("led r|g|b|off  one channel hard, or 'off' to hold it DARK for meter work");
   LOG("led auto       give the LED back to StatusLed (faults light up again)");
   LOG("mon on|off     pause/resume the 1 Hz background logging");
+  LOG("sampler | agg  live aggregates: Vmin/Vmax/Imin/Imax, charge, sample rate");
+  LOG("crank          list stored cranks; 'crank dump 0' prints the waveform CSV");
+  LOG("ble            BLE name, service UUID and stream rate");
   LOG("scan           I2C bus scan");
   LOG("faults         current fault flags");
   LOG(kRule);

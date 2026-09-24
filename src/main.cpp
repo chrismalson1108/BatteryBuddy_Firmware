@@ -29,6 +29,7 @@
 #include "StatusLed.h"      // RGB status-LED policy -> StatusLed.update()
 #include "AdcSense.h"       // ADS131M02-Q1 battery V + shunt I -> AdcSense.<command>()
 #include "Calib.h"          // NVS-backed calibration -> Calib.<command>()
+#include "Sampler.h"        // continuous acquisition + crank capture -> Sampler.<command>()
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 
 
@@ -117,7 +118,7 @@ void setup() {
   LOG("Battery Buddy - boot");
 
   Calib.begin();         // load calibration BEFORE anything reads a sensor
-  BLE.begin(BLE_NAME);
+  BLE.begin();   // name and UUIDs come from the app contract, not from us
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
   AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
@@ -133,6 +134,12 @@ void setup() {
     if (!Calib.hasZero())
       LOG("AdcSense: current channel has NEVER been zeroed - run 'zero' with no "
           "current flowing before trusting an amp reading");
+
+    // Take over the ADC and start consuming EVERY conversion. Until this
+    // existed, poll() read one frame a second and binned the other 3905 - and
+    // a crank dip bottoms out in 15-20 ms, so the event this product is for
+    // would simply never appear in the data.
+    Sampler.begin();
   }
 
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
@@ -146,7 +153,10 @@ void loop() {
   // and `led r|g|b` takes the pins so StatusLed must stand down while it does.
   if (Console.monitorEnabled()) {
     TempSense.poll();    // ~1 Hz sensor read + fault reporting
-    AdcSense.poll();     // ~1 Hz battery V / shunt I read + fault reporting
+    // ⚠️ AdcSense.poll() is skipped while the Sampler owns the ADC. Two callers
+    // driving the same SPI bus corrupts frames, and the Sampler already has
+    // every conversion - a second reader would add nothing but collisions.
+    if (!Sampler.running()) AdcSense.poll();
   }
   if (!Console.ledOverride())
     StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)

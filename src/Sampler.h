@@ -1,0 +1,125 @@
+// Sampler - continuous acquisition, running aggregates, and crank capture.
+//
+// ⚠️ THIS EXISTS BECAUSE poll() THREW AWAY 3905 OF EVERY 3906 SAMPLES. The ADC
+// produces 3906 conversions a second and the bring-up firmware read ONE of them
+// per second and discarded the rest. A crank dip bottoms out for 15-20 ms, so
+// at 1 Hz you would have to be extraordinarily lucky to land a sample inside
+// the event this product exists to measure. You would see 12.6 V, then 12.4 V a
+// second later, and nothing in between.
+//
+//   void setup() { Sampler.begin(); }
+//
+// HOW IT RUNS. DRDY (GPIO4) falls at fCLKIN/2/OSR = 3906 Hz. That edge raises an
+// interrupt which notifies a task pinned to core 1; the task does the SPI read.
+// The read must not happen in the ISR - a 12-byte transfer at 2 MHz is ~48 us
+// and SPI takes a mutex - so the ISR only notifies. Core 1 is chosen because the
+// BLE stack lives on core 0, and a radio that stalls the sampler would put
+// gaps in the one recording that has to be continuous.
+//
+// ⚠️ THE SAMPLER OWNS THE ADC WHILE IT RUNS. Nothing else may touch SPI or call
+// AdcSense::sample() concurrently. The bring-up diagnostics (selftest, bridge,
+// bitbang, probe) need the bus to themselves, so they stop() first and start()
+// after. Console::dispatch does that for them.
+
+#pragma once
+#include <Arduino.h>
+
+// Points kept per crank, fixed by the app's device contract
+// (src/device/contract.ts, WAVEFORM_POINTS). The device samples the crank at
+// full rate and decimates to this many points, PRESERVING THE VOLTAGE MINIMUM
+// in each bucket so the dip survives decimation - a mean would average the
+// trough away, which is the one feature the whole record is about.
+constexpr uint16_t kWaveformPoints = 256;
+
+// How many crank events are held in RAM. The contract reports this to the app
+// as DeviceInfo.crankCapacity.
+constexpr uint8_t kCrankCapacity = 8;
+
+// One decimated waveform point. 4 bytes, matching SIZE.WAVEFORM_SAMPLE.
+struct WaveformPoint {
+  uint16_t v_mv;    // millivolts at the battery
+  int16_t  i_da;    // deci-amps, signed; + = into the battery
+};
+
+// Matches the CrankEvent the app decodes (SIZE.CRANK_RECORD = 44 bytes on the
+// wire). Held here in native units; BleLink does the byte packing.
+struct CrankRecord {
+  uint32_t seq;
+  uint32_t uptime_ms;
+  float    v_rest;        // V immediately before the dip
+  float    v_min;         // V at the bottom
+  float    i_peak;        // A, most negative
+  uint32_t duration_ms;
+  float    r_int;         // ohms, dV/dI from SIMULTANEOUS samples
+  uint16_t cca_est;
+  float    temp_c;
+  uint16_t sample_count;  // raw samples that went into the record
+  uint16_t flags;
+  uint16_t points;        // valid entries in wave[]
+  WaveformPoint wave[kWaveformPoints];
+};
+
+// Crank flag bits, from the contract's CFlag.
+constexpr uint16_t kCflagCurrentClipped = 1 << 0;
+constexpr uint16_t kCflagWaveformStored = 1 << 1;
+constexpr uint16_t kCflagTempValid      = 1 << 2;
+constexpr uint16_t kCflagRestUncertain  = 1 << 3;
+constexpr uint16_t kCflagNoStart        = 1 << 4;
+
+// A consistent snapshot of everything the slow consumers want. Taken under a
+// critical section so volts and amps always come from the SAME conversion -
+// which is the entire reason this board has a simultaneous-sampling ADC, and
+// what makes a dV/dI internal-resistance number meaningful rather than a
+// division of two readings taken at different instants.
+struct Aggregates {
+  float    volts;         // most recent
+  float    amps;
+  float    v_min, v_max;  // since the window was last reset
+  float    i_min, i_max;
+  float    v_mean;
+  double   net_as;        // coulomb counter, amp-SECONDS since anchored
+  uint32_t samples;       // conversions folded in since reset
+  uint32_t dropped;       // conversions the task did not get to in time
+  bool     cranking;
+};
+
+class SamplerClass {
+ public:
+  // Creates the task and attaches the DRDY interrupt. Call after
+  // AdcSense.configure() has proved the part answers.
+  bool begin();
+
+  // The diagnostics need the SPI bus to themselves. stop() blocks until the
+  // task has actually parked, so a caller can assume exclusive access when it
+  // returns.
+  void stop();
+  void start();
+  bool running() const { return running_; }
+
+  Aggregates snapshot() const;
+  void resetWindow();          // clears min/max/mean, keeps the coulomb counter
+  void anchorCoulomb(double amp_seconds = 0.0);
+
+  // ---- crank capture -------------------------------------------------------
+  uint16_t crankCount() const { return crank_count_; }
+  // Newest first; index 0 is the most recent. Returns nullptr past the end.
+  const CrankRecord *crank(uint8_t index_from_newest) const;
+  void clearCranks();
+
+  // Trigger thresholds. A crank is "voltage fell below v_trigger", and it ends
+  // when the voltage has been back above v_release for hold_ms.
+  void setTrigger(float v_trigger, float v_release, uint32_t hold_ms);
+  float triggerVolts() const { return v_trigger_; }
+
+  void printStatus() const;
+  void printCrank(uint8_t index_from_newest) const;
+
+ private:
+  volatile bool running_ = false;
+  float    v_trigger_ = 11.0f;
+  float    v_release_ = 12.0f;
+  uint32_t hold_ms_   = 500;
+  uint16_t crank_count_ = 0;
+};
+
+extern SamplerClass Sampler;

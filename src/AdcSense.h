@@ -49,12 +49,19 @@ class AdcSenseClass {
                  uint8_t cs_pin, uint8_t drdy_pin, uint8_t clkin_pin);
 
   bool isOnline() const { return online_; }
+  uint8_t drdyPin() const { return drdy_; }   // Sampler attaches its interrupt here
 
   // ---- measurements -------------------------------------------------------
   // sample() reads one conversion frame. Returns false if DRDY never asserted
   // within the timeout (which is the symptom of a stopped CLKIN). volts() and
   // amps() return the most recent good frame, or NAN before there is one.
   bool  sample();
+
+  // Same conversion read as sample(), but WITHOUT waiting for DRDY - the caller
+  // already knows a conversion is ready because the DRDY interrupt told it so.
+  // Waiting again would burn a whole sample period per sample and cap the
+  // achievable rate at half the ADC's. Only Sampler should use this.
+  bool  sampleNoWait();
   float volts() const;        // battery volts at the connector
   float amps() const;         // shunt current, + into the battery (charging)
   float shuntMillivolts() const;   // raw drop across the shunt, for sanity checks

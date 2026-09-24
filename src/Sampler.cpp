@@ -1,0 +1,328 @@
+// Sampler - continuous acquisition, aggregates and crank capture (see Sampler.h).
+
+#include "Sampler.h"
+
+#include <math.h>
+#include <string.h>
+#include <Log.h>
+
+#include "AdcSense.h"
+#include "TempSense.h"
+
+SamplerClass Sampler;
+
+namespace {
+
+const char *const kRule = "----------------------------------------";
+
+TaskHandle_t  g_task = nullptr;
+portMUX_TYPE  g_mux  = portMUX_INITIALIZER_UNLOCKED;
+volatile bool g_want_run = false;
+volatile bool g_parked   = true;
+
+// ---- shared state, all touched under g_mux ---------------------------------
+volatile float  g_volts = NAN, g_amps = NAN;
+volatile float  g_vmin = NAN, g_vmax = NAN, g_imin = NAN, g_imax = NAN;
+volatile double g_vsum = 0.0;
+volatile double g_net_as = 0.0;          // amp-seconds
+volatile uint32_t g_samples = 0, g_dropped = 0;
+
+// ---- crank capture ---------------------------------------------------------
+// ⚠️ NO FULL-RATE RING BUFFER, AND THAT IS DELIBERATE. Two seconds of both
+// channels at 3906 SPS is 62 KB of RAM, and the app's contract only ever
+// transports 256 points per crank. So the decimation happens ON THE WAY IN:
+// each bucket keeps the LOWEST voltage it saw and the current from that same
+// conversion. A mean would average the trough away, and the trough is the
+// entire point of the record.
+constexpr uint32_t kBucketUs = 8000;      // 8 ms x 256 = 2.05 s of capture
+
+CrankRecord g_cranks[kCrankCapacity];
+uint8_t     g_crank_head = 0;             // next slot to write
+uint8_t     g_crank_used = 0;
+
+bool     g_in_crank      = false;
+uint32_t g_crank_start_us = 0;
+uint32_t g_bucket_start_us = 0;
+uint16_t g_bucket = 0;
+float    g_bucket_vmin = NAN;
+float    g_bucket_i    = NAN;
+uint32_t g_above_since_ms = 0;
+CrankRecord g_live;                        // the one being filled
+uint32_t    g_seq = 0;                     // monotonic crank sequence number
+
+// Rest voltage: a slow trailing average so a crank has something to be
+// measured against. Time constant of a few seconds - long enough not to follow
+// the dip, short enough to track a real change in the battery.
+volatile float g_v_rest = NAN;
+
+void IRAM_ATTR drdyIsr() {
+  BaseType_t hp = pdFALSE;
+  if (g_task) vTaskNotifyGiveFromISR(g_task, &hp);
+  if (hp) portYIELD_FROM_ISR();
+}
+
+void closeBucket() {
+  if (g_bucket < kWaveformPoints && !isnan(g_bucket_vmin)) {
+    const float mv = g_bucket_vmin * 1000.0f;
+    const float da = isnan(g_bucket_i) ? 0.0f : g_bucket_i * 10.0f;
+    g_live.wave[g_bucket].v_mv = (mv < 0) ? 0 : (mv > 65535.0f ? 65535 : (uint16_t)mv);
+    g_live.wave[g_bucket].i_da = (da < -32768.0f) ? -32768
+                               : (da >  32767.0f) ?  32767 : (int16_t)da;
+    ++g_bucket;
+  }
+  g_bucket_vmin = NAN;
+  g_bucket_i    = NAN;
+}
+
+void finishCrank() {
+  closeBucket();
+  g_live.points       = g_bucket;
+  g_live.duration_ms  = (micros() - g_crank_start_us) / 1000u;
+  g_live.uptime_ms    = millis();
+  g_live.seq          = ++g_seq;
+  g_live.flags       |= kCflagWaveformStored;
+
+  // Internal resistance from SIMULTANEOUS samples - this is the measurement the
+  // board's whole architecture exists for. dV/dI is only meaningful because V
+  // and I come out of the same conversion of a two-channel simultaneous ADC; on
+  // a voltage-only monitor, or one that muxes, the number is fiction.
+  const float dv = g_live.v_rest - g_live.v_min;
+  const float di = fabsf(g_live.i_peak);
+  g_live.r_int = (di > 1.0f && dv > 0.0f) ? (dv / di) : NAN;
+
+  // CCA estimate. Deliberately crude: the app recomputes it and prefers its
+  // own (contract: "The app recomputes this too and prefers its own").
+  g_live.cca_est = (!isnan(g_live.r_int) && g_live.r_int > 0.0001f)
+                     ? (uint16_t)fminf(65535.0f, 0.9f / g_live.r_int)
+                     : 0;
+
+  const float t = TempSense.readCelsius();
+  if (isfinite(t) && t > -45.0f && t < 130.0f) {
+    g_live.temp_c = t;
+    g_live.flags |= kCflagTempValid;
+  }
+
+  g_cranks[g_crank_head] = g_live;
+  g_crank_head = (g_crank_head + 1) % kCrankCapacity;
+  if (g_crank_used < kCrankCapacity) ++g_crank_used;
+
+  LOG("CRANK #", g_live.seq, " Vrest", g_live.v_rest, "Vmin", g_live.v_min,
+      "Ipeak", g_live.i_peak, "A  ", g_live.duration_ms, "ms  Rint",
+      g_live.r_int * 1000.0f, "mOhm  points", g_live.points);
+}
+
+}  // namespace
+
+static void samplerTask(void *) {
+  for (;;) {
+    if (!g_want_run) {
+      g_parked = true;
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
+    }
+    g_parked = false;
+
+    // Wait for DRDY. The timeout is generous - if the ADC stops converting we
+    // want to notice, not spin.
+    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)) == 0) continue;
+    if (!g_want_run) continue;
+
+    if (!AdcSense.sampleNoWait()) { ++g_dropped; continue; }
+
+    const float v = AdcSense.volts();
+    const float a = AdcSense.amps();
+    if (!isfinite(v) || !isfinite(a)) { ++g_dropped; continue; }
+
+    const uint32_t now_us = micros();
+    static uint32_t last_us = 0;
+    const uint32_t dt_us = last_us ? (now_us - last_us) : 0;
+    last_us = now_us;
+
+    portENTER_CRITICAL(&g_mux);
+    g_volts = v; g_amps = a;
+    if (isnan(g_vmin) || v < g_vmin) g_vmin = v;
+    if (isnan(g_vmax) || v > g_vmax) g_vmax = v;
+    if (isnan(g_imin) || a < g_imin) g_imin = a;
+    if (isnan(g_imax) || a > g_imax) g_imax = a;
+    g_vsum += v;
+    // Coulomb counting: integrate over the ACTUAL interval, not the nominal
+    // one. A dropped frame or a stalled task makes the two differ, and a
+    // counter that assumes a fixed period silently under-reports charge
+    // whenever the system is busy - which is exactly when current is largest.
+    if (dt_us > 0 && dt_us < 100000u) g_net_as += (double)a * (dt_us * 1e-6);
+    ++g_samples;
+    portEXIT_CRITICAL(&g_mux);
+
+    // Rest voltage tracker, ~3 s time constant at 3906 SPS.
+    if (isnan(g_v_rest)) g_v_rest = v;
+    else if (!g_in_crank) g_v_rest += (v - g_v_rest) * 0.000085f;
+
+    // ---- crank state machine ------------------------------------------------
+    if (!g_in_crank) {
+      if (v < Sampler.triggerVolts()) {
+        g_in_crank        = true;
+        g_crank_start_us  = now_us;
+        g_bucket_start_us = now_us;
+        g_bucket          = 0;
+        g_bucket_vmin     = v;
+        g_bucket_i        = a;
+        g_above_since_ms  = 0;
+        memset(&g_live, 0, sizeof(g_live));
+        g_live.v_rest = isnan(g_v_rest) ? v : g_v_rest;
+        g_live.v_min  = v;
+        g_live.i_peak = a;
+        g_live.temp_c = NAN;
+        g_live.r_int  = NAN;
+        LOG("CRANK: triggered at", v, "V (rest", g_live.v_rest, "V)");
+      }
+    } else {
+      if (v < g_live.v_min) g_live.v_min = v;
+      if (a < g_live.i_peak) g_live.i_peak = a;   // most negative = discharge
+      ++g_live.sample_count;
+
+      if (isnan(g_bucket_vmin) || v < g_bucket_vmin) { g_bucket_vmin = v; g_bucket_i = a; }
+      if (now_us - g_bucket_start_us >= kBucketUs) {
+        closeBucket();
+        g_bucket_start_us = now_us;
+      }
+
+      const uint32_t ms = millis();
+      if (v > 12.0f) {
+        if (g_above_since_ms == 0) g_above_since_ms = ms;
+      } else {
+        g_above_since_ms = 0;
+      }
+      const bool recovered = g_above_since_ms && (ms - g_above_since_ms >= 500);
+      const bool full      = (g_bucket >= kWaveformPoints);
+      if (recovered || full) {
+        g_in_crank = false;
+        finishCrank();
+      }
+    }
+  }
+}
+
+bool SamplerClass::begin() {
+  if (g_task) return true;
+  if (!AdcSense.isOnline()) {
+    LOG("Sampler: ADC offline - not starting. Fix the ADC, then reboot.");
+    return false;
+  }
+  // Core 1: the BLE stack runs on core 0, and a radio that stalls the sampler
+  // would put gaps in the one recording that must be continuous.
+  const BaseType_t ok = xTaskCreatePinnedToCore(
+      samplerTask, "sampler", 4096, nullptr, 5, &g_task, 1);
+  if (ok != pdPASS) { LOG("Sampler: could not create the task"); return false; }
+
+  // ⚠️ Take the pin FROM THE DRIVER, never a literal. A hardcoded 4 here would
+  // keep compiling after somebody moved DRDY in main.cpp, and the interrupt
+  // would attach to whatever now lives on GPIO4 - so the sampler would either
+  // never fire or fire on someone else's signal. This project has already lost
+  // days to exactly that class of silent mismatch.
+  attachInterrupt(digitalPinToInterrupt(AdcSense.drdyPin()), drdyIsr, FALLING);
+  resetWindow();
+  start();
+  LOG("Sampler: running at ~3906 SPS on core 1, DRDY interrupt on GPIO",
+      AdcSense.drdyPin());
+  return true;
+}
+
+void SamplerClass::stop() {
+  if (!running_) return;
+  g_want_run = false;
+  running_   = false;
+  // Wait for the task to actually park before handing the bus over. Returning
+  // early would let a diagnostic drive SPI while the sampler is mid-frame.
+  for (uint8_t i = 0; i < 50 && !g_parked; ++i) delay(2);
+}
+
+void SamplerClass::start() {
+  g_want_run = true;
+  running_   = true;
+}
+
+Aggregates SamplerClass::snapshot() const {
+  Aggregates a{};
+  portENTER_CRITICAL(&g_mux);
+  a.volts = g_volts; a.amps = g_amps;
+  a.v_min = g_vmin;  a.v_max = g_vmax;
+  a.i_min = g_imin;  a.i_max = g_imax;
+  a.v_mean  = g_samples ? (float)(g_vsum / g_samples) : NAN;
+  a.net_as  = g_net_as;
+  a.samples = g_samples;
+  a.dropped = g_dropped;
+  portEXIT_CRITICAL(&g_mux);
+  a.cranking = g_in_crank;
+  return a;
+}
+
+void SamplerClass::resetWindow() {
+  portENTER_CRITICAL(&g_mux);
+  g_vmin = g_vmax = g_imin = g_imax = NAN;
+  g_vsum = 0.0; g_samples = 0; g_dropped = 0;
+  portEXIT_CRITICAL(&g_mux);
+}
+
+void SamplerClass::anchorCoulomb(double amp_seconds) {
+  portENTER_CRITICAL(&g_mux);
+  g_net_as = amp_seconds;
+  portEXIT_CRITICAL(&g_mux);
+}
+
+const CrankRecord *SamplerClass::crank(uint8_t i) const {
+  if (i >= g_crank_used) return nullptr;
+  const uint8_t slot = (uint8_t)((g_crank_head + kCrankCapacity - 1 - i) % kCrankCapacity);
+  return &g_cranks[slot];
+}
+
+void SamplerClass::clearCranks() {
+  g_crank_used = 0;
+  g_crank_head = 0;
+  LOG("Sampler: crank records cleared");
+}
+
+void SamplerClass::setTrigger(float v_trigger, float v_release, uint32_t hold_ms) {
+  v_trigger_ = v_trigger;
+  v_release_ = v_release;
+  hold_ms_   = hold_ms;
+  LOG("Sampler: crank trigger below", v_trigger_, "V, released above",
+      v_release_, "V for", hold_ms_, "ms");
+}
+
+void SamplerClass::printStatus() const {
+  const Aggregates a = snapshot();
+  LOG(kRule);
+  LOG("Sampler:", running_ ? "running" : "STOPPED",
+      " samples", a.samples, " dropped", a.dropped,
+      a.cranking ? " *** CRANK IN PROGRESS ***" : "");
+  LOG("  now     V", a.volts, "  I", a.amps, "A");
+  LOG("  window  Vmin", a.v_min, " Vmax", a.v_max, " Vmean", a.v_mean);
+  LOG("          Imin", a.i_min, " Imax", a.i_max);
+  LOG("  charge  ", (float)(a.net_as / 3600.0), "Ah since anchored  (rest V",
+      g_v_rest, ")");
+  LOG("  cranks stored", g_crank_used, "of", kCrankCapacity,
+      " trigger below", v_trigger_, "V");
+  LOG(kRule);
+}
+
+void SamplerClass::printCrank(uint8_t i) const {
+  const CrankRecord *c = crank(i);
+  if (!c) { LOG("no crank record at index", i); return; }
+  LOG(kRule);
+  LOG("Crank #", c->seq, " at uptime", c->uptime_ms, "ms");
+  LOG("  Vrest ", c->v_rest, "V   Vmin", c->v_min, "V   dip",
+      c->v_rest - c->v_min, "V");
+  LOG("  Ipeak ", c->i_peak, "A   duration", c->duration_ms, "ms");
+  LOG("  Rint  ", c->r_int * 1000.0f, "mOhm   CCA est", c->cca_est, "A");
+  if (c->flags & kCflagTempValid) LOG("  temp  ", c->temp_c, "degC");
+  LOG("  raw samples", c->sample_count, "  waveform points", c->points);
+  LOG("  t_ms,volts,amps");
+  for (uint16_t n = 0; n < c->points; ++n) {
+    char line[48];
+    snprintf(line, sizeof(line), "  %lu,%.3f,%.2f",
+             (unsigned long)(n * (kBucketUs / 1000u)),
+             c->wave[n].v_mv / 1000.0f, c->wave[n].i_da / 10.0f);
+    LOG(line);
+  }
+  LOG(kRule);
+}
