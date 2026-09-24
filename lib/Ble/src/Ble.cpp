@@ -545,8 +545,13 @@ void Ble::notifyTelemetry() {
   put_u8 (b, 0, CONTRACT_VERSION);
   put_u8 (b, 1, flags);
   put_u32(b, 2, millis());
-  put_i32(b, 6,  micros_of(mv));
-  put_i32(b, 10, micros_of(ma));
+  // ⚠️ A MISSING SENSOR IS NOT 0.000 V. micros_of() maps NaN to 0, which on a
+  // battery monitor reads as a flat dead battery - and with no ADC attached
+  // (a bare dev kit on a bench, which is a real workflow) that is what the app
+  // displayed. INT32_MIN is outside the +/-2147483000 the converter saturates
+  // at, so it cannot collide with a reading; the app renders it as "no data".
+  put_i32(b, 6,  isfinite(mv) ? micros_of(mv) : INT32_MIN);
+  put_i32(b, 10, isfinite(ma) ? micros_of(ma) : INT32_MIN);
   // ⚠️ A FAILED TEMPERATURE READ IS NOT 0 DEGREES. Telemetry's flag byte is u8
   // and all eight bits are spoken for, so there is no TEMP_VALID bit to set the
   // way a crank record has one. Packing 0 made a dead sensor indistinguishable
