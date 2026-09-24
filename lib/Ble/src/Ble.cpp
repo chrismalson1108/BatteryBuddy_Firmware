@@ -135,7 +135,9 @@ static int32_t micros_of(float v) {
 // Packs a CrankRecord into the app's 44-byte wire form (codec.ts
 // decodeCrankEvent). Native floats become the contract's micro-units here and
 // nowhere else.
-static void packCrank(const CrankRecord &c, uint8_t *b) {
+// Scalars only - the waveform goes out in its own bulk transfer, so a
+// CrankMeta from the RAM ring packs exactly as well as a flash record.
+static void packCrank(const CrankMeta &c, uint8_t *b) {
   memset(b, 0, 44);
   put_u32(b, 0,  c.seq);
   put_u32(b, 4,  c.uptime_ms);
@@ -161,7 +163,14 @@ static void packCrank(const CrankRecord &c, uint8_t *b) {
   // (i - pre_points) * bucket_ms ms from the trigger.
   // A reader that gets 0 here is talking to firmware older than this and must
   // fall back to the old estimate - which is exactly what 0 meant before.
-  put_u8(b, 40, (uint8_t)((c.bucket_ms > 255) ? 255 : c.bucket_ms));
+  // ⚠️ UNITS OF 64 us, NOT MILLISECONDS. Buckets are counted in ADC conversions
+  // now, so the width is a multiple of 256 us and 1.024 ms does not fit a
+  // whole-millisecond field - it would round to 1 and put a 2.4% stretch back
+  // into the chart, which is the exact defect this pair of bytes was added to
+  // remove. 64 us divides every possible width exactly; 255 caps at 16.3 ms,
+  // far past anything the 30 s record cap can produce.
+  const uint32_t bw64 = c.bucket_us / 64u;
+  put_u8(b, 40, (uint8_t)(bw64 > 255 ? 255 : bw64));
   put_u8(b, 41, (uint8_t)((c.pre_points > 255) ? 255 : c.pre_points));
   seal(b, 44);
 }
@@ -588,9 +597,11 @@ static void serviceBulk() {
                                               : Sampler.cranksStored();
     size_t n = 0;
     for (int16_t i = (int16_t)stored - 1; i >= 0 && n + 44 <= sizeof(buf); --i) {
-      CrankRecord c;
-      if (!Store.loadCrank((uint8_t)i, &c)) {
-        const CrankRecord *r = Sampler.crank((uint8_t)i);
+      // ⚠️ CrankMeta, NOT CrankRecord. A full record is 32.9 KB and this task
+      // has a 4 KB stack; the listing needs only the scalars anyway.
+      CrankMeta c;
+      if (!Store.loadCrankMeta((uint8_t)i, &c)) {
+        const CrankMeta *r = Sampler.crank((uint8_t)i);
         if (!r) continue;
         c = *r;
       }
@@ -605,7 +616,17 @@ static void serviceBulk() {
   }
 
   if (op == BULK_CRANK_WAVEFORM) {
-    CrankRecord c;
+    // The shared heap scratch: 32.9 KB fits neither this task's stack nor a
+    // third static record in dram0_0_seg.
+    CrankRecord *cp = Store.scratch();
+    if (!cp) {
+      LOG("BLE: no scratch buffer for the waveform");
+      const uint8_t code = 2;
+      ++g_xfer_id;
+      sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+      return;
+    }
+    CrankRecord &c = *cp;
     bool found = false;
     // The flash ring is deeper than the RAM ring, so this bound has to be the
     // bigger of the two or a waveform the app can SEE in the list comes back
@@ -613,10 +634,9 @@ static void serviceBulk() {
     // "recorded before the app connected", a cause it never observed.
     for (uint8_t i = 0; i < kMaxCranksOnDisk; ++i) {
       if (Store.loadCrank(i, &c) && c.seq == g_bulk_a0) { found = true; break; }
-      if (i < kCrankCapacity) {
-        const CrankRecord *r = Sampler.crank(i);
-        if (r && r->seq == g_bulk_a0) { c = *r; found = true; break; }
-      }
+      // ⚠️ NO RAM FALLBACK HERE. The ring holds CrankMeta, which has no
+      // waveform at all, so serving one from it would send an empty trace and
+      // the app would draw a flat line rather than reporting a failure.
     }
     if (!found) {
       LOG("BLE: bulk waveform - no crank with seq", g_bulk_a0);

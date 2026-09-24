@@ -19,7 +19,9 @@ const char *const kLogFs   = "/log.bin";
 
 // Ring bounds. A log that can grow without limit fills the partition and then
 // fails silently at the worst possible moment, so both files wrap.
-constexpr uint32_t kMaxLogRows      = 20000;     // 240 KB, ~14 days at 1/min
+// 10000 x 12 B = 120 KB, ~7 days at one row a minute. Halved to make room for
+// full-resolution crank records on the same 896 KB partition.
+constexpr uint32_t kMaxLogRows      = 10000;
 
 // Both files are ring buffers with a tiny header so the wrap position survives
 // a reboot. Without the header, "which record is newest" would have to be
@@ -70,7 +72,13 @@ struct CrankRecordV1 {
   uint16_t sample_count;
   uint16_t flags;
   uint16_t points;
-  WaveformPoint wave[kWaveformPoints];
+  // ⚠️ 256 HARDCODED, LIKE V3 BELOW. This said kWaveformPoints, which WAS 256
+  // when it was written and is 1024 now - so the snapshot silently grew to
+  // 4192 bytes and stopped describing the layout it exists to describe. Its
+  // magic is derived from sizeof(), so the ring on a real board would have
+  // matched nothing, been read as an unrecognisable layout, and reset itself:
+  // four cranks off a vehicle deleted because a constant changed elsewhere.
+  WaveformPoint wave[256];
 };
 // The layout as it stood between adding epoch_s and adding the summary fields.
 // ⚠️ ONE SNAPSHOT PER SHIPPED LAYOUT, KEPT FOR EVER. A board in a car is not
@@ -91,7 +99,13 @@ struct CrankRecordV2 {
   uint16_t sample_count;
   uint16_t flags;
   uint16_t points;
-  WaveformPoint wave[kWaveformPoints];
+  // ⚠️ 256 HARDCODED, LIKE V3 BELOW. This said kWaveformPoints, which WAS 256
+  // when it was written and is 1024 now - so the snapshot silently grew to
+  // 4192 bytes and stopped describing the layout it exists to describe. Its
+  // magic is derived from sizeof(), so the ring on a real board would have
+  // matched nothing, been read as an unrecognisable layout, and reset itself:
+  // four cranks off a vehicle deleted because a constant changed elsewhere.
+  WaveformPoint wave[256];
 };
 // The layout as it stood with the summary fields but only 256 waveform points.
 // ⚠️ ITS wave[] IS A DIFFERENT LENGTH FROM THE CURRENT ONE, which is why this
@@ -110,9 +124,24 @@ struct CrankRecordV3 {
   uint8_t  reserved[20];
   WaveformPoint wave[256];
 };
+// The 1024-point layout from f55fd5b. It was on git for under an hour and
+// probably never reached a board, but a snapshot is ten lines and the
+// alternative is a silent ring reset on whoever did pull it.
+struct CrankRecordV4 {
+  uint32_t seq, uptime_ms, epoch_s;
+  float    v_rest, v_min, v_max, i_peak, i_max;
+  uint32_t duration_ms, t_vmin_ms, t_ipeak_ms, t_recover_ms, t_catch_ms;
+  float    r_int;
+  uint16_t cca_est;
+  float    temp_c;
+  uint16_t sample_count, flags, points, bucket_ms, pre_points;
+  uint8_t  reserved[20];
+  WaveformPoint wave[1024];
+};
 constexpr uint32_t kCrankMagicV1 = 0x43524e4b;   // the pre-epoch_s magic
 constexpr uint32_t kCrankMagicV2 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV2);
 constexpr uint32_t kCrankMagicV3 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV3);
+constexpr uint32_t kCrankMagicV4 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV4);
 const char *const kCrankTmp = "/cranks.mig";
 
 bool readHeader(const char *path, RingHeader *h, uint32_t magic) {
@@ -155,12 +184,14 @@ bool migrateCrankRing() {
   if      (readHeader(kCrankFs, &old_h, kCrankMagicV1)) from = 1;
   else if (readHeader(kCrankFs, &old_h, kCrankMagicV2)) from = 2;
   else if (readHeader(kCrankFs, &old_h, kCrankMagicV3)) from = 3;
+  else if (readHeader(kCrankFs, &old_h, kCrankMagicV4)) from = 4;
   else return false;
   if (old_h.used == 0) return false;
 
   const size_t src_size = (from == 1) ? sizeof(CrankRecordV1)
                         : (from == 2) ? sizeof(CrankRecordV2)
-                                      : sizeof(CrankRecordV3);
+                        : (from == 3) ? sizeof(CrankRecordV3)
+                                      : sizeof(CrankRecordV4);
   LOG("Store: crank ring is layout v", from, "-", old_h.used,
       "records. Migrating rather than discarding them.");
 
@@ -185,9 +216,10 @@ bool migrateCrankRing() {
   CrankRecordV1 *v1  = (CrankRecordV1 *)malloc(sizeof(CrankRecordV1));
   CrankRecordV2 *v2s = (CrankRecordV2 *)malloc(sizeof(CrankRecordV2));
   CrankRecordV3 *v3s = (CrankRecordV3 *)malloc(sizeof(CrankRecordV3));
+  CrankRecordV4 *v4s = (CrankRecordV4 *)malloc(sizeof(CrankRecordV4));
   CrankRecord   *v2  = (CrankRecord *)malloc(sizeof(CrankRecord));
   uint32_t moved = 0;
-  if (v1 && v2s && v3s && v2) {
+  if (v1 && v2s && v3s && v4s && v2) {
     // ⚠️ WALK THE OLD RING IN ITS OWN ORDER, NOT SLOT ORDER. A ring that has
     // wrapped holds its oldest record at (head - used), not at slot 0, so a
     // linear 0..31 pass would compact them into the wrong sequence - and the
@@ -199,7 +231,8 @@ bool migrateCrankRing() {
       const uint32_t slot = (first + k) % kMaxCranksOnDisk;
       const size_t off = sizeof(RingHeader) + (size_t)slot * src_size;
       if (!in.seek(off)) break;
-      void *dst = (from == 1) ? (void *)v1 : (from == 2) ? (void *)v2s : (void *)v3s;
+      void *dst = (from == 1) ? (void *)v1 : (from == 2) ? (void *)v2s
+                : (from == 3) ? (void *)v3s : (void *)v4s;
       if (in.read((uint8_t *)dst, src_size) != (int)src_size) break;
 
       memset(v2, 0, sizeof(*v2));
@@ -223,33 +256,40 @@ bool migrateCrankRing() {
         v2->flags        = v1->flags;
         v2->points       = (v1->points > kWaveformPoints) ? kWaveformPoints : v1->points;
         memcpy(v2->wave, v1->wave, sizeof(v2->wave));
-      } else if (from == 3) {
-        if (v3s->seq == 0) continue;
+      } else if (from == 3 || from == 4) {
+        // v3 and v4 differ only in wave[]'s length, so one branch serves both
+        // by reading the scalars through the base-compatible prefix.
+        const CrankRecordV3 *src = (from == 3) ? v3s : (const CrankRecordV3 *)v4s;
+        const WaveformPoint *sw  = (from == 3) ? v3s->wave : v4s->wave;
+        const uint16_t swn       = (from == 3) ? 256 : 1024;
+        (void)src;
+        const CrankRecordV3 *v3x = src;
+        if (v3x->seq == 0) continue;
         // Straight field copy - the only difference is wave[]'s length, and a
         // 256-point record keeps its own `points` and its own bucket_ms, so it
         // still renders on exactly the axis it was captured on.
-        v2->seq          = v3s->seq;
-        v2->uptime_ms    = v3s->uptime_ms;
-        v2->epoch_s      = v3s->epoch_s;
-        v2->v_rest       = v3s->v_rest;
-        v2->v_min        = v3s->v_min;
-        v2->v_max        = v3s->v_max;
-        v2->i_peak       = v3s->i_peak;
-        v2->i_max        = v3s->i_max;
-        v2->duration_ms  = v3s->duration_ms;
-        v2->t_vmin_ms    = v3s->t_vmin_ms;
-        v2->t_ipeak_ms   = v3s->t_ipeak_ms;
-        v2->t_recover_ms = v3s->t_recover_ms;
-        v2->t_catch_ms   = v3s->t_catch_ms;
-        v2->r_int        = v3s->r_int;
-        v2->cca_est      = v3s->cca_est;
-        v2->temp_c       = v3s->temp_c;
-        v2->sample_count = v3s->sample_count;
-        v2->flags        = v3s->flags;
-        v2->bucket_ms    = v3s->bucket_ms;
-        v2->pre_points   = v3s->pre_points;
-        v2->points       = (v3s->points > 256) ? 256 : v3s->points;
-        memcpy(v2->wave, v3s->wave, sizeof(v3s->wave));   // 256 of 1024
+        v2->seq          = v3x->seq;
+        v2->uptime_ms    = v3x->uptime_ms;
+        v2->epoch_s      = v3x->epoch_s;
+        v2->v_rest       = v3x->v_rest;
+        v2->v_min        = v3x->v_min;
+        v2->v_max        = v3x->v_max;
+        v2->i_peak       = v3x->i_peak;
+        v2->i_max        = v3x->i_max;
+        v2->duration_ms  = v3x->duration_ms;
+        v2->t_vmin_ms    = v3x->t_vmin_ms;
+        v2->t_ipeak_ms   = v3x->t_ipeak_ms;
+        v2->t_recover_ms = v3x->t_recover_ms;
+        v2->t_catch_ms   = v3x->t_catch_ms;
+        v2->r_int        = v3x->r_int;
+        v2->cca_est      = v3x->cca_est;
+        v2->temp_c       = v3x->temp_c;
+        v2->sample_count = v3x->sample_count;
+        v2->flags        = v3x->flags;
+        v2->bucket_us    = (uint32_t)v3x->bucket_ms * 1000u;
+        v2->pre_points   = v3x->pre_points;
+        v2->points       = (v3x->points > swn) ? swn : v3x->points;
+        memcpy(v2->wave, sw, (size_t)swn * sizeof(WaveformPoint));
       } else {
         if (v2s->seq == 0) continue;
         v2->seq          = v2s->seq;
@@ -272,7 +312,23 @@ bool migrateCrankRing() {
       // at 3906 SPS by firmware that did not exist when these were captured, so
       // the only alternative is to derive them from the 8 ms waveform and
       // present a quantised guess in the same column as a real measurement.
-      if (from < 3) { v2->v_max = NAN; v2->i_max = NAN; }
+      if (from < 3) {
+        v2->v_max = NAN;
+        // ⚠️ THE v1/v2 RECORDS PREDATE THE CURRENT-SIGN FIX, AND COPYING THEIR
+        // i_peak / r_int / cca_est FORWARD PRESENTS THEM AS MEASUREMENTS. They
+        // are finite and plausible, so no isfinite() guard downstream can ever
+        // catch them: the board printed "Rint 87.87 mOhm, CCA est 10 A" for a
+        // battery whose real figure is about 12 mOhm. i_peak latched the most
+        // negative sample and discharge read positive then, so what it actually
+        // measured was the peak ALTERNATOR CHARGE - which is a real reading, of
+        // the other thing, and is moved to i_max where it belongs.
+        v2->i_max     = v2->i_peak;
+        v2->i_peak    = NAN;
+        v2->i_at_vmin = NAN;
+        v2->r_int     = NAN;
+        v2->cca_est   = 0;
+        v2->flags    |= kCflagPreSignFix;
+      }
 
       out.seek(sizeof(RingHeader) + (size_t)moved * sizeof(CrankRecord));
       if (out.write((const uint8_t *)v2, sizeof(*v2)) != sizeof(*v2)) break;
@@ -281,7 +337,7 @@ bool migrateCrankRing() {
   } else {
     LOG("Store: not enough heap to migrate the crank ring - left untouched");
   }
-  free(v1); free(v2s); free(v3s); free(v2);
+  free(v1); free(v2s); free(v3s); free(v4s); free(v2);
   in.close();
 
   if (!moved) { out.close(); LittleFS.remove(kCrankTmp); return false; }
@@ -408,13 +464,38 @@ bool StoreClass::loadCrank(uint8_t i, CrankRecord *out) const {
   return ok;
 }
 
+CrankRecord *StoreClass::scratch() {
+  if (!scratch_) {
+    scratch_ = (CrankRecord *)malloc(sizeof(CrankRecord));
+    if (!scratch_)
+      LOG("Store: could not allocate the", (uint32_t)(sizeof(CrankRecord) / 1024),
+          "KB waveform scratch buffer - waveform reads will fail");
+  }
+  return scratch_;
+}
+
+bool StoreClass::loadCrankMeta(uint8_t i, CrankMeta *out) const {
+  RingHeader h{};
+  if (!mounted_ || !out || !readHeader(kCrankFs, &h, kCrankMagic)) return false;
+  if (i >= h.used) return false;
+  const uint32_t slot = (h.head + kMaxCranksOnDisk - 1 - i) % kMaxCranksOnDisk;
+  File f = LittleFS.open(kCrankFs, "r");
+  if (!f) return false;
+  // The scalars are the first sizeof(CrankMeta) bytes of the record, because
+  // CrankRecord derives from CrankMeta and adds only the trailing array.
+  f.seek(sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord));
+  const bool ok = f.read((uint8_t *)out, sizeof(*out)) == (int)sizeof(*out);
+  f.close();
+  return ok;
+}
+
 uint32_t StoreClass::highestCrankSeq() const {
   RingHeader h{};
   if (!mounted_ || !readHeader(kCrankFs, &h, kCrankMagic)) return 0;
   uint32_t best = 0;
-  CrankRecord c;
+  CrankMeta m;                     // 96 B, not 32.9 KB - see loadCrankMeta
   for (uint8_t i = 0; i < h.used && i < kMaxCranksOnDisk; ++i)
-    if (loadCrank(i, &c) && c.seq > best) best = c.seq;
+    if (loadCrankMeta(i, &m) && m.seq > best) best = m.seq;
   return best;
 }
 

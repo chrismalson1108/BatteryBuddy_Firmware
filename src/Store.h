@@ -46,7 +46,12 @@ static_assert(sizeof(LogSample) == 12, "LogSample must match the app's 12-byte L
 // BLE LAYER HAS TO AGREE WITH IT. It lived in Store.cpp's anonymous namespace
 // while serviceBulk() hardcoded 16, so the transfer scanned half the ring and
 // the other half was unreachable from the app.
-constexpr uint8_t kMaxCranksOnDisk = 32;
+// ⚠️ 12, DOWN FROM 32, BECAUSE A RECORD IS NOW 32.9 KB. 32 of them would be
+// 1.05 MB on an 896 KB partition - it would not fit, and LittleFS would fail
+// the write silently at whatever crank crossed the line. 12 x 32.9 KB = 395 KB
+// alongside a 120 KB log leaves comfortable headroom. Twelve full-resolution
+// cranks is a test session; `crank csv` exports them before the ring wraps.
+constexpr uint8_t kMaxCranksOnDisk = 12;
 
 class StoreClass {
  public:
@@ -58,6 +63,21 @@ class StoreClass {
   uint16_t crankCount() const;
   // Newest first. Returns false if there is no record at that index.
   bool loadCrank(uint8_t index_from_newest, CrankRecord *out) const;
+
+  // ⚠️ READS ONLY THE SCALARS - USE THIS WHEREVER THE WAVEFORM IS NOT NEEDED.
+  // A CrankRecord is 32.9 KB at 8192 points, and declaring one on the BLE or
+  // console task stack (4 KB) overflows it. CrankMeta is the base class, so its
+  // fields are the first 96 bytes of the stored record and can be read alone.
+  bool loadCrankMeta(uint8_t index_from_newest, CrankMeta *out) const;
+
+  // ⚠️ ONE SHARED 32.9 KB SCRATCH RECORD, ON THE HEAP, FOR EVERY READER THAT
+  // NEEDS A WAVEFORM. A CrankRecord cannot be a local (4 KB task stacks) and
+  // cannot be a static either - three of them overflowed dram0_0_seg, which
+  // holds far less than the chip's 320 KB of RAM suggests. The console dump and
+  // the BLE waveform transfer are both brief and neither is re-entrant, so one
+  // buffer serves both. Returns nullptr if the heap cannot give it up, and
+  // every caller must check rather than assume.
+  CrankRecord *scratch();
   void clearCranks();
 
   // Highest seq ever written to flash. The Sampler seeds its counter from this
@@ -95,6 +115,7 @@ class StoreClass {
   uint32_t last_log_ms_    = 0;
   uint32_t epoch_at_boot_  = 0;
   uint32_t last_clock_save_ms_ = 0;
+  CrankRecord *scratch_ = nullptr;
 };
 
 extern StoreClass Store;

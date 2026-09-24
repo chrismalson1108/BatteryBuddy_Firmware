@@ -245,7 +245,7 @@ void ConsoleClass::dispatch(char *line) {
           "  held in RAM:", Sampler.cranksStored(),
           "  on flash:", Store.crankCount());
       for (uint8_t i = 0; i < 8; ++i) {
-        const CrankRecord *c = Sampler.crank(i);
+        const CrankMeta *c = Sampler.crank(i);
         if (!c) break;
         LOG("  [", i, "] #", c->seq, " Vmin", c->v_min, "V  Ipeak", c->i_peak,
             "A  ", c->duration_ms, "ms  Rint", c->r_int * 1000.0f, "mOhm");

@@ -44,7 +44,9 @@ volatile uint32_t g_samples = 0, g_dropped = 0;
 // own length allows instead of one width chosen for the longest crank anybody
 // might ever take. A 300 ms crank keeps 4 ms buckets; a 1.6 s crank ends up at
 // 8 ms, which is what every crank used to get regardless.
-uint32_t g_bucket_us = kBucketUsInit;
+uint16_t g_bucket_samp = kBucketSampInit;   // conversions per stored point
+uint16_t g_bucket_fill = 0;                 // conversions into the current one
+inline uint32_t bucketUs() { return (uint32_t)g_bucket_samp * kAdcPeriodUs; }
 
 // The continuously-running pre-trigger history. See kPreBuckets in Sampler.h
 // for why a record that begins when the detector fires begins too late.
@@ -52,13 +54,12 @@ WaveformPoint g_pre[kPreBuckets];
 uint16_t g_pre_head = 0, g_pre_used = 0;
 uint16_t g_pre_points = 0;    // how many of them ended up in the live record
 
-CrankRecord g_cranks[kCrankCapacity];
+CrankMeta g_cranks[kCrankCapacity];   // summaries only - see CrankMeta
 uint8_t     g_crank_head = 0;             // next slot to write
 uint8_t     g_crank_used = 0;
 
 bool     g_in_crank      = false;
 uint32_t g_crank_start_us = 0;
-uint32_t g_bucket_start_us = 0;
 uint16_t g_bucket = 0;
 float    g_bucket_vmin = NAN;
 float    g_bucket_i    = NAN;
@@ -119,6 +120,12 @@ constexpr uint32_t kRestSettleMs = 10000;
 // rather than because the voltage came back - is an engine that did not catch.
 constexpr uint32_t kLongCrankMs = 3000;
 
+// The hard stop. With compression the window doubles as needed, so a record is
+// bounded by TIME rather than by storage. 30 s is far past any real crank and
+// short of a stuck detector recording for ever.
+constexpr uint32_t kMaxCrankMs = 30000;
+uint32_t g_crank_len_ms = 0;   // running length of the crank in progress
+
 // Full scale for the ADC's signed 24-bit output. A reading pinned at the rail
 // is a lower bound on the real current, not a measurement of it, and dV/dI
 // computed from a clipped peak understates the internal resistance - which
@@ -148,9 +155,9 @@ void compressWave() {
     const WaveformPoint &b = g_live.wave[k * 2 + 1];
     g_live.wave[k] = (a.v_mv <= b.v_mv) ? a : b;
   }
-  g_bucket      = n / 2;
-  g_bucket_us  *= 2;
-  g_pre_points /= 2;
+  g_bucket       = n / 2;
+  g_bucket_samp *= 2;          // still an exact multiple of the ADC period
+  g_pre_points  /= 2;
 }
 
 void closeBucket() {
@@ -190,7 +197,7 @@ void seedFromPreRing() {
 void finishCrank() {
   closeBucket();
   g_live.points       = g_bucket;
-  g_live.bucket_ms    = (uint16_t)(g_bucket_us / 1000u);
+  g_live.bucket_us    = bucketUs();
   g_live.pre_points   = g_pre_points;
   g_live.duration_ms  = (micros() - g_crank_start_us) / 1000u;
   g_live.uptime_ms    = millis();
@@ -200,10 +207,12 @@ void finishCrank() {
   // ⚠️ THE CRANK'S OWN TIME, TAKEN NOW - not at transfer. See CrankRecord.
   g_live.epoch_s      = Store.epochNow();
 
-  // Closed by running out of buckets, or simply long: the starter kept turning
-  // and the engine did not catch.
-  const bool never_recovered = (g_bucket >= kWaveformPoints);
-  if (never_recovered || g_live.duration_ms >= kLongCrankMs)
+  // ⚠️ NO_START IS ABOUT THE ENGINE, NOT ABOUT THE BUFFER. This keyed on
+  // `g_bucket >= kWaveformPoints` - running out of storage - so a crank that
+  // filled the waveform was reported as a failure to start even when the engine
+  // had caught and the alternator was already up. The record knows whether the
+  // current reversed; that is the actual question.
+  if (g_live.t_catch_ms == 0 || g_live.duration_ms >= kLongCrankMs)
     g_live.flags |= kCflagNoStart;
 
   // The rest voltage this record is measured against is only as good as the
@@ -219,14 +228,29 @@ void finishCrank() {
   // board's whole architecture exists for. dV/dI is only meaningful because V
   // and I come out of the same conversion of a two-channel simultaneous ADC; on
   // a voltage-only monitor, or one that muxes, the number is fiction.
+  // ⚠️ i_at_vmin, NOT i_peak. Both come from the same crank, but they are
+  // latched by two independent argmin tests, so |i_peak| is whatever the
+  // biggest draw was at some OTHER instant. Dividing this dip's voltage by that
+  // instant's current is not a dV/dI of anything. i_at_vmin is the conversion
+  // that produced v_min - the pairing the simultaneous ADC is for.
   const float dv = g_live.v_rest - g_live.v_min;
-  const float di = fabsf(g_live.i_peak);
+  const float di = fabsf(g_live.i_at_vmin);
   g_live.r_int = (di > 1.0f && dv > 0.0f) ? (dv / di) : NAN;
 
   // CCA estimate. Deliberately crude: the app recomputes it and prefers its
   // own (contract: "The app recomputes this too and prefers its own").
-  g_live.cca_est = (!isnan(g_live.r_int) && g_live.r_int > 0.0001f)
-                     ? (uint16_t)fminf(65535.0f, 0.9f / g_live.r_int)
+  // ⚠️ 0.9 V IS A PER-CELL ENDPOINT AND THIS IS A SIX-CELL PACK. `0.9 / r_int`
+  // divided a cell voltage by a pack resistance, which is not amps of anything
+  // - it returns 180 A for a perfectly healthy 5 mOhm battery. The SAE endpoint
+  // is 1.2 V per cell, so 7.2 V across the pack, and the current that would
+  // drag the terminals there is (Voc - 7.2) / R.
+  //
+  // ⚠️ THIS IS STILL NOT A RATED CCA AND MUST NOT BE PRINTED AS ONE. A CCA
+  // rating is 30 seconds at -18 C; this is one room-temperature dV/dI. It is an
+  // order-of-magnitude endpoint estimate, and the console says so.
+  const float endpoint = g_live.v_rest - 7.2f;
+  g_live.cca_est = (!isnan(g_live.r_int) && g_live.r_int > 0.0001f && endpoint > 0.0f)
+                     ? (uint16_t)fminf(65535.0f, endpoint / g_live.r_int)
                      : 0;
 
   const float t = TempSense.readCelsius();
@@ -240,7 +264,7 @@ void finishCrank() {
   // the thing it recorded.
   Store.saveCrank(g_live);
 
-  g_cranks[g_crank_head] = g_live;
+  g_cranks[g_crank_head] = static_cast<const CrankMeta &>(g_live);
   g_crank_head = (g_crank_head + 1) % kCrankCapacity;
   if (g_crank_used < kCrankCapacity) ++g_crank_used;
 
@@ -306,9 +330,11 @@ static void samplerTask(void *) {
     // construction. Running it always costs one comparison per sample and keeps
     // kPreBuckets of history ready for the next crank.
     if (isnan(g_bucket_vmin) || v < g_bucket_vmin) { g_bucket_vmin = v; g_bucket_i = a; }
-    if (now_us - g_bucket_start_us >= g_bucket_us) {
+    // Counted, not timed - see kBucketSampInit. A conversion is 256 us, so this
+    // closes on an exact boundary instead of the first sample past one.
+    if (++g_bucket_fill >= g_bucket_samp) {
+      g_bucket_fill = 0;
       closeBucket();
-      g_bucket_start_us = now_us;
     }
 
     // ---- crank state machine ------------------------------------------------
@@ -338,7 +364,7 @@ static void samplerTask(void *) {
         g_above_since_ms  = 0;
         memset(&g_live, 0, sizeof(g_live));
         // The history comes first, so the record opens before the event did.
-        // g_bucket_us is NOT reset here - it is reset when a record is
+        // g_bucket_samp is NOT reset here - it is reset when a record is
         // finished, so the pre-ring and the record share one width.
         seedFromPreRing();
         g_live.v_rest = isnan(g_v_rest) ? v : g_v_rest;
@@ -346,6 +372,26 @@ static void samplerTask(void *) {
         g_live.v_max  = v;
         g_live.i_peak = a;
         g_live.i_max  = a;
+        g_live.i_at_vmin = a;
+        // ⚠️ THE FALL BEGINS BEFORE THE TRIGGER DOES, SO THE EXTREMES HAVE TO
+        // LOOK BACK. The detector needs ~80 ms of fall to fire and the ring
+        // holds 250 ms, so the deepest point of a short sharp dip can already
+        // be in the history that seedFromPreRing just copied in. Initialising
+        // from the trigger sample alone reported the voltage at the moment we
+        // noticed as the minimum of an event that had been under way for a
+        // tenth of a second.
+        for (uint16_t k = 0; k < g_pre_points; ++k) {
+          const float pv = g_live.wave[k].v_mv / 1000.0f;
+          const float pa = g_live.wave[k].i_da / 10.0f;
+          const int32_t pt = ((int32_t)k - (int32_t)g_pre_points) *
+                             (int32_t)(bucketUs() / 1000u);
+          if (pv < g_live.v_min) {
+            g_live.v_min = pv; g_live.i_at_vmin = pa; g_live.t_vmin_ms = pt;
+          }
+          if (pv > g_live.v_max)  g_live.v_max = pv;
+          if (pa < g_live.i_peak) { g_live.i_peak = pa; g_live.t_ipeak_ms = pt; }
+          if (pa > g_live.i_max)    g_live.i_max = pa;
+        }
         g_live.t_vmin_ms    = 0;
         g_live.t_ipeak_ms   = 0;
         g_live.t_recover_ms = 0;
@@ -354,6 +400,7 @@ static void samplerTask(void *) {
         g_live.r_int  = NAN;
         g_clipped_this_crank = false;
         g_catch_armed = false;
+        g_crank_len_ms = 0;
         LOG("CRANK: triggered at", v, "V (rest", g_live.v_rest, "V)");
       } else if (!isnan(g_v_rest) && (g_v_rest - v) > 0.3f) {
         // A NEAR MISS, reported once every few seconds so a real crank that
@@ -376,23 +423,33 @@ static void samplerTask(void *) {
       // Each extreme stamps the time it was set. Taken here, at 3906 SPS, not
       // read back off the 8 ms waveform buckets - see CrankRecord.
       const uint32_t since_ms = (now_us - g_crank_start_us) / 1000u;
-      if (v < g_live.v_min)  { g_live.v_min = v;  g_live.t_vmin_ms  = since_ms; }
+      g_crank_len_ms = since_ms;
+      if (v < g_live.v_min) {
+        g_live.v_min      = v;
+        g_live.i_at_vmin  = a;              // SAME conversion - see finishCrank
+        g_live.t_vmin_ms  = (int32_t)since_ms;
+      }
       if (v > g_live.v_max)    g_live.v_max = v;
-      if (a < g_live.i_peak) { g_live.i_peak = a; g_live.t_ipeak_ms = since_ms; }
+      if (a < g_live.i_peak) { g_live.i_peak = a; g_live.t_ipeak_ms = (int32_t)since_ms; }
       if (a > g_live.i_max)    g_live.i_max = a;
 
       // The engine catching: current crosses from a real draw to a real charge.
       if (!g_catch_armed && a < -kCatchFromA) g_catch_armed = true;
       if (g_catch_armed && g_live.t_catch_ms == 0 && a > kCatchAmps)
-        g_live.t_catch_ms = since_ms;
+        g_live.t_catch_ms = (int32_t)since_ms;
 
       // First return to within the recovery band of rest. The state machine
       // needs this held for 500 ms before it closes the record; the RECORD
       // wants the moment it was first reached, which is the number a human
       // means by "how long did it take to come back".
-      if (g_live.t_recover_ms == 0 && !isnan(g_v_rest) &&
+      // ⚠️ ONLY ONCE THE VOLTAGE HAS ACTUALLY FALLEN. This had no arming
+      // condition, so on a shallow crank whose very first samples were already
+      // back inside the band it latched at 0 ms and the summary reported a
+      // crank that recovered before it started.
+      if (g_live.v_min < (g_v_rest - kRecoverBandV) &&
+          g_live.t_recover_ms == 0 && !isnan(g_v_rest) &&
           v > (g_v_rest - kRecoverBandV))
-        g_live.t_recover_ms = since_ms;
+        g_live.t_recover_ms = (int32_t)since_ms;
 
       ++g_live.sample_count;
       const int32_t raw_i = AdcSense.rawCurrentCounts();
@@ -410,14 +467,29 @@ static void samplerTask(void *) {
         g_above_since_ms = 0;
       }
       const bool recovered = g_above_since_ms && (ms - g_above_since_ms >= 500);
-      const bool full      = (g_bucket >= kWaveformPoints);
-      if (recovered || full) {
+      // ⚠️ "THE BUFFER IS FULL" IS NO LONGER A REASON TO STOP, AND LEAVING IT
+      // HERE MADE compressWave() DEAD CODE. closeBucket() halves the resolution
+      // when g_bucket reaches kWaveformPoints - but it only tests that on
+      // ENTRY, and this ran in the SAME sample iteration immediately after
+      // closeBucket had incremented the count. So the record always closed on
+      // the very sample that would have triggered the first compression: the
+      // window was one bufferful and never doubled, and because
+      // never_recovered keys on the same condition, every crank longer than
+      // that was also stamped NO_START. On the 1 ms buckets this ships with,
+      // that is a 1.02 s ceiling - Chris's crank catches at 1.064 s, so it
+      // would have been truncated 24 ms before the engine started and then
+      // reported as a failure to start.
+      //
+      // The bound is now TIME, and compression carries the window to it.
+      const bool too_long = g_crank_len_ms >= kMaxCrankMs;
+      if (recovered || too_long) {
         g_in_crank = false;
         finishCrank();
         // Back to the finest width for the next event, and drop the history
         // that belongs to this one - it is already in the record, and carrying
         // it forward would put the tail of one crank in front of the next.
-        g_bucket_us  = kBucketUsInit;
+        g_bucket_samp = kBucketSampInit;
+        g_bucket_fill = 0;
         g_pre_used   = 0;
         g_pre_head   = 0;
         g_pre_points = 0;
@@ -531,7 +603,7 @@ void SamplerClass::anchorCoulomb(double amp_seconds) {
 uint16_t SamplerClass::crankCount() const { return (uint16_t)g_seq; }
 uint8_t  SamplerClass::cranksStored() const { return g_crank_used; }
 
-const CrankRecord *SamplerClass::crank(uint8_t i) const {
+const CrankMeta *SamplerClass::crank(uint8_t i) const {
   if (i >= g_crank_used) return nullptr;
   const uint8_t slot = (uint8_t)((g_crank_head + kCrankCapacity - 1 - i) % kCrankCapacity);
   return &g_cranks[slot];
@@ -613,7 +685,7 @@ namespace {
 // quantise a 16 ms inrush to the nearest 8 ms and report a bucket's extreme as
 // a sample's. A record migrated from an older layout has no such measurements
 // and says so rather than showing a derived number in the same column.
-void printCrankPhases(const CrankRecord *c) {
+void printCrankPhases(const CrankMeta *c) {
   char b[104];
   LOG("  --- summary ---------------------------------------------------");
 
@@ -676,9 +748,20 @@ void printCrankPhases(const CrankRecord *c) {
   LOG(b);
 
   if (isfinite(c->r_int)) {
-    snprintf(b, sizeof(b), "  Rint      %.2f mOhm  = %.3f V / %.1f A     CCA est %u A",
-             c->r_int * 1000.0f, c->v_rest - c->v_min, fabsf(c->i_peak), c->cca_est);
+    snprintf(b, sizeof(b), "  Rint      %.2f mOhm  = %.3f V / %.1f A (same conversion)",
+             c->r_int * 1000.0f, c->v_rest - c->v_min, fabsf(c->i_at_vmin));
     LOG(b);
+    if (c->cca_est) {
+      snprintf(b, sizeof(b), "            ~%u A to reach 7.2 V at this temperature."
+               " NOT a rated CCA (that is 30 s at -18 C).", c->cca_est);
+      LOG(b);
+    }
+  }
+  if (c->flags & kCflagPreSignFix) {
+    LOG("  ! CAPTURED BEFORE THE CURRENT-SIGN FIX. Discharge read positive, so");
+    LOG("    i_peak measured the ALTERNATOR, not the starter - Rint and the");
+    LOG("    endpoint estimate are withheld rather than shown wrong. The peak");
+    LOG("    draw is in the waveform; the summary cannot recover it.");
   }
   // A 12 V battery that cannot hold 9.6 V under the starter is the standard
   // load-test failure, and it is the one line here a non-engineer can act on.
@@ -690,13 +773,15 @@ void printCrankPhases(const CrankRecord *c) {
 }  // namespace
 
 void SamplerClass::printCrank(uint8_t i) const {
-  // ⚠️ RAM FIRST, THEN FLASH. This used to read Sampler.crank(i) alone, so only
-  // the 8 records still in RAM could be dumped and everything from before the
-  // last reboot - 32 of them on flash, which is the whole point of persisting
-  // them - was unreachable from the console.
-  CrankRecord from_flash;
-  const CrankRecord *c = crank(i);
-  if (!c && Store.loadCrank(i, &from_flash)) c = &from_flash;
+  // ⚠️ FLASH FIRST, AND THE ORDER MATTERS NOW. The RAM ring holds CrankMeta -
+  // summaries with no waveform - so flash is the only source of a trace. RAM is
+  // the fallback for a filesystem that did not mount, and the dump says so
+  // instead of printing an empty CSV block.
+  CrankRecord *from_flash = Store.scratch();   // shared heap buffer
+  const CrankMeta *c = nullptr;
+  bool have_wave = false;
+  if (from_flash && Store.loadCrank(i, from_flash)) { c = from_flash; have_wave = true; }
+  else                                                c = crank(i);
   if (!c) { LOG("no crank record at index", i); return; }
 
   LOG(kRule);
@@ -710,8 +795,16 @@ void SamplerClass::printCrank(uint8_t i) const {
   if (c->flags & kCflagNoStart)        LOG("  ! NO START - the engine did not catch");
   if (c->flags & kCflagRestUncertain)  LOG("  ! rest voltage had not settled - Rint is soft");
   if (c->flags & kCflagCurrentClipped) LOG("  ! current CLIPPED - Ipeak is a lower bound");
-  LOG("  raw samples", c->sample_count, "  waveform points", c->points);
+  LOG("  raw samples", c->sample_count, "  waveform points",
+      have_wave ? c->points : 0);
   printCrankPhases(c);
+  if (!have_wave) {
+    LOG("  (summary only - this came from the RAM ring because the filesystem");
+    LOG("   is not mounted, and the waveform lives only on flash)");
+    LOG(kRule);
+    return;
+  }
+  const CrankRecord *full = from_flash;
 
   // Same markers printCsv uses, so this is a select-and-save rather than a
   // hand-trim. The temperature column is the record's own reading repeated -
@@ -719,15 +812,18 @@ void SamplerClass::printCrank(uint8_t i) const {
   // header is better than leaving a column the reader has to guess about.
   // A migrated record has no axis of its own; fall back to the old fixed width
   // and say so, rather than printing times computed from a zero.
-  const uint16_t bucket_ms = c->bucket_ms ? c->bucket_ms : 8;
-  if (!c->bucket_ms)
-    LOG("  (this record predates the stored time axis - assuming 8 ms buckets,"
-        " no pre-trigger)");
+  // Microseconds throughout, so a 1.024 ms bucket prints as 1.024 ms rather
+  // than being rounded to 1 and quietly losing 2.4% across the trace.
+  const uint32_t bucket_us = c->bucket_us ? c->bucket_us : 8192;
+  if (!c->bucket_us)
+    LOG("  (this record predates the stored time axis - assuming 8.192 ms"
+        " buckets, no pre-trigger)");
   else {
-    char hb[96];
-    snprintf(hb, sizeof(hb), "  axis: %u ms per point, %u points before the trigger"
-             " (%u ms of history)", bucket_ms, c->pre_points,
-             (unsigned)(c->pre_points * bucket_ms));
+    char hb[144];
+    snprintf(hb, sizeof(hb), "  axis: %.3f ms per point (%u conversions), %u points"
+             " before the trigger (%.0f ms of history)",
+             bucket_us / 1000.0f, (unsigned)(bucket_us / kAdcPeriodUs),
+             c->pre_points, c->pre_points * bucket_us / 1000.0f);
     LOG(hb);
   }
   LOG("---8<--- BEGIN CSV ---8<---");
@@ -739,9 +835,9 @@ void SamplerClass::printCrank(uint8_t i) const {
     char line[64];
     // Negative before the trigger. The record carries its own axis now, so this
     // no longer assumes one fixed bucket width for every crank ever taken.
-    const long t_ms = ((long)n - (long)c->pre_points) * (long)bucket_ms;
-    snprintf(line, sizeof(line), "%ld,%.3f,%.2f,%s", t_ms,
-             c->wave[n].v_mv / 1000.0f, c->wave[n].i_da / 10.0f, tbuf);
+    const float t_ms = ((long)n - (long)c->pre_points) * (bucket_us / 1000.0f);
+    snprintf(line, sizeof(line), "%.3f,%.3f,%.2f,%s", t_ms,
+             full->wave[n].v_mv / 1000.0f, full->wave[n].i_da / 10.0f, tbuf);
     LOG(line);
   }
   LOG("---8<--- END CSV ---8<---");
@@ -759,11 +855,11 @@ void SamplerClass::printCrankCsv() const {
   LOG("---8<--- BEGIN CSV ---8<---");
   LOG("seq,epoch_s,uptime_ms,v_rest,v_min,v_max,dip_v,i_peak_a,i_max_a,"
       "t_vmin_ms,t_ipeak_ms,t_recover_ms,t_catch_ms,duration_ms,"
-      "r_int_mohm,cca_est,temp_c,samples,no_start,rest_uncertain,clipped");
-  CrankRecord fb;
+      "r_int_mohm,endpoint_a,temp_c,samples,no_start,rest_uncertain,clipped,"
+      "pre_sign_fix");
+  CrankMeta fb;                    // scalars only - see Store::loadCrankMeta
   for (uint8_t i = 0; i < n; ++i) {
-    const CrankRecord *c = crank(i);
-    if (!c && Store.loadCrank(i, &fb)) c = &fb;
+    const CrankMeta *c = Store.loadCrankMeta(i, &fb) ? &fb : crank(i);
     if (!c) continue;
     char temp[16];
     if (c->flags & kCflagTempValid) snprintf(temp, sizeof(temp), "%.2f", c->temp_c);
@@ -779,19 +875,39 @@ void SamplerClass::printCrankCsv() const {
     else                    vmax[0] = '\0';
     if (isfinite(c->i_max)) snprintf(imax, sizeof(imax), "%.2f", c->i_max);
     else                    imax[0] = '\0';
-    char line[288];
+    // ⚠️ THE TIMES AND i_peak NEED THE SAME BLANKING v_max AND r_int GET. A
+    // migrated record carries 0 in all four times, and 0 ms is a LEGITIMATE
+    // reading for t_vmin - so printing it puts a fabricated measurement in the
+    // same column as a real one, which is exactly what the isfinite() guards
+    // above exist to prevent. The times are blanked as a group because the
+    // firmware that captured those records measured none of them.
+    const bool has_times = c->bucket_us != 0;
+    char tv[16], tp[16], tr[16], tc[16], ipk[16], cca[16];
+    if (has_times) {
+      snprintf(tv, sizeof(tv), "%ld", (long)c->t_vmin_ms);
+      snprintf(tp, sizeof(tp), "%ld", (long)c->t_ipeak_ms);
+      snprintf(tr, sizeof(tr), "%ld", (long)c->t_recover_ms);
+      snprintf(tc, sizeof(tc), "%ld", (long)c->t_catch_ms);
+    } else { tv[0] = tp[0] = tr[0] = tc[0] = '\0'; }
+    // i_peak is NaN on a pre-sign-fix record - it measured the alternator.
+    if (isfinite(c->i_peak)) snprintf(ipk, sizeof(ipk), "%.2f", c->i_peak);
+    else                     ipk[0] = '\0';
+    if (c->cca_est) snprintf(cca, sizeof(cca), "%u", c->cca_est);
+    else            cca[0] = '\0';
+
+    char line[320];
     snprintf(line, sizeof(line),
-             "%lu,%lu,%lu,%.3f,%.3f,%s,%.3f,%.2f,%s,%lu,%lu,%lu,%lu,%lu,%s,%u,%s,%u,%d,%d,%d",
+             "%lu,%lu,%lu,%.3f,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%s,%lu,%s,%s,%s,%u,%d,%d,%d,%d",
              (unsigned long)c->seq, (unsigned long)c->epoch_s,
              (unsigned long)c->uptime_ms, c->v_rest, c->v_min, vmax,
-             c->v_rest - c->v_min, c->i_peak, imax,
-             (unsigned long)c->t_vmin_ms, (unsigned long)c->t_ipeak_ms,
-             (unsigned long)c->t_recover_ms, (unsigned long)c->t_catch_ms,
+             c->v_rest - c->v_min, ipk, imax,
+             tv, tp, tr, tc,
              (unsigned long)c->duration_ms,
-             rint, c->cca_est, temp, c->sample_count,
+             rint, cca, temp, c->sample_count,
              (c->flags & kCflagNoStart)        ? 1 : 0,
              (c->flags & kCflagRestUncertain)  ? 1 : 0,
-             (c->flags & kCflagCurrentClipped) ? 1 : 0);
+             (c->flags & kCflagCurrentClipped) ? 1 : 0,
+             (c->flags & kCflagPreSignFix)     ? 1 : 0);
     LOG(line);
   }
   LOG("---8<--- END CSV ---8<---");

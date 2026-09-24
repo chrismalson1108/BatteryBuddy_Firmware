@@ -42,10 +42,12 @@
 // LittleFS partition holding 16 KB. 2048 would give 1 ms and is affordable
 // too, at 65 KB of RAM - a fifth of the chip - which is more than this is
 // worth next to a BLE stack that allocates from the same heap.
-constexpr uint16_t kWaveformPoints = 1024;
+constexpr uint16_t kWaveformPoints = 8192;
 
 // How many crank events are held in RAM. The contract reports this to the app
 // as DeviceInfo.crankCapacity.
+// The RAM ring holds CrankMeta (96 B), not CrankRecord (32.9 KB), so 8 of them
+// cost 768 bytes. See CrankMeta for why the waveform is not in here.
 constexpr uint8_t kCrankCapacity = 8;
 
 // How close to the pre-crank rest voltage counts as recovered. Shared by the
@@ -77,8 +79,23 @@ constexpr float kCatchFromA = 50.0f;
 // render the whole history at positive times, silently. 250 x 1 ms is 250 ms,
 // which is what this needs anyway: comfortably past the detector's own ~80 ms
 // latency with real quiet in front of it.
-constexpr uint16_t kPreBuckets   = 250;
-constexpr uint32_t kBucketUsInit = 1000;   // 1 ms; doubles as the buffer fills
+// 250 conversions = 64 ms at one-per-point. ⚠️ THAT IS SHORTER THAN THE
+// DETECTOR'S OWN ~80 ms LATENCY, so it is sized in TIME and not in points:
+// 977 x 256 us = 250 ms, which is what the pre-trigger has to cover to hold the
+// start of a fall the detector has not noticed yet. 3.9 KB of RAM.
+constexpr uint16_t kPreBuckets   = 977;
+
+// ⚠️ BUCKETS ARE COUNTED IN CONVERSIONS, NOT MICROSECONDS. The ADC period is
+// exactly 256 us (8 MHz / 2 / OSR 1024 = 3906.25 SPS), so a bucket of N
+// conversions is exactly N x 256 us and the stored time axis has no rounding in
+// it at all. A microsecond target could only ever be met by overshooting to the
+// next conversion, which is how every timestamp came out 2.4% short.
+constexpr uint32_t kAdcPeriodUs    = 256;
+// ⚠️ ONE CONVERSION PER STORED POINT: THE RECORD IS THE RAW DATA. With 8192
+// points that is 2.097 s captured with NO decimation at all - every sample the
+// ADC produced, which is the natural stopping point. Going finer is impossible
+// and going wider only buys duration, which compression already handles.
+constexpr uint16_t kBucketSampInit = 1;    // 1 x 256 us, unfiltered
 
 // One decimated waveform point. 4 bytes, matching SIZE.WAVEFORM_SAMPLE.
 struct WaveformPoint {
@@ -88,7 +105,18 @@ struct WaveformPoint {
 
 // Matches the CrankEvent the app decodes (SIZE.CRANK_RECORD = 44 bytes on the
 // wire). Held here in native units; BleLink does the byte packing.
-struct CrankRecord {
+// ⚠️ THE SCALARS AND THE WAVEFORM ARE SEPARATE TYPES BECAUSE THE RAM RING DOES
+// NOT NEED THE WAVEFORM. At 8192 points a full record is 32.9 KB, so a ring of
+// 8 would be 263 KB and the linker refuses it - dram0_0_seg holds far less
+// static data than the chip's 320 KB of RAM suggests. It does not need to:
+// finishCrank writes to flash FIRST, and every reader tries Store.loadCrank()
+// before falling back to RAM. So the ring keeps the summary of the last few
+// cranks in 96 bytes each and the waveform lives in one live buffer plus flash.
+//
+// ⚠️ A RAM-RING RECORD THEREFORE HAS points == 0 AND NO wave[]. That is only
+// ever reached when LittleFS did not mount, and the console says so rather than
+// drawing an empty trace.
+struct CrankMeta {
   uint32_t seq;
   uint32_t uptime_ms;
   // ⚠️ WHEN THE CRANK HAPPENED, STAMPED AT CAPTURE. This did not exist, and
@@ -107,16 +135,28 @@ struct CrankRecord {
   float    v_max;         // V at the top - the alternator, once the engine caught
   float    i_peak;        // A, most negative = the biggest draw
   float    i_max;         // A, most positive = the biggest charge
+  // ⚠️ THE CURRENT FROM THE SAME CONVERSION AS v_min, AND r_int MUST USE THIS.
+  // r_int was (v_rest - v_min) / |i_peak| with v_min and i_peak latched by two
+  // INDEPENDENT argmin tests - so the numerator and the denominator came from
+  // different instants, under three separate comments in this repo asserting
+  // that they came from the same one. A dV/dI built from a mismatched pair is
+  // exactly the fiction the simultaneous-sampling ADC exists to prevent; the
+  // board was undoing its own hardware in software.
+  float    i_at_vmin;
   uint32_t duration_ms;
   // ⚠️ THE FOUR TIMES BELOW ARE TAKEN AT FULL RATE AND CANNOT BE RECOVERED FROM
   // wave[]. The stored waveform is decimated to 8 ms buckets, so reading "when
   // did the voltage bottom out" off it quantises a 16 ms inrush to the nearest
   // 8 ms and reads the bucket's minimum rather than the sample's. These are
   // stamped from the 256 us sample that actually set each extreme.
-  uint32_t t_vmin_ms;     // trigger -> the voltage minimum
-  uint32_t t_ipeak_ms;    // trigger -> the peak draw
-  uint32_t t_recover_ms;  // trigger -> voltage back within kRecoverBandV of rest; 0 = never
-  uint32_t t_catch_ms;    // trigger -> current reversed, i.e. the engine caught; 0 = never
+  // ⚠️ SIGNED, BECAUSE THE DIP CAN START BEFORE THE TRIGGER DOES. The detector
+  // needs ~80 ms of fall to fire, and the pre-trigger ring now holds 250 ms of
+  // history, so the voltage minimum genuinely can sit at a negative time. As
+  // unsigned these wrapped to ~4.29e9 ms and printed as 49 days.
+  int32_t  t_vmin_ms;     // trigger -> the voltage minimum
+  int32_t  t_ipeak_ms;    // trigger -> the peak draw
+  int32_t  t_recover_ms;  // trigger -> voltage back within kRecoverBandV of rest; 0 = never
+  int32_t  t_catch_ms;    // trigger -> current reversed, i.e. the engine caught; 0 = never
   float    r_int;         // ohms, dV/dI from SIMULTANEOUS samples
   uint16_t cca_est;
   float    temp_c;
@@ -139,9 +179,18 @@ struct CrankRecord {
   //
   // Point i is at  (i - pre_points) * bucket_ms  milliseconds from the trigger,
   // so the pre-trigger region has NEGATIVE times - which is what it is.
-  uint16_t bucket_ms;
+  // ⚠️ MICROSECONDS, AND EXACT. This was bucket_ms, derived from a microsecond
+  // TARGET that closeBucket never actually hit: it closed on the first sample
+  // past the boundary, so a 8000 us target became 8192 us - a whole number of
+  // 256 us conversions - and every timestamp in the dump was 2.4% short. The
+  // width is now counted in CONVERSIONS, so it is an exact multiple of the ADC
+  // period and there is nothing left to round.
+  uint32_t bucket_us;
   uint16_t pre_points;    // how many leading points precede the trigger
-  uint8_t  reserved[20];
+  uint8_t  reserved[14];   // i_at_vmin and bucket_us came out of here
+};
+
+struct CrankRecord : CrankMeta {
   WaveformPoint wave[kWaveformPoints];
 };
 
@@ -151,6 +200,14 @@ constexpr uint16_t kCflagWaveformStored = 1 << 1;
 constexpr uint16_t kCflagTempValid      = 1 << 2;
 constexpr uint16_t kCflagRestUncertain  = 1 << 3;
 constexpr uint16_t kCflagNoStart        = 1 << 4;
+// ⚠️ CAPTURED BEFORE THE CURRENT-SIGN FIX (4bf5b0c). Set by the ring migration
+// on a v1/v2 record. Those were taken while discharge read POSITIVE, so i_peak
+// - which latches the most NEGATIVE sample - measured the alternator charging
+// rather than the starter, and r_int and cca_est were derived from it. The
+// numbers are not mis-signed, they are measurements of the wrong thing, so
+// negating them does not repair them. The app's CFlag does not define this bit
+// and will ignore it, which is the right behaviour for an old client.
+constexpr uint16_t kCflagPreSignFix     = 1 << 5;
 
 // A consistent snapshot of everything the slow consumers want. Taken under a
 // critical section so volts and amps always come from the SAME conversion -
@@ -206,7 +263,8 @@ class SamplerClass {
   uint16_t crankCount() const;
   uint8_t  cranksStored() const;   // how many are actually retrievable
   // Newest first; index 0 is the most recent. Returns nullptr past the end.
-  const CrankRecord *crank(uint8_t index_from_newest) const;
+  // ⚠️ SUMMARY ONLY - no waveform. Read a waveform through Store.loadCrank().
+  const CrankMeta *crank(uint8_t index_from_newest) const;
   void clearCranks();
 
   // A crank is a FAST FALL: the 80 ms average dropping more than dipVolts()
