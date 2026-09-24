@@ -128,6 +128,12 @@ class SamplerClass {
   void setTrigger(float v_trigger, float v_release, uint32_t hold_ms);
   float triggerVolts() const { return v_trigger_; }
 
+  // The deepest dip below the tracked rest voltage seen since the window was
+  // reset, whether or not it triggered. This is the number that says why a
+  // crank was missed, and it did not exist the first time one was.
+  float deepestDipV() const;
+  float restVolts() const;
+
   void printStatus() const;
   void printCrank(uint8_t index_from_newest) const;
 

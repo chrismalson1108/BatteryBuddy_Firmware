@@ -60,6 +60,15 @@ uint32_t    g_seq = 0;                     // monotonic crank sequence number
 // the dip, short enough to track a real change in the battery.
 volatile float g_v_rest = NAN;
 
+// Deepest (rest - v) seen, triggered or not, plus the voltage at that moment.
+// ⚠️ A crank that does not fire the trigger used to leave NO TRACE AT ALL: the
+// console said nothing, the app said "no crank events", and there was no way
+// to tell "the detector missed it" from "the engine never turned". These two
+// make the miss legible.
+volatile float g_deepest_dip = 0.0f;
+volatile float g_deepest_v   = NAN;
+uint32_t       g_last_miss_ms = 0;
+
 void IRAM_ATTR drdyIsr() {
   BaseType_t hp = pdFALSE;
   if (g_task) vTaskNotifyGiveFromISR(g_task, &hp);
@@ -169,6 +178,11 @@ static void samplerTask(void *) {
     else if (!g_in_crank) g_v_rest += (v - g_v_rest) * 0.000085f;
 
     // ---- crank state machine ------------------------------------------------
+    if (!g_in_crank && !isnan(g_v_rest)) {
+      const float dip = g_v_rest - v;
+      if (dip > g_deepest_dip) { g_deepest_dip = dip; g_deepest_v = v; }
+    }
+
     if (!g_in_crank) {
       // ⚠️ A LEVEL ALONE IS NOT A CRANK. Triggering purely on "below 11.0 V"
       // means a battery that RESTS below the threshold - a flat one, which is
@@ -194,6 +208,21 @@ static void samplerTask(void *) {
         g_live.temp_c = NAN;
         g_live.r_int  = NAN;
         LOG("CRANK: triggered at", v, "V (rest", g_live.v_rest, "V)");
+      } else if (!isnan(g_v_rest) && (g_v_rest - v) > 0.5f) {
+        // A NEAR MISS, reported once every few seconds so a real crank that
+        // failed to trip the detector says so with the numbers needed to fix
+        // it, instead of looking identical to nothing having happened.
+        const uint32_t ms = millis();
+        if (ms - g_last_miss_ms > 3000) {
+          g_last_miss_ms = ms;
+          LOG("CRANK MISSED: dipped to", v, "V from a rest of", g_v_rest,
+              "V - a drop of", g_v_rest - v, "V");
+          LOG("  needs BOTH: below", Sampler.triggerVolts(),
+              "V absolute, and more than 0.8 V below rest.");
+          if (!low)  LOG("  the ABSOLUTE test failed. Try: crank trigger",
+                         (float)(v + 0.3f));
+          if (!fell) LOG("  the RELATIVE test failed - the dip was too shallow.");
+        }
       }
     } else {
       if (v < g_live.v_min) g_live.v_min = v;
@@ -305,7 +334,11 @@ void SamplerClass::intervalMean(float *volts, float *amps, uint32_t *n) {
   if (amps)  *amps  = c ? (float)(si / c) : g_amps;
 }
 
+float SamplerClass::deepestDipV() const { return g_deepest_dip; }
+float SamplerClass::restVolts()   const { return g_v_rest; }
+
 void SamplerClass::resetWindow() {
+  g_deepest_dip = 0.0f; g_deepest_v = NAN;
   portENTER_CRITICAL(&g_mux);
   g_vmin = g_vmax = g_imin = g_imax = NAN;
   g_vsum = 0.0; g_samples = 0; g_dropped = 0;
@@ -357,8 +390,14 @@ void SamplerClass::printStatus() const {
   LOG("          Imin", a.i_min, " Imax", a.i_max);
   LOG("  charge  ", (float)(a.net_as / 3600.0), "Ah since anchored  (rest V",
       g_v_rest, ")");
-  LOG("  cranks", g_seq, "recorded,", g_crank_used, "held of", kCrankCapacity,
-      " trigger below", v_trigger_, "V");
+  LOG("  cranks", g_seq, "recorded,", g_crank_used, "held of", kCrankCapacity);
+  LOG("  rest voltage now", g_v_rest, "V   trigger: below", v_trigger_,
+      "V AND more than 0.8 V under rest");
+  if (g_deepest_dip > 0.05f)
+    LOG("  deepest dip since reset:", g_deepest_dip, "V, down to", g_deepest_v,
+        "V -", (g_deepest_dip > 0.8f ? "deep enough" : "TOO SHALLOW to trigger"));
+  else
+    LOG("  no dip seen since reset - nothing has loaded this battery");
   LOG(kRule);
 }
 
