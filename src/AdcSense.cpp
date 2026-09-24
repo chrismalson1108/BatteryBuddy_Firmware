@@ -137,11 +137,24 @@ constexpr float kVoltsPerCount = kAdcFullScaleV / 8388608.0f;   // 2^23
 // compute it from R4 and R6 (0.0611) - that pairs the top of the divider with
 // the other channel's balancing resistor and reads 9% low, which on a 12.6 V
 // battery is 1.1 V, i.e. the difference between "full" and "replace it".
-constexpr float kDividerTopOhms    = 14000.0f;   // R4
-constexpr float kDividerBottomOhms = 1000.0f;    // R5
+// ⚠️ R4 IS 14.3k, NOT 14k. The schematic's Value field says "14k" and it is
+// WRONG - the fitted part is ERA-8ARW1432V (LCSC C2692774), whose own
+// description field in the board file reads "14.3 kOhms +/-0.05%". The E96
+// code 1432 is 143 x 10^2. R5 is RNCF1206TKY1K00, 1.00k +/-0.01%.
+//
+// Using 14k gives 15.00 instead of 15.30 and reads every voltage 1.96% LOW:
+// a 12.6 V battery reports 12.35 V. On a lead-acid state-of-charge curve
+// 250 mV is worth roughly twenty percentage points, which is the difference
+// between "charged" and "get it tested" - the exact call this product exists
+// to make. Do not "fix" this back to 14000 because the silkscreen says 14k.
+//
+// R6 corroborates it: the divider's source impedance is 14.3k || 1k = 934.6R
+// and R6 is 931R, the nearest E96 value. Whoever chose R6 was matching 14.3k.
+constexpr float kDividerTopOhms    = 14300.0f;   // R4, ERA-8ARW1432V
+constexpr float kDividerBottomOhms = 1000.0f;    // R5, RNCF1206TKY1K00
 constexpr float kVoltageScale =
-    (kDividerTopOhms + kDividerBottomOhms) / kDividerBottomOhms;   // 15.0
-// Headroom check: 1.2 V x 15 = 18 V, comfortably over a 14.4 V charging rail.
+    (kDividerTopOhms + kDividerBottomOhms) / kDividerBottomOhms;   // 15.30
+// Headroom: 1.2 V x 15.30 = 18.36 V, comfortably over a 14.4 V charging rail.
 
 // --- CH0, shunt current -----------------------------------------------------
 // ⚠️ ONE NUMBER HERE IS NOT KNOWN FROM THE DESIGN FILES - the shunt. Until it
