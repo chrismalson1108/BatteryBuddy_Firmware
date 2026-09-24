@@ -263,7 +263,13 @@ void ConsoleClass::dispatch(char *line) {
       Sampler.setTrigger((float)atof(num), 12.0f, 500);
       return;
     }
-    LOG("usage: crank [list] | crank dump <n> | crank trigger <volts> | crank clear");
+    if (is(arg, "dip") && num) { Sampler.setDipVolts((float)atof(num)); return; }
+    LOG("usage: crank [list] | crank dump <n> | crank clear");
+    LOG("       crank dip <volts>      how far the 80 ms average must fall below");
+    LOG("                              the 3 s average. Lower it to catch a");
+    LOG("                              shallower crank. Default 0.4");
+    LOG("       crank trigger <volts>  ceiling - above this the engine is");
+    LOG("                              assumed to be running. Default 12.6");
     return;
   }
 

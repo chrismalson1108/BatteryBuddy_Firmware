@@ -60,6 +60,24 @@ uint32_t    g_seq = 0;                     // monotonic crank sequence number
 // the dip, short enough to track a real change in the battery.
 volatile float g_v_rest = NAN;
 
+// ⚠️ A CRANK IS A FAST FALL, NOT A LOW LEVEL. The first detector wanted the
+// voltage below an absolute 11.0 V AND more than 0.8 V under rest, and a warm
+// Toyota with a decent battery dips to about 11.3 V - failing both, twice, on a
+// real car. Absolute thresholds cannot work here: where the dip bottoms out
+// depends on the battery, the starter, the oil temperature and the weather, and
+// any level low enough to catch a healthy crank is a level a tired battery
+// sits at all day.
+//
+// What actually separates a crank from everything else is HOW FAST the voltage
+// falls. So run two averages of the same signal - one that follows in about
+// 80 ms and one that takes 3 s - and trigger on the gap between them. A starter
+// drags the fast one down while the slow one is still up at rest: large gap. A
+// slow discharge moves both together: no gap. The alternator coming up moves
+// the fast one the wrong way: no gap. Two floats and no thresholds that depend
+// on the make of car.
+volatile float g_v_fast = NAN;
+constexpr float kFastAlpha = 0.0032f;   // ~80 ms at 3906 SPS
+
 // Deepest (rest - v) seen, triggered or not, plus the voltage at that moment.
 // ⚠️ A crank that does not fire the trigger used to leave NO TRACE AT ALL: the
 // console said nothing, the app said "no crank events", and there was no way
@@ -173,7 +191,11 @@ static void samplerTask(void *) {
     ++g_samples;
     portEXIT_CRITICAL(&g_mux);
 
-    // Rest voltage tracker, ~3 s time constant at 3906 SPS.
+    // Two trackers of the same signal. Fast follows in ~80 ms; rest takes ~3 s
+    // and is frozen during a crank so the dip cannot drag the reference down
+    // with it.
+    if (isnan(g_v_fast)) g_v_fast = v;
+    else g_v_fast += (v - g_v_fast) * kFastAlpha;
     if (isnan(g_v_rest)) g_v_rest = v;
     else if (!g_in_crank) g_v_rest += (v - g_v_rest) * 0.000085f;
 
@@ -191,8 +213,13 @@ static void samplerTask(void *) {
       // 2-second waveform of nothing every time the buckets fill. The event is
       // a sudden FALL, so require a real drop below the tracked rest voltage as
       // well as the absolute level.
+      // The absolute test is now only a CEILING, there to say "the engine is not
+      // already running" - you cannot crank a turning engine, and a 14 V
+      // alternator rail with a big load switching on would otherwise look like
+      // a fall. It is not trying to describe how deep a crank goes.
       const bool low  = v < Sampler.triggerVolts();
-      const bool fell = !isnan(g_v_rest) && (v < g_v_rest - 0.8f);
+      const bool fell = !isnan(g_v_rest) && !isnan(g_v_fast) &&
+                        (g_v_fast < g_v_rest - Sampler.dipVolts());
       if (low && fell) {
         g_in_crank        = true;
         g_crank_start_us  = now_us;
@@ -208,7 +235,7 @@ static void samplerTask(void *) {
         g_live.temp_c = NAN;
         g_live.r_int  = NAN;
         LOG("CRANK: triggered at", v, "V (rest", g_live.v_rest, "V)");
-      } else if (!isnan(g_v_rest) && (g_v_rest - v) > 0.5f) {
+      } else if (!isnan(g_v_rest) && (g_v_rest - v) > 0.3f) {
         // A NEAR MISS, reported once every few seconds so a real crank that
         // failed to trip the detector says so with the numbers needed to fix
         // it, instead of looking identical to nothing having happened.
@@ -217,11 +244,12 @@ static void samplerTask(void *) {
           g_last_miss_ms = ms;
           LOG("CRANK MISSED: dipped to", v, "V from a rest of", g_v_rest,
               "V - a drop of", g_v_rest - v, "V");
-          LOG("  needs BOTH: below", Sampler.triggerVolts(),
-              "V absolute, and more than 0.8 V below rest.");
-          if (!low)  LOG("  the ABSOLUTE test failed. Try: crank trigger",
-                         (float)(v + 0.3f));
-          if (!fell) LOG("  the RELATIVE test failed - the dip was too shallow.");
+          LOG("  fast average", g_v_fast, "V vs rest", g_v_rest,
+              "V - needs a gap over", Sampler.dipVolts(), "V");
+          if (!low)  LOG("  the CEILING test failed: above", Sampler.triggerVolts(),
+                         "V, so this looks like a running engine, not a crank.");
+          if (!fell) LOG("  the FALL was too small or too slow. Try: crank dip",
+                         (float)((g_v_rest - g_v_fast) * 0.7f));
         }
       }
     } else {
@@ -375,8 +403,14 @@ void SamplerClass::setTrigger(float v_trigger, float v_release, uint32_t hold_ms
   v_trigger_ = v_trigger;
   v_release_ = v_release;
   hold_ms_   = hold_ms;
-  LOG("Sampler: crank trigger below", v_trigger_, "V, released above",
-      v_release_, "V for", hold_ms_, "ms");
+  LOG("Sampler: crank ceiling", v_trigger_, "V (above this, the engine is"
+      " already running)");
+}
+
+void SamplerClass::setDipVolts(float v) {
+  dip_v_ = v;
+  LOG("Sampler: a crank is now a fall of more than", dip_v_,
+      "V of the 80 ms average below the 3 s average");
 }
 
 void SamplerClass::printStatus() const {
@@ -391,8 +425,10 @@ void SamplerClass::printStatus() const {
   LOG("  charge  ", (float)(a.net_as / 3600.0), "Ah since anchored  (rest V",
       g_v_rest, ")");
   LOG("  cranks", g_seq, "recorded,", g_crank_used, "held of", kCrankCapacity);
-  LOG("  rest voltage now", g_v_rest, "V   trigger: below", v_trigger_,
-      "V AND more than 0.8 V under rest");
+  LOG("  rest", g_v_rest, "V   fast", g_v_fast, "V   gap",
+      (isnan(g_v_rest) || isnan(g_v_fast)) ? 0.0f : (g_v_rest - g_v_fast), "V");
+  LOG("  fires when the gap exceeds", dip_v_, "V and voltage is under",
+      v_trigger_, "V");
   if (g_deepest_dip > 0.05f)
     LOG("  deepest dip since reset:", g_deepest_dip, "V, down to", g_deepest_v,
         "V -", (g_deepest_dip > 0.8f ? "deep enough" : "TOO SHALLOW to trigger"));

@@ -123,10 +123,15 @@ class SamplerClass {
   const CrankRecord *crank(uint8_t index_from_newest) const;
   void clearCranks();
 
-  // Trigger thresholds. A crank is "voltage fell below v_trigger", and it ends
-  // when the voltage has been back above v_release for hold_ms.
+  // A crank is a FAST FALL: the 80 ms average dropping more than dipVolts()
+  // below the 3 s average, while the voltage is under triggerVolts(). That
+  // ceiling only says "the engine is not already running"; it is not a
+  // description of how deep a crank goes, because that depends on the battery,
+  // the starter and the weather.
   void setTrigger(float v_trigger, float v_release, uint32_t hold_ms);
+  void setDipVolts(float v);
   float triggerVolts() const { return v_trigger_; }
+  float dipVolts()     const { return dip_v_; }
 
   // The deepest dip below the tracked rest voltage seen since the window was
   // reset, whether or not it triggered. This is the number that says why a
@@ -139,7 +144,8 @@ class SamplerClass {
 
  private:
   volatile bool running_ = false;
-  float    v_trigger_ = 11.0f;
+  float    v_trigger_ = 12.6f;   // a ceiling, below any charging voltage
+  float    dip_v_     = 0.4f;    // fall of the fast average below the slow one
   float    v_release_ = 12.0f;
   uint32_t hold_ms_   = 500;
 };
