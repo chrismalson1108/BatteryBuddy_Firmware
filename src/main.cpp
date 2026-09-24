@@ -7,6 +7,10 @@
 //
 // BLE: advertises as BLE_NAME. Connect with nRF Connect or LightBlue.
 //   * Battery Service (0x180F) — Battery Level (placeholder ramp until the ADC)
+//
+// ADC: AdcSense reads battery voltage and shunt current from the ADS131M02-Q1,
+//   both channels sampled simultaneously. Readings are logged at ~1 Hz; they
+//   are not on BLE yet.
 //   * write the custom RX characteristic; the ESP echoes it on TX and Serial
 //
 // Status LED (RGB): green = nominal, blue = phone connected, red = a module
@@ -23,6 +27,8 @@
 
 #include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
 #include "StatusLed.h"      // RGB status-LED policy -> StatusLed.update()
+#include "AdcSense.h"       // ADS131M02-Q1 battery V + shunt I -> AdcSense.<command>()
+#include "Console.h"        // serial command line for bring-up -> Console.poll()
 
 // =====================================================================
 //  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
@@ -43,8 +49,8 @@
 //   L11 GPIO27                        R11 GPIO17
 //   L12 GPIO14                        R12 GPIO16   LED_B
 //   L13 GPIO12  (boot-strap: LOW)     R13 GPIO4    ADC_READY
-//   L14 GPIO13  LED_G                 R14 GPIO0    (BOOT btn, boot-strap)
-//   L15 GND                           R15 GPIO2    onboard LED (boot-strap)
+//   L14 GND                           R14 GPIO0    (BOOT btn, boot-strap)
+//   L15 GPIO13  LED_G                 R15 GPIO2    onboard LED (boot-strap)
 //   L16 GPIO9   (SPI flash - unusable)R16 GPIO15   (boot-strap)
 //   L17 GPIO10  (SPI flash - unusable)R17 GPIO8    (SPI flash - unusable)
 //   L18 GPIO11  (SPI flash - unusable)R18 GPIO7    (SPI flash - unusable)
@@ -52,10 +58,21 @@
 // =====================================================================
 
 // -- RGB status LED: common cathode (C1/C3/C2 -> GND), anodes driven HIGH
-//    through 270R by nets R / G / B --
-constexpr uint8_t PIN_LED_R     = 16;   // L10, net R
-constexpr uint8_t PIN_LED_G     = 26;   // L14, net G
-constexpr uint8_t PIN_LED_B     = 13;   // R12, net B
+//    through 270R --
+//
+// ⚠️ These do NOT match the schematic's net names, and that is deliberate.
+// The board wires LED1's anodes like this:
+//      net "R" -> R7  -> J1.10 = GPIO26
+//      net "G" -> R21 -> J1.15 = GPIO13
+//      net "B" -> R22 -> J2.12 = GPIO16
+// but driving them that way produces the wrong colours, so the assignment
+// below is rotated by one. That means the schematic's A1/A2/A3 -> R/G/B
+// mapping does not match the physical die order inside the LRTBGVSR package.
+// The firmware is compensating for a schematic error - fix the schematic in
+// V2 and rotate these back, rather than carrying the workaround forever.
+constexpr uint8_t PIN_LED_R     = 16;   // J2.12, the net the schematic calls B
+constexpr uint8_t PIN_LED_G     = 26;   // J1.10, the net the schematic calls R
+constexpr uint8_t PIN_LED_B     = 13;   // J1.15, the net the schematic calls G
 
 // -- P3T1755 temperature sensor (I2C, on-board 2.2k pull-ups to 3V3) --
 //    NOTE: the P3T1755 ALERT pin is NOT wired to the ESP32 on this board, so
@@ -63,7 +80,9 @@ constexpr uint8_t PIN_LED_B     = 13;   // R12, net B
 constexpr uint8_t PIN_TEMP_SDA  = 21;   // R6,  net TEMP_SDA
 constexpr uint8_t PIN_TEMP_SCL  = 22;   // R3,  net TEMP_SCL
 
-// -- external ADC (SPI + generated clock + data-ready), driver TODO --
+// -- ADS131M02-Q1 external ADC (SPI + generated clock + data-ready) --
+//    CLKIN is an LEDC-generated 8 MHz square wave, not a crystal, and the
+//    part is mute without it - AdcSense.configure() starts it first.
 constexpr uint8_t PIN_ADC_MOSI  = 23;   // R2,  net ADC_MOSI  (33R series)
 constexpr uint8_t PIN_ADC_MISO  = 19;   // R8,  net ADC_MISO  (33R series)
 constexpr uint8_t PIN_ADC_SCLK  = 18;   // R9,  net ADC_SCLK  (33R series)
@@ -98,12 +117,31 @@ void setup() {
   BLE.begin(BLE_NAME);
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
-  // TODO: init external ADC / battery monitor here
+  AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
+                     PIN_ADC_CS, PIN_ADC_READY, PIN_ADC_CLKIN);
+  if (AdcSense.isOnline()) {
+    AdcSense.printRegisters();
+    // Capture the current zero while nothing is drawing from the shunt.
+    // If the vehicle is live at boot this is wrong - re-run it from a
+    // command once you have one.
+    AdcSense.zeroCurrent();
+  }
+
+  Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
 }
 
 void loop() {
-  BLE.poll();          // BLE housekeeping (advertising restart, placeholder SoC)
-  TempSense.poll();    // ~1 Hz sensor read + fault reporting
-  StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)
-  delay(20);           // yield to the BLE stack
+  BLE.poll();            // BLE housekeeping (advertising restart, placeholder SoC)
+  Console.poll();        // serial command line; non-blocking
+
+  // `mon off` pauses the background pollers so command output stays readable,
+  // and `led r|g|b` takes the pins so StatusLed must stand down while it does.
+  if (Console.monitorEnabled()) {
+    TempSense.poll();    // ~1 Hz sensor read + fault reporting
+    AdcSense.poll();     // ~1 Hz battery V / shunt I read + fault reporting
+  }
+  if (!Console.ledOverride())
+    StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)
+
+  delay(20);             // yield to the BLE stack
 }
