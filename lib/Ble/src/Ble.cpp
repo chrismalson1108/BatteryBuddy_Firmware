@@ -332,12 +332,17 @@ void Ble::notifyTelemetry() {
   if (!g_telemetry) return;
 
   const Aggregates a = Sampler.snapshot();
+  // ⚠️ The MEAN since the last push, not a.volts/a.amps - those are the single
+  // most recent conversion and carry the ADC's whole 35 mA peak-to-peak noise
+  // through a 100 uOhm shunt. See Sampler::intervalMean.
+  float mv = a.volts, ma = a.amps; uint32_t mn = 0;
+  Sampler.intervalMean(&mv, &ma, &mn);
   const float t = TempSense.readCelsius();
 
   uint8_t flags = 0;
   if (a.cranking)                       flags |= TF_CRANK_IN_PROGRESS;
-  if (isfinite(a.volts) && a.volts > 13.2f) flags |= TF_CHARGING | TF_ENGINE_RUNNING;
-  else if (isfinite(a.amps) && fabsf(a.amps) < 0.5f) flags |= TF_AT_REST;
+  if (isfinite(mv) && mv > 13.2f) flags |= TF_CHARGING | TF_ENGINE_RUNNING;
+  else if (isfinite(ma) && fabsf(ma) < 0.5f) flags |= TF_AT_REST;
   if (g_epoch_at_boot)                  flags |= TF_TIME_SYNCED;
   // SOC and SOH are deliberately NOT flagged valid. Nothing computes them yet,
   // and the contract makes those bits the app's signal to show a number at all.
@@ -347,8 +352,8 @@ void Ble::notifyTelemetry() {
   put_u8 (b, 0, CONTRACT_VERSION);
   put_u8 (b, 1, flags);
   put_u32(b, 2, millis());
-  put_i32(b, 6,  micros_of(a.volts));
-  put_i32(b, 10, micros_of(a.amps));
+  put_i32(b, 6,  micros_of(mv));
+  put_i32(b, 10, micros_of(ma));
   put_i16(b, 14, isfinite(t) ? (int16_t)lroundf(t * 100.0f) : 0);
   put_u16(b, 16, 0);                                   // soc, not valid
   put_u16(b, 18, 0);                                   // soh, not valid

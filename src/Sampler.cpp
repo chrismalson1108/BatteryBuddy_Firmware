@@ -25,6 +25,10 @@ volatile bool g_parked   = true;
 volatile float  g_volts = NAN, g_amps = NAN;
 volatile float  g_vmin = NAN, g_vmax = NAN, g_imin = NAN, g_imax = NAN;
 volatile double g_vsum = 0.0;
+// Separate from the min/max window on purpose: resetWindow() is the operator's
+// to call, and telemetry must not disturb it.
+volatile double g_isum_t = 0.0, g_vsum_t = 0.0;
+volatile uint32_t g_n_t = 0;
 volatile double g_net_as = 0.0;          // amp-seconds
 volatile uint32_t g_samples = 0, g_dropped = 0;
 
@@ -151,6 +155,7 @@ static void samplerTask(void *) {
     if (isnan(g_imin) || a < g_imin) g_imin = a;
     if (isnan(g_imax) || a > g_imax) g_imax = a;
     g_vsum += v;
+    g_vsum_t += v; g_isum_t += a; ++g_n_t;
     // Coulomb counting: integrate over the ACTUAL interval, not the nominal
     // one. A dropped frame or a stalled task makes the two differ, and a
     // counter that assumes a fixed period silently under-reports charge
@@ -284,6 +289,20 @@ Aggregates SamplerClass::snapshot() const {
   portEXIT_CRITICAL(&g_mux);
   a.cranking = g_in_crank;
   return a;
+}
+
+void SamplerClass::intervalMean(float *volts, float *amps, uint32_t *n) {
+  portENTER_CRITICAL(&g_mux);
+  const uint32_t c = g_n_t;
+  const double sv = g_vsum_t, si = g_isum_t;
+  g_vsum_t = 0.0; g_isum_t = 0.0; g_n_t = 0;
+  portEXIT_CRITICAL(&g_mux);
+  if (n) *n = c;
+  // No samples since the last call means the sampler is stopped or the ADC has
+  // stopped converting. Report the last known value rather than zero, which
+  // would look like a reading of nothing rather than an absence of readings.
+  if (volts) *volts = c ? (float)(sv / c) : g_volts;
+  if (amps)  *amps  = c ? (float)(si / c) : g_amps;
 }
 
 void SamplerClass::resetWindow() {

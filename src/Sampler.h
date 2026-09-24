@@ -97,6 +97,19 @@ class SamplerClass {
   bool running() const { return running_; }
 
   Aggregates snapshot() const;
+
+  // Mean volts and amps since the LAST call, then resets the accumulator - so
+  // each caller gets the average over its own reporting interval.
+  //
+  // ⚠️ TELEMETRY MUST USE THIS, NOT snapshot(). snapshot().amps is the single
+  // most recent conversion, and one conversion carries the full 5.35 uVrms of
+  // the ADC's noise - which through a 100 uOhm shunt is 5.35 mA rms and about
+  // 35 mA peak to peak. Pushed at 2 Hz that reads as a current that will not
+  // sit still, when the underlying measurement is fine. Averaging the 1953
+  // conversions between pushes divides the noise by sqrt(1953) = 44, taking it
+  // to 0.12 mA rms. The samples are already being taken; throwing 1952 of them
+  // away and sending the last one is the whole of the problem.
+  void intervalMean(float *volts, float *amps, uint32_t *n);
   void resetWindow();          // clears min/max/mean, keeps the coulomb counter
   void anchorCoulomb(double amp_seconds = 0.0);
 
