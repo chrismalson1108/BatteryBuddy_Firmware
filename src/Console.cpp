@@ -250,10 +250,12 @@ void ConsoleClass::dispatch(char *line) {
         LOG("  [", i, "] #", c->seq, " Vmin", c->v_min, "V  Ipeak", c->i_peak,
             "A  ", c->duration_ms, "ms  Rint", c->r_int * 1000.0f, "mOhm");
       }
-      LOG("'crank dump <n>' prints the waveform as CSV; 'crank clear' wipes them");
+      LOG("'crank csv' dumps every stored crank as one table for Excel");
+      LOG("'crank dump <n>' prints one crank's waveform; 'crank clear' wipes them");
       return;
     }
-    if (is(arg, "clear")) { Sampler.clearCranks(); return; }
+    if (is(arg, "clear")) { Sampler.clearCranks(); Store.clearCranks(); return; }
+    if (is(arg, "csv"))   { Sampler.printCrankCsv(); return; }
     if (is(arg, "dump")) { LOG("usage: crank dump 0   (0 = most recent)"); return; }
     // "crank dump N"
     char *num = strchr(arg, ' ');
@@ -264,7 +266,7 @@ void ConsoleClass::dispatch(char *line) {
       return;
     }
     if (is(arg, "dip") && num) { Sampler.setDipVolts((float)atof(num)); return; }
-    LOG("usage: crank [list] | crank dump <n> | crank clear");
+    LOG("usage: crank [list] | crank csv | crank dump <n> | crank clear");
     LOG("       crank dip <volts>      how far the 80 ms average must fall below");
     LOG("                              the 3 s average. Lower it to catch a");
     LOG("                              shallower crank. Default 0.4");
@@ -320,7 +322,9 @@ void ConsoleClass::help() const {
   LOG("led auto       give the LED back to StatusLed (faults light up again)");
   LOG("mon on|off     pause/resume the 1 Hz background logging");
   LOG("sampler | agg  live aggregates: Vmin/Vmax/Imin/Imax, charge, sample rate");
-  LOG("crank          list stored cranks; 'crank dump 0' prints the waveform CSV");
+  LOG("crank          list stored cranks");
+  LOG("crank csv      every stored crank as one CSV table (the report export)");
+  LOG("crank dump <n> one crank's full waveform as CSV (n=0 is the newest)");
   LOG("ble            BLE name, service UUID and stream rate");
   LOG("store          LittleFS usage, cranks on flash, log rows");
   LOG("log csv        dump the slow log as CSV to paste into Excel");

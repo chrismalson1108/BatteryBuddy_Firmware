@@ -164,7 +164,10 @@ class SamplerClass {
   float restVolts() const;
 
   void printStatus() const;
+  // Full detail for one crank, including its waveform, between CSV markers.
   void printCrank(uint8_t index_from_newest) const;
+  // One row per stored crank - the summary table for the report.
+  void printCrankCsv() const;
 
  private:
   volatile bool running_ = false;

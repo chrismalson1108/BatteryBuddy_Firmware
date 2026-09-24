@@ -514,8 +514,15 @@ void SamplerClass::printStatus() const {
 }
 
 void SamplerClass::printCrank(uint8_t i) const {
+  // ⚠️ RAM FIRST, THEN FLASH. This used to read Sampler.crank(i) alone, so only
+  // the 8 records still in RAM could be dumped and everything from before the
+  // last reboot - 32 of them on flash, which is the whole point of persisting
+  // them - was unreachable from the console.
+  CrankRecord from_flash;
   const CrankRecord *c = crank(i);
+  if (!c && Store.loadCrank(i, &from_flash)) c = &from_flash;
   if (!c) { LOG("no crank record at index", i); return; }
+
   LOG(kRule);
   LOG("Crank #", c->seq, " at uptime", c->uptime_ms, "ms");
   LOG("  Vrest ", c->v_rest, "V   Vmin", c->v_min, "V   dip",
@@ -523,14 +530,66 @@ void SamplerClass::printCrank(uint8_t i) const {
   LOG("  Ipeak ", c->i_peak, "A   duration", c->duration_ms, "ms");
   LOG("  Rint  ", c->r_int * 1000.0f, "mOhm   CCA est", c->cca_est, "A");
   if (c->flags & kCflagTempValid) LOG("  temp  ", c->temp_c, "degC");
+  else                            LOG("  temp  not available for this record");
+  if (c->flags & kCflagNoStart)        LOG("  ! NO START - the engine did not catch");
+  if (c->flags & kCflagRestUncertain)  LOG("  ! rest voltage had not settled - Rint is soft");
+  if (c->flags & kCflagCurrentClipped) LOG("  ! current CLIPPED - Ipeak is a lower bound");
   LOG("  raw samples", c->sample_count, "  waveform points", c->points);
-  LOG("  t_ms,volts,amps");
+
+  // Same markers printCsv uses, so this is a select-and-save rather than a
+  // hand-trim. The temperature column is the record's own reading repeated -
+  // the sensor is read once per crank, not per sample, and saying so in the
+  // header is better than leaving a column the reader has to guess about.
+  LOG("---8<--- BEGIN CSV ---8<---");
+  LOG("t_ms,volts,amps,temp_c");
+  char tbuf[16];
+  if (c->flags & kCflagTempValid) snprintf(tbuf, sizeof(tbuf), "%.2f", c->temp_c);
+  else                            snprintf(tbuf, sizeof(tbuf), "");
   for (uint16_t n = 0; n < c->points; ++n) {
-    char line[48];
-    snprintf(line, sizeof(line), "  %lu,%.3f,%.2f",
+    char line[64];
+    snprintf(line, sizeof(line), "%lu,%.3f,%.2f,%s",
              (unsigned long)(n * (kBucketUs / 1000u)),
-             c->wave[n].v_mv / 1000.0f, c->wave[n].i_da / 10.0f);
+             c->wave[n].v_mv / 1000.0f, c->wave[n].i_da / 10.0f, tbuf);
     LOG(line);
   }
+  LOG("---8<--- END CSV ---8<---");
+  LOG(kRule);
+}
+
+void SamplerClass::printCrankCsv() const {
+  // One row per crank - the summary table, not the waveforms. This is what goes
+  // into the report; 'crank dump <n>' is for plotting a single event.
+  const uint8_t on_flash = (uint8_t)Store.crankCount();
+  const uint8_t n = on_flash ? on_flash : cranksStored();
+  if (!n) { LOG("no crank records yet"); return; }
+  LOG(kRule);
+  LOG("Copy everything between the markers into a .csv and open it in Excel.");
+  LOG("---8<--- BEGIN CSV ---8<---");
+  LOG("seq,epoch_s,uptime_ms,v_rest,v_min,dip_v,i_peak_a,duration_ms,"
+      "r_int_mohm,cca_est,temp_c,samples,no_start,rest_uncertain,clipped");
+  CrankRecord fb;
+  for (uint8_t i = 0; i < n; ++i) {
+    const CrankRecord *c = crank(i);
+    if (!c && Store.loadCrank(i, &fb)) c = &fb;
+    if (!c) continue;
+    char temp[16];
+    if (c->flags & kCflagTempValid) snprintf(temp, sizeof(temp), "%.2f", c->temp_c);
+    else                            snprintf(temp, sizeof(temp), "");
+    char rint[16];
+    if (isfinite(c->r_int)) snprintf(rint, sizeof(rint), "%.3f", c->r_int * 1000.0f);
+    else                    snprintf(rint, sizeof(rint), "");
+    char line[192];
+    snprintf(line, sizeof(line),
+             "%lu,%lu,%lu,%.3f,%.3f,%.3f,%.2f,%lu,%s,%u,%s,%u,%d,%d,%d",
+             (unsigned long)c->seq, (unsigned long)c->epoch_s,
+             (unsigned long)c->uptime_ms, c->v_rest, c->v_min,
+             c->v_rest - c->v_min, c->i_peak, (unsigned long)c->duration_ms,
+             rint, c->cca_est, temp, c->sample_count,
+             (c->flags & kCflagNoStart)        ? 1 : 0,
+             (c->flags & kCflagRestUncertain)  ? 1 : 0,
+             (c->flags & kCflagCurrentClipped) ? 1 : 0);
+    LOG(line);
+  }
+  LOG("---8<--- END CSV ---8<---");
   LOG(kRule);
 }
