@@ -150,10 +150,10 @@ void StoreClass::poll() {
 
   LogSample s{};
   s.epoch_s = epochNow();
-  s.v_cv = (uint16_t)fmaxf(0.0f, fminf(65535.0f, a.volts * 100.0f));
+  s.v_mv = (uint16_t)fmaxf(0.0f, fminf(65535.0f, a.volts * 1000.0f));
   s.i_da = (int16_t)fmaxf(-32768.0f, fminf(32767.0f, a.amps * 10.0f));
   s.t_cc = isfinite(t) ? (int16_t)lroundf(t * 100.0f) : 0;
-  s.soc  = 0;                              // nothing computes it yet
+  s.soc  = 0xFFFF;                         // "not computed" - NOT zero percent
 
   RingHeader l{};
   if (!readHeader(kLogFs, &l, kLogMagic)) return;
@@ -227,7 +227,7 @@ void StoreClass::printCsv(uint32_t max_rows) const {
       snprintf(line, sizeof(line), "%lu,%lu,%.2f,%.1f,%.2f",
                (unsigned long)buf[i].epoch_s,
                (unsigned long)((row + i) * log_interval_s_),
-               buf[i].v_cv / 100.0f, buf[i].i_da / 10.0f, buf[i].t_cc / 100.0f);
+               buf[i].v_mv / 1000.0f, buf[i].i_da / 10.0f, buf[i].t_cc / 100.0f);
       LOG(line);
     }
     row += n;
