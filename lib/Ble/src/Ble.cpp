@@ -31,7 +31,18 @@ static constexpr const char *CHR_BULK_CTRL    = BB_UUID("0006");   // WRITE
 static constexpr const char *CHR_BULK_DATA    = BB_UUID("0007");   // NOTIFY
 static constexpr const char *CHR_STATUS       = BB_UUID("0008");   // READ|NOTIFY
 
-static constexpr uint8_t  CONTRACT_VERSION = 1;
+// ⚠️ 2 SINCE THE CRANK RECORD GREW FROM 44 TO 64 BYTES. The app reads this out
+// of DeviceInfo and picks the record layout from it, so an older app talking to
+// this board still parses telemetry and simply sees the shorter record it knows
+// - the version byte is the whole mechanism that makes the change safe.
+static constexpr uint8_t  CONTRACT_VERSION = 2;
+
+// ⚠️ THE 44-BYTE RECORD HAD NO ROOM LEFT AND THE FIRMWARE WAS MEASURING MORE
+// THAN IT COULD SEND. v_max, i_max, i_at_vmin and the four phase times are all
+// taken at 3906 SPS and none of them fit, so the phone could show a dip depth
+// and a duration and nothing about the shape of the event. 64 bytes carries
+// them; bytes 40-41 keep the time axis they already had.
+static constexpr size_t SIZE_CRANK_RECORD = 64;
 static constexpr uint16_t SIZE_DEVICE_INFO = 32;
 static constexpr uint16_t SIZE_TELEMETRY   = 28;
 static constexpr uint16_t SIZE_CONFIG      = 40;
@@ -138,7 +149,7 @@ static int32_t micros_of(float v) {
 // Scalars only - the waveform goes out in its own bulk transfer, so a
 // CrankMeta from the RAM ring packs exactly as well as a flash record.
 static void packCrank(const CrankMeta &c, uint8_t *b) {
-  memset(b, 0, 44);
+  memset(b, 0, SIZE_CRANK_RECORD);
   put_u32(b, 0,  c.seq);
   put_u32(b, 4,  c.uptime_ms);
   // ⚠️ THE CRANK'S CAPTURE TIME, NOT epochNow(). This read Store.epochNow() -
@@ -172,7 +183,20 @@ static void packCrank(const CrankMeta &c, uint8_t *b) {
   const uint32_t bw64 = c.bucket_us / 64u;
   put_u8(b, 40, (uint8_t)(bw64 > 255 ? 255 : bw64));
   put_u8(b, 41, (uint8_t)((c.pre_points > 255) ? 255 : c.pre_points));
-  seal(b, 44);
+  // ---- contract v2: what the 44-byte frame had no room for ----------------
+  // NaN travels as INT32_MIN, which no real reading can reach: the micro-volt
+  // and micro-amp fields saturate at +/-2147483000 in micros_of(). A migrated
+  // record genuinely has no v_max, and 0 would read as zero volts.
+  put_i32(b, 42, isfinite(c.v_max)     ? micros_of(c.v_max)     : INT32_MIN);
+  put_i32(b, 46, isfinite(c.i_max)     ? micros_of(c.i_max)     : INT32_MIN);
+  put_i32(b, 50, isfinite(c.i_at_vmin) ? micros_of(c.i_at_vmin) : INT32_MIN);
+  // Milliseconds, signed: the voltage minimum can sit BEFORE the trigger,
+  // because the detector needs ~80 ms of fall to notice one.
+  put_i16(b, 54, (int16_t)c.t_vmin_ms);
+  put_i16(b, 56, (int16_t)c.t_ipeak_ms);
+  put_i16(b, 58, (int16_t)c.t_recover_ms);
+  put_i16(b, 60, (int16_t)c.t_catch_ms);
+  seal(b, SIZE_CRANK_RECORD);
 }
 
 // ---- commissioning ---------------------------------------------------------
@@ -588,7 +612,7 @@ static void serviceBulk() {
     // after the sixteenth crank could never download the first sixteen.
     // Oldest-first makes repeated syncs walk forward instead of skipping, and
     // the buffer now covers the whole ring so one transfer is normally enough.
-    static uint8_t buf[44 * kMaxCranksOnDisk];
+    static uint8_t buf[SIZE_CRANK_RECORD * kMaxCranksOnDisk];
     // Walk the ring BACKWARDS - loadCrank(0) is the newest, so the highest
     // index is the oldest. One CrankRecord is about 1 KB because of its
     // waveform, so they are loaded one at a time; an array of 32 would be 34 KB
@@ -596,7 +620,7 @@ static void serviceBulk() {
     const uint8_t stored = Store.crankCount() ? (uint8_t)Store.crankCount()
                                               : Sampler.cranksStored();
     size_t n = 0;
-    for (int16_t i = (int16_t)stored - 1; i >= 0 && n + 44 <= sizeof(buf); --i) {
+    for (int16_t i = (int16_t)stored - 1; i >= 0 && n + SIZE_CRANK_RECORD <= sizeof(buf); --i) {
       // ⚠️ CrankMeta, NOT CrankRecord. A full record is 32.9 KB and this task
       // has a 4 KB stack; the listing needs only the scalars anyway.
       CrankMeta c;
@@ -607,9 +631,9 @@ static void serviceBulk() {
       }
       if (c.seq <= g_bulk_a0) continue;      // the app already has this one
       packCrank(c, buf + n);
-      n += 44;
+      n += SIZE_CRANK_RECORD;
     }
-    LOG("BLE: bulk ListCranks ->", (uint32_t)(n / 44), "records (oldest first,"
+    LOG("BLE: bulk ListCranks ->", (uint32_t)(n / SIZE_CRANK_RECORD), "records (oldest first,"
         " newer than seq", g_bulk_a0, ")");
     sendBulkBuffer(buf, n);
     return;
