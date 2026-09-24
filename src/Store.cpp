@@ -93,8 +93,26 @@ struct CrankRecordV2 {
   uint16_t points;
   WaveformPoint wave[kWaveformPoints];
 };
+// The layout as it stood with the summary fields but only 256 waveform points.
+// ⚠️ ITS wave[] IS A DIFFERENT LENGTH FROM THE CURRENT ONE, which is why this
+// snapshot hardcodes 256 rather than using kWaveformPoints - that constant is
+// now 1024, and writing it here would silently make this struct describe the
+// new layout while claiming to describe the old one.
+struct CrankRecordV3 {
+  uint32_t seq, uptime_ms, epoch_s;
+  float    v_rest, v_min, v_max, i_peak, i_max;
+  uint32_t duration_ms, t_vmin_ms, t_ipeak_ms, t_recover_ms, t_catch_ms;
+  float    r_int;
+  uint16_t cca_est;
+  float    temp_c;
+  uint16_t sample_count, flags, points;
+  uint16_t bucket_ms, pre_points;
+  uint8_t  reserved[20];
+  WaveformPoint wave[256];
+};
 constexpr uint32_t kCrankMagicV1 = 0x43524e4b;   // the pre-epoch_s magic
 constexpr uint32_t kCrankMagicV2 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV2);
+constexpr uint32_t kCrankMagicV3 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV3);
 const char *const kCrankTmp = "/cranks.mig";
 
 bool readHeader(const char *path, RingHeader *h, uint32_t magic) {
@@ -136,10 +154,13 @@ bool migrateCrankRing() {
   uint8_t from = 0;
   if      (readHeader(kCrankFs, &old_h, kCrankMagicV1)) from = 1;
   else if (readHeader(kCrankFs, &old_h, kCrankMagicV2)) from = 2;
+  else if (readHeader(kCrankFs, &old_h, kCrankMagicV3)) from = 3;
   else return false;
   if (old_h.used == 0) return false;
 
-  const size_t src_size = (from == 1) ? sizeof(CrankRecordV1) : sizeof(CrankRecordV2);
+  const size_t src_size = (from == 1) ? sizeof(CrankRecordV1)
+                        : (from == 2) ? sizeof(CrankRecordV2)
+                                      : sizeof(CrankRecordV3);
   LOG("Store: crank ring is layout v", from, "-", old_h.used,
       "records. Migrating rather than discarding them.");
 
@@ -161,11 +182,12 @@ bool migrateCrankRing() {
 
   // One record at a time: a CrankRecordV1 is about 1 KB and two of them plus a
   // CrankRecord will not sit on this task's stack, so they are heap.
-  CrankRecordV1 *v1 = (CrankRecordV1 *)malloc(sizeof(CrankRecordV1));
+  CrankRecordV1 *v1  = (CrankRecordV1 *)malloc(sizeof(CrankRecordV1));
   CrankRecordV2 *v2s = (CrankRecordV2 *)malloc(sizeof(CrankRecordV2));
-  CrankRecord   *v2 = (CrankRecord *)malloc(sizeof(CrankRecord));
+  CrankRecordV3 *v3s = (CrankRecordV3 *)malloc(sizeof(CrankRecordV3));
+  CrankRecord   *v2  = (CrankRecord *)malloc(sizeof(CrankRecord));
   uint32_t moved = 0;
-  if (v1 && v2s && v2) {
+  if (v1 && v2s && v3s && v2) {
     // ⚠️ WALK THE OLD RING IN ITS OWN ORDER, NOT SLOT ORDER. A ring that has
     // wrapped holds its oldest record at (head - used), not at slot 0, so a
     // linear 0..31 pass would compact them into the wrong sequence - and the
@@ -177,8 +199,8 @@ bool migrateCrankRing() {
       const uint32_t slot = (first + k) % kMaxCranksOnDisk;
       const size_t off = sizeof(RingHeader) + (size_t)slot * src_size;
       if (!in.seek(off)) break;
-      if (in.read((uint8_t *)(from == 1 ? (void *)v1 : (void *)v2s), src_size)
-            != (int)src_size) break;
+      void *dst = (from == 1) ? (void *)v1 : (from == 2) ? (void *)v2s : (void *)v3s;
+      if (in.read((uint8_t *)dst, src_size) != (int)src_size) break;
 
       memset(v2, 0, sizeof(*v2));
       if (from == 1) {
@@ -201,6 +223,33 @@ bool migrateCrankRing() {
         v2->flags        = v1->flags;
         v2->points       = (v1->points > kWaveformPoints) ? kWaveformPoints : v1->points;
         memcpy(v2->wave, v1->wave, sizeof(v2->wave));
+      } else if (from == 3) {
+        if (v3s->seq == 0) continue;
+        // Straight field copy - the only difference is wave[]'s length, and a
+        // 256-point record keeps its own `points` and its own bucket_ms, so it
+        // still renders on exactly the axis it was captured on.
+        v2->seq          = v3s->seq;
+        v2->uptime_ms    = v3s->uptime_ms;
+        v2->epoch_s      = v3s->epoch_s;
+        v2->v_rest       = v3s->v_rest;
+        v2->v_min        = v3s->v_min;
+        v2->v_max        = v3s->v_max;
+        v2->i_peak       = v3s->i_peak;
+        v2->i_max        = v3s->i_max;
+        v2->duration_ms  = v3s->duration_ms;
+        v2->t_vmin_ms    = v3s->t_vmin_ms;
+        v2->t_ipeak_ms   = v3s->t_ipeak_ms;
+        v2->t_recover_ms = v3s->t_recover_ms;
+        v2->t_catch_ms   = v3s->t_catch_ms;
+        v2->r_int        = v3s->r_int;
+        v2->cca_est      = v3s->cca_est;
+        v2->temp_c       = v3s->temp_c;
+        v2->sample_count = v3s->sample_count;
+        v2->flags        = v3s->flags;
+        v2->bucket_ms    = v3s->bucket_ms;
+        v2->pre_points   = v3s->pre_points;
+        v2->points       = (v3s->points > 256) ? 256 : v3s->points;
+        memcpy(v2->wave, v3s->wave, sizeof(v3s->wave));   // 256 of 1024
       } else {
         if (v2s->seq == 0) continue;
         v2->seq          = v2s->seq;
@@ -223,7 +272,7 @@ bool migrateCrankRing() {
       // at 3906 SPS by firmware that did not exist when these were captured, so
       // the only alternative is to derive them from the 8 ms waveform and
       // present a quantised guess in the same column as a real measurement.
-      v2->v_max = NAN; v2->i_max = NAN;
+      if (from < 3) { v2->v_max = NAN; v2->i_max = NAN; }
 
       out.seek(sizeof(RingHeader) + (size_t)moved * sizeof(CrankRecord));
       if (out.write((const uint8_t *)v2, sizeof(*v2)) != sizeof(*v2)) break;
@@ -232,7 +281,7 @@ bool migrateCrankRing() {
   } else {
     LOG("Store: not enough heap to migrate the crank ring - left untouched");
   }
-  free(v1); free(v2s); free(v2);
+  free(v1); free(v2s); free(v3s); free(v2);
   in.close();
 
   if (!moved) { out.close(); LittleFS.remove(kCrankTmp); return false; }
@@ -252,8 +301,9 @@ bool migrateCrankRing() {
       "to the current one.");
   if (from == 1)
     LOG("       Their timestamps read 0 - captured before the clock fix.");
-  LOG("       Vmax/Imax and the phase times read 'not recorded' - the firmware"
-      " that captured them did not measure those.");
+  if (from < 3)
+    LOG("       Vmax/Imax and the phase times read 'not recorded' - the firmware"
+        " that captured them did not measure those.");
   return true;
 }
 

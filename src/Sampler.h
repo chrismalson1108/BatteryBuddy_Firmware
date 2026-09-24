@@ -29,7 +29,20 @@
 // full rate and decimates to this many points, PRESERVING THE VOLTAGE MINIMUM
 // in each bucket so the dip survives decimation - a mean would average the
 // trough away, which is the one feature the whole record is about.
-constexpr uint16_t kWaveformPoints = 256;
+// ⚠️ 256 UNTIL 2026-09-24, AND IT WAS THE ONLY THING LIMITING CRANK RESOLUTION.
+// Not the ADC: at 3906 SPS a 16 ms inrush edge is ~62 conversions, and the
+// sample rate has never been the constraint. Not the app either - its
+// decodeWaveform is `bytes.length / 4` and WAVEFORM_POINTS is referenced
+// nowhere outside the simulator, so nothing on the wire cared. It was this
+// constant and the RAM behind it.
+//
+// At 1024 the buffer spans 1.02 s before the width has to double, so a 1.6 s
+// crank is stored at 2 ms per point instead of 8. Costs 4192 B per record:
+// 32.8 KB for the RAM ring of 8 (of 266 KB free) and 131 KB on a 896 KB
+// LittleFS partition holding 16 KB. 2048 would give 1 ms and is affordable
+// too, at 65 KB of RAM - a fifth of the chip - which is more than this is
+// worth next to a BLE stack that allocates from the same heap.
+constexpr uint16_t kWaveformPoints = 1024;
 
 // How many crank events are held in RAM. The contract reports this to the app
 // as DeviceInfo.crankCapacity.
@@ -58,8 +71,14 @@ constexpr float kCatchFromA = 50.0f;
 //
 // 64 x 4 ms = 256 ms of history: comfortably past the detector's own latency,
 // with real quiet in front of it. Costs 256 bytes of RAM.
-constexpr uint16_t kPreBuckets   = 64;
-constexpr uint32_t kBucketUsInit = 4000;   // starting width; doubles as needed
+// ⚠️ 250, NOT 256, AND THE CAP IS THE WIRE. pre_points is a u8 in byte 41 of
+// the crank record - bytes 40-41 are the only free space in a 44-byte frame -
+// so a pre-trigger region of 256 buckets would wrap to 0 and the app would
+// render the whole history at positive times, silently. 250 x 1 ms is 250 ms,
+// which is what this needs anyway: comfortably past the detector's own ~80 ms
+// latency with real quiet in front of it.
+constexpr uint16_t kPreBuckets   = 250;
+constexpr uint32_t kBucketUsInit = 1000;   // 1 ms; doubles as the buffer fills
 
 // One decimated waveform point. 4 bytes, matching SIZE.WAVEFORM_SAMPLE.
 struct WaveformPoint {
