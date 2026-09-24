@@ -39,7 +39,18 @@ volatile uint32_t g_samples = 0, g_dropped = 0;
 // each bucket keeps the LOWEST voltage it saw and the current from that same
 // conversion. A mean would average the trough away, and the trough is the
 // entire point of the record.
-constexpr uint32_t kBucketUs = 8000;      // 8 ms x 256 = 2.05 s of capture
+// ⚠️ NO LONGER A CONSTANT. The bucket starts at kBucketUsInit and DOUBLES each
+// time the waveform fills, so the stored resolution is the finest the event's
+// own length allows instead of one width chosen for the longest crank anybody
+// might ever take. A 300 ms crank keeps 4 ms buckets; a 1.6 s crank ends up at
+// 8 ms, which is what every crank used to get regardless.
+uint32_t g_bucket_us = kBucketUsInit;
+
+// The continuously-running pre-trigger history. See kPreBuckets in Sampler.h
+// for why a record that begins when the detector fires begins too late.
+WaveformPoint g_pre[kPreBuckets];
+uint16_t g_pre_head = 0, g_pre_used = 0;
+uint16_t g_pre_points = 0;    // how many of them ended up in the live record
 
 CrankRecord g_cranks[kCrankCapacity];
 uint8_t     g_crank_head = 0;             // next slot to write
@@ -124,22 +135,63 @@ void IRAM_ATTR drdyIsr() {
   if (hp) portYIELD_FROM_ISR();
 }
 
+// Halve the point count and double the bucket width, keeping the voltage
+// minimum. ⚠️ THE PAIR IS KEPT TOGETHER, NOT AVERAGED PER CHANNEL. Taking
+// min(v) from one sample and mean(i) from two would report a voltage and a
+// current that never coexisted - and simultaneity is the entire reason this
+// board carries a two-channel simultaneous ADC rather than a muxed one. dV/dI
+// off a mismatched pair is fiction.
+void compressWave() {
+  const uint16_t n = g_bucket;
+  for (uint16_t k = 0; (uint32_t)k * 2 + 1 < n; ++k) {
+    const WaveformPoint &a = g_live.wave[k * 2];
+    const WaveformPoint &b = g_live.wave[k * 2 + 1];
+    g_live.wave[k] = (a.v_mv <= b.v_mv) ? a : b;
+  }
+  g_bucket      = n / 2;
+  g_bucket_us  *= 2;
+  g_pre_points /= 2;
+}
+
 void closeBucket() {
-  if (g_bucket < kWaveformPoints && !isnan(g_bucket_vmin)) {
+  if (!isnan(g_bucket_vmin)) {
     const float mv = g_bucket_vmin * 1000.0f;
     const float da = isnan(g_bucket_i) ? 0.0f : g_bucket_i * 10.0f;
-    g_live.wave[g_bucket].v_mv = (mv < 0) ? 0 : (mv > 65535.0f ? 65535 : (uint16_t)mv);
-    g_live.wave[g_bucket].i_da = (da < -32768.0f) ? -32768
-                               : (da >  32767.0f) ?  32767 : (int16_t)da;
-    ++g_bucket;
+    WaveformPoint p;
+    p.v_mv = (mv < 0) ? 0 : (mv > 65535.0f ? 65535 : (uint16_t)mv);
+    p.i_da = (da < -32768.0f) ? -32768 : (da > 32767.0f) ? 32767 : (int16_t)da;
+
+    if (g_in_crank) {
+      // Out of room: halve the resolution rather than truncate the event. The
+      // old code simply stopped storing at 256 points, so a long crank lost its
+      // tail with nothing saying so.
+      if (g_bucket >= kWaveformPoints) compressWave();
+      g_live.wave[g_bucket++] = p;
+    } else {
+      g_pre[g_pre_head] = p;
+      g_pre_head = (uint16_t)((g_pre_head + 1) % kPreBuckets);
+      if (g_pre_used < kPreBuckets) ++g_pre_used;
+    }
   }
   g_bucket_vmin = NAN;
   g_bucket_i    = NAN;
 }
 
+// Copy the pre-trigger history into the front of the record, oldest first.
+void seedFromPreRing() {
+  const uint16_t n = (g_pre_used < kWaveformPoints) ? g_pre_used : kWaveformPoints;
+  const uint16_t first = (uint16_t)((g_pre_head + kPreBuckets - n) % kPreBuckets);
+  for (uint16_t k = 0; k < n; ++k)
+    g_live.wave[k] = g_pre[(first + k) % kPreBuckets];
+  g_bucket      = n;
+  g_pre_points  = n;
+}
+
 void finishCrank() {
   closeBucket();
   g_live.points       = g_bucket;
+  g_live.bucket_ms    = (uint16_t)(g_bucket_us / 1000u);
+  g_live.pre_points   = g_pre_points;
   g_live.duration_ms  = (micros() - g_crank_start_us) / 1000u;
   g_live.uptime_ms    = millis();
   g_live.seq          = ++g_seq;
@@ -248,6 +300,17 @@ static void samplerTask(void *) {
     if (isnan(g_v_rest)) { g_v_rest = v; g_rest_quiet_since_ms = millis(); }
     else if (!g_in_crank) g_v_rest += (v - g_v_rest) * 0.000085f;
 
+    // ---- bucket accumulation, whether or not a crank is running -------------
+    // ⚠️ THIS USED TO LIVE INSIDE THE in-crank BRANCH, which is why the record
+    // could only ever begin at the trigger - and the trigger is ~80 ms late by
+    // construction. Running it always costs one comparison per sample and keeps
+    // kPreBuckets of history ready for the next crank.
+    if (isnan(g_bucket_vmin) || v < g_bucket_vmin) { g_bucket_vmin = v; g_bucket_i = a; }
+    if (now_us - g_bucket_start_us >= g_bucket_us) {
+      closeBucket();
+      g_bucket_start_us = now_us;
+    }
+
     // ---- crank state machine ------------------------------------------------
     if (!g_in_crank && !isnan(g_v_rest)) {
       const float dip = g_v_rest - v;
@@ -272,12 +335,12 @@ static void samplerTask(void *) {
       if (low && fell) {
         g_in_crank        = true;
         g_crank_start_us  = now_us;
-        g_bucket_start_us = now_us;
-        g_bucket          = 0;
-        g_bucket_vmin     = v;
-        g_bucket_i        = a;
         g_above_since_ms  = 0;
         memset(&g_live, 0, sizeof(g_live));
+        // The history comes first, so the record opens before the event did.
+        // g_bucket_us is NOT reset here - it is reset when a record is
+        // finished, so the pre-ring and the record share one width.
+        seedFromPreRing();
         g_live.v_rest = isnan(g_v_rest) ? v : g_v_rest;
         g_live.v_min  = v;
         g_live.v_max  = v;
@@ -336,12 +399,6 @@ static void samplerTask(void *) {
       if (raw_i >= kAdcClipCounts || raw_i <= -kAdcClipCounts)
         g_clipped_this_crank = true;
 
-      if (isnan(g_bucket_vmin) || v < g_bucket_vmin) { g_bucket_vmin = v; g_bucket_i = a; }
-      if (now_us - g_bucket_start_us >= kBucketUs) {
-        closeBucket();
-        g_bucket_start_us = now_us;
-      }
-
       const uint32_t ms = millis();
       // Recovered = back to within 0.4 V of where it was before the dip. A
       // fixed 12.0 V would never be reached by a battery that was resting at
@@ -357,6 +414,13 @@ static void samplerTask(void *) {
       if (recovered || full) {
         g_in_crank = false;
         finishCrank();
+        // Back to the finest width for the next event, and drop the history
+        // that belongs to this one - it is already in the record, and carrying
+        // it forward would put the tail of one crank in front of the next.
+        g_bucket_us  = kBucketUsInit;
+        g_pre_used   = 0;
+        g_pre_head   = 0;
+        g_pre_points = 0;
         // The rest tracker starts converging again from here, so the next
         // crank's REST_UNCERTAIN is timed from this moment.
         g_rest_quiet_since_ms = millis();
@@ -653,6 +717,19 @@ void SamplerClass::printCrank(uint8_t i) const {
   // hand-trim. The temperature column is the record's own reading repeated -
   // the sensor is read once per crank, not per sample, and saying so in the
   // header is better than leaving a column the reader has to guess about.
+  // A migrated record has no axis of its own; fall back to the old fixed width
+  // and say so, rather than printing times computed from a zero.
+  const uint16_t bucket_ms = c->bucket_ms ? c->bucket_ms : 8;
+  if (!c->bucket_ms)
+    LOG("  (this record predates the stored time axis - assuming 8 ms buckets,"
+        " no pre-trigger)");
+  else {
+    char hb[96];
+    snprintf(hb, sizeof(hb), "  axis: %u ms per point, %u points before the trigger"
+             " (%u ms of history)", bucket_ms, c->pre_points,
+             (unsigned)(c->pre_points * bucket_ms));
+    LOG(hb);
+  }
   LOG("---8<--- BEGIN CSV ---8<---");
   LOG("t_ms,volts,amps,temp_c");
   char tbuf[16];
@@ -660,8 +737,10 @@ void SamplerClass::printCrank(uint8_t i) const {
   else                            tbuf[0] = '\0';
   for (uint16_t n = 0; n < c->points; ++n) {
     char line[64];
-    snprintf(line, sizeof(line), "%lu,%.3f,%.2f,%s",
-             (unsigned long)(n * (kBucketUs / 1000u)),
+    // Negative before the trigger. The record carries its own axis now, so this
+    // no longer assumes one fixed bucket width for every crank ever taken.
+    const long t_ms = ((long)n - (long)c->pre_points) * (long)bucket_ms;
+    snprintf(line, sizeof(line), "%ld,%.3f,%.2f,%s", t_ms,
              c->wave[n].v_mv / 1000.0f, c->wave[n].i_da / 10.0f, tbuf);
     LOG(line);
   }

@@ -153,6 +153,16 @@ static void packCrank(const CrankRecord &c, uint8_t *b) {
   put_i16(b, 34, (c.flags & kCflagTempValid) ? (int16_t)lroundf(c.temp_c * 100.0f) : 0);
   put_u16(b, 36, c.sample_count);
   put_u16(b, 38, c.flags);
+  // ⚠️ BYTES 40-41 WERE DEAD SPACE AND THE APP WAS GUESSING WHAT THEY MEANT BY
+  // NOT HAVING THEM. decodeWaveform spreads the points evenly across
+  // duration_ms, which was approximately right while every record used one
+  // fixed 8 ms bucket and is simply wrong now that the width adapts and the
+  // record starts before the trigger. Point i is at
+  // (i - pre_points) * bucket_ms ms from the trigger.
+  // A reader that gets 0 here is talking to firmware older than this and must
+  // fall back to the old estimate - which is exactly what 0 meant before.
+  put_u8(b, 40, (uint8_t)((c.bucket_ms > 255) ? 255 : c.bucket_ms));
+  put_u8(b, 41, (uint8_t)((c.pre_points > 255) ? 255 : c.pre_points));
   seal(b, 44);
 }
 

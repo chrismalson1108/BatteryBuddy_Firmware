@@ -47,6 +47,20 @@ constexpr float kRecoverBandV = 0.4f;
 constexpr float kCatchAmps  = 5.0f;
 constexpr float kCatchFromA = 50.0f;
 
+// ⚠️ THE DETECTOR IS ~80 ms LATE BY CONSTRUCTION, SO THE RECORD MUST START
+// BEFORE IT FIRES. A crank is recognised by the 80 ms fast average falling
+// below the 3 s average, which cannot happen until the event is already about
+// 80 ms old - so the first stored point was never the start of anything. Chris's
+// crank #1 opens at 10.958 V and 58.9 A, already under load, and its "rest"
+// voltage of 12.00 V came from the slow EMA rather than from any sample in the
+// record. These buckets run CONTINUOUSLY, whether or not a crank is happening,
+// and are copied into the front of the waveform when one triggers.
+//
+// 64 x 4 ms = 256 ms of history: comfortably past the detector's own latency,
+// with real quiet in front of it. Costs 256 bytes of RAM.
+constexpr uint16_t kPreBuckets   = 64;
+constexpr uint32_t kBucketUsInit = 4000;   // starting width; doubles as needed
+
 // One decimated waveform point. 4 bytes, matching SIZE.WAVEFORM_SAMPLE.
 struct WaveformPoint {
   uint16_t v_mv;    // millivolts at the battery
@@ -96,7 +110,19 @@ struct CrankRecord {
   // times the records were real cranks off a real vehicle that had to be
   // migrated rather than lost. Taking the next field out of here keeps sizeof
   // constant, so it costs a default value and no migration at all.
-  uint8_t  reserved[24];
+  // ⚠️ THE WAVEFORM'S TIME AXIS, ON THE WIRE. Without these the reader has to
+  // GUESS, and the app was guessing wrong: decodeWaveform spreads the points
+  // evenly across duration_ms (tMs = i*duration/(n-1)), but the points are
+  // fixed-width buckets and duration_ms runs past the last one, so every
+  // waveform was stretched by a few percent. With a pre-trigger region and a
+  // bucket width that adapts, guessing stops being approximately right and
+  // becomes simply wrong.
+  //
+  // Point i is at  (i - pre_points) * bucket_ms  milliseconds from the trigger,
+  // so the pre-trigger region has NEGATIVE times - which is what it is.
+  uint16_t bucket_ms;
+  uint16_t pre_points;    // how many leading points precede the trigger
+  uint8_t  reserved[20];
   WaveformPoint wave[kWaveformPoints];
 };
 
