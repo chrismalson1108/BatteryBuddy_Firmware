@@ -168,10 +168,41 @@ constexpr float kVoltageScale =
 //    reads every current exactly 2x high.
 constexpr float kCsaGainVperV = 10.0f;
 
-// 2. Shunt resistance. THE SHUNT IS NOT ON THIS PCB - H1/H2 ("Shunt+/Shunt-")
-//    are terminals for an external one, so its value cannot be read off the
-//    schematic. Set it to whatever is actually bolted in.
-constexpr float kShuntOhms = 0.000100f;   // 100 uOhm - CHANGE TO MATCH YOUR SHUNT
+// 2. Shunt resistance. The shunt is NOT on this PCB - H1/H2 ("Shunt+/Shunt-")
+//    are terminals for an external one, so the value cannot be read off the
+//    schematic. CHOSEN 2026-09-24: 100 uOhm. This was a placeholder carrying
+//    the same number; it is now the real decision, and these are what it buys:
+//
+//      full scale   +/-1.2 V / 10 V/V / 100 uOhm = +/-1200 A
+//      per count    143.05 nV / 10 / 100 uOhm    = 143.05 uA
+//      noise        5.35 uVrms at OSR 1024 gain 1 (datasheet Table 7-1)
+//                   -> 5.35 mA rms, about 35 mA peak-to-peak
+//      averaged     3906 samples (1 s) -> 5.35 mA / sqrt(3906) = 0.09 mA rms
+//
+//    So RESOLUTION is not the limit anywhere: cranking at 400 A uses a third
+//    of range, and a 50 mA parasitic draw is still ~350 counts and nine times
+//    the rms noise.
+//
+//    The limit is the amplifier's OFFSET, which divides by the shunt exactly
+//    as signal does. The MAX40056 is chopper-stabilised, so it is far better
+//    than a plain CSA: VOS +/-5 uV typ, under +/-20 uV max, drifting at
+//    500 nV/degC. At 100 uOhm that is
+//
+//      offset before zeroing   +/-50 mA typ, +/-200 mA worst case
+//      drift after zeroing     5 mA per degC
+//      gain error              0.05% typ, under 0.5% over -40..+125 degC
+//
+//    Cranking and charging are therefore easy - 0.05% of 400 A is 0.2 A. What
+//    is hard is parasitic draw, because a 10 degC change since the last zero
+//    is 50 mA, which is the whole signal. ⚠️ THE FIX IS ON THIS BOARD ALREADY:
+//    record TempSense.readCelsius() when zeroCurrent() runs and correct by
+//    5 mA/degC as the board drifts away from it. Without that, a parasitic
+//    reading is only trustworthy within a few degrees of the zero.
+//
+//    Power in the shunt is I^2 R: 16 W at 400 A, 36 W at 600 A. Brief, but the
+//    shunt must be rated for it and its tempco shows up as a gain error while
+//    it is hot.
+constexpr float kShuntOhms = 0.000100f;   // 100 uOhm, chosen 2026-09-24
 
 // To check: pass a known, steady current (a headlamp bulb and a clamp meter is
 // plenty) and compare amps() with the meter. Any constant ratio means kShuntOhms
