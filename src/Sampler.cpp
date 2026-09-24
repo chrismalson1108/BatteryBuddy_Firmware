@@ -383,8 +383,14 @@ static void samplerTask(void *) {
         for (uint16_t k = 0; k < g_pre_points; ++k) {
           const float pv = g_live.wave[k].v_mv / 1000.0f;
           const float pa = g_live.wave[k].i_da / 10.0f;
-          const int32_t pt = ((int32_t)k - (int32_t)g_pre_points) *
-                             (int32_t)(bucketUs() / 1000u);
+          // ⚠️ MULTIPLY FIRST, THEN DIVIDE. `(k - pre) * (bucketUs()/1000)` is
+          // integer division on a 256 us bucket, so the scale factor was 0 and
+          // EVERY pre-trigger timestamp came out as 0 ms. On the first real
+          // crank recorded with this buffer, t_vmin and t_ipeak both reported
+          // 0 - which reads as "the minimum was at the trigger" and is the one
+          // thing the pre-trigger history exists to disprove.
+          const int32_t pt = (int32_t)(((int64_t)k - (int64_t)g_pre_points) *
+                                       (int64_t)bucketUs() / 1000);
           if (pv < g_live.v_min) {
             g_live.v_min = pv; g_live.i_at_vmin = pa; g_live.t_vmin_ms = pt;
           }
@@ -503,8 +509,21 @@ static void samplerTask(void *) {
 
 bool SamplerClass::begin() {
   if (g_task) return true;
+
+  // ⚠️ SEED THE SEQUENCE BEFORE THE ADC GATE, NOT AFTER IT. This sat below the
+  // early return, so a board that booted with the ADC offline reported
+  // crankCount 0 while holding real records on flash. That number is the app's
+  // ONLY signal that there is anything to fetch - it compares the device's
+  // counter against its own highest seq - so the phone saw 0, concluded there
+  // was nothing new, and never downloaded the crank sitting on the board. The
+  // console said "recorded since boot: 0 ... on flash: 1" and the two were both
+  // right, which is what made it hard to see.
+  g_seq = Store.highestCrankSeq();
+  if (g_seq) LOG("Sampler: continuing crank numbering from #", g_seq);
+
   if (!AdcSense.isOnline()) {
     LOG("Sampler: ADC offline - not starting. Fix the ADC, then reboot.");
+    LOG("         Stored cranks are still readable and still reported to the app.");
     return false;
   }
   // Core 1: the BLE stack runs on core 0, and a radio that stalls the sampler
@@ -527,8 +546,6 @@ bool SamplerClass::begin() {
   // and any record that IS pulled collides with a different crank under the
   // same id. A monitor that silently loses the events it was fitted to catch
   // is worse than one that never recorded them.
-  g_seq = Store.highestCrankSeq();
-  if (g_seq) LOG("Sampler: continuing crank numbering from #", g_seq);
 
   resetWindow();
   start();
