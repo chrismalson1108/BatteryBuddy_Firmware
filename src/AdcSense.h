@@ -66,9 +66,20 @@ class AdcSenseClass {
   // Average n frames with NO current flowing and keep the result as the zero.
   // The amplifier's own offset plus the ADC's is worth real amps once divided
   // by a 100 uOhm shunt, so this is measured, never assumed.
+  // Measures the zero AND stamps the board temperature it was taken at, both
+  // into NVS. Never call this automatically at boot: on a live vehicle it
+  // would record whatever the alternator is pushing as "no current".
   bool  zeroCurrent(uint16_t n = 256);
-  void  setCurrentZeroCounts(int32_t counts) { i_zero_ = counts; }
-  int32_t currentZeroCounts() const { return i_zero_; }
+  int32_t currentZeroCounts() const;        // as stored
+  int32_t effectiveZeroCounts() const { return zeroNow_; }   // temp-corrected
+
+  // One-point voltage gain trim. Apply a KNOWN voltage to the battery input,
+  // pass it in, and the measured error becomes Calib's gain. Averages n frames.
+  // ⚠️ Only worth doing against a reference BETTER than the divider, which is
+  // 0.05% thin film - a handheld DMM at +/-(0.5% + 2 digits) is ten times worse
+  // and calibrating to it makes the board worse. calibrateVolts() says so if
+  // the correction it computes is larger than the divider's own tolerance.
+  bool  calibrateVolts(float applied_volts, uint16_t n = 64);
 
   // ---- power ---------------------------------------------------------------
   // STANDBY drops the analog supply from 1.8 mA to 0.3 uA and the digital from
@@ -145,8 +156,10 @@ class AdcSenseClass {
   bool    online_   = false;
   bool    awake_    = true;
   bool    haveData_ = false;
+  void    updateZeroForTemp();    // re-derive zeroNow_ from Calib + temperature
+
   int32_t raw_i_ = 0, raw_v_ = 0;
-  int32_t i_zero_ = 0;            // counts at zero current, from zeroCurrent()
+  int32_t zeroNow_ = 0;           // Calib's zero, corrected for temperature drift
   uint16_t crcPoly_     = 0x1021; // CCITT; probeCrc() may adopt ANSI
   uint8_t  crcCover_    = 9;      // bytes of the frame the CRC covers
   bool     crcEnforce_  = false;  // armed ONLY by a frame the part actually sent

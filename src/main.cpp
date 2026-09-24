@@ -28,7 +28,10 @@
 #include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
 #include "StatusLed.h"      // RGB status-LED policy -> StatusLed.update()
 #include "AdcSense.h"       // ADS131M02-Q1 battery V + shunt I -> AdcSense.<command>()
+#include "Calib.h"          // NVS-backed calibration -> Calib.<command>()
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
+
+#include <math.h>           // isnan() for the never-zeroed check below
 
 // =====================================================================
 //  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
@@ -114,6 +117,7 @@ void setup() {
   LOG();
   LOG("Battery Buddy - boot");
 
+  Calib.begin();         // load calibration BEFORE anything reads a sensor
   BLE.begin(BLE_NAME);
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
@@ -121,10 +125,15 @@ void setup() {
                      PIN_ADC_CS, PIN_ADC_READY, PIN_ADC_CLKIN);
   if (AdcSense.isOnline()) {
     AdcSense.printRegisters();
-    // Capture the current zero while nothing is drawing from the shunt.
-    // If the vehicle is live at boot this is wrong - re-run it from a
-    // command once you have one.
-    AdcSense.zeroCurrent();
+    // ⚠️ DELIBERATELY NOT zeroCurrent() HERE. It used to run at every boot,
+    // with a comment admitting that is wrong on a live vehicle - and a car is
+    // where this product lives. Booting with the alternator pushing 30 A would
+    // record 30 A as "no current" and every reading afterwards would be that
+    // much out, silently, with the board perfectly confident. The zero now
+    // comes from NVS, and is re-measured only when somebody types `zero`.
+    if (isnan(Calib.currentZeroTempC()))
+      LOG("AdcSense: current channel has NEVER been zeroed - run 'zero' with no "
+          "current flowing before trusting an amp reading");
   }
 
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);

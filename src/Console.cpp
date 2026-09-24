@@ -8,6 +8,7 @@
 #include <Fault.h>
 
 #include "AdcSense.h"
+#include "Calib.h"
 #include "TempSense.h"
 
 ConsoleClass Console;
@@ -116,8 +117,46 @@ void ConsoleClass::dispatch(char *line) {
   }
   if (is(line, "temp"))    { TempSense.printStatus();   return; }
 
+  // cal | cal volts <V> | cal shunt <ohms> | cal itc <counts/degC> | cal reset
+  if (is(line, "cal")) {
+    if (!arg) { Calib.print(); return; }
+    char *val = strchr(arg, ' ');
+    if (val) { *val = '\0'; ++val; while (*val == ' ') ++val; }
+
+    if (is(arg, "volts")) {
+      if (!val) { LOG("usage: cal volts 12.600   (apply a KNOWN voltage first)"); return; }
+      AdcSense.calibrateVolts(atof(val));
+      Calib.print();
+      return;
+    }
+    if (is(arg, "shunt")) {
+      if (!val) { LOG("usage: cal shunt 0.0001   (ohms)"); return; }
+      Calib.setShuntOhms(atof(val));
+      return;
+    }
+    if (is(arg, "itc")) {
+      if (!val) {
+        LOG("usage: cal itc 35    (ADC counts per degC of current-offset drift)");
+        LOG("  The MAX40056 drifts 500 nV/degC at its input, which is ~35 counts");
+        LOG("  per degC here. The SIGN is per-part and the datasheet does not");
+        LOG("  give it, so this defaults to 0 - no correction - and guessing the");
+        LOG("  sign wrong doubles the error. To measure it: 'zero' cold, warm the");
+        LOG("  board, 'read', and divide the apparent current drift by the");
+        LOG("  temperature change. 0.143 mA of apparent current per degC is one");
+        LOG("  count per degC.");
+        return;
+      }
+      Calib.setCurrentTcCountsPerC(atof(val));
+      return;
+    }
+    if (is(arg, "reset")) { Calib.reset(); Calib.print(); return; }
+    LOG("usage: cal | cal volts <V> | cal shunt <ohms> | cal itc <n> | cal reset");
+    return;
+  }
+
   if (is(line, "zero")) {
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
+    LOG("This is saved to NVS with the board temperature and survives a reflash.");
     AdcSense.zeroCurrent();
     return;
   }
@@ -167,7 +206,9 @@ void ConsoleClass::help() const {
   LOG("bitbang        clock one frame by hand, bypassing the SPI peripheral");
   LOG("probe          hold each SPI net high/low so you can meter it (48 s)");
   LOG("temp           P3T1755 status block");
-  LOG("zero           re-zero current (no current flowing!)");
+  LOG("zero           re-zero current (no current flowing!) - saved to NVS");
+  LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
+  LOG("               'cal shunt <ohms>', 'cal itc <n>', 'cal reset'");
   LOG("standby | wake ADC low-power state");
   LOG("led r|g|b|off  one channel hard, or 'off' to hold it DARK for meter work");
   LOG("led auto       give the LED back to StatusLed (faults light up again)");

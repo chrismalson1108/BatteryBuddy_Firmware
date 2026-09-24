@@ -33,6 +33,9 @@
 #include <Log.h>
 #include <Fault.h>
 
+#include "Calib.h"
+#include "TempSense.h"
+
 AdcSenseClass AdcSense;   // the shared instance declared in AdcSense.h
 
 namespace {
@@ -207,7 +210,10 @@ constexpr float kShuntOhms = 0.000100f;   // 100 uOhm, chosen 2026-09-24
 // To check: pass a known, steady current (a headlamp bulb and a clamp meter is
 // plenty) and compare amps() with the meter. Any constant ratio means kShuntOhms
 // is wrong. Fix the constant, do not add a fudge factor.
-constexpr float kAmpsPerVolt = 1.0f / (kCsaGainVperV * kShuntOhms);
+// Runtime, not constexpr: the shunt lives in Calib so it can be set in the
+// field with `cal shunt` without a rebuild. kShuntOhms above is only the
+// default Calib falls back to.
+inline float ampsPerVolt() { return 1.0f / (kCsaGainVperV * Calib.shuntOhms()); }
 
 // ---- logging ---------------------------------------------------------------
 constexpr float    kLogDeadbandV   = 0.05f;   // reprint when volts move this far
@@ -359,6 +365,7 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
   online_ = ack_ok && id_ok;
 
   if (online_) probeCrc();
+  zeroNow_ = Calib.currentZeroCounts();   // from NVS; NOT measured at boot
 
   printStatus();
   if (!online_) {
@@ -576,17 +583,37 @@ bool AdcSenseClass::sample() {
 
 float AdcSenseClass::volts() const {
   if (!haveData_) return NAN;
-  return raw_v_ * kVoltsPerCount * kVoltageScale;
+  return raw_v_ * kVoltsPerCount * kVoltageScale * Calib.voltGain() + Calib.voltOffset();
 }
 
 float AdcSenseClass::shuntMillivolts() const {
   if (!haveData_) return NAN;
-  return ((raw_i_ - i_zero_) * kVoltsPerCount / kCsaGainVperV) * 1000.0f;
+  return ((raw_i_ - zeroNow_) * kVoltsPerCount / kCsaGainVperV) * 1000.0f;
 }
 
 float AdcSenseClass::amps() const {
   if (!haveData_) return NAN;
-  return (raw_i_ - i_zero_) * kVoltsPerCount * kAmpsPerVolt;
+  return (raw_i_ - zeroNow_) * kVoltsPerCount * ampsPerVolt();
+}
+
+int32_t AdcSenseClass::currentZeroCounts() const { return Calib.currentZeroCounts(); }
+
+// The amplifier's offset drifts at 500 nV/degC referred to its input, which is
+// 35 ADC counts per degree C whatever shunt is fitted. So a zero taken at one
+// temperature is wrong at another, and at 100 uOhm ten degrees is 50 mA -
+// which is the entire signal when hunting a parasitic drain.
+//
+// Called from poll(), NOT from amps(): amps() is a const accessor that callers
+// use freely, and reading the temperature costs an I2C transaction. Putting it
+// here also keeps zeroCurrent()'s 256-frame loop from doing 256 I2C reads.
+void AdcSenseClass::updateZeroForTemp() {
+  const int32_t z  = Calib.currentZeroCounts();
+  const float   tc = Calib.currentTcCountsPerC();
+  const float   t0 = Calib.currentZeroTempC();
+  if (tc == 0.0f || isnan(t0)) { zeroNow_ = z; return; }   // correction disabled
+  const float now = TempSense.readCelsius();
+  if (isnan(now)) { zeroNow_ = z; return; }                // no sensor, no guess
+  zeroNow_ = z + static_cast<int32_t>(lroundf((now - t0) * tc));
 }
 
 bool AdcSenseClass::zeroCurrent(uint16_t n) {
@@ -602,10 +629,51 @@ bool AdcSenseClass::zeroCurrent(uint16_t n) {
     LOG("AdcSense: zeroCurrent got only", got, "of", n, "frames - not trusting it");
     return false;
   }
-  i_zero_ = static_cast<int32_t>(sum / got);
-  LOG("AdcSense: current zero =", i_zero_, "counts  (",
-      i_zero_ * kVoltsPerCount * 1000.0f, "mV at the ADC,",
-      i_zero_ * kVoltsPerCount * kAmpsPerVolt, "A apparent )");
+  const int32_t zero = static_cast<int32_t>(sum / got);
+  const float   t    = TempSense.readCelsius();   // stamp it: the zero drifts
+
+  Calib.setCurrentZero(zero, t);
+  zeroNow_ = zero;
+
+  LOG("AdcSense: current zero =", zero, "counts  (",
+      zero * kVoltsPerCount * 1000.0f, "mV at the ADC,",
+      zero * kVoltsPerCount * ampsPerVolt(), "A apparent ) - saved");
+  if (isnan(t))
+    LOG("  no board temperature available, so drift cannot be corrected later");
+  else
+    LOG("  taken at", t, "degC. Re-zero if the board moves far from that.");
+  return true;
+}
+
+// One-point gain trim. Deliberately computes against the RAW reading with
+// Calib's gain excluded, so running it twice in a row converges instead of
+// compounding - a trim that multiplies the previous trim is the classic way a
+// calibration command makes a board progressively wronger.
+bool AdcSenseClass::calibrateVolts(float applied, uint16_t n) {
+  if (!online_) { LOG("cal: ADC offline"); return false; }
+  if (!(applied > 0.5f)) { LOG("cal: apply a real voltage first"); return false; }
+
+  int64_t sum = 0; uint16_t got = 0;
+  for (uint16_t i = 0; i < n; ++i) { if (!sample()) continue; sum += raw_v_; ++got; }
+  if (got < n / 2) { LOG("cal: only", got, "of", n, "frames - not trusting it"); return false; }
+
+  const float untrimmed = (static_cast<float>(sum) / got) * kVoltsPerCount * kVoltageScale;
+  if (!(untrimmed > 0.1f)) { LOG("cal: measured", untrimmed, "V - is the input connected?"); return false; }
+
+  const float gain = applied / untrimmed;
+  const float err  = (untrimmed - applied) / applied * 100.0f;
+  LOG("cal: applied", applied, "V, measured", untrimmed, "V ->", err, "% error");
+
+  // The divider is 0.05% + 0.01% thin film, so anything past a few tenths of a
+  // percent is not the divider being imperfect - it is a wrong constant, a
+  // wrong resistor, or a reference worse than the thing it is calibrating.
+  if (fabsf(err) > 1.0f) {
+    LOG("cal: that is more than 1% and the divider's own tolerance is 0.06%.");
+    LOG("     Something is wrong that a gain trim should not paper over -");
+    LOG("     check kDividerTopOhms against the fitted R4, and check that your");
+    LOG("     reference is better than a handheld DMM before trusting this.");
+  }
+  Calib.setVoltGain(gain);
   return true;
 }
 
@@ -630,8 +698,14 @@ void AdcSenseClass::printStatus() {
 
   const bool fresh = sample();
   LOG("ADC: online   Volts:", volts(), "  Amps:", amps());
-  LOG("  counts  V:", raw_v_, "  I:", raw_i_, "  I-zero:", i_zero_,
+  // Print BOTH zeros when they differ: the stored one and the one actually in
+  // use after temperature correction. A single number hides whether the
+  // correction is doing anything, which is exactly what you want to see.
+  LOG("  counts  V:", raw_v_, "  I:", raw_i_, "  I-zero:", zeroNow_,
       "  shunt:", shuntMillivolts(), "mV");
+  if (zeroNow_ != Calib.currentZeroCounts())
+    LOG("    (zero", Calib.currentZeroCounts(), "stored at", Calib.currentZeroTempC(),
+        "degC, corrected to", zeroNow_, "for the board's temperature now)");
   if (!fresh)
     LOG("  (DRDY did not assert - reading is the previous frame)");
   LOG(kRule);
@@ -665,6 +739,7 @@ void AdcSenseClass::poll() {
 
   if (!awake_) { Fault.set(FaultId::Adc, !online_); return; }
 
+  updateZeroForTemp();   // 1 Hz is plenty for a 5 mA/degC drift
   const bool fresh = online_ && sample();
 
   // A CRC-rejected frame is NOT an absent device: twelve bytes and a DRDY edge
