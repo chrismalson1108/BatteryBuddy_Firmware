@@ -30,6 +30,7 @@
 #include "AdcSense.h"       // ADS131M02-Q1 battery V + shunt I -> AdcSense.<command>()
 #include "Calib.h"          // NVS-backed calibration -> Calib.<command>()
 #include "Sampler.h"        // continuous acquisition + crank capture -> Sampler.<command>()
+#include "Store.h"          // LittleFS persistence for cranks and the slow log
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 
 
@@ -118,6 +119,7 @@ void setup() {
   LOG("Battery Buddy - boot");
 
   Calib.begin();         // load calibration BEFORE anything reads a sensor
+  Store.begin();         // mount LittleFS so a crank survives the brownout after it
   BLE.begin();   // name and UUIDs come from the app contract, not from us
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
@@ -158,6 +160,8 @@ void loop() {
     // every conversion - a second reader would add nothing but collisions.
     if (!Sampler.running()) AdcSense.poll();
   }
+  Store.poll();          // one slow-log row every log interval
+
   if (!Console.ledOverride())
     StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)
 

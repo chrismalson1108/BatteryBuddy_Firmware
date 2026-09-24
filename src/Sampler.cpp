@@ -8,6 +8,7 @@
 
 #include "AdcSense.h"
 #include "TempSense.h"
+#include "Store.h"
 
 SamplerClass Sampler;
 
@@ -101,6 +102,11 @@ void finishCrank() {
     g_live.temp_c = t;
     g_live.flags |= kCflagTempValid;
   }
+
+  // Flash FIRST, RAM second. A deep crank can brown the board out moments
+  // after the event, and the record of it is exactly what must not be lost to
+  // the thing it recorded.
+  Store.saveCrank(g_live);
 
   g_cranks[g_crank_head] = g_live;
   g_crank_head = (g_crank_head + 1) % kCrankCapacity;

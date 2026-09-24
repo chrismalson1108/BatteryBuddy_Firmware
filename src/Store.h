@@ -1,0 +1,78 @@
+// Store - crank records and the slow log, kept on flash so a brownout during
+// the event does not take the record of it with them.
+//
+// ⚠️ NOT NVS, AND THE REASON MATTERS. NVS is 20 KB in this partition table
+// (huge_app.csv), it is a key-value config store with wear levelling, and it is
+// ALREADY shared between Calib and the BLE bonding database. Eight crank
+// records with their waveforms are 8.6 KB; a slow log at one row a minute is
+// 17 KB a day. Putting either in NVS would crowd out the calibration and the
+// bonds, on a store that was never meant to hold a log.
+//
+// The same partition table already carries a 896 KB `spiffs` partition that
+// nothing has ever used. LittleFS is mounted on it here - LittleFS rather than
+// SPIFFS because it is power-fail safe, which is the entire point on a board
+// whose defining event is a voltage collapse.
+//
+//   void setup() { Store.begin(); }
+//
+// Two files, both append-only ring logs so neither can grow without bound:
+//   /cranks.bin   fixed-size CrankRecord blobs, newest wins when full
+//   /log.bin      12-byte LogSample rows, matching the app's LOG_SAMPLE
+
+#pragma once
+#include <Arduino.h>
+#include "Sampler.h"
+
+// One row of the slow log. 12 bytes, matching SIZE.LOG_SAMPLE in the app's
+// contract so a bulk transfer can ship the file's bytes verbatim.
+struct LogSample {
+  uint32_t epoch_s;   // 0 when the device has never been time-synced
+  uint16_t v_cv;      // centivolts
+  int16_t  i_da;      // deci-amps, signed
+  int16_t  t_cc;      // centi-degrees C
+  uint16_t soc;       // per-mille, 0 when not computed
+};
+static_assert(sizeof(LogSample) == 12, "LogSample must match the app's 12-byte LOG_SAMPLE");
+
+class StoreClass {
+ public:
+  bool begin();
+  bool mounted() const { return mounted_; }
+
+  // ---- cranks --------------------------------------------------------------
+  bool saveCrank(const CrankRecord &c);
+  uint16_t crankCount() const;
+  // Newest first. Returns false if there is no record at that index.
+  bool loadCrank(uint8_t index_from_newest, CrankRecord *out) const;
+  void clearCranks();
+
+  // ---- slow log ------------------------------------------------------------
+  // Call from loop(); writes a row every intervalSeconds.
+  void poll();
+  void setLogInterval(uint16_t seconds);
+  uint16_t logInterval() const { return log_interval_s_; }
+  uint32_t logRows() const;
+  void clearLog();
+
+  // Reads rows into a caller buffer, oldest first. Returns how many were read.
+  uint16_t readLog(uint32_t first_row, LogSample *out, uint16_t max) const;
+
+  // Dumps the log to the console as CSV, for pasting straight into Excel.
+  void printCsv(uint32_t max_rows = 0) const;
+
+  void printStatus() const;
+
+  // The device's wall clock, set by the app's SetTime command. 0 = never synced.
+  void setEpochAtBoot(uint32_t e) { epoch_at_boot_ = e; }
+  uint32_t epochNow() const {
+    return epoch_at_boot_ ? (epoch_at_boot_ + millis() / 1000u) : 0;
+  }
+
+ private:
+  bool     mounted_        = false;
+  uint16_t log_interval_s_ = 60;
+  uint32_t last_log_ms_    = 0;
+  uint32_t epoch_at_boot_  = 0;
+};
+
+extern StoreClass Store;

@@ -11,6 +11,7 @@
 #include "AdcSense.h"
 #include "Calib.h"
 #include "Sampler.h"
+#include "Store.h"
 #include "TempSense.h"
 
 ConsoleClass Console;
@@ -267,6 +268,20 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "ble")) { BLE.printStatus(); return; }
 
+  if (is(line, "store")) { Store.printStatus(); return; }
+
+  // log | log csv [rows] | log every <seconds> | log clear
+  if (is(line, "log")) {
+    if (!arg) { Store.printStatus(); return; }
+    char *val = strchr(arg, ' ');
+    if (val) { *val = '\0'; ++val; while (*val == ' ') ++val; }
+    if (is(arg, "csv"))   { Store.printCsv(val ? (uint32_t)atol(val) : 0); return; }
+    if (is(arg, "clear")) { Store.clearLog(); return; }
+    if (is(arg, "every") && val) { Store.setLogInterval((uint16_t)atoi(val)); return; }
+    LOG("usage: log | log csv [rows] | log every <seconds> | log clear");
+    return;
+  }
+
   if (is(line, "faults")) {
     LOG("Fault mask:", Hex(Fault.mask()),
         " TempSense:", Fault.raised(FaultId::TempSense),
@@ -300,6 +315,9 @@ void ConsoleClass::help() const {
   LOG("sampler | agg  live aggregates: Vmin/Vmax/Imin/Imax, charge, sample rate");
   LOG("crank          list stored cranks; 'crank dump 0' prints the waveform CSV");
   LOG("ble            BLE name, service UUID and stream rate");
+  LOG("store          LittleFS usage, cranks on flash, log rows");
+  LOG("log csv        dump the slow log as CSV to paste into Excel");
+  LOG("log every <s>  set the slow-log interval (0 = off)");
   LOG("scan           I2C bus scan");
   LOG("faults         current fault flags");
   LOG(kRule);
