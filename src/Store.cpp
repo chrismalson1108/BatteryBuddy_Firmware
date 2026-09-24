@@ -41,6 +41,35 @@ constexpr uint32_t kCrankMagic =
     (0x424243524e4bULL & 0xFFFFFFFF) ^ (uint32_t)sizeof(CrankRecord);
 constexpr uint32_t kLogMagic   = 0x42424c4f47;
 
+// ⚠️ THE LAYOUT THIS RING HELD BEFORE epoch_s WAS ADDED. Records are stored as
+// raw struct bytes, so widening CrankRecord shifts every field after the
+// insertion point - and the magic now folds sizeof(CrankRecord) in precisely so
+// that stale bytes are never read back as the new shape. But "never read back"
+// must not mean "silently destroyed": a board that has been on a car has crank
+// records on it that cannot be re-measured, and the first build to carry this
+// change would have reset the ring on boot and thrown four real cranks away.
+//
+// Field order is a copy of the old struct. It is declared rather than computed
+// so the compiler works out the offsets; hand-counting them is how a migration
+// puts i_peak where r_int should be and produces plausible wrong numbers.
+struct CrankRecordV1 {
+  uint32_t seq;
+  uint32_t uptime_ms;
+  float    v_rest;
+  float    v_min;
+  float    i_peak;
+  uint32_t duration_ms;
+  float    r_int;
+  uint16_t cca_est;
+  float    temp_c;
+  uint16_t sample_count;
+  uint16_t flags;
+  uint16_t points;
+  WaveformPoint wave[kWaveformPoints];
+};
+constexpr uint32_t kCrankMagicV1 = 0x43524e4b;   // the pre-epoch_s magic
+const char *const kCrankTmp = "/cranks.mig";
+
 bool readHeader(const char *path, RingHeader *h, uint32_t magic) {
   File f = LittleFS.open(path, "r");
   if (!f) return false;
@@ -73,6 +102,100 @@ bool clock_ns_open = false;
 void openClockNs() {
   if (!clock_ns_open) clock_ns_open = clock_prefs.begin(kClockNs, false);
 }
+// Rewrites a v1 crank ring in the current layout. Returns false when there is
+// nothing to migrate, which is the normal case on every boot after the first.
+bool migrateCrankRingV1() {
+  RingHeader old_h{};
+  if (!readHeader(kCrankFs, &old_h, kCrankMagicV1)) return false;
+  if (old_h.used == 0) return false;
+
+  LOG("Store: crank ring is the pre-epoch_s layout -", old_h.used,
+      "records. Migrating rather than discarding them.");
+
+  // Into a temp file, then swap. An in-place rewrite that loses power halfway
+  // leaves a ring that is neither layout, on a board whose defining event is a
+  // voltage collapse.
+  LittleFS.remove(kCrankTmp);
+  File out = LittleFS.open(kCrankTmp, "w+");
+  File in  = LittleFS.open(kCrankFs, "r");
+  if (!out || !in) {
+    LOG("Store: could not open files for migration - ring left untouched");
+    if (out) out.close();
+    if (in) in.close();
+    return false;
+  }
+
+  RingHeader nh{kCrankMagic, 0, 0};
+  out.write((const uint8_t *)&nh, sizeof(nh));
+
+  // One record at a time: a CrankRecordV1 is about 1 KB and two of them plus a
+  // CrankRecord will not sit on this task's stack, so they are heap.
+  CrankRecordV1 *v1 = (CrankRecordV1 *)malloc(sizeof(CrankRecordV1));
+  CrankRecord   *v2 = (CrankRecord *)malloc(sizeof(CrankRecord));
+  uint32_t moved = 0;
+  if (v1 && v2) {
+    // ⚠️ WALK THE OLD RING IN ITS OWN ORDER, NOT SLOT ORDER. A ring that has
+    // wrapped holds its oldest record at (head - used), not at slot 0, so a
+    // linear 0..31 pass would compact them into the wrong sequence - and the
+    // result still reads as 32 valid records, just with the history shuffled.
+    // Only matters once a board has taken more than 32 cranks, which is exactly
+    // when the history is worth having.
+    const uint32_t first = (old_h.head + kMaxCranksOnDisk - old_h.used) % kMaxCranksOnDisk;
+    for (uint32_t k = 0; k < old_h.used && k < kMaxCranksOnDisk; ++k) {
+      const uint32_t slot = (first + k) % kMaxCranksOnDisk;
+      const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecordV1);
+      if (!in.seek(off)) break;
+      if (in.read((uint8_t *)v1, sizeof(*v1)) != (int)sizeof(*v1)) break;
+      if (v1->seq == 0) continue;                 // never-written slot
+
+      memset(v2, 0, sizeof(*v2));
+      v2->seq          = v1->seq;
+      v2->uptime_ms    = v1->uptime_ms;
+      // ⚠️ 0, NOT back-dated from the clock we happen to hold now. The contract
+      // is explicit that 0 means "no time sync at capture", and inventing a
+      // time for a record captured under a board whose clock read 2066 would
+      // put a confident wrong date on a real measurement.
+      v2->epoch_s      = 0;
+      v2->v_rest       = v1->v_rest;
+      v2->v_min        = v1->v_min;
+      v2->i_peak       = v1->i_peak;
+      v2->duration_ms  = v1->duration_ms;
+      v2->r_int        = v1->r_int;
+      v2->cca_est      = v1->cca_est;
+      v2->temp_c       = v1->temp_c;
+      v2->sample_count = v1->sample_count;
+      v2->flags        = v1->flags;
+      v2->points       = (v1->points > kWaveformPoints) ? kWaveformPoints : v1->points;
+      memcpy(v2->wave, v1->wave, sizeof(v2->wave));
+
+      out.seek(sizeof(RingHeader) + (size_t)moved * sizeof(CrankRecord));
+      if (out.write((const uint8_t *)v2, sizeof(*v2)) != sizeof(*v2)) break;
+      ++moved;
+    }
+  } else {
+    LOG("Store: not enough heap to migrate the crank ring - left untouched");
+  }
+  free(v1); free(v2);
+  in.close();
+
+  if (!moved) { out.close(); LittleFS.remove(kCrankTmp); return false; }
+
+  nh.head = moved % kMaxCranksOnDisk;
+  nh.used = moved;
+  out.seek(0);
+  out.write((const uint8_t *)&nh, sizeof(nh));
+  out.close();
+
+  LittleFS.remove(kCrankFs);
+  if (!LittleFS.rename(kCrankTmp, kCrankFs)) {
+    LOG("Store: migration rename FAILED - records are in", kCrankTmp);
+    return false;
+  }
+  LOG("Store: migrated", moved, "crank records to the new layout."
+      " Their timestamps read 0 - they were captured before the clock fix.");
+  return true;
+}
+
 }  // namespace
 
 bool StoreClass::begin() {
@@ -88,8 +211,14 @@ bool StoreClass::begin() {
 
   RingHeader h{};
   if (!readHeader(kCrankFs, &h, kCrankMagic)) {
-    h = {kCrankMagic, 0, 0};
-    writeHeader(kCrankFs, h);
+    // Before giving up and starting an empty ring, check whether what is there
+    // is the PREVIOUS layout and can be carried forward.
+    if (!migrateCrankRingV1()) {
+      h = {kCrankMagic, 0, 0};
+      writeHeader(kCrankFs, h);
+    } else {
+      readHeader(kCrankFs, &h, kCrankMagic);
+    }
   }
   RingHeader l{};
   if (!readHeader(kLogFs, &l, kLogMagic)) {
