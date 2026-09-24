@@ -158,6 +158,29 @@ constexpr float kDividerBottomOhms = 1000.0f;    // R5, RNCF1206TKY1K00
 constexpr float kVoltageScale =
     (kDividerTopOhms + kDividerBottomOhms) / kDividerBottomOhms;   // 15.30
 // Headroom: 1.2 V x 15.30 = 18.36 V, comfortably over a 14.4 V charging rail.
+//
+// ⚠️ EXPECT THIS TO READ ABOUT 0.55% LOW BEFORE CALIBRATION, AND DO NOT "FIX"
+// THE DIVIDER FOR IT. The ADC's PGA is a switched-capacitor load, not an ideal
+// input: datasheet Equation 4 gives Zin = 330 kOhm x 4.096 MHz / fMOD at gains
+// 1-4, and with fCLKIN = 8.000 MHz, fMOD = 4.000 MHz, so Zin = 337.9 kOhm here.
+// The divider's differential source impedance is R4||R5 + R6 = 934.6 + 931 =
+// 1865.6 Ohm, which loads against that:
+//
+//      error = 1865.6 / (337900 + 1865.6) = 0.549% LOW   (69 mV at 12.6 V)
+//
+// Against the spec MINIMUM Zin the same sum gives 0.60%, so budget 0.55-0.60%.
+// This is a gain term, not an offset, because R6 = 931R deliberately matches
+// the divider's 934.6R and keeps both arms balanced.
+//
+// It matters because 0.55% looks exactly like a wrong divider ratio, and this
+// project has already lost an evening to one - R4 is 14.3k while the schematic
+// Value field says 14k. If `cal volts` computes a trim of about 1.0055, that is
+// this effect and it is correct to apply it. A trim far outside that range is
+// something else, which is why calibrateVolts() refuses past 1%.
+//
+// The current channel has the same mechanism: R3 + R11 = 2000 Ohm gives 0.588%,
+// and it is absorbed into kShuntOhms when the current channel is calibrated
+// against a known load. Do not correct for it twice.
 
 // --- CH0, shunt current -----------------------------------------------------
 // ⚠️ ONE NUMBER HERE IS NOT KNOWN FROM THE DESIGN FILES - the shunt. Until it
