@@ -39,7 +39,12 @@ struct RingHeader {
 // back with their fields shifted.
 constexpr uint32_t kCrankMagic =
     (0x424243524e4bULL & 0xFFFFFFFF) ^ (uint32_t)sizeof(CrankRecord);
-constexpr uint32_t kLogMagic   = 0x42424c4f47;
+// ⚠️ VALUE-IDENTICAL TO THE IMPLICIT TRUNCATION THIS REPLACES. "BBLOG" is five
+// bytes and does not fit a uint32_t; the compiler was silently keeping the low
+// four (0x424c4f47) and warning about it. Writing the masked value out changes
+// nothing on disk - existing log rings stay readable - and stops a real
+// overflow warning from being lost in the noise of an expected one.
+constexpr uint32_t kLogMagic   = 0x424c4f47;   // low 32 bits of "BBLOG"
 
 // ⚠️ THE LAYOUT THIS RING HELD BEFORE epoch_s WAS ADDED. Records are stored as
 // raw struct bytes, so widening CrankRecord shifts every field after the

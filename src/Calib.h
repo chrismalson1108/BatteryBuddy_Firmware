@@ -30,7 +30,7 @@
 //
 // 100 uOhm bolt-down shunt, chosen 2026-09-24. With the MAX40056U's 10 V/V and
 // a +/-1.2 V ADC input that is +/-1200 A full scale and 143.05 uA per count.
-inline constexpr float kDefaultShuntOhms = 0.000100f;
+constexpr float kDefaultShuntOhms = 0.000100f;
 
 class CalibClass {
  public:

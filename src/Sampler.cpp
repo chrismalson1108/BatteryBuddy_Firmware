@@ -544,7 +544,7 @@ void SamplerClass::printCrank(uint8_t i) const {
   LOG("t_ms,volts,amps,temp_c");
   char tbuf[16];
   if (c->flags & kCflagTempValid) snprintf(tbuf, sizeof(tbuf), "%.2f", c->temp_c);
-  else                            snprintf(tbuf, sizeof(tbuf), "");
+  else                            tbuf[0] = '\0';
   for (uint16_t n = 0; n < c->points; ++n) {
     char line[64];
     snprintf(line, sizeof(line), "%lu,%.3f,%.2f,%s",
@@ -574,10 +574,10 @@ void SamplerClass::printCrankCsv() const {
     if (!c) continue;
     char temp[16];
     if (c->flags & kCflagTempValid) snprintf(temp, sizeof(temp), "%.2f", c->temp_c);
-    else                            snprintf(temp, sizeof(temp), "");
+    else                            temp[0] = '\0';
     char rint[16];
     if (isfinite(c->r_int)) snprintf(rint, sizeof(rint), "%.3f", c->r_int * 1000.0f);
-    else                    snprintf(rint, sizeof(rint), "");
+    else                    rint[0] = '\0';
     char line[192];
     snprintf(line, sizeof(line),
              "%lu,%lu,%lu,%.3f,%.3f,%.3f,%.2f,%lu,%s,%u,%s,%u,%d,%d,%d",
