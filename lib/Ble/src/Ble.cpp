@@ -1,5 +1,6 @@
 #include "Ble.h"
 
+#include "../../../src/CarState.h"
 #include "../../../src/Live.h"
 #include "../../../src/Version.h"
 
@@ -443,7 +444,51 @@ void Ble::startAdvertising() {
   adv->setScanResponse(true);
   adv->setMinPreferred(0x06);
   adv->setMaxPreferred(0x12);
+  applyAdvertisingRate();
   BLEDevice::startAdvertising();
+}
+
+/**
+ * Advertise fast when the phone is plausibly nearby, slowly when it is not.
+ *
+ * ⚠️ SLOWLY, NEVER OFF. Turning advertising off is the obvious saving and it is
+ * a trap: this board has no second radio, no button routed to a GPIO and no
+ * other wake path, so a board that stops advertising cannot be asked to start
+ * again. It would be unreachable until the next power cycle - on a device
+ * bolted to a battery terminal.
+ *
+ * ⚠️ AND THE SAVING IS REAL, WHICH IS WHY IT IS WORTH THE COMPLEXITY. An ESP32
+ * advertising on three channels burns roughly 130 mA for ~1.5 ms per event:
+ *   100 ms interval -> ~4.5% duty -> about 7 mA
+ *   2000 ms         -> ~0.2% duty -> about 1.1 mA
+ * Against a 13 mA parked budget, fast advertising alone costs about as much as
+ * the entire ADC. A car that sits for a week is not being looked at, and 2 s
+ * costs a few seconds of connect latency when somebody finally walks up to it.
+ *
+ * The intervals are in 0.625 ms units, which is the BLE spec's own unit and the
+ * reason these numbers look arbitrary.
+ */
+void Ble::applyAdvertisingRate() {
+  BLEAdvertising *adv = BLEDevice::getAdvertising();
+  const car::State st = (car::State)live::get().carState;
+  uint16_t minU, maxU;
+  switch (st) {
+    case car::State::Charging:
+    case car::State::Cranking:
+    case car::State::KeyOn:
+    case car::State::RunningNotCharging:
+      // Somebody is at the car. Connect in well under a second.
+      minU = 160; maxU = 240;          // 100-150 ms
+      break;
+    case car::State::ParkedActive:
+      minU = 800; maxU = 1200;         // 500-750 ms
+      break;
+    default:                            // Resting, Unknown
+      minU = 3200; maxU = 4000;        // 2.0-2.5 s
+      break;
+  }
+  adv->setMinInterval(minU);
+  adv->setMaxInterval(maxU);
 }
 
 void Ble::begin() {

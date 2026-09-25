@@ -39,6 +39,13 @@ class Ble {
   const char *deviceName() const { return name_; }
   void printStatus() const;
 
+  /**
+   * Re-apply the advertising interval for the current car state. Public
+   * because the loop calls it on every transition - the power saving only
+   * exists if the rate comes back DOWN after a drive.
+   */
+  void applyAdvertisingRate();
+
  private:
   void startAdvertising();
   void notifyTelemetry();

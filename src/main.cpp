@@ -260,6 +260,11 @@ static void pollEstimators() {
     LOG("Car:", car::name(g_last_state), "->", car::name(st),
         "at", a.volts, "V", a.amps, "A; ADC duty", car::dutyPercent(st), "%");
     if (st == car::State::Cranking || st == car::State::Charging) g_soc.startTrip();
+    // ⚠️ RE-APPLIED ON EVERY TRANSITION, INCLUDING INTO Resting. The saving
+    // only exists if the rate actually comes back DOWN after a drive - a board
+    // that speeds up for a crank and never slows again advertises at 7 mA for
+    // the rest of the week, which is worse than never having optimised it.
+    BLE.applyAdvertisingRate();
     g_last_state = st;
     g_duty_mark_ms = now;
   }
