@@ -321,6 +321,14 @@ static void pollEstimators() {
       g_soc.setSoc(socTrue);
       g_resting_since_ms = now;        // one anchor per settled period
       g_last_rest_temp = g_temp_c;
+
+      // The raw inputs this anchor came from, so the OCV-to-SOC mapping can be
+      // re-derived later rather than taken on trust.
+      live::RawState& rs = live::raw();
+      rs.lastOcvVolts   = vRest;
+      rs.lastOcvTempC   = g_temp_c;
+      rs.lastOcvEpoch   = Store.epochNow();
+      rs.lastOcvRestedS = (now - g_resting_since_ms) / 1000u;
     }
   } else {
     g_resting_since_ms = 0;
@@ -330,6 +338,22 @@ static void pollEstimators() {
   live::Estimates& est = live::get();
   est.carState = (uint8_t)st;
   if (g_soc.anchored()) est.socPct = g_soc.soc();
+
+  // ⚠️ PUBLISHED EVERY PASS, NOT ONLY WHEN SOMETHING HAPPENS. These are the
+  // accumulators a later algorithm will be re-run over, and a phone that syncs
+  // at an arbitrary moment must find them current rather than as of the last
+  // interesting event.
+  {
+    live::RawState& rs = live::raw();
+    const soc::Gains& g = g_soc.gains();
+    rs.tripChgAs = (float)g_soc.tripChargeAs();
+    rs.tripDsgAs = (float)g_soc.tripDischargeAs();
+    for (int i = 0; i < 4; i++) { rs.gainsChg[i] = g.chg[i]; rs.gainsDsg[i] = g.dsg[i]; }
+    rs.stateSavedAt = socstore::snapshot().savedAtEpoch;
+    rs.reboots      = socstore::snapshot().reboots;
+    rs.ratedCca     = g_battery_cca;
+    rs.anchored     = g_soc.anchored() ? 1 : 0;
+  }
 
   socstore::poll(g_soc, Store.epochNow());
 
