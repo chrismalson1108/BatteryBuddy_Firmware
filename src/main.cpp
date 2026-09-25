@@ -118,6 +118,54 @@ constexpr uint8_t  TEMP_ADDR    = 0x48;
 //  Arduino entry points
 // =====================================================================
 
+// ⚠️ THESE LIVE ABOVE setup(), NOT BESIDE THE LOOP THAT USES THEM. setup()
+// restores the persisted tracker state on boot, so the tracker has to be
+// declared first - C++ needs the declaration before the use, and the compiler
+// says only "'g_soc' was not declared in this scope" pointing at setup(),
+// which reads as a missing include rather than an ordering problem.
+//
+// It compiled on nobody's machine: this Mac has no PlatformIO, so the error
+// surfaced in CI after the merge. That is the release pipeline doing its job,
+// but it is a round trip that a declaration in the right place avoids.
+
+// ⚠️ ONE CLASSIFIER AND ONE TRACKER, AT FILE SCOPE, FED FROM THE LOOP. Both
+// carry state across calls - the classifier's rest reference and the tracker's
+// 60-second window - so a fresh instance per iteration would reset them every
+// 20 ms and neither would ever reach a conclusion.
+static car::Classifier g_car;
+static soc::Tracker    g_soc;
+static uint32_t        g_last_estimate_ms = 0;
+static uint32_t        g_window_started_ms = 0;
+static car::State      g_last_state = car::State::Unknown;
+static float           g_temp_c = NAN;       // refreshed ~1 Hz by the monitor poll
+static uint32_t        g_duty_mark_ms = 0;
+static bool            g_adc_parked = false;
+static uint16_t        g_last_crank_count = 0;
+
+/* --- anchoring and learning, which had no callers at all ------------------ *
+ * ⚠️ soc::Tracker WAS FED SAMPLES AND NEVER ANCHORED, so anchored_ stayed
+ * false, closeWindow() returned 0 on its first line every minute, learn() was
+ * never invoked, and est.socPct was never written. The whole coulomb-counting
+ * and error-learning half of the CDR ran and published nothing. Separately,
+ * g_battery_cca was declared and never assigned, so the SOH branch's
+ * `g_battery_cca > 0.0f` never passed either. Both estimators were dead code
+ * that compiled, passed their host vectors and looked healthy on the board.
+ *
+ * The anchor is a RESTED open-circuit voltage - the only thing on this board
+ * that knows the true state of charge independently of the counter. It is
+ * taken when the classifier says Resting and has said so for long enough that
+ * the surface charge has gone.
+ * -------------------------------------------------------------------------- */
+static uint32_t        g_resting_since_ms = 0;
+static bool            g_trip_open = false;
+static float           g_last_rest_temp = NAN;
+
+// How long the car must sit before its terminal voltage is a true OCV. The CDR
+// uses the settled value; surface charge on a lead-acid battery decays over
+// tens of minutes, and 30 is the usual compromise between waiting for the
+// asymptote and never getting a reading at all on a car that is driven daily.
+constexpr uint32_t kRestForOcvMs = 30u * 60u * 1000u;
+
 void setup() {
   // ⚠️ FIRST, BEFORE ANYTHING THAT CAN CRASH. This is the rollback decision:
   // an image that has booted three times without confirming itself is reverted
@@ -175,43 +223,6 @@ void setup() {
 
 }
 
-// ⚠️ ONE CLASSIFIER AND ONE TRACKER, AT FILE SCOPE, FED FROM THE LOOP. Both
-// carry state across calls - the classifier's rest reference and the tracker's
-// 60-second window - so a fresh instance per iteration would reset them every
-// 20 ms and neither would ever reach a conclusion.
-static car::Classifier g_car;
-static soc::Tracker    g_soc;
-static uint32_t        g_last_estimate_ms = 0;
-static uint32_t        g_window_started_ms = 0;
-static car::State      g_last_state = car::State::Unknown;
-static float           g_temp_c = NAN;       // refreshed ~1 Hz by the monitor poll
-static uint32_t        g_duty_mark_ms = 0;
-static bool            g_adc_parked = false;
-static uint16_t        g_last_crank_count = 0;
-
-/* --- anchoring and learning, which had no callers at all ------------------ *
- * ⚠️ soc::Tracker WAS FED SAMPLES AND NEVER ANCHORED, so anchored_ stayed
- * false, closeWindow() returned 0 on its first line every minute, learn() was
- * never invoked, and est.socPct was never written. The whole coulomb-counting
- * and error-learning half of the CDR ran and published nothing. Separately,
- * g_battery_cca was declared and never assigned, so the SOH branch's
- * `g_battery_cca > 0.0f` never passed either. Both estimators were dead code
- * that compiled, passed their host vectors and looked healthy on the board.
- *
- * The anchor is a RESTED open-circuit voltage - the only thing on this board
- * that knows the true state of charge independently of the counter. It is
- * taken when the classifier says Resting and has said so for long enough that
- * the surface charge has gone.
- * -------------------------------------------------------------------------- */
-static uint32_t        g_resting_since_ms = 0;
-static bool            g_trip_open = false;
-static float           g_last_rest_temp = NAN;
-
-// How long the car must sit before its terminal voltage is a true OCV. The CDR
-// uses the settled value; surface charge on a lead-acid battery decays over
-// tens of minutes, and 30 is the usual compromise between waiting for the
-// asymptote and never getting a reading at all on a car that is driven daily.
-constexpr uint32_t kRestForOcvMs = 30u * 60u * 1000u;
 static float           g_r0_smoothed = NAN;
 // ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
 // a healthy battery of THIS rating should show, so with no rating there is no
