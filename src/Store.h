@@ -170,8 +170,17 @@ class StoreClass {
   CrankRecord *scratch_ = nullptr;
   uint32_t acked_seq_   = 0;
   uint32_t durable_seq_ = 0;
-  /** Which slot the next waveform should take. See the note on its definition. */
-  uint32_t chooseWaveformSlot(const struct RingHeader &h) const;
+  /**
+   * Which slot the next waveform should take. See the note on its definition.
+   *
+   * ⚠️ TAKES NOTHING. It used to take `const struct RingHeader &`, which
+   * FORWARD-DECLARES a ::RingHeader at global scope - a different type from
+   * the RingHeader in Store.cpp's anonymous namespace. Every use in the .cpp
+   * then failed with "reference to 'RingHeader' is ambiguous", which names the
+   * type rather than the declaration that invented a second one. It never
+   * needed the header anyway; it reads the slots itself.
+   */
+  uint32_t chooseWaveformSlot() const;
   /** Read a record's scalars from a SLOT index, not an age index. */
   bool readSlotMeta(uint32_t slot, CrankMeta *out) const;
   bool appendMeta(const CrankMeta &m);
