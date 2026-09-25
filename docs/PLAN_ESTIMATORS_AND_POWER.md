@@ -153,6 +153,39 @@ start being *shown*.
   that produced it, because an algorithm change must not silently reinterpret
   old data.
 
+## 6.5 Nothing is ever deleted — measurements are archived
+
+**⚠️ TODAY, DELETING A VEHICLE DESTROYS EVERY MEASUREMENT IT EVER TOOK.**
+`deleteVehicleDeep` issues seven `DELETE FROM` statements — waveforms,
+crank_events, samples, sample_rollups, soc_state, ocv_readings, devices — then
+the batteries and the vehicle. For a project whose whole purpose is validating
+an algorithm against recorded data, that is the single most expensive button in
+the app, and it is labelled "Delete".
+
+The rule from here: **a user action may hide data, never destroy it.**
+
+- `vehicles.archived_at` replaces the delete. The row stays, its children are
+  untouched, and the fleet list simply filters it out.
+- **No child measurement is ever removed by a user action.** Cranks, waveforms,
+  OCV readings and samples are keyed by `device_id` and survive the vehicle,
+  the battery and the pairing. Re-pair the same monitor later and its history
+  is still there.
+- The UI says **Archive**, with an Archived section to review and restore. A
+  button that says Delete and means it has no place here.
+- The cloud already soft-deletes (`vehicles.deleted_at`); that becomes archive
+  semantics, and the pull restores archived vehicles as archived rather than
+  skipping them.
+
+**Two existing prunes are NOT user actions and stay**, with the reasoning
+stated so nobody mistakes them for the above:
+
+- `rollupAndPrune` drops raw samples older than 30 days **from the phone**. The
+  hourly rollups are kept for ever, and the cloud's `purge_old_samples()` is
+  wired to nothing — so the full-resolution history lives in Postgres
+  indefinitely. The phone is a cache, not the archive.
+- `removeDemoData` deletes only rows written with `transport='sim'`. Nothing
+  real is ever written with that marker, so it cannot touch a measurement.
+
 ## 7. Staging
 
 1. Estimators + host vectors — **done** (§3.1)
@@ -160,6 +193,7 @@ start being *shown*.
 3. SOC on device, `LogSample.soc` populated, NVS persistence
 4. SOH/EOL on device with method tagging
 5. Contract v3, app decode, schema, sync
+5b. Archive-not-delete (§6.5) — schema, DB layer, UI, sync
 6. App screens: live state, SOC/SOH/EOL with method comparison, versions
 7. Validate against real cranks and a real overnight rest
 
