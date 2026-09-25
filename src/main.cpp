@@ -32,6 +32,7 @@
 #include "Sampler.h"        // continuous acquisition + crank capture -> Sampler.<command>()
 #include "CarState.h"
 #include "Live.h"
+#include "Ota.h"
 #include "Clock.h"
 #include "Estimate.h"
 #include "Soc.h"
@@ -117,6 +118,12 @@ constexpr uint8_t  TEMP_ADDR    = 0x48;
 // =====================================================================
 
 void setup() {
+  // ⚠️ FIRST, BEFORE ANYTHING THAT CAN CRASH. This is the rollback decision:
+  // an image that has booted three times without confirming itself is reverted
+  // here. Putting it after any other init would mean a crash in that init
+  // happens before the code that exists to escape exactly that.
+  ota::beginAndCheckRollback();
+
   LOG.begin(SERIAL_BAUD);
   StatusLed.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);   // RGB LED starts off
 
@@ -152,6 +159,12 @@ void setup() {
   }
 
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
+  // ⚠️ LAST, AND ONLY HERE. Confirming at the top of setup() would bless an
+  // image that is about to crash two functions later, which turns the rollback
+  // net into a three-boot delay. Reaching this line means the ADC, the store,
+  // BLE and the console all came up.
+  ota::markHealthy();
+
 }
 
 // ⚠️ ONE CLASSIFIER AND ONE TRACKER, AT FILE SCOPE, FED FROM THE LOOP. Both
