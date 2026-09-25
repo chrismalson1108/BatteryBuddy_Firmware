@@ -1,6 +1,7 @@
 // Store - crank records and the slow log on LittleFS (see Store.h).
 
 #include "Store.h"
+#include "Clock.h"
 
 #include <LittleFS.h>
 #include <Preferences.h>
@@ -566,7 +567,14 @@ void StoreClass::poll() {
   writeHeader(kLogFs, l);
 }
 
+uint32_t StoreClass::epochNow() const { return clk::epochNow(); }
+
 void StoreClass::setEpochAtBoot(uint32_t e) {
+  // The clock module measures drift against its own estimate before adopting
+  // the phone's value, so this is a sync rather than an overwrite.
+  clk::syncFromPhone(e);
+  (void)epoch_at_boot_;  // retained only so the old NVS floor still loads
+
   epoch_at_boot_ = e;
   openClockNs();
   if (clock_ns_open && e) {

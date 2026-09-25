@@ -104,10 +104,14 @@ class StoreClass {
   // The device's wall clock, set by the app's SetTime command. 0 = never synced.
   // Persists the resulting time to NVS so a reboot does not drop back to 0 -
   // see the note in begin().
+  // ⚠️ BOTH NOW DELEGATE TO clk:: AND MUST NOT GO BACK TO millis(). The old
+  // body was `epoch_at_boot_ + millis()/1000`, and millis() is UPTIME - it does
+  // not advance while the board sleeps. The power work makes sleeping the
+  // normal state of a parked car, so that arithmetic would compress every
+  // overnight rest into the few seconds the board happened to be awake, which
+  // is exactly the measurement the OCV windows depend on. See Clock.h.
   void setEpochAtBoot(uint32_t e);
-  uint32_t epochNow() const {
-    return epoch_at_boot_ ? (epoch_at_boot_ + millis() / 1000u) : 0;
-  }
+  uint32_t epochNow() const;
 
  private:
   bool     mounted_        = false;
