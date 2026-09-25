@@ -60,6 +60,18 @@ struct RawState {
   uint32_t stateSavedAt = 0;   // epoch of the last NVS snapshot
   uint32_t reboots = 0;        // how many times this board has come up
   float    ratedCca = NAN;     // the capacity the tracker is scaled to
+  /* ---- how the last OCV was arrived at, and from what ------------------- *
+   * ⚠️ THE METHOD IS PART OF THE MEASUREMENT. An OCV extrapolated from three
+   * 20-minute windows and one read after a 12-hour rest are different claims
+   * with different errors, and storing the number without saying which makes
+   * them indistinguishable afterwards - which is exactly when it matters,
+   * because the whole point of keeping both is measuring one against the
+   * other.
+   * ----------------------------------------------------------------------- */
+  uint8_t  ocvMethod = 0;      // ocvw::Method
+  float    ocvV0 = NAN, ocvV1 = NAN, ocvV2 = NAN;
+  /** The extrapolation, kept even after a 12-hour reading supersedes it. */
+  float    ocvExtrapolated = NAN;
   uint8_t  anchored = 0;
 };
 

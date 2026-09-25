@@ -37,6 +37,7 @@
 #include "Estimate.h"
 #include "Soc.h"
 #include "SocStore.h"
+#include "OcvWindows.h"
 #include "Store.h"          // LittleFS persistence for cranks and the slow log
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 
@@ -159,6 +160,8 @@ static uint16_t        g_last_crank_count = 0;
 static uint32_t        g_resting_since_ms = 0;
 static bool            g_trip_open = false;
 static float           g_last_rest_temp = NAN;
+static ocvw::Windows   g_ocv;
+static ocvw::Method    g_last_ocv_method = ocvw::Method::None;
 
 // How long the car must sit before its terminal voltage is a true OCV. The CDR
 // uses the settled value; surface charge on a lead-acid battery decays over
@@ -296,53 +299,68 @@ static void pollEstimators() {
    * against.
    * ----------------------------------------------------------------------- */
   if (st == car::State::Resting) {
-    if (g_resting_since_ms == 0) g_resting_since_ms = now;
-    const bool settled = (now - g_resting_since_ms) >= kRestForOcvMs;
-    const float vRest = Sampler.restVolts();
-    if (settled && isfinite(vRest) && vRest > 10.0f) {
-      const float socTrue = est::socFromOcv(vRest);
+    if (g_resting_since_ms == 0) { g_resting_since_ms = now; g_ocv.reset(); }
+    const uint32_t restedMs = now - g_resting_since_ms;
 
-      // Learn from the trip that just ended, then re-anchor for the next one.
-      //
-      // ⚠️ THE ORDER OF learn() AND setSoc() DOES NOT MATTER, and I asserted
-      // that it did until a host vector disproved it. learn() compares socTrue
-      // against socAtTripStart_ and never reads soc_, so anchoring first does
-      // not zero the error. What DOES matter is that startTrip() runs after an
-      // anchor: it captures soc_ as the baseline, so a trip opened on an
-      // unanchored tracker measures against a default of 50% that nothing
-      // established. That ordering is enforced by learning only when
-      // anchored() and by startTrip firing on a drive, which can only follow a
-      // rest.
+    // ⚠️ FED EVERY PASS, WHICH IS WHAT MAKES THE WINDOW AVERAGES MEAN
+    // ANYTHING. Each of the CDR's windows is twenty minutes; at this loop rate
+    // that is tens of thousands of samples, so the mean is not sensitive to
+    // the ADC being duty cycled or to the odd busy pass.
+    g_ocv.add(restedMs, a.volts);
+
+    const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts());
+    if (ocv.method != ocvw::Method::None && isfinite(ocv.volts)) {
+      const float socTrue = est::socFromOcv(ocv.volts);
+
+      // ⚠️ LEARN BEFORE RE-ANCHORING - see the note below - but only once per
+      // rest. g_trip_open is the latch; without it every pass after 65 minutes
+      // would call learn() again against the same trip and drive the gains
+      // with the same evidence over and over.
       if (g_trip_open && g_soc.anchored()) {
         const float tAvg = isfinite(g_last_rest_temp) ? g_last_rest_temp
                          : (isfinite(g_temp_c) ? g_temp_c : 25.0f);
         LOG("SOC: trip ended - counter", g_soc.soc(), "% vs OCV", socTrue,
-            "% at", vRest, "V; learning");
+            "% (", ocv.volts, "V by",
+            ocv.method == ocvw::Method::TrueRested ? "12h rest" : "extrapolation", "); learning");
         g_soc.learn(socTrue, tAvg);
         g_trip_open = false;
-        // A learned gain is expensive to re-acquire and rare, so it is worth a
-        // write of its own rather than waiting up to ten minutes for the
-        // periodic one and losing it to a disconnect in between.
         socstore::saveNow(g_soc, Store.epochNow());
       }
 
-      // Re-anchor on every settled rest, not only the first. The counter drifts
-      // and this is the correction; refusing to re-anchor would make the first
-      // OCV of the install authoritative for ever.
-      g_soc.setSoc(socTrue);
-      g_resting_since_ms = now;        // one anchor per settled period
-      g_last_rest_temp = g_temp_c;
+      // ⚠️ RE-ANCHOR WHENEVER THE ANSWER IMPROVES, NOT ONCE PER REST. The
+      // extrapolation lands at 65 minutes and the direct reading supersedes it
+      // at 12 hours; taking only the first would throw away the better
+      // measurement, and taking every pass would re-anchor thousands of times
+      // on the same number.
+      if (ocv.method != g_last_ocv_method) {
+        g_soc.setSoc(socTrue);
+        g_last_ocv_method = ocv.method;
+        g_last_rest_temp = g_temp_c;
 
-      // The raw inputs this anchor came from, so the OCV-to-SOC mapping can be
-      // re-derived later rather than taken on trust.
-      live::RawState& rs = live::raw();
-      rs.lastOcvVolts   = vRest;
-      rs.lastOcvTempC   = g_temp_c;
-      rs.lastOcvEpoch   = Store.epochNow();
-      rs.lastOcvRestedS = (now - g_resting_since_ms) / 1000u;
+        live::RawState& rs = live::raw();
+        rs.lastOcvVolts   = ocv.volts;
+        rs.lastOcvTempC   = g_temp_c;
+        rs.lastOcvEpoch   = Store.epochNow();
+        rs.lastOcvRestedS = restedMs / 1000u;
+        rs.ocvMethod      = (uint8_t)ocv.method;
+        rs.ocvV0          = ocv.v0;
+        rs.ocvV1          = ocv.v1;
+        rs.ocvV2          = ocv.v2;
+        // ⚠️ KEPT EVEN ONCE THE TRUE READING SUPERSEDES IT. Having the
+        // prediction and the 12-hour truth for the SAME rest is what turns the
+        // CDR's 0.3% into something measurable on this battery rather than
+        // cited from a slide.
+        rs.ocvExtrapolated = ocv.extrapolated;
+
+        LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
+            ocv.method == ocvw::Method::TrueRested ? "12h rest" : "extrapolation",
+            "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ")");
+      }
     }
   } else {
     g_resting_since_ms = 0;
+    g_last_ocv_method = ocvw::Method::None;
+    g_ocv.reset();
   }
 
   // Publish what BLE reports. Written as whole words; see Live.h.

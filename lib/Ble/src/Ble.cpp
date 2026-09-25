@@ -66,7 +66,11 @@ static constexpr uint16_t SIZE_STATUS      = 40;
 // The raw estimator accumulators. 80 bytes, well inside one MTU-247 read, so
 // the phone gets a consistent snapshot in a single ATT transaction rather than
 // stitching one together across several.
-static constexpr uint16_t SIZE_RAW_STATE   = 80;
+// ⚠️ GREW FROM 80 TO 96 FOR THE OCV PROVENANCE. The app checks the length, so
+// an older app talking to this board gets a short-read and returns null rather
+// than decoding 96 bytes as 80 and reporting nonsense - which is why
+// decodeRawState checks rather than trusts.
+static constexpr uint16_t SIZE_RAW_STATE   = 96;
 
 // Telemetry flag bits (TFlag).
 static constexpr uint8_t TF_ENGINE_RUNNING    = 1 << 0;
@@ -632,8 +636,12 @@ static void publishRawState() {
   put_u32(b, 60, r.stateSavedAt);
   put_u32(b, 64, r.reboots);
   put_f32(b, 68, r.ratedCca);
-  // 72..77 reserved for the next accumulator, so adding one does not move
-  // every offset the app already decodes.
+  // The OCV provenance, in the space reserved for exactly this.
+  put_u8 (b, 72, r.ocvMethod);
+  put_f32(b, 76, r.ocvV0);
+  put_f32(b, 80, r.ocvV1);
+  put_f32(b, 84, r.ocvV2);
+  put_f32(b, 88, r.ocvExtrapolated);
   put_u16(b, SIZE_RAW_STATE - 2, crc16_ccitt(b, SIZE_RAW_STATE - 2));
   g_raw_state->setValue(b, SIZE_RAW_STATE);
 }
