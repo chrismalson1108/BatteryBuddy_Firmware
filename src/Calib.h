@@ -142,7 +142,7 @@ class CalibClass {
  private:
   void load();
   // v1 -> v2 NVS migration; see the long note on the definition.
-  void migrateV1ToV2();
+  void migrateStoredTrim(uint32_t from);
   uint32_t cal_at_ = 0;
   bool     v_calibrated_ = false;
 

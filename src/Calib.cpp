@@ -32,12 +32,16 @@ constexpr const char *kKeyVCal   = "vcal";    // has voltage ever been calibrate
 // magic is reset to defaults rather than reinterpreted, because silently
 // reading an old number under a new meaning is how a calibrated board starts
 // lying.
-constexpr uint32_t kMagic = 0x42420002;
+constexpr uint32_t kMagic = 0x42420003;
 
 // v1 stored a voltage trim measured against a kVoltageScale that did NOT
 // include the ADC's PGA loading correction, so every v1 board carries
 // v_gain_ ~= 1.0055 that is now compiled in. See migrateV1ToV2().
 constexpr uint32_t kMagicV1 = 0x42420001;
+// v2 stored a trim fitted against kVoltageScale = 15.3845, i.e. the divider
+// read as 14.3k/1k. R4 is 14.0k (VoltScale.h has the BOM evidence), so the
+// scale is now 15.0828 and a v2 trim is 2.00% out against it. See migrate().
+constexpr uint32_t kMagicV2 = 0x42420002;
 
 const char *const kRule = "----------------------------------------";
 
@@ -64,7 +68,7 @@ void CalibClass::load() {
   // is simply expressed against the old scale. Throwing it away would silently
   // un-calibrate every board already in a car, and the replacement default
   // reads plausibly - which is the failure mode this module exists to avoid.
-  const bool migrating = (magic == kMagicV1);
+  const bool migrating = (magic == kMagicV1 || magic == kMagicV2);
   if (magic != kMagic && !migrating) {
     stored_ = false;
     if (magic != 0)
@@ -82,54 +86,64 @@ void CalibClass::load() {
   v_calibrated_  = prefs.getBool(kKeyVCal, false);
   zeroed_   = prefs.getUChar(kKeyZeroed, 0) != 0;
 
-  if (migrating) migrateV1ToV2();
+  if (migrating) migrateStoredTrim(magic);
 }
 
 /**
- * v1 -> v2: divide the ADC's PGA loading out of the stored voltage trim.
+ * Re-express a stored `cal volts` trim against today's kVoltageScale.
  *
- * Until 2026-09-25 kVoltageScale was the bare divider ratio, so `cal volts`
- * on a good board fitted a trim of about 1.0055 - and 1.0055 was not a
- * property of THAT board, it was the switched-capacitor input loading that
- * every board built from this schematic has. It is now in kVoltageScale.
+ * A trim is fitted by comparing the board against a meter, so it absorbs
+ * whatever the compiled scale was wrong by AT THAT MOMENT. Change the scale and
+ * the trim is no longer a correction for anything - the product of the two is
+ * what the board actually reads, so the scale change lands in full on every
+ * calibrated board unless the trim moves the other way by the same factor.
  *
- * Applying both would read 1.1% HIGH, which on a 12.6 V battery is 140 mV, and
- * the OCV curve spans 0.98 V end to end - so about fourteen points of state of
- * charge, in the direction that calls a tired battery healthy. Dividing the
- * stored trim by the same constant leaves the TOTAL correction bit-identical
- * to what the board was reading before the update, so nothing needs
- * re-calibrating and the migration is invisible in the readings.
+ *   v1  kVoltageScale = 15.30     bare divider ratio, no PGA loading
+ *   v2  kVoltageScale = 15.3845   PGA loading compiled in, divider read 14.3k
+ *   v3  kVoltageScale = 15.0828   divider corrected to 14.0k (the BOM part)
+ *
+ * Multiplying by old/new leaves the TOTAL correction bit-identical, so nothing
+ * needs recalibrating and the update is invisible in the readings. That is the
+ * point: an uncalibrated board gains 2.00% accuracy, and a calibrated one does
+ * not move at all, because it was already right.
+ *
+ * !! THIS REPLACED migrateV1ToV2(), WHICH DIVIDED BY kPgaLoadingTrim - a LIVE
+ * constant. That worked only while the constant still held the value the v1
+ * trim had been fitted against; correcting the divider changed it, and the v1
+ * path would then have applied a number that was never compiled into any
+ * firmware. The historical scales are frozen literals in VoltScale.h for
+ * exactly this reason, and a v1 board is taken all the way to v3 in one step
+ * rather than chained through an intermediate that no longer exists.
  *
  * It writes back immediately: a migration that lives only in RAM re-runs on
- * every boot from the stored v1 value, which is harmless - but a HALF-written
- * one is not, and that is what the rollback below is for.
+ * every boot from the stored value, which is harmless - but a HALF-written one
+ * is not, and that is what the rollback below is for.
  *
  * !! THE PARTIAL WRITE IS THE DANGEROUS CASE, AND IT IS CREATED BY save()'s
  * OWN ORDERING. save() commits the magic LAST on purpose (see the note on it)
  * so that an interrupted write cannot leave a valid magic over junk. Here that
  * ordering inverts the risk: if the trim persists and the magic does not, the
- * store holds an ALREADY-DIVIDED trim under a v1 magic, and the next boot
- * divides it a second time. The board then reads 0.549% LOW - same magnitude
- * as the bug this migration exists to prevent, opposite sign, and just as
- * invisible.
+ * store holds an ALREADY-SCALED trim under the old magic, and the next boot
+ * scales it a second time - same magnitude, invisible, and now compounding.
  *
- * So a failed save is rolled back to the v1 value. The store stays
- * consistently v1, the retry next boot is clean, and this boot's readings are
- * correct either way because v_gain_ in RAM is already migrated.
+ * So a failed save is rolled back. The store stays consistently at its old
+ * version, the retry next boot is clean, and this boot's readings are correct
+ * either way because v_gain_ in RAM is already migrated.
  */
-void CalibClass::migrateV1ToV2() {
+void CalibClass::migrateStoredTrim(uint32_t from) {
+  const float was = (from == kMagicV1) ? kVoltageScaleV1 : kVoltageScaleV2;
   const float before = v_gain_;
-  v_gain_ = before / kPgaLoadingTrim;
-  LOG("Calib: migrating v1 -> v2, voltage trim", before, "->", v_gain_,
-      "(PGA loading is compiled in now; total correction unchanged)");
+  v_gain_ = before * (was / kVoltageScale);
+  LOG("Calib: migrating", from, "->", kMagic, "voltage trim", before, "->",
+      v_gain_, "(scale", was, "->", kVoltageScale, "total correction unchanged)");
   if (save()) return;
 
-  // Put the v1 value back so the store cannot be left half-migrated. If this
+  // Put the old value back so the store cannot be left half-migrated. If this
   // write fails too the store is untouched anyway - the trim only ever got
   // there through save(), which just told us it did not complete.
   const bool reverted = prefs.putFloat(kKeyVGain, before) > 0;
   LOG("Calib: !! MIGRATION DID NOT PERSIST -", reverted
-          ? "stored trim rolled back to v1, will retry next boot"
+          ? "stored trim rolled back, will retry next boot"
           : "ROLLBACK ALSO FAILED - run `cal` and check the stored trim");
   LOG("Calib:    readings this boot are correct; v_gain_ in RAM is migrated");
 }
