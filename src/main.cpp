@@ -31,7 +31,9 @@
 #include "Calib.h"          // NVS-backed calibration -> Calib.<command>()
 #include "Sampler.h"        // continuous acquisition + crank capture -> Sampler.<command>()
 #include "CarState.h"
+#include "Live.h"
 #include "Clock.h"
+#include "Estimate.h"
 #include "Soc.h"
 #include "Store.h"          // LittleFS persistence for cranks and the slow log
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
@@ -164,6 +166,13 @@ static car::State      g_last_state = car::State::Unknown;
 static float           g_temp_c = NAN;       // refreshed ~1 Hz by the monitor poll
 static uint32_t        g_duty_mark_ms = 0;
 static bool            g_adc_parked = false;
+static uint16_t        g_last_crank_count = 0;
+static float           g_r0_smoothed = NAN;
+// ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
+// a healthy battery of THIS rating should show, so with no rating there is no
+// scale and no SOH - which is why this starts at zero and gates the whole
+// block rather than defaulting to some typical value.
+static float           g_battery_cca = 0.0f;
 
 /**
  * Put the ADC in STANDBY for the idle part of the duty cycle.
@@ -211,6 +220,35 @@ static void pollEstimators() {
   if (now - g_window_started_ms >= 60000u) {
     g_window_started_ms = now;
     g_soc.closeWindow();
+  }
+
+  // Publish what BLE reports. Written as whole words; see Live.h.
+  live::Estimates& est = live::get();
+  est.carState = (uint8_t)st;
+  if (g_soc.anchored()) est.socPct = g_soc.soc();
+
+  // ⚠️ SOH ONLY FROM A CRANK THAT PASSES THE CDR's GATES: SOC > 70%, T > 0 C,
+  // and the car rested beforehand. An R0 measured on a half-flat battery, or a
+  // cold one, or one still warm from the last start, is not a health
+  // measurement - it is a measurement of those conditions. Publishing it anyway
+  // is how a sound battery gets condemned in January.
+  const uint16_t nCranks = Sampler.crankCount();
+  if (nCranks != g_last_crank_count) {
+    g_last_crank_count = nCranks;
+    CrankMeta m{};
+    if (Store.loadCrankMeta(0, &m) && isfinite(m.r_int) && m.r_int > 0.0f) {
+      const bool socOk  = !isfinite(est.socPct) || est.socPct > 70.0f;
+      const bool tempOk = !isfinite(g_temp_c)   || g_temp_c   > 0.0f;
+      if (socOk && tempOk && g_battery_cca > 0.0f) {
+        const float r25 = est::normaliseR0(m.r_int, isfinite(g_temp_c) ? g_temp_c : 25.0f);
+        g_r0_smoothed  = est::smoothR0(r25, g_r0_smoothed);
+        est.r0Ohm      = g_r0_smoothed;
+        est.sohPct     = est::sohFromR0(g_r0_smoothed, est::rNewFromCca(g_battery_cca));
+        LOG("SOH:", est.sohPct, "% from R0", g_r0_smoothed * 1000.0f, "mOhm at", g_temp_c, "C");
+      } else {
+        LOG("SOH: crank ignored - SOC", est.socPct, "% temp", g_temp_c, "C (CDR gates)");
+      }
+    }
   }
 
   if (st != g_last_state) {

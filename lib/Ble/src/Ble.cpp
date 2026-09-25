@@ -1,5 +1,8 @@
 #include "Ble.h"
 
+#include "../../../src/Live.h"
+#include "../../../src/Version.h"
+
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -497,7 +500,11 @@ void Ble::begin() {
     uint8_t b[SIZE_DEVICE_INFO] = {0};
     put_u8 (b, 0, CONTRACT_VERSION);
     put_u8 (b, 1, 1);                      // hardware "V1"
-    put_u8 (b, 2, 0); put_u8(b, 3, 3); put_u8(b, 4, 0);   // firmware 0.3.0
+    // ⚠️ FROM Version.h, NOT LITERALS. These were three hardcoded bytes that
+    // nobody ever incremented, so every build since the first reported 0.3.0
+    // and the app dutifully showed it - asserting that two different binaries
+    // were the same one.
+    put_u8 (b, 2, fwver::kMajor); put_u8(b, 3, fwver::kMinor); put_u8(b, 4, fwver::kPatch);
     memcpy(b + 6, mac, 6);                 // deviceId, 6 bytes
     put_u16(b, 12, 3906);                  // sampleRateHz
     put_u16(b, 14, kCrankCapacity);        // crankCapacity
@@ -554,9 +561,14 @@ void Ble::notifyTelemetry() {
   // alerts that exist to catch a car being drained overnight could not fire.
   else if (isfinite(mv))                flags |= TF_AT_REST;
   if (g_epoch_at_boot)                  flags |= TF_TIME_SYNCED;
-  // SOC and SOH are deliberately NOT flagged valid. Nothing computes them yet,
-  // and the contract makes those bits the app's signal to show a number at all.
-  // Setting them would put an invented state of charge in front of a user.
+  // ⚠️ THESE BITS ARE THE APP'S PERMISSION TO SHOW A NUMBER AT ALL, so they
+  // follow the estimate rather than being set optimistically. The coulomb
+  // tracker refuses to report until it has been anchored to a real OCV, and no
+  // SOH exists until a crank has passed the CDR's gates - so NaN here is the
+  // normal state of a freshly powered board, not a failure.
+  const live::Estimates& est = live::get();
+  if (isfinite(est.socPct)) flags |= TF_SOC_VALID;
+  if (isfinite(est.sohPct)) flags |= TF_SOH_VALID;
 
   uint8_t b[SIZE_TELEMETRY] = {0};
   put_u8 (b, 0, CONTRACT_VERSION);
@@ -577,8 +589,9 @@ void Ble::notifyTelemetry() {
   // number rather than showing up as a missing one. INT16_MIN is -327.68 C,
   // outside anything a battery can be, and the app maps it to null.
   put_i16(b, 14, isfinite(t) ? (int16_t)lroundf(t * 100.0f) : (int16_t)INT16_MIN);
-  put_u16(b, 16, 0);                                   // soc, not valid
-  put_u16(b, 18, 0);                                   // soh, not valid
+  // Permille, matching the contract's socRaw/1000 on the app side.
+  put_u16(b, 16, isfinite(est.socPct) ? (uint16_t)lroundf(est.socPct * 10.0f) : 0);
+  put_u16(b, 18, isfinite(est.sohPct) ? (uint16_t)lroundf(est.sohPct * 10.0f) : 0);
   put_i32(b, 20, (int32_t)lround(a.net_as / 3.6));     // netAh in milli-Ah
   put_u16(b, 24, Sampler.crankCount());
   seal(b, SIZE_TELEMETRY);                             // CRC at 26..27
