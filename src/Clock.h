@@ -1,0 +1,72 @@
+// Wall-clock time that survives sleep, and knows how much to be trusted.
+//
+// ⚠️ `epoch_at_boot + millis()/1000` DOES NOT SURVIVE SLEEP, AND THAT IS WHY
+// THIS EXISTS. Store.cpp built every timestamp that way. millis() is uptime, so
+// the moment the board starts sleeping between samples - which is the whole
+// point of the power work - every stamp silently under-counts by exactly the
+// time spent asleep. Nothing errors; the log just quietly compresses overnight
+// into a few minutes, which is undetectable afterwards and ruins the one
+// measurement that needs a long baseline: the OCV recovery windows.
+//
+// settimeofday/gettimeofday is the documented ESP-IDF path and is maintained
+// across BOTH light and deep sleep from the RTC. Hand-rolling an RTC_DATA_ATTR
+// anchor plus slept-duration accounting reimplements it with more ways to be
+// wrong.
+//
+// ⚠️ THE WROOM-32E HAS NO 32.768 kHz CRYSTAL, so the RTC runs off an internal
+// RC oscillator at roughly +/-2-5% and drifts with temperature - under a car
+// bonnet, a lot. That is up to ~30 minutes a day, which is useless for
+// timestamping an overnight rest on its own. The phone is therefore the
+// authority: every BLE connect re-syncs, the drift since the last sync is
+// MEASURED rather than assumed, and a correction is applied going forward.
+
+#pragma once
+#include <stdint.h>
+
+namespace clk {
+
+/** How much to trust a timestamp, for the app to render honestly. */
+enum class Confidence : uint8_t {
+  Never   = 0,  // no sync since power-on; timestamps are 0
+  Fresh   = 1,  // synced within the hour
+  Good    = 2,  // within a day
+  Stale   = 3,  // over a day - could be minutes out
+};
+
+/** Restore the persisted floor. Call once from setup(). */
+void begin();
+
+/** Seconds since the Unix epoch, or 0 if never synced. */
+uint32_t epochNow();
+
+inline bool synced() { return epochNow() != 0; }
+
+/**
+ * Accept the phone's clock.
+ *
+ * Measures drift against our own estimate before adopting it, so the error is
+ * recorded rather than silently erased - that measurement is the only evidence
+ * of how far a long park can wander.
+ */
+void syncFromPhone(uint32_t phoneEpoch);
+
+/** Seconds since the last phone sync, or UINT32_MAX if never. */
+uint32_t secondsSinceSync();
+
+/** Measured drift at the last sync, parts per million. NaN before the second sync. */
+float driftPpm();
+
+Confidence confidence();
+
+/**
+ * Drift correction as parts per million, clamped.
+ *
+ * ⚠️ CLAMPED TO +/-50000 ppm (5%) ON PURPOSE. The correction is derived from
+ * two clock readings, and if either is wrong - a phone with a bad clock, a sync
+ * that straddles a reboot - the computed rate can be arbitrary. An unclamped
+ * gain applied to every future second turns one bad sample into a clock that
+ * runs backwards. 5% is already far beyond the RC oscillator's real spread.
+ */
+float correctionPpm();
+
+}  // namespace clk

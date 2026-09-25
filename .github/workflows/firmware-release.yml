@@ -1,0 +1,118 @@
+# A push to main publishes the firmware, and the app offers it.
+#
+# Chris asked for exactly this: "when we push it to master, does the mobile app
+# recognize that we have a new update available?" It does now, but only because
+# this runs - the app compares the board's version against the newest row in
+# public.firmware_releases, and nothing else ever writes that row.
+#
+# !! THE VERSION GATE IS THE POINT, NOT THE BUILD. Chris: "the master has to
+# have an incremental version update for the firmware." A build published under
+# a version that already exists would be invisible to every phone - the app
+# compares version codes, sees no increase, and reports "up to date" while
+# shipping nothing. That failure is completely silent, so this refuses the push
+# instead. The unique(version_code, channel) constraint backs it up in case the
+# check is ever bypassed.
+#
+# !! IT ALSO RUNS check_ascii.py, WHICH IS WHY CI CAN CATCH A WINDOWS-ONLY BUG.
+# A non-ASCII byte in the partition CSV breaks the build only where the locale
+# encoding is cp1252, so a Linux runner cannot reproduce it natively. The guard
+# inspects bytes rather than relying on the decoder, so it fails here too.
+#
+# SETUP - two repository secrets are required and the workflow refuses without
+# them rather than skipping, because a release pipeline that quietly does
+# nothing is worse than one that is visibly broken:
+#   SUPABASE_URL                 https://<ref>.supabase.co
+#   SUPABASE_SERVICE_ROLE_KEY    service_role key (bypasses RLS; nothing else
+#                                may write firmware_releases)
+
+name: Publish firmware
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'lib/**'
+      - 'platformio.ini'
+      - 'partitions_ota.csv'
+      - '.github/workflows/firmware-release.yml'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Release channel'
+        required: true
+        default: 'beta'
+        type: choice
+        options: [beta, stable]
+
+concurrency:
+  # Two pushes in quick succession would race for the same version row and the
+  # loser would fail on the unique constraint after a full build.
+  group: firmware-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Require the Supabase secrets
+        env:
+          URL: ${{ secrets.SUPABASE_URL }}
+          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then
+            echo "::error::SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set."
+            echo "Without them this job would build and publish nothing, silently."
+            exit 1
+          fi
+
+      - name: Read the version from src/Version.h
+        id: ver
+        run: python3 scripts/release_version.py >> "$GITHUB_OUTPUT"
+
+      - name: Refuse a version that did not increment
+        env:
+          URL: ${{ secrets.SUPABASE_URL }}
+          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          CHANNEL: ${{ inputs.channel || 'stable' }}
+          CODE: ${{ steps.ver.outputs.version_code }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: python3 scripts/release_check.py
+
+      - name: Build
+        run: pio run -e batterybuddy
+
+      - name: Publish
+        env:
+          URL: ${{ secrets.SUPABASE_URL }}
+          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          CHANNEL: ${{ inputs.channel || 'stable' }}
+          CODE: ${{ steps.ver.outputs.version_code }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          GIT_SHA: ${{ github.sha }}
+          NOTES: ${{ github.event.head_commit.message }}
+        run: python3 scripts/release_publish.py
+
+      - name: Keep the binary on the run as well
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ steps.ver.outputs.version }}
+          path: .pio/build/batterybuddy/firmware.bin
+          if-no-files-found: error

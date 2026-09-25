@@ -39,6 +39,8 @@
 #pragma once
 #include <Arduino.h>
 
+#include "VoltScale.h"   // kDividerRatio, kPgaLoadingTrim, kVoltageScale
+
 class AdcSenseClass {
  public:
   // ---- one-time setup -----------------------------------------------------
@@ -49,12 +51,19 @@ class AdcSenseClass {
                  uint8_t cs_pin, uint8_t drdy_pin, uint8_t clkin_pin);
 
   bool isOnline() const { return online_; }
+  uint8_t drdyPin() const { return drdy_; }   // Sampler attaches its interrupt here
 
   // ---- measurements -------------------------------------------------------
   // sample() reads one conversion frame. Returns false if DRDY never asserted
   // within the timeout (which is the symptom of a stopped CLKIN). volts() and
   // amps() return the most recent good frame, or NAN before there is one.
   bool  sample();
+
+  // Same conversion read as sample(), but WITHOUT waiting for DRDY - the caller
+  // already knows a conversion is ready because the DRDY interrupt told it so.
+  // Waiting again would burn a whole sample period per sample and cap the
+  // achievable rate at half the ADC's. Only Sampler should use this.
+  bool  sampleNoWait();
   float volts() const;        // battery volts at the connector
   float amps() const;         // shunt current, + into the battery (charging)
   float shuntMillivolts() const;   // raw drop across the shunt, for sanity checks
@@ -66,9 +75,26 @@ class AdcSenseClass {
   // Average n frames with NO current flowing and keep the result as the zero.
   // The amplifier's own offset plus the ADC's is worth real amps once divided
   // by a 100 uOhm shunt, so this is measured, never assumed.
+  // Measures the zero AND stamps the board temperature it was taken at, both
+  // into NVS. Never call this automatically at boot: on a live vehicle it
+  // would record whatever the alternator is pushing as "no current".
   bool  zeroCurrent(uint16_t n = 256);
-  void  setCurrentZeroCounts(int32_t counts) { i_zero_ = counts; }
-  int32_t currentZeroCounts() const { return i_zero_; }
+  int32_t currentZeroCounts() const;        // as stored
+  int32_t effectiveZeroCounts() const { return zeroNow_; }   // temp-corrected
+
+  // One-point voltage gain trim. Apply a KNOWN voltage to the battery input,
+  // pass it in, and the measured error becomes Calib's gain. Averages n frames.
+  // ⚠️ Only worth doing against a reference BETTER than the divider, which is
+  // 0.05% thin film - a handheld DMM at +/-(0.5% + 2 digits) is ten times worse
+  // and calibrating to it makes the board worse. calibrateVolts() says so if
+  // the correction it computes is larger than the divider's own tolerance.
+  bool  calibrateVolts(float applied_volts, uint16_t n = 64);
+
+  // Re-derive the temperature-corrected zero now. poll() does this at 1 Hz, but
+  // poll() only runs while `mon` is on - so `mon off`, a documented bring-up
+  // mode, used to freeze the correction silently and leave every `read` using
+  // a stale zero. Any path that reports a current outside poll() calls this.
+  void  refreshZeroForTemperature() { updateZeroForTemp(); }
 
   // ---- power ---------------------------------------------------------------
   // STANDBY drops the analog supply from 1.8 mA to 0.3 uA and the digital from
@@ -145,8 +171,10 @@ class AdcSenseClass {
   bool    online_   = false;
   bool    awake_    = true;
   bool    haveData_ = false;
+  void    updateZeroForTemp();    // re-derive zeroNow_ from Calib + temperature
+
   int32_t raw_i_ = 0, raw_v_ = 0;
-  int32_t i_zero_ = 0;            // counts at zero current, from zeroCurrent()
+  int32_t zeroNow_ = 0;           // Calib's zero, corrected for temperature drift
   uint16_t crcPoly_     = 0x1021; // CCITT; probeCrc() may adopt ANSI
   uint8_t  crcCover_    = 9;      // bytes of the frame the CRC covers
   bool     crcEnforce_  = false;  // armed ONLY by a frame the part actually sent

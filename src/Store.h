@@ -1,0 +1,125 @@
+// Store - crank records and the slow log, kept on flash so a brownout during
+// the event does not take the record of it with them.
+//
+// ⚠️ NOT NVS, AND THE REASON MATTERS. NVS is 20 KB in this partition table
+// (huge_app.csv), it is a key-value config store with wear levelling, and it is
+// ALREADY shared between Calib and the BLE bonding database. Eight crank
+// records with their waveforms are 8.6 KB; a slow log at one row a minute is
+// 17 KB a day. Putting either in NVS would crowd out the calibration and the
+// bonds, on a store that was never meant to hold a log.
+//
+// The same partition table already carries a 896 KB `spiffs` partition that
+// nothing has ever used. LittleFS is mounted on it here - LittleFS rather than
+// SPIFFS because it is power-fail safe, which is the entire point on a board
+// whose defining event is a voltage collapse.
+//
+//   void setup() { Store.begin(); }
+//
+// Two files, both append-only ring logs so neither can grow without bound:
+//   /cranks.bin   fixed-size CrankRecord blobs, newest wins when full
+//   /log.bin      12-byte LogSample rows, matching the app's LOG_SAMPLE
+
+#pragma once
+#include <Arduino.h>
+#include "Sampler.h"
+
+// One row of the slow log. 12 bytes, matching SIZE.LOG_SAMPLE in the app's
+// contract so a bulk transfer can ship the file's bytes verbatim.
+struct LogSample {
+  uint32_t epoch_s;   // 0 when the device has never been time-synced
+  // ⚠️ MILLIVOLTS, NOT CENTIVOLTS. The contract's comment calls this field
+  // "v_cv" and the app's decodeLogSamples divides it by 1000, not 100 - and the
+  // canonical vector settles it: 12.61 V encodes as 0x3142 = 12610. Writing
+  // centivolts here put every logged voltage on the phone at a tenth of its
+  // real value, which on a 12 V battery reads as 1.26 V and looks like a dead
+  // cell rather than like a unit error.
+  uint16_t v_mv;      // millivolts
+  int16_t  i_da;      // deci-amps, signed
+  int16_t  t_cc;      // centi-degrees C
+  // 0xFFFF means "not computed". ZERO IS A VALID READING and the app renders it
+  // as a flat 0% state of charge rather than as unknown.
+  uint16_t soc;
+};
+static_assert(sizeof(LogSample) == 12, "LogSample must match the app's 12-byte LOG_SAMPLE");
+
+// How many crank records the flash ring holds. ⚠️ THIS IS PUBLIC BECAUSE THE
+// BLE LAYER HAS TO AGREE WITH IT. It lived in Store.cpp's anonymous namespace
+// while serviceBulk() hardcoded 16, so the transfer scanned half the ring and
+// the other half was unreachable from the app.
+// ⚠️ 12, DOWN FROM 32, BECAUSE A RECORD IS NOW 32.9 KB. 32 of them would be
+// 1.05 MB on an 896 KB partition - it would not fit, and LittleFS would fail
+// the write silently at whatever crank crossed the line. 12 x 32.9 KB = 395 KB
+// alongside a 120 KB log leaves comfortable headroom. Twelve full-resolution
+// cranks is a test session; `crank csv` exports them before the ring wraps.
+constexpr uint8_t kMaxCranksOnDisk = 12;
+
+class StoreClass {
+ public:
+  bool begin();
+  bool mounted() const { return mounted_; }
+
+  // ---- cranks --------------------------------------------------------------
+  bool saveCrank(const CrankRecord &c);
+  uint16_t crankCount() const;
+  // Newest first. Returns false if there is no record at that index.
+  bool loadCrank(uint8_t index_from_newest, CrankRecord *out) const;
+
+  // ⚠️ READS ONLY THE SCALARS - USE THIS WHEREVER THE WAVEFORM IS NOT NEEDED.
+  // A CrankRecord is 32.9 KB at 8192 points, and declaring one on the BLE or
+  // console task stack (4 KB) overflows it. CrankMeta is the base class, so its
+  // fields are the first 96 bytes of the stored record and can be read alone.
+  bool loadCrankMeta(uint8_t index_from_newest, CrankMeta *out) const;
+
+  // ⚠️ ONE SHARED 32.9 KB SCRATCH RECORD, ON THE HEAP, FOR EVERY READER THAT
+  // NEEDS A WAVEFORM. A CrankRecord cannot be a local (4 KB task stacks) and
+  // cannot be a static either - three of them overflowed dram0_0_seg, which
+  // holds far less than the chip's 320 KB of RAM suggests. The console dump and
+  // the BLE waveform transfer are both brief and neither is re-entrant, so one
+  // buffer serves both. Returns nullptr if the heap cannot give it up, and
+  // every caller must check rather than assume.
+  CrankRecord *scratch();
+  void clearCranks();
+
+  // Highest seq ever written to flash. The Sampler seeds its counter from this
+  // so sequence numbers stay monotonic ACROSS REBOOTS - see the warning in
+  // Sampler::begin().
+  uint32_t highestCrankSeq() const;
+
+  // ---- slow log ------------------------------------------------------------
+  // Call from loop(); writes a row every intervalSeconds.
+  void poll();
+  void setLogInterval(uint16_t seconds);
+  uint16_t logInterval() const { return log_interval_s_; }
+  uint32_t logRows() const;
+  void clearLog();
+
+  // Reads rows into a caller buffer, oldest first. Returns how many were read.
+  uint16_t readLog(uint32_t first_row, LogSample *out, uint16_t max) const;
+
+  // Dumps the log to the console as CSV, for pasting straight into Excel.
+  void printCsv(uint32_t max_rows = 0) const;
+
+  void printStatus() const;
+
+  // The device's wall clock, set by the app's SetTime command. 0 = never synced.
+  // Persists the resulting time to NVS so a reboot does not drop back to 0 -
+  // see the note in begin().
+  // ⚠️ BOTH NOW DELEGATE TO clk:: AND MUST NOT GO BACK TO millis(). The old
+  // body was `epoch_at_boot_ + millis()/1000`, and millis() is UPTIME - it does
+  // not advance while the board sleeps. The power work makes sleeping the
+  // normal state of a parked car, so that arithmetic would compress every
+  // overnight rest into the few seconds the board happened to be awake, which
+  // is exactly the measurement the OCV windows depend on. See Clock.h.
+  void setEpochAtBoot(uint32_t e);
+  uint32_t epochNow() const;
+
+ private:
+  bool     mounted_        = false;
+  uint16_t log_interval_s_ = 60;
+  uint32_t last_log_ms_    = 0;
+  uint32_t epoch_at_boot_  = 0;
+  uint32_t last_clock_save_ms_ = 0;
+  CrankRecord *scratch_ = nullptr;
+};
+
+extern StoreClass Store;

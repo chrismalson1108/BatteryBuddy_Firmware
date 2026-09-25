@@ -4,16 +4,36 @@
 
 #include <string.h>
 #include <Wire.h>
+#include <Ble.h>
 #include <Log.h>
 #include <Fault.h>
 
 #include "AdcSense.h"
+#include "Calib.h"
+#include "Sampler.h"
+#include "Store.h"
 #include "TempSense.h"
 
 ConsoleClass Console;
 
 namespace {
 const char* const kRule = "----------------------------------------";
+
+// ⚠️ NOT atof(). atof("abc") and atof("") both return 0.0 and cannot be told
+// from a real "0", so `cal itc banana` silently stored 0 and switched the
+// temperature correction off while reporting success. strtod plus its endptr
+// is the difference between a rejected typo and a calibration quietly undone.
+bool parseNumber(const char *txt, double *out) {
+  if (!txt || !*txt) return false;
+  char *end = nullptr;
+  const double v = strtod(txt, &end);
+  if (end == txt) return false;                 // nothing numeric at all
+  while (*end == ' ' || *end == '\t') ++end;    // trailing spaces are fine
+  if (*end != '\0') return false;               // trailing junk is not
+  if (!isfinite(v)) return false;               // "nan", "inf"
+  *out = v;
+  return true;
+}
 
 // Case-insensitive whole-word compare; the input is already NUL-terminated.
 bool is(const char *a, const char *b) { return strcasecmp(a, b) == 0; }
@@ -70,6 +90,22 @@ void ConsoleClass::dispatch(char *line) {
   if (is(line, "help") || is(line, "?")) { help(); return; }
 
   if (is(line, "read")) {
+    // ⚠️ While the Sampler owns the ADC, `read` must NOT take a frame of its
+    // own - two masters on one SPI bus corrupt each other's transfers. The
+    // Sampler already has every conversion, so read its snapshot instead.
+    if (Sampler.running()) {
+      const Aggregates a = Sampler.snapshot();
+      LOG(kRule);
+      LOG("Volts:", a.volts, " Amps:", a.amps, " TempC:", TempSense.readCelsius());
+      LOG("  window Vmin", a.v_min, " Vmax", a.v_max, "   Imin", a.i_min,
+          " Imax", a.i_max);
+      LOG("  ", a.samples, "samples,", a.dropped, "dropped,",
+          (float)(a.net_as / 3600.0), "Ah since anchored");
+      if (a.cranking) LOG("  *** CRANK IN PROGRESS ***");
+      LOG(kRule);
+      return;
+    }
+    AdcSense.refreshZeroForTemperature();   // poll() may be off via `mon off`
     const bool fresh = AdcSense.sample();
     LOG(kRule);
     LOG("Volts:", AdcSense.volts(), " Amps:", AdcSense.amps(),
@@ -92,13 +128,20 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "raw"))  { AdcSense.printRawFrame(); return; }
 
-  if (is(line, "selftest")) { AdcSense.selfTest(); return; }
+  if (is(line, "selftest")) {
+    const bool was = Sampler.running(); if (was) Sampler.stop();
+    AdcSense.selfTest();
+    if (was) Sampler.start();
+    return;
+  }
   if (is(line, "bridge"))   { AdcSense.bridgeTest(); return; }
   if (is(line, "bitbang"))  { AdcSense.bitBangId(); return; }
   if (is(line, "probe")) {
     LOG("This holds each SPI net at a fixed level for 6 s, 48 s in total.");
     LOG("Get the meter ready - it starts now.");
+    const bool was = Sampler.running(); if (was) Sampler.stop();
     AdcSense.probeNets();
+    if (was) Sampler.start();
     return;
   }
 
@@ -116,9 +159,59 @@ void ConsoleClass::dispatch(char *line) {
   }
   if (is(line, "temp"))    { TempSense.printStatus();   return; }
 
+  // cal | cal volts <V> | cal shunt <ohms> | cal itc <counts/degC> | cal reset
+  if (is(line, "cal")) {
+    if (!arg) { Calib.print(); return; }
+    char *val = strchr(arg, ' ');
+    if (val) { *val = '\0'; ++val; while (*val == ' ') ++val; }
+
+    double num = 0.0;
+    if (is(arg, "volts")) {
+      if (!parseNumber(val, &num)) {
+        LOG("usage: cal volts 12.600   (apply a KNOWN voltage first)");
+        return;
+      }
+      const bool was = Sampler.running(); if (was) Sampler.stop();
+      AdcSense.calibrateVolts(static_cast<float>(num));
+      if (was) Sampler.start();
+      Calib.print();
+      return;
+    }
+    if (is(arg, "shunt")) {
+      if (!parseNumber(val, &num)) { LOG("usage: cal shunt 0.0001   (ohms)"); return; }
+      Calib.setShuntOhms(static_cast<float>(num));
+      return;
+    }
+    if (is(arg, "itc")) {
+      if (!val) {
+        LOG("usage: cal itc 35    (ADC counts per degC of current-offset drift)");
+        LOG("  The MAX40056 drifts 500 nV/degC at its input, which is ~35 counts");
+        LOG("  per degC here. The SIGN is per-part and the datasheet does not");
+        LOG("  give it, so this defaults to 0 - no correction - and guessing the");
+        LOG("  sign wrong doubles the error. To measure it: 'zero' cold, warm the");
+        LOG("  board, 'read', and divide the apparent current drift by the");
+        LOG("  temperature change. 0.143 mA of apparent current per degC is one");
+        LOG("  count per degC.");
+        return;
+      }
+      if (!parseNumber(val, &num)) {
+        LOG("cal: '", val, "' is not a number - nothing changed.");
+        return;
+      }
+      Calib.setCurrentTcCountsPerC(static_cast<float>(num));
+      return;
+    }
+    if (is(arg, "reset")) { Calib.reset(); Calib.print(); return; }
+    LOG("usage: cal | cal volts <V> | cal shunt <ohms> | cal itc <n> | cal reset");
+    return;
+  }
+
   if (is(line, "zero")) {
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
+    LOG("This is saved to NVS with the board temperature and survives a reflash.");
+    const bool was = Sampler.running(); if (was) Sampler.stop();
     AdcSense.zeroCurrent();
+    if (was) Sampler.start();
     return;
   }
 
@@ -144,6 +237,60 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "scan")) { scanI2c(); return; }
 
+  if (is(line, "sampler") || is(line, "agg")) { Sampler.printStatus(); return; }
+
+  if (is(line, "crank")) {
+    if (!arg || is(arg, "list")) {
+      LOG("cranks recorded since boot:", Sampler.crankCount(),
+          "  held in RAM:", Sampler.cranksStored(),
+          "  on flash:", Store.crankCount());
+      for (uint8_t i = 0; i < 8; ++i) {
+        const CrankMeta *c = Sampler.crank(i);
+        if (!c) break;
+        LOG("  [", i, "] #", c->seq, " Vmin", c->v_min, "V  Ipeak", c->i_peak,
+            "A  ", c->duration_ms, "ms  Rint", c->r_int * 1000.0f, "mOhm");
+      }
+      LOG("'crank csv' dumps every stored crank as one table for Excel");
+      LOG("'crank dump <n>' prints one crank's waveform; 'crank clear' wipes them");
+      return;
+    }
+    if (is(arg, "clear")) { Sampler.clearCranks(); Store.clearCranks(); return; }
+    if (is(arg, "csv"))   { Sampler.printCrankCsv(); return; }
+    if (is(arg, "dump")) { LOG("usage: crank dump 0   (0 = most recent)"); return; }
+    // "crank dump N"
+    char *num = strchr(arg, ' ');
+    if (num) { *num = '\0'; ++num; while (*num == ' ') ++num; }
+    if (is(arg, "dump") && num) { Sampler.printCrank((uint8_t)atoi(num)); return; }
+    if (is(arg, "trigger") && num) {
+      Sampler.setTrigger((float)atof(num), 12.0f, 500);
+      return;
+    }
+    if (is(arg, "dip") && num) { Sampler.setDipVolts((float)atof(num)); return; }
+    LOG("usage: crank [list] | crank csv | crank dump <n> | crank clear");
+    LOG("       crank dip <volts>      how far the 80 ms average must fall below");
+    LOG("                              the 3 s average. Lower it to catch a");
+    LOG("                              shallower crank. Default 0.4");
+    LOG("       crank trigger <volts>  ceiling - above this the engine is");
+    LOG("                              assumed to be running. Default 12.6");
+    return;
+  }
+
+  if (is(line, "ble")) { BLE.printStatus(); return; }
+
+  if (is(line, "store")) { Store.printStatus(); return; }
+
+  // log | log csv [rows] | log every <seconds> | log clear
+  if (is(line, "log")) {
+    if (!arg) { Store.printStatus(); return; }
+    char *val = strchr(arg, ' ');
+    if (val) { *val = '\0'; ++val; while (*val == ' ') ++val; }
+    if (is(arg, "csv"))   { Store.printCsv(val ? (uint32_t)atol(val) : 0); return; }
+    if (is(arg, "clear")) { Store.clearLog(); return; }
+    if (is(arg, "every") && val) { Store.setLogInterval((uint16_t)atoi(val)); return; }
+    LOG("usage: log | log csv [rows] | log every <seconds> | log clear");
+    return;
+  }
+
   if (is(line, "faults")) {
     LOG("Fault mask:", Hex(Fault.mask()),
         " TempSense:", Fault.raised(FaultId::TempSense),
@@ -167,11 +314,21 @@ void ConsoleClass::help() const {
   LOG("bitbang        clock one frame by hand, bypassing the SPI peripheral");
   LOG("probe          hold each SPI net high/low so you can meter it (48 s)");
   LOG("temp           P3T1755 status block");
-  LOG("zero           re-zero current (no current flowing!)");
+  LOG("zero           re-zero current (no current flowing!) - saved to NVS");
+  LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
+  LOG("               'cal shunt <ohms>', 'cal itc <n>', 'cal reset'");
   LOG("standby | wake ADC low-power state");
   LOG("led r|g|b|off  one channel hard, or 'off' to hold it DARK for meter work");
   LOG("led auto       give the LED back to StatusLed (faults light up again)");
   LOG("mon on|off     pause/resume the 1 Hz background logging");
+  LOG("sampler | agg  live aggregates: Vmin/Vmax/Imin/Imax, charge, sample rate");
+  LOG("crank          list stored cranks");
+  LOG("crank csv      every stored crank as one CSV table (the report export)");
+  LOG("crank dump <n> one crank's full waveform as CSV (n=0 is the newest)");
+  LOG("ble            BLE name, service UUID and stream rate");
+  LOG("store          LittleFS usage, cranks on flash, log rows");
+  LOG("log csv        dump the slow log as CSV to paste into Excel");
+  LOG("log every <s>  set the slow-log interval (0 = off)");
   LOG("scan           I2C bus scan");
   LOG("faults         current fault flags");
   LOG(kRule);

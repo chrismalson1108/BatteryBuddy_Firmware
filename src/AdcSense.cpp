@@ -33,6 +33,9 @@
 #include <Log.h>
 #include <Fault.h>
 
+#include "Calib.h"
+#include "TempSense.h"
+
 AdcSenseClass AdcSense;   // the shared instance declared in AdcSense.h
 
 namespace {
@@ -124,37 +127,46 @@ static_assert(kWords == 4, "frameCrc/frameCalc assume a 4-word frame; a "
 //  bench before anyone believes a reading.
 // =============================================================================
 
-// The ADC itself: +/-1.2 V full scale at gain 1, 24-bit signed.
-constexpr float kAdcFullScaleV = 1.2f;
-constexpr float kVoltsPerCount = kAdcFullScaleV / 8388608.0f;   // 2^23
+// kAdcFullScaleV and kVoltsPerCount are in VoltScale.h, with the divider.
 
 // --- CH1, battery voltage ---------------------------------------------------
-// Divider on the V1 schematic: R4 = 14k from VBAT_IN to AIN1P, R5 = 1k from
-// AIN1P to GND. AIN1N sits at AGND through R6 = 931R, which is there to match
-// the divider's 14k||1k = 933R source impedance, NOT to divide anything.
+// The divider ratio and the ADC's input loading both live in VoltScale.h, as
+// kDividerRatio, kPgaLoadingTrim and kVoltageScale. They moved there on
+// 2026-09-25 for two reasons:
 //
-// ⚠️ So the ratio is R5 / (R4 + R5) = 1/15, and the multiplier is 15.0. Do not
-// compute it from R4 and R6 (0.0611) - that pairs the top of the divider with
-// the other channel's balancing resistor and reads 9% low, which on a 12.6 V
-// battery is 1.1 V, i.e. the difference between "full" and "replace it".
-// ⚠️ R4 IS 14.3k, NOT 14k. The schematic's Value field says "14k" and it is
-// WRONG - the fitted part is ERA-8ARW1432V (LCSC C2692774), whose own
-// description field in the board file reads "14.3 kOhms +/-0.05%". The E96
-// code 1432 is 143 x 10^2. R5 is RNCF1206TKY1K00, 1.00k +/-0.01%.
+//   1. Calib::load() needs kPgaLoadingTrim to migrate a board calibrated
+//      before the loading correction was compiled in. A second literal would
+//      be the "one physical value, two copies" mistake this file already
+//      records having made with the shunt, and the stale half would scale
+//      every voltage on the board.
+//   2. VoltScale.h has no Arduino dependency, so test/voltscale_vectors.cpp
+//      checks the arithmetic on the host.
 //
-// Using 14k gives 15.00 instead of 15.30 and reads every voltage 1.96% LOW:
-// a 12.6 V battery reports 12.35 V. On a lead-acid state-of-charge curve
-// 250 mV is worth roughly twenty percentage points, which is the difference
-// between "charged" and "get it tested" - the exact call this product exists
-// to make. Do not "fix" this back to 14000 because the silkscreen says 14k.
+// Headroom: 1.2 V x 15.384 = 18.46 V, comfortably over a 14.4 V charging rail.
 //
-// R6 corroborates it: the divider's source impedance is 14.3k || 1k = 934.6R
-// and R6 is 931R, the nearest E96 value. Whoever chose R6 was matching 14.3k.
-constexpr float kDividerTopOhms    = 14300.0f;   // R4, ERA-8ARW1432V
-constexpr float kDividerBottomOhms = 1000.0f;    // R5, RNCF1206TKY1K00
-constexpr float kVoltageScale =
-    (kDividerTopOhms + kDividerBottomOhms) / kDividerBottomOhms;   // 15.30
-// Headroom: 1.2 V x 15.30 = 18.36 V, comfortably over a 14.4 V charging rail.
+// !! WHAT CHANGED, AND WHY `cal volts` NOW READS ~1.0000 INSTEAD OF ~1.0055.
+// The PGA's switched-capacitor loading makes the divider read 0.549% low. That
+// is DESIGN, identical on every board built from this schematic - and it was
+// being rediscovered per board by `cal volts` and stored in NVS as though it
+// were a property of that unit. It is now in kVoltageScale.
+//
+// An uncalibrated board therefore reads to within its parts tolerance rather
+// than 0.55% low, which is the whole point: voltage calibration stops being a
+// correction the board cannot work without and becomes a CHECK against a
+// meter. A fitted trim far from 1.0000 now means something is actually wrong
+// with that board, which is why calibrateVolts() still refuses past 1%.
+//
+// !! MIGRATION HAZARD, HANDLED IN Calib::load(). A board calibrated before
+// this change carries v_gain_ ~= 1.0055 measured against the OLD scale. Left
+// alone it would be applied on top of kPgaLoadingTrim and read 1.1% HIGH -
+// about 140 mV, or fourteen points of SOC, in the direction that calls a tired
+// battery healthy. The NVS magic is bumped to 0x42420002 and the stored trim
+// is divided by kPgaLoadingTrim on first boot, which preserves the total
+// correction exactly and needs no re-calibration.
+//
+// The CURRENT channel has the same loading mechanism - R3 + R11 = 2000 Ohm
+// gives 0.588% - and it is absorbed into the shunt value when the current
+// channel is calibrated against a known load. Do not correct for it twice.
 
 // --- CH0, shunt current -----------------------------------------------------
 // ⚠️ ONE NUMBER HERE IS NOT KNOWN FROM THE DESIGN FILES - the shunt. Until it
@@ -168,15 +180,69 @@ constexpr float kVoltageScale =
 //    reads every current exactly 2x high.
 constexpr float kCsaGainVperV = 10.0f;
 
-// 2. Shunt resistance. THE SHUNT IS NOT ON THIS PCB - H1/H2 ("Shunt+/Shunt-")
-//    are terminals for an external one, so its value cannot be read off the
-//    schematic. Set it to whatever is actually bolted in.
-constexpr float kShuntOhms = 0.000100f;   // 100 uOhm - CHANGE TO MATCH YOUR SHUNT
+// 2. Shunt resistance. The shunt is NOT on this PCB - H1/H2 ("Shunt+/Shunt-")
+//    are terminals for an external one, so the value cannot be read off the
+//    schematic. CHOSEN 2026-09-24: 100 uOhm. This was a placeholder carrying
+//    the same number; it is now the real decision, and these are what it buys:
+//
+//      full scale   +/-1.2 V / 10 V/V / 100 uOhm = +/-1200 A
+//      per count    143.05 nV / 10 / 100 uOhm    = 143.05 uA
+//      noise        5.35 uVrms at OSR 1024 gain 1 (datasheet Table 7-1)
+//                   -> 5.35 mA rms, about 35 mA peak-to-peak
+//      averaged     3906 samples (1 s) -> 5.35 mA / sqrt(3906) = 0.09 mA rms
+//
+//    So RESOLUTION is not the limit anywhere: cranking at 400 A uses a third
+//    of range, and a 50 mA parasitic draw is still ~350 counts and nine times
+//    the rms noise.
+//
+//    The limit is the amplifier's OFFSET, which divides by the shunt exactly
+//    as signal does. The MAX40056 is chopper-stabilised, so it is far better
+//    than a plain CSA: VOS +/-5 uV typ, under +/-20 uV max, drifting at
+//    500 nV/degC. At 100 uOhm that is
+//
+//      offset before zeroing   +/-50 mA typ, +/-200 mA worst case
+//      drift after zeroing     5 mA per degC
+//      gain error              0.05% typ, under 0.5% over -40..+125 degC
+//
+//    Cranking and charging are therefore easy - 0.05% of 400 A is 0.2 A. What
+//    is hard is parasitic draw, because a 10 degC change since the last zero
+//    is 50 mA, which is the whole signal. ⚠️ THE FIX IS ON THIS BOARD ALREADY:
+//    record TempSense.readCelsius() when zeroCurrent() runs and correct by
+//    5 mA/degC as the board drifts away from it. Without that, a parasitic
+//    reading is only trustworthy within a few degrees of the zero.
+//
+//    Power in the shunt is I^2 R: 16 W at 400 A, 36 W at 600 A. Brief, but the
+//    shunt must be rated for it and its tempco shows up as a gain error while
+//    it is hot.
+constexpr float kShuntOhms = 0.000100f;   // 100 uOhm, chosen 2026-09-24
 
 // To check: pass a known, steady current (a headlamp bulb and a clamp meter is
 // plenty) and compare amps() with the meter. Any constant ratio means kShuntOhms
 // is wrong. Fix the constant, do not add a fudge factor.
-constexpr float kAmpsPerVolt = 1.0f / (kCsaGainVperV * kShuntOhms);
+// ⚠️ CURRENT POLARITY. The contract is explicit - "amps, signed: + = current
+// INTO the battery (charging)" - and this board reads the opposite way round.
+// Confirmed on a vehicle 2026-09-24: with the alternator running the app
+// reported -16.5 A "discharging", and the crank - the largest DISCHARGE a
+// battery ever sees - produced an upward spike on the current trace. Both
+// backwards.
+//
+// The cause is physical: which way round the two Kelvin sense leads land on the
+// shunt decides the sign, and H1/H2 are unlabelled bare pads. Flipping it here
+// rather than swapping the leads was the owner's call, made with the board
+// already installed on a car.
+//
+// ⚠️ V2 SHOULD FIX THIS IN COPPER, NOT IN CODE, and then this constant goes
+// back to +1. A board whose sense leads are the right way round reads correctly
+// with no firmware convention to remember, and a silkscreen that says which pad
+// is which is what stops the next person getting it wrong.
+constexpr float kCurrentSign = -1.0f;
+
+// Runtime, not constexpr: the shunt lives in Calib so it can be set in the
+// field with `cal shunt` without a rebuild. kShuntOhms above is only the
+// default Calib falls back to.
+inline float ampsPerVolt() {
+  return kCurrentSign / (kCsaGainVperV * Calib.shuntOhms());
+}
 
 // ---- logging ---------------------------------------------------------------
 constexpr float    kLogDeadbandV   = 0.05f;   // reprint when volts move this far
@@ -328,6 +394,8 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
   online_ = ack_ok && id_ok;
 
   if (online_) probeCrc();
+  zeroNow_ = Calib.currentZeroCounts();   // from NVS; NOT measured at boot
+  updateZeroForTemp();                    // and correct it straight away
 
   printStatus();
   if (!online_) {
@@ -543,19 +611,74 @@ bool AdcSenseClass::sample() {
   return false;   // raw_i_/raw_v_ deliberately UNTOUCHED - no stale republish
 }
 
+// sample() without the DRDY wait. Kept deliberately close to sample() so the
+// two cannot drift: if the CRC handling changes in one it must change in both.
+bool AdcSenseClass::sampleNoWait() {
+  if (!online_ || !awake_) { lastFailCrc_ = false; return false; }
+
+  uint8_t tx[kFrameLen] = {0};
+  uint8_t rx[kFrameLen] = {0};
+  writeNull(tx);
+  frame(tx, rx);
+
+  crcLastRx_   = frameCrc(rx);
+  crcLastCalc_ = frameCalc(rx, crcCover_, crcPoly_);
+  const bool ok = (crcLastRx_ == crcLastCalc_);
+  if (ok) { ++crcOk_; crcRun_ = 0; }
+  else {
+    ++crcBad_; ++crcRun_;
+    if (crcRun_ > crcWorst_) crcWorst_ = crcRun_;
+  }
+  if (!ok && crcEnforce_) { lastFailCrc_ = true; return false; }
+
+  raw_i_ = word24(&rx[3]);
+  raw_v_ = word24(&rx[6]);
+  haveData_    = true;
+  lastFailCrc_ = false;
+  return true;
+}
+
 float AdcSenseClass::volts() const {
   if (!haveData_) return NAN;
-  return raw_v_ * kVoltsPerCount * kVoltageScale;
+  return raw_v_ * kVoltsPerCount * kVoltageScale * Calib.voltGain() + Calib.voltOffset();
 }
 
 float AdcSenseClass::shuntMillivolts() const {
   if (!haveData_) return NAN;
-  return ((raw_i_ - i_zero_) * kVoltsPerCount / kCsaGainVperV) * 1000.0f;
+  // Same polarity as amps(), or the two would disagree about which way current
+  // is flowing and the raw number would stop being a check on the scaled one.
+  return ((raw_i_ - zeroNow_) * kVoltsPerCount / kCsaGainVperV)
+         * 1000.0f * kCurrentSign;
 }
 
 float AdcSenseClass::amps() const {
   if (!haveData_) return NAN;
-  return (raw_i_ - i_zero_) * kVoltsPerCount * kAmpsPerVolt;
+  return (raw_i_ - zeroNow_) * kVoltsPerCount * ampsPerVolt();
+}
+
+int32_t AdcSenseClass::currentZeroCounts() const { return Calib.currentZeroCounts(); }
+
+// The amplifier's offset drifts at 500 nV/degC referred to its input, which is
+// 35 ADC counts per degree C whatever shunt is fitted. So a zero taken at one
+// temperature is wrong at another, and at 100 uOhm ten degrees is 50 mA -
+// which is the entire signal when hunting a parasitic drain.
+//
+// Called from poll(), NOT from amps(): amps() is a const accessor that callers
+// use freely, and reading the temperature costs an I2C transaction. Putting it
+// here also keeps zeroCurrent()'s 256-frame loop from doing 256 I2C reads.
+void AdcSenseClass::updateZeroForTemp() {
+  const int32_t z  = Calib.currentZeroCounts();
+  const float   tc = Calib.currentTcCountsPerC();
+  const float   t0 = Calib.currentZeroTempC();
+  if (tc == 0.0f || isnan(t0)) { zeroNow_ = z; return; }   // correction disabled
+  // isnan() alone is not enough. TempSense::readCelsius() returns NAN only when
+  // the address-only ping fails; a sensor that ACKs and then returns rubbish on
+  // the data phase yields a finite, wrong number - which is the likelier
+  // in-car failure, and would extrapolate the zero somewhere absurd. Bound it
+  // to a range a car can actually be in and fall back to the uncorrected zero.
+  const float now = TempSense.readCelsius();
+  if (!isfinite(now) || now < -45.0f || now > 130.0f) { zeroNow_ = z; return; }
+  zeroNow_ = z + static_cast<int32_t>(lroundf((now - t0) * tc));
 }
 
 bool AdcSenseClass::zeroCurrent(uint16_t n) {
@@ -571,11 +694,66 @@ bool AdcSenseClass::zeroCurrent(uint16_t n) {
     LOG("AdcSense: zeroCurrent got only", got, "of", n, "frames - not trusting it");
     return false;
   }
-  i_zero_ = static_cast<int32_t>(sum / got);
-  LOG("AdcSense: current zero =", i_zero_, "counts  (",
-      i_zero_ * kVoltsPerCount * 1000.0f, "mV at the ADC,",
-      i_zero_ * kVoltsPerCount * kAmpsPerVolt, "A apparent )");
+  const int32_t zero = static_cast<int32_t>(sum / got);
+  const float   t    = TempSense.readCelsius();   // stamp it: the zero drifts
+
+  // Report what was measured BEFORE deciding whether to keep it, so a refusal
+  // still tells the operator the number that caused it.
+  LOG("AdcSense: measured", zero, "counts  (",
+      zero * kVoltsPerCount * 1000.0f, "mV at the ADC,",
+      zero * kVoltsPerCount * ampsPerVolt(), "A apparent )");
+
+  if (!Calib.setCurrentZero(zero, t)) {
+    LOG("  zero NOT stored - the previous one is still in use.");
+    return false;
+  }
+  zeroNow_ = Calib.currentZeroCounts();
+
+  if (isnan(Calib.currentZeroTempC()))
+    LOG("  saved, but with no usable board temperature - drift cannot be",
+        "corrected later. Re-zero once the temp sensor is answering.");
+  else
+    LOG("  saved at", Calib.currentZeroTempC(),
+        "degC. Re-zero if the board moves far from that.");
   return true;
+}
+
+// One-point gain trim. Deliberately computes against the RAW reading with
+// Calib's gain excluded, so running it twice in a row converges instead of
+// compounding - a trim that multiplies the previous trim is the classic way a
+// calibration command makes a board progressively wronger.
+bool AdcSenseClass::calibrateVolts(float applied, uint16_t n) {
+  if (!online_) { LOG("cal: ADC offline"); return false; }
+  if (!(applied > 0.5f)) { LOG("cal: apply a real voltage first"); return false; }
+
+  int64_t sum = 0; uint16_t got = 0;
+  for (uint16_t i = 0; i < n; ++i) { if (!sample()) continue; sum += raw_v_; ++got; }
+  if (got < n / 2) { LOG("cal: only", got, "of", n, "frames - not trusting it"); return false; }
+
+  const float untrimmed = (static_cast<float>(sum) / got) * kVoltsPerCount * kVoltageScale;
+  if (!(untrimmed > 0.1f)) { LOG("cal: measured", untrimmed, "V - is the input connected?"); return false; }
+
+  const float gain = applied / untrimmed;
+  const float err  = (untrimmed - applied) / applied * 100.0f;
+  LOG("cal: applied", applied, "V, measured", untrimmed, "V ->", err, "% error");
+
+  // The divider is 0.05% + 0.01% thin film, so anything past a few tenths of a
+  // percent is not the divider being imperfect - it is a wrong constant, a
+  // wrong resistor, or a reference worse than the thing it is calibrating.
+  // ⚠️ REFUSE, do not narrate. This block used to print the warning and then
+  // fall straight through to setVoltGain() - so the commit message claimed the
+  // function "refuses a correction over 1%" while the code only explained
+  // itself and applied it anyway. A warning nobody can act on before the write
+  // has already happened is not a guard.
+  if (fabsf(err) > 1.0f) {
+    LOG("cal: that is more than 1% and the divider's own tolerance is 0.06%.");
+    LOG("     NOT APPLIED. Something is wrong that a gain trim should not paper");
+    LOG("     over - check kDividerTopOhms against the fitted R4, and check that");
+    LOG("     your reference is better than a handheld DMM, which at");
+    LOG("     +/-(0.5% + 2 digits) is ten times worse than these resistors.");
+    return false;
+  }
+  return Calib.setVoltGain(gain);
 }
 
 // ---------------------------------------------------------------------------
@@ -599,8 +777,14 @@ void AdcSenseClass::printStatus() {
 
   const bool fresh = sample();
   LOG("ADC: online   Volts:", volts(), "  Amps:", amps());
-  LOG("  counts  V:", raw_v_, "  I:", raw_i_, "  I-zero:", i_zero_,
+  // Print BOTH zeros when they differ: the stored one and the one actually in
+  // use after temperature correction. A single number hides whether the
+  // correction is doing anything, which is exactly what you want to see.
+  LOG("  counts  V:", raw_v_, "  I:", raw_i_, "  I-zero:", zeroNow_,
       "  shunt:", shuntMillivolts(), "mV");
+  if (zeroNow_ != Calib.currentZeroCounts())
+    LOG("    (zero", Calib.currentZeroCounts(), "stored at", Calib.currentZeroTempC(),
+        "degC, corrected to", zeroNow_, "for the board's temperature now)");
   if (!fresh)
     LOG("  (DRDY did not assert - reading is the previous frame)");
   LOG(kRule);
@@ -634,6 +818,7 @@ void AdcSenseClass::poll() {
 
   if (!awake_) { Fault.set(FaultId::Adc, !online_); return; }
 
+  updateZeroForTemp();   // 1 Hz is plenty for a 5 mA/degC drift
   const bool fresh = online_ && sample();
 
   // A CRC-rejected frame is NOT an absent device: twelve bytes and a DRDY edge
