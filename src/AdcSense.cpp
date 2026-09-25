@@ -127,60 +127,46 @@ static_assert(kWords == 4, "frameCrc/frameCalc assume a 4-word frame; a "
 //  bench before anyone believes a reading.
 // =============================================================================
 
-// The ADC itself: +/-1.2 V full scale at gain 1, 24-bit signed.
-constexpr float kAdcFullScaleV = 1.2f;
-constexpr float kVoltsPerCount = kAdcFullScaleV / 8388608.0f;   // 2^23
+// kAdcFullScaleV and kVoltsPerCount are in VoltScale.h, with the divider.
 
 // --- CH1, battery voltage ---------------------------------------------------
-// Divider on the V1 schematic: R4 = 14k from VBAT_IN to AIN1P, R5 = 1k from
-// AIN1P to GND. AIN1N sits at AGND through R6 = 931R, which is there to match
-// the divider's 14k||1k = 933R source impedance, NOT to divide anything.
+// The divider ratio and the ADC's input loading both live in VoltScale.h, as
+// kDividerRatio, kPgaLoadingTrim and kVoltageScale. They moved there on
+// 2026-09-25 for two reasons:
 //
-// ⚠️ So the ratio is R5 / (R4 + R5) = 1/15, and the multiplier is 15.0. Do not
-// compute it from R4 and R6 (0.0611) - that pairs the top of the divider with
-// the other channel's balancing resistor and reads 9% low, which on a 12.6 V
-// battery is 1.1 V, i.e. the difference between "full" and "replace it".
-// ⚠️ R4 IS 14.3k, NOT 14k. The schematic's Value field says "14k" and it is
-// WRONG - the fitted part is ERA-8ARW1432V (LCSC C2692774), whose own
-// description field in the board file reads "14.3 kOhms +/-0.05%". The E96
-// code 1432 is 143 x 10^2. R5 is RNCF1206TKY1K00, 1.00k +/-0.01%.
+//   1. Calib::load() needs kPgaLoadingTrim to migrate a board calibrated
+//      before the loading correction was compiled in. A second literal would
+//      be the "one physical value, two copies" mistake this file already
+//      records having made with the shunt, and the stale half would scale
+//      every voltage on the board.
+//   2. VoltScale.h has no Arduino dependency, so test/voltscale_vectors.cpp
+//      checks the arithmetic on the host.
 //
-// Using 14k gives 15.00 instead of 15.30 and reads every voltage 1.96% LOW:
-// a 12.6 V battery reports 12.35 V. On a lead-acid state-of-charge curve
-// 250 mV is worth roughly twenty percentage points, which is the difference
-// between "charged" and "get it tested" - the exact call this product exists
-// to make. Do not "fix" this back to 14000 because the silkscreen says 14k.
+// Headroom: 1.2 V x 15.384 = 18.46 V, comfortably over a 14.4 V charging rail.
 //
-// R6 corroborates it: the divider's source impedance is 14.3k || 1k = 934.6R
-// and R6 is 931R, the nearest E96 value. Whoever chose R6 was matching 14.3k.
-constexpr float kDividerTopOhms    = 14300.0f;   // R4, ERA-8ARW1432V
-constexpr float kDividerBottomOhms = 1000.0f;    // R5, RNCF1206TKY1K00
-constexpr float kVoltageScale =
-    (kDividerTopOhms + kDividerBottomOhms) / kDividerBottomOhms;   // 15.30
-// Headroom: 1.2 V x 15.30 = 18.36 V, comfortably over a 14.4 V charging rail.
+// !! WHAT CHANGED, AND WHY `cal volts` NOW READS ~1.0000 INSTEAD OF ~1.0055.
+// The PGA's switched-capacitor loading makes the divider read 0.549% low. That
+// is DESIGN, identical on every board built from this schematic - and it was
+// being rediscovered per board by `cal volts` and stored in NVS as though it
+// were a property of that unit. It is now in kVoltageScale.
 //
-// ⚠️ EXPECT THIS TO READ ABOUT 0.55% LOW BEFORE CALIBRATION, AND DO NOT "FIX"
-// THE DIVIDER FOR IT. The ADC's PGA is a switched-capacitor load, not an ideal
-// input: datasheet Equation 4 gives Zin = 330 kOhm x 4.096 MHz / fMOD at gains
-// 1-4, and with fCLKIN = 8.000 MHz, fMOD = 4.000 MHz, so Zin = 337.9 kOhm here.
-// The divider's differential source impedance is R4||R5 + R6 = 934.6 + 931 =
-// 1865.6 Ohm, which loads against that:
+// An uncalibrated board therefore reads to within its parts tolerance rather
+// than 0.55% low, which is the whole point: voltage calibration stops being a
+// correction the board cannot work without and becomes a CHECK against a
+// meter. A fitted trim far from 1.0000 now means something is actually wrong
+// with that board, which is why calibrateVolts() still refuses past 1%.
 //
-//      error = 1865.6 / (337900 + 1865.6) = 0.549% LOW   (69 mV at 12.6 V)
+// !! MIGRATION HAZARD, HANDLED IN Calib::load(). A board calibrated before
+// this change carries v_gain_ ~= 1.0055 measured against the OLD scale. Left
+// alone it would be applied on top of kPgaLoadingTrim and read 1.1% HIGH -
+// about 140 mV, or fourteen points of SOC, in the direction that calls a tired
+// battery healthy. The NVS magic is bumped to 0x42420002 and the stored trim
+// is divided by kPgaLoadingTrim on first boot, which preserves the total
+// correction exactly and needs no re-calibration.
 //
-// Against the spec MINIMUM Zin the same sum gives 0.60%, so budget 0.55-0.60%.
-// This is a gain term, not an offset, because R6 = 931R deliberately matches
-// the divider's 934.6R and keeps both arms balanced.
-//
-// It matters because 0.55% looks exactly like a wrong divider ratio, and this
-// project has already lost an evening to one - R4 is 14.3k while the schematic
-// Value field says 14k. If `cal volts` computes a trim of about 1.0055, that is
-// this effect and it is correct to apply it. A trim far outside that range is
-// something else, which is why calibrateVolts() refuses past 1%.
-//
-// The current channel has the same mechanism: R3 + R11 = 2000 Ohm gives 0.588%,
-// and it is absorbed into kShuntOhms when the current channel is calibrated
-// against a known load. Do not correct for it twice.
+// The CURRENT channel has the same loading mechanism - R3 + R11 = 2000 Ohm
+// gives 0.588% - and it is absorbed into the shunt value when the current
+// channel is calibrated against a known load. Do not correct for it twice.
 
 // --- CH0, shunt current -----------------------------------------------------
 // ⚠️ ONE NUMBER HERE IS NOT KNOWN FROM THE DESIGN FILES - the shunt. Until it

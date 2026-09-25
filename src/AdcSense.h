@@ -39,6 +39,8 @@
 #pragma once
 #include <Arduino.h>
 
+#include "VoltScale.h"   // kDividerRatio, kPgaLoadingTrim, kVoltageScale
+
 class AdcSenseClass {
  public:
   // ---- one-time setup -----------------------------------------------------

@@ -107,24 +107,42 @@ class CalibClass {
   bool setCalibratedAt(uint32_t epoch);
 
   /**
-   * Has this board had the two calibrations that cannot be defaulted?
+   * Has this board had the calibration that cannot be defaulted?
    *
-   * ⚠️ VOLTAGE GAIN IS THE ONE THAT MATTERS MOST, and it is not obvious why.
-   * The divider is 14k/1k, so 1% resistors give about 1.4% error - 0.18 V on a
-   * 12.6 V battery. The OCV-to-SOC curve spans 11.82 V to 12.80 V for 0 to
-   * 100%, which is 0.98 V end to end. So 0.18 V of uncalibrated divider error
-   * is EIGHTEEN PERCENT of state of charge, silently, for the life of the
-   * install.
+   * ⚠️ ONLY ONE OF THESE TWO IS GENUINELY PER-BOARD, AND IT IS THE ZERO.
+   * This comment claimed the opposite until 2026-09-25 and the correction is
+   * worth keeping, because the wrong version argues for a bench pass on every
+   * install and the right one does not.
    *
-   * The current zero is the other: the amplifier's offset divides by the shunt
-   * exactly as signal does, so +/-20 uV of VOS at 100 uOhm is +/-200 mA - which
-   * is larger than the entire parasitic draw it is meant to measure.
+   * Sort the error by what varies. GAIN is set by the schematic: the divider
+   * ratio, the PGA loading (now compiled into kVoltageScale - see AdcSense.h),
+   * the MAX40056U's fixed 10 V/V, and a shunt that is one part number for the
+   * whole project. Every board built from these files has the same gain by
+   * construction, and what is left is the TOLERANCE of R4 and R5, which are
+   * ERA-8A and RNCF - precision thin film, not the 1% thick film the old
+   * comment costed at eighteen points of SOC. Check a board against a meter
+   * and it should already agree; if it does not, something is wrong with that
+   * board and the trim is hiding a fault rather than calibrating one.
+   *
+   * OFFSET does not work that way. The MAX40056U's input offset is +/-20 uV
+   * worst case, it divides by the shunt exactly as signal does, and at 100
+   * uOhm that is +/-200 mA - larger than the entire parasitic draw it exists
+   * to measure. It is per-part, it has no nominal value to compile in, and no
+   * amount of design care removes it. It is also cheap to fix: open the shunt
+   * circuit, type `zero`, done.
+   *
+   * So the bench procedure is one required step and one check, not two
+   * calibrations - and voltsCalibrated() is retained as the record of whether
+   * the check was ever actually performed, which is a different question from
+   * whether the board reads correctly.
    */
   bool complete() const { return v_calibrated_ && zeroed_; }
   bool voltsCalibrated() const { return v_calibrated_; }
 
  private:
   void load();
+  // v1 -> v2 NVS migration; see the long note on the definition.
+  void migrateV1ToV2();
   uint32_t cal_at_ = 0;
   bool     v_calibrated_ = false;
 
