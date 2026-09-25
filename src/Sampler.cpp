@@ -373,6 +373,18 @@ static void samplerTask(void *) {
         g_live.i_peak = a;
         g_live.i_max  = a;
         g_live.i_at_vmin = a;
+        // ⚠️ THE TIMES ARE CLEARED HERE, BEFORE THE PRE-TRIGGER SCAN, AND THE
+        // ORDER IS THE WHOLE POINT. These four lines sat AFTER the loop below
+        // and wiped the timestamps it had just worked out - so the scan found
+        // the true minimum in the history, recorded when it happened, and then
+        // had the answer overwritten with 0 two lines later. It is the second
+        // independent cause of the same symptom Chris saw (t_vmin_ms,0); fixing
+        // the integer division in the loop was necessary and, on its own,
+        // changed nothing at all.
+        g_live.t_vmin_ms    = 0;
+        g_live.t_ipeak_ms   = 0;
+        g_live.t_recover_ms = 0;
+        g_live.t_catch_ms   = 0;
         // ⚠️ THE FALL BEGINS BEFORE THE TRIGGER DOES, SO THE EXTREMES HAVE TO
         // LOOK BACK. The detector needs ~80 ms of fall to fire and the ring
         // holds 250 ms, so the deepest point of a short sharp dip can already
@@ -398,10 +410,6 @@ static void samplerTask(void *) {
           if (pa < g_live.i_peak) { g_live.i_peak = pa; g_live.t_ipeak_ms = pt; }
           if (pa > g_live.i_max)    g_live.i_max = pa;
         }
-        g_live.t_vmin_ms    = 0;
-        g_live.t_ipeak_ms   = 0;
-        g_live.t_recover_ms = 0;
-        g_live.t_catch_ms   = 0;
         g_live.temp_c = NAN;
         g_live.r_int  = NAN;
         g_clipped_this_crank = false;

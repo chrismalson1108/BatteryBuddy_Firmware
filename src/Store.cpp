@@ -138,6 +138,10 @@ struct CrankRecordV4 {
   uint8_t  reserved[20];
   WaveformPoint wave[1024];
 };
+// ⚠️ THE RING DEPTH EVERY OLD LAYOUT WAS WRITTEN WITH. v1 through v4 all used
+// 32 slots; only the current layout uses kMaxCranksOnDisk (12). A migration
+// reads the OLD file, so it must use the OLD geometry.
+constexpr uint32_t kOldCranksOnDisk = 32;
 constexpr uint32_t kCrankMagicV1 = 0x43524e4b;   // the pre-epoch_s magic
 constexpr uint32_t kCrankMagicV2 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV2);
 constexpr uint32_t kCrankMagicV3 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV3);
@@ -226,9 +230,19 @@ bool migrateCrankRing() {
     // result still reads as 32 valid records, just with the history shuffled.
     // Only matters once a board has taken more than 32 cranks, which is exactly
     // when the history is worth having.
-    const uint32_t first = (old_h.head + kMaxCranksOnDisk - old_h.used) % kMaxCranksOnDisk;
-    for (uint32_t k = 0; k < old_h.used && k < kMaxCranksOnDisk; ++k) {
-      const uint32_t slot = (first + k) % kMaxCranksOnDisk;
+    // ⚠️ THE OLD RING'S CAPACITY, NOT TODAY'S. Every build that wrote a v1-v4
+    // ring had kMaxCranksOnDisk = 32; commit 7bb95dd cut it to 12 in the same
+    // change that grew the record, because 32 x 32.9 KB does not fit the
+    // partition. Using the CURRENT constant as the modulus reads a 32-slot ring
+    // as though it had 12 slots: the starting slot is wrong the moment head or
+    // used exceeds 12, and every file offset after it points at the middle of
+    // some other record. It survives on a nearly-empty ring by arithmetic
+    // accident, which is the worst way for it to survive - it would have looked
+    // fine on the bench and scrambled a full one in the field.
+    const uint32_t old_cap = kOldCranksOnDisk;
+    const uint32_t first = (old_h.head + old_cap - old_h.used) % old_cap;
+    for (uint32_t k = 0; k < old_h.used && k < old_cap; ++k) {
+      const uint32_t slot = (first + k) % old_cap;
       const size_t off = sizeof(RingHeader) + (size_t)slot * src_size;
       if (!in.seek(off)) break;
       void *dst = (from == 1) ? (void *)v1 : (from == 2) ? (void *)v2s

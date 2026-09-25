@@ -190,7 +190,16 @@ static void packCrank(const CrankMeta &c, uint8_t *b) {
   // far past anything the 30 s record cap can produce.
   const uint32_t bw64 = c.bucket_us / 64u;
   put_u8(b, 40, (uint8_t)(bw64 > 255 ? 255 : bw64));
-  put_u8(b, 41, (uint8_t)((c.pre_points > 255) ? 255 : c.pre_points));
+  // ⚠️ UNITS OF FOUR POINTS, BECAUSE 977 DOES NOT FIT A BYTE. kPreBuckets was
+  // raised 250 -> 977 to cover the detector's ~80 ms latency at one conversion
+  // per point, straight past the u8 this field is - and the comment in
+  // Sampler.h that records the constraint is the one I wrote and then violated.
+  // Saturating at 255 told the app there were 255 points of history when there
+  // were 977, shifting EVERY time on the trace by (977-255) x 0.256 ms = 185 ms:
+  // the dip would draw 185 ms late and the trigger line would sit inside the
+  // crank. Four-point units cap at 1020 and cost at most 3 points of rounding,
+  // which is 0.77 ms - smaller than one stored sample was before today.
+  put_u8(b, 41, (uint8_t)((c.pre_points / 4 > 255) ? 255 : c.pre_points / 4));
   // ---- contract v2: what the 44-byte frame had no room for ----------------
   // NaN travels as INT32_MIN, which no real reading can reach: the micro-volt
   // and micro-amp fields saturate at +/-2147483000 in micros_of(). A migrated
