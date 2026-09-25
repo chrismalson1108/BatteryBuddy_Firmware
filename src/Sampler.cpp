@@ -212,8 +212,14 @@ void finishCrank() {
   // filled the waveform was reported as a failure to start even when the engine
   // had caught and the alternator was already up. The record knows whether the
   // current reversed; that is the actual question.
-  if (g_live.t_catch_ms == 0 || g_live.duration_ms >= kLongCrankMs)
-    g_live.flags |= kCflagNoStart;
+  // ⚠️ THE CATCH TEST ALONE. The `|| duration >= kLongCrankMs` arm contradicted
+  // the comment directly above it and mislabelled a SUCCESSFUL long start: a
+  // cold diesel, a flooded engine that eventually fires, anything over three
+  // seconds got NO_START even though the current had reversed and the
+  // alternator was up. The app's isMeasurementGrade() then DISCARDS the record
+  // entirely - so the hardest starts, which are the most diagnostic cranks a
+  // battery ever produces, were the ones excluded from its health.
+  if (g_live.t_catch_ms == 0) g_live.flags |= kCflagNoStart;
 
   // The rest voltage this record is measured against is only as good as the
   // quiet that preceded it. A re-crank seconds after a failed attempt is the
@@ -465,7 +471,10 @@ static void samplerTask(void *) {
           v > (g_v_rest - kRecoverBandV))
         g_live.t_recover_ms = (int32_t)since_ms;
 
-      ++g_live.sample_count;
+      // Saturate: a uint16_t wraps after 16.8 s at 3906 SPS, and a 20-second
+      // no-start would report a few hundred samples - which reads as a trivial
+      // event rather than the worst one the battery has had.
+      if (g_live.sample_count < 65535) ++g_live.sample_count;
       const int32_t raw_i = AdcSense.rawCurrentCounts();
       if (raw_i >= kAdcClipCounts || raw_i <= -kAdcClipCounts)
         g_clipped_this_crank = true;
@@ -497,8 +506,14 @@ static void samplerTask(void *) {
       // The bound is now TIME, and compression carries the window to it.
       const bool too_long = g_crank_len_ms >= kMaxCrankMs;
       if (recovered || too_long) {
-        g_in_crank = false;
+        // ⚠️ finishCrank() FIRST, THEN CLEAR THE FLAG. closeBucket() routes on
+        // g_in_crank, and finishCrank starts by calling it to flush the partial
+        // bucket in progress. Clearing the flag first sent that last bucket -
+        // part of THIS crank - into the pre-trigger ring instead of the record,
+        // so every crank lost its final point and the next record opened with a
+        // stray sample from the previous event in its history.
         finishCrank();
+        g_in_crank = false;
         // Back to the finest width for the next event, and drop the history
         // that belongs to this one - it is already in the record, and carrying
         // it forward would put the tail of one crank in front of the next.

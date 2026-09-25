@@ -73,12 +73,14 @@ constexpr float kCatchFromA = 50.0f;
 //
 // 64 x 4 ms = 256 ms of history: comfortably past the detector's own latency,
 // with real quiet in front of it. Costs 256 bytes of RAM.
-// ⚠️ 250, NOT 256, AND THE CAP IS THE WIRE. pre_points is a u8 in byte 41 of
-// the crank record - bytes 40-41 are the only free space in a 44-byte frame -
-// so a pre-trigger region of 256 buckets would wrap to 0 and the app would
-// render the whole history at positive times, silently. 250 x 1 ms is 250 ms,
-// which is what this needs anyway: comfortably past the detector's own ~80 ms
-// latency with real quiet in front of it.
+// ⚠️ 977 BUCKETS, AND THE WIRE FIELD IS SCALED TO SUIT - DO NOT READ THIS AS A
+// COUNT THAT FITS A BYTE. An earlier version of this comment said the opposite:
+// it capped the ring at 250 because pre_points is a u8 in byte 41. The ring was
+// then raised to 977 to cover the detector's ~80 ms latency at one conversion
+// per point, and the two paragraphs contradicted each other until the wire
+// caught up. packCrank now sends pre_points/4 (cap 1020), so the constraint is
+// 1020 buckets, not 255, and the app multiplies back. Changing either side
+// without the other shifts every timestamp on the trace.
 // 250 conversions = 64 ms at one-per-point. ⚠️ THAT IS SHORTER THAN THE
 // DETECTOR'S OWN ~80 ms LATENCY, so it is sized in TIME and not in points:
 // 977 x 256 us = 250 ms, which is what the pre-trigger has to cover to hold the
