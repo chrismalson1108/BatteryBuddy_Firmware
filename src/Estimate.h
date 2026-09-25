@@ -117,8 +117,23 @@ inline float normaliseR0(float rMeasured, float tempC) {
  *
  * FLAGGED FOR THE TEAM rather than silently chosen - see the report.
  */
-inline float rNewFromCca(float cca) {
+enum class RNewMethod : uint8_t {
+  CcaEndpoint = 0,  // (V_rest - 7.2) / CCA  -- derived, default
+  CdrSlide    = 1,  // 2160 / CCA            -- as literally printed
+};
+
+/** The CDR slide as printed, kept so the two can be compared on real data. */
+inline float rNewCdrSlide(float cca) {
+  return (cca > 1.0f) ? (2160.0f / cca) : NAN;
+}
+
+/** Derived from the CCA definition. See the note above. */
+inline float rNewCcaEndpoint(float cca) {
   return (cca > 1.0f) ? (5.4f / cca) : NAN;
+}
+
+inline float rNewFromCca(float cca, RNewMethod m = RNewMethod::CcaEndpoint) {
+  return (m == RNewMethod::CdrSlide) ? rNewCdrSlide(cca) : rNewCcaEndpoint(cca);
 }
 
 /**

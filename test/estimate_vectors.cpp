@@ -6,6 +6,7 @@
 #include "../src/Estimate.h"
 #include <cstdio>
 #include <cmath>
+#include <initializer_list>
 
 static int fails = 0;
 static void near(const char* what, float got, float want, float tol) {
@@ -83,6 +84,32 @@ int main() {
   near("days until SOH 0", daysToEol(0.0100f, rNew600, slope), 240.0f, 1.0f);
   isnanv("a battery that is not degrading has no ETA", daysToEol(0.0100f, rNew600, 0.0f));
   isnanv("an improving trend has no ETA", daysToEol(0.0100f, rNew600, -1e-6f));
+
+  std::puts("\n-- R_new: the two methods, on the same battery --");
+  // Not a matter of taste, and decidable without a reference battery: a battery
+  // whose measured resistance is exactly what a healthy one of its rating
+  // should show MUST read 100% SOH. That is the definition of the scale.
+  //
+  // The slide's 2160/CCA is unusable under EITHER reading of its units, which
+  // is the strongest evidence it is the coulomb constant pasted by mistake:
+  //   as ohms       -> 3.6 Ohm  for 600 CCA, ~400x too big  -> SOH ~ +200%
+  //   as milliohms  -> 3.6 mOhm for 600 CCA, 2.5x too small -> SOH ~ -50%
+  for (float cca : {400.0f, 600.0f, 800.0f}) {
+    const float rHealthy = 5.4f / cca;                 // a genuinely new battery
+    const float sohEndpoint = sohFromR0(rHealthy, rNewFromCca(cca, RNewMethod::CcaEndpoint));
+    const float rSlideOhm   = rNewCdrSlide(cca);       // taken literally, in ohms
+    const float rSlideMilli = rSlideOhm / 1000.0f;     // charitable reading
+    const float sohSlideOhm   = 100.0f - ((rHealthy - rSlideOhm)   / rSlideOhm)   * 100.0f;
+    const float sohSlideMilli = 100.0f - ((rHealthy - rSlideMilli) / rSlideMilli) * 100.0f;
+    std::printf("  %4.0f CCA new battery:  endpoint %6.1f%%   slide-as-ohm %7.1f%%   slide-as-mOhm %7.1f%%\n",
+                cca, sohEndpoint, sohSlideOhm, sohSlideMilli);
+    if (std::fabs(sohEndpoint - 100.0f) > 0.5f) { fails++; std::puts("    FAIL: endpoint method"); }
+    // Neither reading of the slide may land near the correct 100%.
+    if (std::fabs(sohSlideOhm - 100.0f) < 25.0f || std::fabs(sohSlideMilli - 100.0f) < 25.0f) {
+      fails++; std::puts("    FAIL: a slide reading came out plausible - re-examine the constant");
+    }
+  }
+  std::puts("  -> endpoint is self-consistent; the slide constant is wrong under both unit readings.");
 
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);
   return fails ? 1 : 0;
