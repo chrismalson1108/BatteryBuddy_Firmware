@@ -140,7 +140,13 @@ static int32_t micros_of(float v) {
   const double u = (double)v * 1e6;
   if (u >  2147483000.0) return  2147483000;
   if (u < -2147483000.0) return -2147483000;
-  return (int32_t)u;
+  // ⚠️ ROUND, DO NOT TRUNCATE. A cast floors, and a float never lands exactly
+  // on a decimal: 12.330f is 12.3299999237, so `(int32_t)(v*1e6)` sent
+  // 12329999 uV and every micro-unit field on the wire was biased one LSB LOW,
+  // always in the same direction. Sub-LSB per field, but it is a free
+  // correctness win and it makes the firmware/app round-trip test exact
+  // instead of approximately right.
+  return (int32_t)llround(u);
 }
 
 // Packs a CrankRecord into the app's 44-byte wire form (codec.ts
@@ -161,7 +167,9 @@ static void packCrank(const CrankMeta &c, uint8_t *b) {
   put_i32(b, 16, micros_of(c.v_min));
   put_i32(b, 20, micros_of(c.i_peak));
   put_u32(b, 24, c.duration_ms);
-  put_u32(b, 28, isfinite(c.r_int) ? (uint32_t)(c.r_int * 1e6) : 0);
+  // Same rounding as micros_of, for the same reason - this one is the headline
+  // measurement, so a systematic downward bias is the worst place for it.
+  put_u32(b, 28, isfinite(c.r_int) ? (uint32_t)llround((double)c.r_int * 1e6) : 0);
   put_u16(b, 32, c.cca_est);
   put_i16(b, 34, (c.flags & kCflagTempValid) ? (int16_t)lroundf(c.temp_c * 100.0f) : 0);
   put_u16(b, 36, c.sample_count);
