@@ -30,7 +30,9 @@
 #include "AdcSense.h"       // ADS131M02-Q1 battery V + shunt I -> AdcSense.<command>()
 #include "Calib.h"          // NVS-backed calibration -> Calib.<command>()
 #include "Sampler.h"        // continuous acquisition + crank capture -> Sampler.<command>()
+#include "CarState.h"
 #include "Clock.h"
+#include "Soc.h"
 #include "Store.h"          // LittleFS persistence for cranks and the slow log
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 
@@ -150,14 +152,95 @@ void setup() {
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
 }
 
+// ⚠️ ONE CLASSIFIER AND ONE TRACKER, AT FILE SCOPE, FED FROM THE LOOP. Both
+// carry state across calls - the classifier's rest reference and the tracker's
+// 60-second window - so a fresh instance per iteration would reset them every
+// 20 ms and neither would ever reach a conclusion.
+static car::Classifier g_car;
+static soc::Tracker    g_soc;
+static uint32_t        g_last_estimate_ms = 0;
+static uint32_t        g_window_started_ms = 0;
+static car::State      g_last_state = car::State::Unknown;
+static float           g_temp_c = NAN;       // refreshed ~1 Hz by the monitor poll
+static uint32_t        g_duty_mark_ms = 0;
+static bool            g_adc_parked = false;
+
+/**
+ * Put the ADC in STANDBY for the idle part of the duty cycle.
+ *
+ * ⚠️ NEVER WHILE THE SAMPLER COULD BE MID-CRANK. Only the two parked states
+ * duty-cycle at all (dutyFor returns period 0 elsewhere), so the ADC is
+ * continuous from the first accessory load onward - a starter is never sampled
+ * through a standby gap that this code opened.
+ */
+static void applyDuty(car::State st) {
+  const car::Duty d = car::dutyFor(st);
+  if (d.periodMs == 0) {
+    if (g_adc_parked) { AdcSense.wake(); g_adc_parked = false; }
+    return;
+  }
+  const uint32_t now = millis();
+  const uint32_t phase = (now - g_duty_mark_ms) % d.periodMs;
+  const bool shouldConvert = phase < d.awakeMs;
+  if (shouldConvert && g_adc_parked)        { AdcSense.wake();    g_adc_parked = false; }
+  else if (!shouldConvert && !g_adc_parked) { AdcSense.standby(); g_adc_parked = true;  }
+}
+
+// Feed the estimators from the sampler's aggregates. Called at loop rate; the
+// dt is measured rather than assumed, because loop() is not a fixed period and
+// a coulomb count built on a nominal interval accumulates a systematic error
+// in whichever direction the loop actually runs.
+static void pollEstimators() {
+  const uint32_t now = millis();
+  if (!g_last_estimate_ms) { g_last_estimate_ms = g_window_started_ms = now; return; }
+  const float dt = (now - g_last_estimate_ms) / 1000.0f;
+  if (dt < 0.05f) return;
+  g_last_estimate_ms = now;
+
+  const Aggregates a = Sampler.snapshot();
+  if (!isfinite(a.volts)) return;
+
+  const car::State st = g_car.update(a.volts, a.amps, dt);
+  // ⚠️ THE CACHED TEMPERATURE, NOT readCelsius(). That call is a blocking I2C
+  // transaction; at loop rate it would put ~50 bus transactions a second
+  // alongside the sampler's SPI traffic to feed a value that moves over
+  // minutes. TempSense.poll() already refreshes it about once a second.
+  g_soc.sample(a.amps, g_temp_c, dt);
+
+  // The CDR reports SOC every minute; the window close is what applies it.
+  if (now - g_window_started_ms >= 60000u) {
+    g_window_started_ms = now;
+    g_soc.closeWindow();
+  }
+
+  if (st != g_last_state) {
+    // ⚠️ THE SAMPLE RATE FOLLOWS THE STATE, AND THIS IS THE POWER SAVING. A
+    // parked car does not need 3906 conversions a second; 13 mA sustained is
+    // 9.4 Ah over a 30-day park. Key-on goes straight back to full rate so the
+    // starter is never sampled slowly - a human takes at least half a second
+    // between ACC and the starter, which is the margin this relies on.
+    LOG("Car:", car::name(g_last_state), "->", car::name(st),
+        "at", a.volts, "V", a.amps, "A; ADC duty", car::dutyPercent(st), "%");
+    if (st == car::State::Cranking || st == car::State::Charging) g_soc.startTrip();
+    g_last_state = st;
+    g_duty_mark_ms = now;
+  }
+  applyDuty(st);
+}
+
 void loop() {
   BLE.poll();            // BLE housekeeping (advertising restart, placeholder SoC)
+  pollEstimators();      // car state, coulomb counting, sample-rate policy
   Console.poll();        // serial command line; non-blocking
 
   // `mon off` pauses the background pollers so command output stays readable,
   // and `led r|g|b` takes the pins so StatusLed must stand down while it does.
   if (Console.monitorEnabled()) {
     TempSense.poll();    // ~1 Hz sensor read + fault reporting
+    {
+      const float t = TempSense.readCelsius();
+      if (isfinite(t)) g_temp_c = t;   // cached for the estimators, see pollEstimators
+    }
     // ⚠️ AdcSense.poll() is skipped while the Sampler owns the ADC. Two callers
     // driving the same SPI bus corrupts frames, and the Sampler already has
     // every conversion - a second reader would add nothing but collisions.
