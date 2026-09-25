@@ -1,12 +1,29 @@
-# BatteryBuddy — dual OTA, with the crank filesystem left exactly where it was.
+# BatteryBuddy - dual OTA, with the crank filesystem left exactly where it was.
 #
-# ⚠️ spiffs KEEPS ITS OFFSET AND SIZE (0x310000, 0xE0000). That is not a
+# !! THIS FILE MUST BE PURE ASCII. NO EM DASHES, NO WARNING EMOJI, NO GREEK MU.
+# PlatformIO parses it in _parse_partitions() with a plain open(), which on
+# Windows decodes as cp1252. A UTF-8 "warning sign + variation selector" ends
+# in byte 0x8F, which cp1252 does not define, and the build dies at the LINK
+# step with:
+#
+#   *** [checkprogsize] UnicodeDecodeError : 'charmap' codec can't decode
+#       byte 0x8f in position 93
+#
+# That traceback names checkprogsize and Action.py and never names this file,
+# so it reads as a broken toolchain rather than as a comment character. It
+# cost a build on 2026-09-25. Everything compiled and linked; only the
+# size-check step, which is the first thing to read the CSV, failed. macOS and
+# Linux default to UTF-8 and are entirely happy with it, so this cannot be
+# reproduced on the machine that wrote it. scripts/check-ascii.py fails the
+# build early if it comes back.
+#
+# !! spiffs KEEPS ITS OFFSET AND SIZE (0x310000, 0xE0000). That is not a
 # coincidence, it is the whole reason this split is safe: 0x10000 + 0x180000 +
 # 0x180000 lands precisely on 0x310000, so the 3 MB single app slot becomes two
 # 1.5 MB slots and the LittleFS partition holding every stored crank is not
 # moved by a byte. Re-flashing the new table does not erase it.
 #
-# ⚠️ THE FIRST FLASH OF THIS TABLE MUST BE OVER USB. A partition table cannot
+# !! THE FIRST FLASH OF THIS TABLE MUST BE OVER USB. A partition table cannot
 # be delivered by the OTA mechanism that the table itself creates - the running
 # image would be rewriting the map underneath itself. Every flash after this
 # one can be over the air.
