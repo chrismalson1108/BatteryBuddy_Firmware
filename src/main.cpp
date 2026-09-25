@@ -299,8 +299,22 @@ static void pollEstimators() {
    * against.
    * ----------------------------------------------------------------------- */
   if (st == car::State::Resting) {
-    if (g_resting_since_ms == 0) { g_resting_since_ms = now; g_ocv.reset(); }
+    if (g_resting_since_ms == 0) {
+      g_resting_since_ms = now;
+      g_ocv.reset();
+      // Capture the recovery curve at a resolution worth plotting - see the
+      // note on Store::beginRestCapture.
+      Store.beginRestCapture();
+    }
     const uint32_t restedMs = now - g_resting_since_ms;
+
+    // ⚠️ STOP AFTER THE WINDOWS CLOSE, NOT WHEN THE REST DOES. A parked car
+    // rests for days; logging every 10 s for all of it would fill the 10,000
+    // row ring in 28 hours and throw away the week of history the log is for.
+    // Everything interesting happens in the first 65 minutes.
+    if (Store.restCapturing() && restedMs > ocvw::kW2EndMs + 5u * 60u * 1000u) {
+      Store.endRestCapture();
+    }
 
     // ⚠️ FED EVERY PASS, WHICH IS WHAT MAKES THE WINDOW AVERAGES MEAN
     // ANYTHING. Each of the CDR's windows is twenty minutes; at this loop rate
@@ -361,6 +375,7 @@ static void pollEstimators() {
     g_resting_since_ms = 0;
     g_last_ocv_method = ocvw::Method::None;
     g_ocv.reset();
+    Store.endRestCapture();
   }
 
   // Publish what BLE reports. Written as whole words; see Live.h.

@@ -779,9 +779,37 @@ void StoreClass::setEpochAtBoot(uint32_t e) {
   }
 }
 
+// How fast to log while the OCV windows are open, and for how long. 10 s over
+// 70 minutes is 420 rows - enough to plot the recovery and to re-derive V0, V1
+// and V2 from the raw data rather than trusting the board's arithmetic.
+constexpr uint16_t kRestLogIntervalS = 10;
+
+void StoreClass::beginRestCapture() {
+  if (rest_capture_) return;
+  rest_capture_ = true;
+  base_log_interval_s_ = log_interval_s_;
+  if (log_interval_s_ > kRestLogIntervalS) log_interval_s_ = kRestLogIntervalS;
+  LOG("Store: rest capture - logging every", log_interval_s_, "s for the OCV windows");
+}
+
+void StoreClass::endRestCapture() {
+  if (!rest_capture_) return;
+  rest_capture_ = false;
+  log_interval_s_ = base_log_interval_s_;
+  LOG("Store: rest capture ended - logging every", log_interval_s_, "s");
+}
+
 void StoreClass::setLogInterval(uint16_t seconds) {
+  // ⚠️ DURING A REST CAPTURE THIS SETS WHAT WE GO BACK TO, not what we are
+  // doing now. Otherwise `log every 300` mid-rest would be silently reverted
+  // to 60 when the capture ended, and the user's setting would have vanished.
+  if (rest_capture_) {
+    base_log_interval_s_ = seconds;
+    if (seconds < log_interval_s_) log_interval_s_ = seconds;
+    return;
+  }
   log_interval_s_ = seconds;
-  LOG("Store: logging every", seconds, seconds ? "s" : "s (logging OFF)");
+  base_log_interval_s_ = seconds;
 }
 
 uint32_t StoreClass::logRows() const {

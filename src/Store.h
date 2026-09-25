@@ -138,6 +138,26 @@ class StoreClass {
   void poll();
   void setLogInterval(uint16_t seconds);
   uint16_t logInterval() const { return log_interval_s_; }
+
+  /* ---- the OCV recovery curve, at a resolution worth plotting ----------- *
+   * ⚠️ THE WORRY WAS THAT OCV WOULD BE LOGGED AT CRANK RATE AND FILL THE
+   * FLASH. It is the opposite. Only a crank is a waveform - 8192 points, 32 KB
+   * an event. An OCV stores five numbers: V0, V1, V2, the fit and the method.
+   * Coulomb counting stores two accumulators and eight gains, overwritten.
+   * The only continuous stream is this log at one row a minute, 17 KB a day.
+   *
+   * Which leaves a 65-minute recovery described by SIXTY-FIVE POINTS, and the
+   * interesting part - the fast rise in the first ten minutes, where the fit
+   * is most sensitive - by ten. That is too coarse to plot the curve the CDR
+   * plots, or to check the windows against the raw data afterwards.
+   *
+   * So the log runs FASTER during a rest, not slower: 10 s for the first 70
+   * minutes, which is 390 points and 4.6 KB. One crank waveform is seven times
+   * that. It reverts on its own, so the ring still spans a week.
+   * ----------------------------------------------------------------------- */
+  void beginRestCapture();
+  void endRestCapture();
+  bool restCapturing() const { return rest_capture_; }
   uint32_t logRows() const;
   void clearLog();
 
@@ -164,6 +184,11 @@ class StoreClass {
  private:
   bool     mounted_        = false;
   uint16_t log_interval_s_ = 60;
+  // ⚠️ THE CONFIGURED INTERVAL IS REMEMBERED SEPARATELY. `log every N` on the
+  // console is the user's setting; a rest must not silently become it, and
+  // must not clobber a change made during the rest either.
+  uint16_t base_log_interval_s_ = 60;
+  bool     rest_capture_ = false;
   uint32_t last_log_ms_    = 0;
   uint32_t epoch_at_boot_  = 0;
   uint32_t last_clock_save_ms_ = 0;
