@@ -1,0 +1,112 @@
+// SocStore - what the estimators must not forget across a reboot.
+//
+// Chris: "if it restarts, then so what? If it reboots, then so what?"
+//
+// Today a reboot is not a nothing. soc::Tracker holds the state of charge, the
+// anchored flag, eight learned coulombic-efficiency gains and the trip
+// accumulators, all in RAM. A blown fuse, a battery disconnect, a brownout
+// during a crank - the event this product exists to measure - or an OTA
+// update throws the lot away and restarts from published defaults. The gains
+// take many charge/discharge cycles to become good, so the accuracy of the
+// thing the firmware measures is silently reset by updating the firmware.
+//
+// ⚠️ NVS, NOT LittleFS, AND THE REASON IS THE SAME ONE Store.h GIVES IN
+// REVERSE. Store.h argues a LOG does not belong in NVS: it is a key-value
+// config store, it is 20 KB, and a 17 KB/day log would crowd out the
+// calibration and the BLE bonds. This is the opposite shape - about fifty
+// bytes, rewritten on a slow cadence, and worthless if it is lost - which is
+// exactly what a wear-levelled key-value store is for.
+//
+// ⚠️ THE SAVE CADENCE IS A WEAR BUDGET, NOT A PREFERENCE. NVS pages are rated
+// for ~100k erases. Saving on every 60-second window close is 1440 writes a
+// day; over a three-year install that is 1.6M, well past the rating, and the
+// failure is a flash sector that stops accepting writes. Saving every ten
+// minutes is 158k over the same period across a wear-levelled partition, and
+// the most that can be lost is ten minutes of coulomb counting - which is
+// noise against a battery that takes hours to move a percent.
+//
+//   - periodic: every kSaveIntervalMs, and only when SOC has actually moved
+//   - immediate: after learn(), because a learned gain is expensive to
+//     re-acquire and rare enough that the write costs nothing
+
+#pragma once
+#include <stdint.h>
+#include "Soc.h"
+
+namespace socstore {
+
+/**
+ * ⚠️ AN AGE, NOT JUST A VALUE. The board is unpowered while the car keeps
+ * drawing its parasitic current, so a state of charge restored from a week ago
+ * is a guess and one from ten minutes ago is a measurement. Restoring the
+ * number without the timestamp would let the app present a stale estimate with
+ * the same confidence as a live one - which on a battery monitor is the
+ * failure that matters, because "83%" from last Tuesday is exactly what a flat
+ * battery looks like on the morning it will not start.
+ *
+ * savedAtEpoch is 0 when the clock had never been set, which is itself
+ * meaningful: the age cannot be computed at all, so the value is a hint only.
+ */
+struct Snapshot {
+  float    soc = 0.0f;
+  bool     anchored = false;
+  soc::Gains gains{};
+  double   tripChg = 0.0;
+  double   tripDsg = 0.0;
+  uint32_t savedAtEpoch = 0;
+  uint32_t reboots = 0;        // how many times this board has come up
+};
+
+/** Opens NVS and loads whatever is there. Safe to call before the clock is set. */
+void begin();
+
+/** True if a snapshot was found (as opposed to a virgin board). */
+bool restored();
+
+/** What was loaded. Meaningless unless restored(). */
+const Snapshot& snapshot();
+
+/**
+ * How old the restored state of charge is, in seconds, or -1 when unknowable.
+ *
+ * Unknowable means either no snapshot, or no clock at save time, or no clock
+ * now. All three are "do not present this as current", which is why they share
+ * one sentinel rather than being teased apart by a caller that would only ever
+ * do the same thing with each.
+ */
+int32_t restoredAgeSeconds(uint32_t nowEpoch);
+
+/**
+ * Apply a restored snapshot to a tracker, if it is worth applying.
+ *
+ * ⚠️ REFUSES STALE STATE RATHER THAN TRUSTING IT. Past kMaxRestoreAgeS the
+ * coulomb count has been accumulating parasitic drain that nobody measured, so
+ * the SOC is restored as UNANCHORED - the gains are still taken, because those
+ * are properties of the battery rather than of the moment, and re-learning
+ * them costs cycles.
+ */
+bool applyTo(soc::Tracker &t, uint32_t nowEpoch);
+
+/** Call from loop(). Writes on the cadence described above. */
+void poll(const soc::Tracker &t, uint32_t nowEpoch);
+
+/** Write immediately - after learn(), and before a deliberate reboot. */
+bool saveNow(const soc::Tracker &t, uint32_t nowEpoch);
+
+/** Forget everything. `cal reset`-style, for the bench. */
+bool clear();
+
+void printStatus(uint32_t nowEpoch);
+
+// Ten minutes: see the wear budget above.
+constexpr uint32_t kSaveIntervalMs = 600000u;
+
+// Below this, a restored SOC is close enough to carry on from. Twelve hours is
+// chosen against the parasitic draw this product measures: at the 50 mA a
+// healthy car pulls, twelve hours is 0.6 Ah, about 1% of a 60 Ah battery, and
+// the coulomb counter's own drift over that period is larger. Past it the
+// error is no longer negligible and an unanchored estimate that waits for a
+// real rest is more honest than a confident wrong one.
+constexpr int32_t kMaxRestoreAgeS = 12 * 3600;
+
+}  // namespace socstore

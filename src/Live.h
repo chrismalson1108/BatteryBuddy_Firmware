@@ -24,6 +24,50 @@ struct Estimates {
   uint8_t carState = 0;     // car::State
 };
 
+/* ------------------------------------------------------------------ *
+ * The RAW inputs those estimates were computed from.
+ *
+ * ⚠️ THE BOARD REPORTED ANSWERS AND THREW AWAY THE QUESTIONS. Everything
+ * above is a conclusion: a percentage, a normalised resistance. Once those are
+ * all that leaves the device, no later version of the maths can ever be run
+ * over recorded history - a change to the temperature curve or the efficiency
+ * model applies going forward only, and two methods can never be compared on
+ * the same real data. On a project whose deliverable IS the algorithm, that is
+ * the wrong way round.
+ *
+ * Chris: "we should be doing that with everything that we calculate... so we
+ * can always download and use this data to alter our algorithms."
+ *
+ * So these are the accumulators themselves, unnormalised and undivided:
+ * amp-seconds in and out, the learned gain table, and the rested voltage the
+ * anchor came from with the temperature it was measured at.
+ *
+ * ⚠️ SAME WHOLE-WORD RULE AS ABOVE. Written by the loop task, read from the
+ * BLE callback, no lock. Every field is one 32-bit word. The gain arrays are
+ * read as eight independent words and a torn read would mix two generations of
+ * one table - harmless here, because a gain moves by 10% of its error per
+ * learn and any mixture of two adjacent generations is still a usable table.
+ * ------------------------------------------------------------------ */
+struct RawState {
+  float    tripChgAs = 0.0f;   // amp-seconds INTO the battery this trip
+  float    tripDsgAs = 0.0f;   // amp-seconds OUT, kept negative
+  float    gainsChg[4] = { NAN, NAN, NAN, NAN };
+  float    gainsDsg[4] = { NAN, NAN, NAN, NAN };
+  float    lastOcvVolts = NAN; // the rested terminal voltage the anchor used
+  float    lastOcvTempC = NAN; // and the temperature it was measured at
+  uint32_t lastOcvEpoch = 0;   // 0 = never, or no clock at the time
+  uint32_t lastOcvRestedS = 0; // how long it had been resting
+  uint32_t stateSavedAt = 0;   // epoch of the last NVS snapshot
+  uint32_t reboots = 0;        // how many times this board has come up
+  float    ratedCca = NAN;     // the capacity the tracker is scaled to
+  uint8_t  anchored = 0;
+};
+
+inline RawState& raw() {
+  static RawState r;
+  return r;
+}
+
 /** The one instance. */
 inline Estimates& get() {
   static Estimates e;

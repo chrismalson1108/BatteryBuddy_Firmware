@@ -37,6 +37,19 @@ class Ble {
   uint16_t streamRateMs() const { return stream_ms_; }
 
   const char *deviceName() const { return name_; }
+
+  /* --- the commissioned battery, for the estimators ----------------------- *
+   * ⚠️ IT LIVED ONLY IN THIS FILE AND THAT MADE TWO ESTIMATORS DEAD CODE.
+   * The app commissions a battery, ConfigCallbacks stores the rating in NVS,
+   * and nothing outside Ble.cpp could read it - so main.cpp's g_battery_cca
+   * stayed at its initialiser of 0 for the life of the program, the SOH branch
+   * `g_battery_cca > 0.0f` never once passed, and soc::Tracker was never given
+   * a capacity. Both estimators ran, published nothing, and looked fine.
+   * ------------------------------------------------------------------------ */
+  uint16_t ratedCca() const;
+  uint16_t ratedAh() const;
+  uint8_t  chemistry() const;
+  bool     commissioned() const;
   void printStatus() const;
 
   /**

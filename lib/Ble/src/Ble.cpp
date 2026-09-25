@@ -37,6 +37,7 @@ static constexpr const char *CHR_BULK_DATA    = BB_UUID("0007");   // NOTIFY
 static constexpr const char *CHR_STATUS       = BB_UUID("0008");   // READ|NOTIFY
 static constexpr const char *CHR_OTA_DATA     = BB_UUID("0009");   // WRITE
 static constexpr const char *CHR_OTA_STATUS   = BB_UUID("000a");   // READ|NOTIFY
+static constexpr const char *CHR_RAW_STATE    = BB_UUID("000b");   // READ
 
 // ⚠️ OTA DATA IS ITS OWN CHARACTERISTIC AND NOT AN OPCODE ON CHR_COMMAND.
 // A command frame is opcode + argLen + arg + crc16, and argLen is ONE BYTE -
@@ -62,6 +63,10 @@ static constexpr uint16_t SIZE_DEVICE_INFO = 32;
 static constexpr uint16_t SIZE_TELEMETRY   = 28;
 static constexpr uint16_t SIZE_CONFIG      = 40;
 static constexpr uint16_t SIZE_STATUS      = 40;
+// The raw estimator accumulators. 80 bytes, well inside one MTU-247 read, so
+// the phone gets a consistent snapshot in a single ATT transaction rather than
+// stitching one together across several.
+static constexpr uint16_t SIZE_RAW_STATE   = 80;
 
 // Telemetry flag bits (TFlag).
 static constexpr uint8_t TF_ENGINE_RUNNING    = 1 << 0;
@@ -92,6 +97,7 @@ static volatile bool      g_connected  = false;
 static volatile bool      g_need_adv   = false;
 static BLECharacteristic *g_bulk        = nullptr;
 static BLECharacteristic *g_ota_status  = nullptr;
+static BLECharacteristic *g_raw_state   = nullptr;
 static void notifyOtaStatus();   // defined with the OTA block, below
 static uint32_t           g_epoch_at_boot = 0;   // 0 = never synced
 
@@ -121,6 +127,7 @@ static inline void put_u8 (uint8_t *b, size_t o, uint8_t v)  { b[o] = v; }
 static inline void put_u16(uint8_t *b, size_t o, uint16_t v) { memcpy(b + o, &v, 2); }
 static inline void put_i16(uint8_t *b, size_t o, int16_t v)  { memcpy(b + o, &v, 2); }
 static inline void put_u32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, 4); }
+static inline void put_f32(uint8_t *b, size_t o, float v)    { memcpy(b + o, &v, 4); }
 static inline void put_i32(uint8_t *b, size_t o, int32_t v)  { memcpy(b + o, &v, 4); }
 
 // ---------------------------------------------------------------------------
@@ -572,6 +579,60 @@ class OtaDataCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
+/* ---------------------------------------------------------------------- *
+ * The raw estimator state.
+ *
+ * ⚠️ A READ, NOT A NOTIFY. These move slowly - amp-seconds accumulate over a
+ * drive, a gain changes once per trip - and pushing them at the telemetry rate
+ * would spend the radio on numbers nobody is watching live. The phone reads
+ * them once per sync, which is exactly when it is about to store them.
+ *
+ * ⚠️ FLOATS ARE WRITTEN AS RAW WORDS, NOT ROUNDED TO A FIXED-POINT UNIT like
+ * the telemetry packet does. Telemetry is for display, where deci-amps are
+ * plenty; this is the input to somebody re-deriving an algorithm two months
+ * from now, and quantising it here would silently bound the precision of every
+ * future analysis to whatever seemed sufficient today.
+ * ---------------------------------------------------------------------- */
+static void publishRawState() {
+  if (!g_raw_state) return;
+  const live::RawState &r = live::raw();
+  uint8_t b[SIZE_RAW_STATE] = {0};
+  put_u8 (b, 0, 1);                 // packet version
+  put_u8 (b, 1, r.anchored);
+  put_f32(b, 4,  r.tripChgAs);
+  put_f32(b, 8,  r.tripDsgAs);
+  for (int i = 0; i < 4; i++) {
+    put_f32(b, 12 + i * 4, r.gainsChg[i]);
+    put_f32(b, 28 + i * 4, r.gainsDsg[i]);
+  }
+  put_f32(b, 44, r.lastOcvVolts);
+  put_f32(b, 48, r.lastOcvTempC);
+  put_u32(b, 52, r.lastOcvEpoch);
+  put_u32(b, 56, r.lastOcvRestedS);
+  put_u32(b, 60, r.stateSavedAt);
+  put_u32(b, 64, r.reboots);
+  put_f32(b, 68, r.ratedCca);
+  // 72..77 reserved for the next accumulator, so adding one does not move
+  // every offset the app already decodes.
+  put_u16(b, SIZE_RAW_STATE - 2, crc16_ccitt(b, SIZE_RAW_STATE - 2));
+  g_raw_state->setValue(b, SIZE_RAW_STATE);
+}
+
+/**
+ * ⚠️ REPACK ON EVERY READ. setValue() caches; without this the phone gets
+ * whatever the accumulators were when the service was created at boot, which
+ * for a board that has been awake for a week is a snapshot of nothing. The
+ * cost is ~80 bytes of packing on a characteristic read once per sync.
+ */
+class RawStateCallbacks : public BLECharacteristicCallbacks {
+  void onRead(BLECharacteristic *) override { publishRawState(); }
+};
+
+uint16_t Ble::ratedCca()  const { return g_comm.rated_cca; }
+uint16_t Ble::ratedAh()   const { return g_comm.rated_ah; }
+uint8_t  Ble::chemistry() const { return g_comm.chemistry; }
+bool     Ble::commissioned() const { return g_comm.rated_cca > 0; }
+
 void Ble::startAdvertising() {
   BLEAdvertising *adv = BLEDevice::getAdvertising();
   // ⚠️ THE SERVICE UUID MUST BE IN THE ADVERTISEMENT. bleTransport.ts calls
@@ -698,6 +759,11 @@ void Ble::begin() {
   g_ota_status = svc->createCharacteristic(
       CHR_OTA_STATUS, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   g_ota_status->addDescriptor(new BLE2902());
+
+  g_raw_state = svc->createCharacteristic(
+      CHR_RAW_STATE, BLECharacteristic::PROPERTY_READ);
+  g_raw_state->setCallbacks(new RawStateCallbacks());
+  publishRawState();
 
   // ---- DeviceInfo, static for the life of a boot (codec.ts offsets) --------
   {
