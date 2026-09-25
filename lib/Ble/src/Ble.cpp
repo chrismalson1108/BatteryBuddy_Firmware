@@ -280,8 +280,20 @@ static void publishConfig() {
   put_u32(b, 12, (uint32_t)lroundf(Calib.shuntOhms() * 1e6f));
   put_i32(b, 16, (int32_t)lroundf((Calib.voltGain() - 1.0f) * 1e6f));
   put_i32(b, 20, (int32_t)lroundf(Calib.voltOffset() * 1e6f));
-  put_i32(b, 24, 0);
-  put_i32(b, 28, 0);
+  // ⚠️ CALIBRATION PROVENANCE, NOT JUST THE VALUES. The numbers were already
+  // reported and there was no way to tell a board that had been measured from
+  // one running the compiled-in defaults - and the defaults produce entirely
+  // plausible readings, which is the worst kind of wrong. Byte 28 is the flag
+  // set the app gates commissioning on; bytes 24-27 say when.
+  put_u32(b, 24, Calib.calibratedAt());
+  put_u8 (b, 28, (uint8_t)((Calib.voltsCalibrated() ? 0x01 : 0)
+                         | (Calib.hasZero()         ? 0x02 : 0)
+                         | (Calib.complete()        ? 0x04 : 0)));
+  // Zero temperature as a signed byte: the offset drifts 5 mA per degree C, so
+  // how far the board is from its zero temperature bounds how much a parasitic
+  // reading can be trusted.
+  put_u8 (b, 29, (uint8_t)(int8_t)lroundf(fmaxf(-128.0f, fminf(127.0f, Calib.currentZeroTempC()))));
+  put_u16(b, 30, 0);
   put_u16(b, 32, 0);
   seal(b, SIZE_CONFIG);
   chr->setValue(b, SIZE_CONFIG);

@@ -95,8 +95,38 @@ class CalibClass {
   float currentTcCountsPerC() const { return i_tc_; }
   bool  setCurrentTcCountsPerC(float c);
 
+  /* ---- provenance -------------------------------------------------------- *
+   * ⚠️ A CALIBRATION WITH NO DATE IS A CALIBRATION NOBODY CAN TRUST. The
+   * values were stored and the circumstances were not, so there was no way to
+   * answer "was this board ever calibrated, or is it running the compiled-in
+   * defaults?" - and the defaults are plausible numbers that produce plausible
+   * readings, which is the worst kind of wrong. complete() is what the app
+   * gates commissioning on.
+   * ------------------------------------------------------------------------ */
+  uint32_t calibratedAt() const { return cal_at_; }
+  bool setCalibratedAt(uint32_t epoch);
+
+  /**
+   * Has this board had the two calibrations that cannot be defaulted?
+   *
+   * ⚠️ VOLTAGE GAIN IS THE ONE THAT MATTERS MOST, and it is not obvious why.
+   * The divider is 14k/1k, so 1% resistors give about 1.4% error - 0.18 V on a
+   * 12.6 V battery. The OCV-to-SOC curve spans 11.82 V to 12.80 V for 0 to
+   * 100%, which is 0.98 V end to end. So 0.18 V of uncalibrated divider error
+   * is EIGHTEEN PERCENT of state of charge, silently, for the life of the
+   * install.
+   *
+   * The current zero is the other: the amplifier's offset divides by the shunt
+   * exactly as signal does, so +/-20 uV of VOS at 100 uOhm is +/-200 mA - which
+   * is larger than the entire parasitic draw it is meant to measure.
+   */
+  bool complete() const { return v_calibrated_ && zeroed_; }
+  bool voltsCalibrated() const { return v_calibrated_; }
+
  private:
   void load();
+  uint32_t cal_at_ = 0;
+  bool     v_calibrated_ = false;
 
   float   v_gain_   = 1.0f;
   float   v_off_    = 0.0f;

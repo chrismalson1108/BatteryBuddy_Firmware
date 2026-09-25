@@ -23,6 +23,8 @@ constexpr const char *kKeyIZeroC = "izeroc";
 constexpr const char *kKeyITc    = "itc";
 constexpr const char *kKeyZeroed = "izset";
 constexpr const char *kKeyMagic  = "magic";
+constexpr const char *kKeyCalAt  = "calat";   // epoch of the last full calibration
+constexpr const char *kKeyVCal   = "vcal";    // has voltage ever been calibrated
 
 // Bumped only if the stored layout changes meaning. A board carrying an older
 // magic is reset to defaults rather than reinterpreted, because silently
@@ -61,6 +63,8 @@ void CalibClass::load() {
   i_zero_   = prefs.getInt  (kKeyIZero,  i_zero_);
   i_zero_c_ = prefs.getFloat(kKeyIZeroC, i_zero_c_);
   i_tc_     = prefs.getFloat(kKeyITc,    i_tc_);
+  cal_at_        = prefs.getUInt(kKeyCalAt, 0);
+  v_calibrated_  = prefs.getBool(kKeyVCal, false);
   zeroed_   = prefs.getUChar(kKeyZeroed, 0) != 0;
 }
 
@@ -82,7 +86,9 @@ bool CalibClass::save() {
          && prefs.putInt  (kKeyIZero,  i_zero_)
          && prefs.putFloat(kKeyIZeroC, i_zero_c_)
          && prefs.putFloat(kKeyITc,    i_tc_)
-         && prefs.putUChar(kKeyZeroed, zeroed_ ? 1 : 0);
+         && prefs.putUChar(kKeyZeroed, zeroed_ ? 1 : 0)
+         && prefs.putUInt (kKeyCalAt,  cal_at_)
+         && prefs.putBool (kKeyVCal,   v_calibrated_);
 
   // Read one value back before stamping the magic. A commit can report success
   // and still not land; this costs a single NVS read on a path that only runs
@@ -121,6 +127,11 @@ bool CalibClass::reset() {
 // reads as safer and is not: the one thing a person does after calibrating is
 // unplug the board, and a calibration that has to be confirmed is a
 // calibration that gets lost. Every change says so in the log instead.
+bool CalibClass::setCalibratedAt(uint32_t epoch) {
+  cal_at_ = epoch;
+  return save();
+}
+
 bool CalibClass::setVoltGain(float g) {
   if (!(g > 0.5f && g < 2.0f)) {        // also rejects NAN
     LOG("Calib: refusing a voltage gain of", g, "- expected near 1.0.");
