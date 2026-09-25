@@ -88,6 +88,9 @@ enum : uint8_t {
   // matters most for BEGIN, whose length and checksum decide how the whole
   // transfer is validated.
   CMD_OTA_BEGIN = 0x0A, CMD_OTA_FINISH = 0x0B, CMD_OTA_ABORT = 0x0C,
+  // The phone telling the device how far its data has actually got. See
+  // Store::setDurableSeq - the device cannot see the cloud, so it is told.
+  CMD_SET_ACKED_SEQ = 0x0D, CMD_SET_DURABLE_SEQ = 0x0E,
 };
 
 static BLEServer         *g_server     = nullptr;
@@ -489,6 +492,23 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         } else {
           LOG("BLE: ota finish FAILED -", ota::status().error);
           notifyOtaStatus();
+        }
+        break;
+      case CMD_SET_ACKED_SEQ:
+        if (arglen >= 4) {
+          uint32_t seq; memcpy(&seq, arg, 4);
+          Store.setAckedSeq(seq);
+        }
+        break;
+      case CMD_SET_DURABLE_SEQ:
+        // ⚠️ THIS IS THE ONLY THING THAT LETS A WAVEFORM BE OVERWRITTEN WHILE
+        // AN OLDER ONE SURVIVES, so it is the one command where a wrong value
+        // costs data. Store::setDurableSeq refuses to move backwards and the
+        // frame is CRC-sealed; between them a corrupted or replayed write
+        // cannot free anything it should not.
+        if (arglen >= 4) {
+          uint32_t seq; memcpy(&seq, arg, 4);
+          Store.setDurableSeq(seq);
         }
         break;
       case CMD_OTA_ABORT:

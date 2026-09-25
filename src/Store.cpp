@@ -2,6 +2,7 @@
 
 #include "Store.h"
 #include "Ota.h"
+#include "CrankSlots.h"
 #include "Clock.h"
 
 #include <LittleFS.h>
@@ -18,6 +19,9 @@ namespace {
 const char *const kRule    = "----------------------------------------";
 const char *const kCrankFs = "/cranks.bin";
 const char *const kLogFs   = "/log.bin";
+// The crank HISTORY: summaries only, so months of them fit where a dozen
+// waveforms do. See the note on Store::metaCount().
+const char *const kMetaFs  = "/crankmeta.bin";
 
 // Ring bounds. A log that can grow without limit fills the partition and then
 // fails silently at the worst possible moment, so both files wrap.
@@ -43,6 +47,10 @@ struct RingHeader {
 // back with their fields shifted.
 constexpr uint32_t kCrankMagic =
     (0x424243524e4bULL & 0xFFFFFFFF) ^ (uint32_t)sizeof(CrankRecord);
+// Same discipline as kCrankMagic: the magic carries the struct size, so any
+// change to CrankMeta's layout invalidates the ring rather than reinterpreting
+// old bytes under a new meaning.
+constexpr uint32_t kMetaMagic = 0x4d455441u ^ (uint32_t)sizeof(CrankMeta);
 // ⚠️ VALUE-IDENTICAL TO THE IMPLICIT TRUNCATION THIS REPLACES. "BBLOG" is five
 // bytes and does not fit a uint32_t; the compiler was silently keeping the low
 // four (0x424c4f47) and warning about it. Writing the masked value out changes
@@ -425,6 +433,14 @@ bool StoreClass::begin() {
       LOG("Store: clock restored to a floor of", last,
           "- timestamps are at least this recent until the app re-syncs");
     }
+    acked_seq_   = clock_prefs.getUInt("acked", 0);
+    durable_seq_ = clock_prefs.getUInt("durable", 0);
+    // ⚠️ IF THESE ARE LOST, NOTHING IS DELETED THAT SHOULD NOT BE. Both
+    // defaulting to 0 means no waveform qualifies as durable, so the ring
+    // falls back to overwriting the oldest - the behaviour it had before any
+    // of this existed. Losing the watermarks costs capacity, never data.
+    if (durable_seq_)
+      LOG("Store: durable up to crank #", durable_seq_, ", acked to #", acked_seq_);
   }
 
   LOG("Store: LittleFS mounted,", (uint32_t)(LittleFS.totalBytes() / 1024), "KB total,",
@@ -438,27 +454,305 @@ bool StoreClass::begin() {
 //  cranks
 // ---------------------------------------------------------------------------
 
+bool StoreClass::readSlotMeta(uint32_t slot, CrankMeta *out) const {
+  if (!mounted_ || !out || slot >= kMaxCranksOnDisk) return false;
+  File f = LittleFS.open(kCrankFs, "r");
+  if (!f) return false;
+  const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord);
+  if (f.size() < off + sizeof(CrankMeta)) { f.close(); return false; }
+  f.seek(off);
+  const bool ok = f.read((uint8_t *)out, sizeof(*out)) == (int)sizeof(*out);
+  f.close();
+  return ok;
+}
+
+/**
+ * Slot indices, newest crank first.
+ *
+ * ⚠️ DERIVED FROM seq, NOT FROM THE HEAD POINTER. Slot position stopped
+ * meaning age the moment chooseWaveformSlot was allowed to pick a durable slot
+ * out of the middle of the ring. Twelve 96-byte reads and an insertion sort is
+ * nothing next to a 32 KB record read, and getting this wrong would present
+ * the cranks out of order on the phone - which looks like corrupted data
+ * rather than like a sort.
+ */
+uint8_t StoreClass::orderSlotsByAge(uint32_t *out) const {
+  if (!mounted_ || !out) return 0;
+  slots::Entry e[kMaxCranksOnDisk];
+  CrankMeta m;
+  for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i)
+    if (readSlotMeta(i, &m) && m.seq != 0) { e[i].seq = m.seq; e[i].valid = true; }
+  return (uint8_t)slots::orderByAge(e, kMaxCranksOnDisk, out);
+}
+
+/* ---------------------------------------------------------------------- *
+ * Durability watermarks
+ *
+ * Kept in the clock namespace rather than a third one: two uint32_ts do not
+ * justify their own NVS partition entry, and they share the clock's lifetime
+ * exactly - both are facts about how far this device has got, both are
+ * worthless after a factory reset, and both are written rarely.
+ * ---------------------------------------------------------------------- */
+namespace {
+constexpr const char *kAckedKey   = "acked";
+constexpr const char *kDurableKey = "durable";
+}  // namespace
+
+bool StoreClass::setAckedSeq(uint32_t seq) {
+  // ⚠️ FORWARD ONLY. A phone restored from a backup, or a second phone that
+  // has synced less, must not wind this back.
+  if (seq <= acked_seq_) return false;
+  acked_seq_ = seq;
+  if (clock_ns_open) clock_prefs.putUInt(kAckedKey, seq);
+  return true;
+}
+
+bool StoreClass::setDurableSeq(uint32_t seq) {
+  if (seq <= durable_seq_) return false;
+  // ⚠️ DURABLE IMPLIES RECEIVED. A phone that confirms the cloud has a crank
+  // has necessarily received it, and letting durable run ahead of acked would
+  // make the pair describe an impossible state that later logic has to guess
+  // about. Raise both rather than storing the contradiction.
+  durable_seq_ = seq;
+  if (acked_seq_ < seq) acked_seq_ = seq;
+  if (clock_ns_open) {
+    clock_prefs.putUInt(kDurableKey, durable_seq_);
+    clock_prefs.putUInt(kAckedKey, acked_seq_);
+  }
+  LOG("Store: durable up to crank #", seq, "- waveforms at or below it may be reused");
+  return true;
+}
+
+/**
+ * Which waveform slot the next crank should take, and whether taking it
+ * destroys the only copy of something.
+ *
+ * The decision itself is slots::pickSlot - pure, and tested on the host
+ * because this is the one place in the reclaim that can lose a measurement.
+ * See the long note at the top of CrankSlots.h for why the policy is plain
+ * oldest-first and why a durability-aware preference was written and deleted.
+ */
+uint32_t StoreClass::chooseWaveformSlot(const RingHeader &h) const {
+  slots::Entry e[kMaxCranksOnDisk];
+  CrankMeta m;
+  for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i) {
+    if (readSlotMeta(i, &m) && m.seq != 0) { e[i].seq = m.seq; e[i].valid = true; }
+  }
+
+  bool safe = true;
+  const uint32_t slot = slots::pickSlot(e, kMaxCranksOnDisk, durable_seq_, &safe);
+
+  if (e[slot].valid && !safe) {
+    LOG("Store: !! crank #", e[slot].seq,
+        "is being overwritten and the phone has NOT confirmed it reached the cloud"
+        " (durable up to", durable_seq_, "). Its summary is kept; the waveform is gone.");
+  }
+  (void)h;
+  return slot;
+}
+
+bool StoreClass::readSlotMeta(uint32_t slot, CrankMeta *out) const {
+  if (!mounted_ || !out || slot >= kMaxCranksOnDisk) return false;
+  File f = LittleFS.open(kCrankFs, "r");
+  if (!f) return false;
+  const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord);
+  if (f.size() < off + sizeof(CrankMeta)) { f.close(); return false; }
+  f.seek(off);
+  const bool ok = f.read((uint8_t *)out, sizeof(*out)) == (int)sizeof(*out);
+  f.close();
+  return ok;
+}
+
+/**
+ * Slot indices, newest crank first.
+ *
+ * ⚠️ DERIVED FROM seq, NOT FROM THE HEAD POINTER. Slot position stopped
+ * meaning age the moment chooseWaveformSlot was allowed to pick a durable slot
+ * out of the middle of the ring. Twelve 96-byte reads and an insertion sort is
+ * nothing next to a 32 KB record read, and getting this wrong would present
+ * the cranks out of order on the phone - which looks like corrupted data
+ * rather than like a sort.
+ */
+uint8_t StoreClass::orderSlotsByAge(uint32_t *slots) const {
+  RingHeader h{};
+  if (!mounted_ || !slots || !readHeader(kCrankFs, &h, kCrankMagic)) return 0;
+
+  uint32_t seqs[kMaxCranksOnDisk];
+  uint8_t n = 0;
+  CrankMeta m;
+  for (uint32_t slot = 0; slot < kMaxCranksOnDisk && n < h.used + 1; ++slot) {
+    if (!readSlotMeta(slot, &m) || m.seq == 0) continue;
+    // Insertion sort, descending by seq.
+    uint8_t i = n++;
+    while (i > 0 && seqs[i - 1] < m.seq) { seqs[i] = seqs[i - 1]; slots[i] = slots[i - 1]; --i; }
+    seqs[i] = m.seq; slots[i] = slot;
+  }
+  return n;
+}
+
+/* ---------------------------------------------------------------------- *
+ * Durability watermarks
+ *
+ * Kept in the clock namespace rather than a third one: two uint32_ts do not
+ * justify their own NVS partition entry, and they share the clock's lifetime
+ * exactly - both are facts about how far this device has got, both are
+ * worthless after a factory reset, and both are written rarely.
+ * ---------------------------------------------------------------------- */
+namespace {
+constexpr const char *kAckedKey   = "acked";
+constexpr const char *kDurableKey = "durable";
+}  // namespace
+
+bool StoreClass::setAckedSeq(uint32_t seq) {
+  // ⚠️ FORWARD ONLY. A phone restored from a backup, or a second phone that
+  // has synced less, must not wind this back.
+  if (seq <= acked_seq_) return false;
+  acked_seq_ = seq;
+  if (clock_ns_open) clock_prefs.putUInt(kAckedKey, seq);
+  return true;
+}
+
+bool StoreClass::setDurableSeq(uint32_t seq) {
+  if (seq <= durable_seq_) return false;
+  // ⚠️ DURABLE IMPLIES RECEIVED. A phone that confirms the cloud has a crank
+  // has necessarily received it, and letting durable run ahead of acked would
+  // make the pair describe an impossible state that later logic has to guess
+  // about. Raise both rather than storing the contradiction.
+  durable_seq_ = seq;
+  if (acked_seq_ < seq) acked_seq_ = seq;
+  if (clock_ns_open) {
+    clock_prefs.putUInt(kDurableKey, durable_seq_);
+    clock_prefs.putUInt(kAckedKey, acked_seq_);
+  }
+  LOG("Store: durable up to crank #", seq, "- waveforms at or below it may be reused");
+  return true;
+}
+
+/**
+ * Which waveform slot the next crank should take.
+ *
+ * ⚠️ SLOT POSITION NO LONGER IMPLIES AGE, AND THAT IS THE WHOLE MECHANISM.
+ * The ring used to write at head and advance, so the oldest record was always
+ * the next victim - which meant a crank the phone had never seen was
+ * overwritten while a crank already safely in the cloud sat beside it. Order
+ * is now derived by sorting on seq (there are only twelve, at 96 bytes each),
+ * which frees the slot choice to be about DURABILITY instead of position.
+ *
+ * In order: an empty slot, then the oldest slot whose crank is durable, then -
+ * only if nothing is durable - the oldest slot of all, loudly. That last case
+ * is a real loss and the log says so, but refusing the write instead would
+ * discard the NEW crank to protect an older one, which is worse: the newest
+ * measurement is the one that describes the battery today.
+ */
+uint32_t StoreClass::chooseWaveformSlot(const RingHeader &h) const {
+  if (h.used < kMaxCranksOnDisk) return h.used;      // still filling
+
+  uint32_t oldestSlot = 0, oldestSeq = 0xFFFFFFFFu;
+  uint32_t durableSlot = 0, durableSeq = 0xFFFFFFFFu;
+  bool haveDurable = false;
+
+  CrankMeta m;
+  for (uint32_t slot = 0; slot < kMaxCranksOnDisk; ++slot) {
+    if (!readSlotMeta(slot, &m)) continue;
+    if (m.seq < oldestSeq) { oldestSeq = m.seq; oldestSlot = slot; }
+    if (m.seq <= durable_seq_ && m.seq < durableSeq) {
+      durableSeq = m.seq; durableSlot = slot; haveDurable = true;
+    }
+  }
+
+  if (haveDurable) return durableSlot;
+
+  LOG("Store: !! overwriting crank #", oldestSeq,
+      "- its waveform is NOT confirmed in the cloud (durable up to", durable_seq_,
+      "). The summary is kept in the history ring.");
+  return oldestSlot;
+}
+
 bool StoreClass::saveCrank(const CrankRecord &c) {
   if (!mounted_) return false;
   RingHeader h{};
   if (!readHeader(kCrankFs, &h, kCrankMagic)) return false;
 
+  // ⚠️ THE SUMMARY GOES DOWN FIRST AND UNCONDITIONALLY. It is 96 bytes against
+  // the waveform's 32 KB, it is what the history ring keeps for months, and if
+  // the big write fails - a full filesystem, a bad block - the knowledge that
+  // this crank happened must survive anyway.
+  appendMeta(c);
+
+  const uint32_t slot = chooseWaveformSlot(h);
+
   File f = LittleFS.open(kCrankFs, "r+");
   if (!f) return false;
-  const size_t off = sizeof(RingHeader) + (size_t)h.head * sizeof(CrankRecord);
+  const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord);
   // Pad out to the slot if the file is still short - LittleFS will not seek
   // past EOF on a write.
   if (f.size() < off) { f.seek(f.size()); while (f.size() < off) f.write((uint8_t)0); }
   f.seek(off);
   const bool ok = f.write((const uint8_t *)&c, sizeof(c)) == sizeof(c);
   f.close();
-  if (!ok) { LOG("Store: crank write FAILED - the record is only in RAM"); return false; }
+  if (!ok) { LOG("Store: crank write FAILED - the summary is on flash, the waveform is not"); return false; }
 
-  h.head = (h.head + 1) % kMaxCranksOnDisk;
+  // head is kept moving for compatibility with anything still reading it, but
+  // ordering now comes from orderSlotsByAge - see the note there.
+  h.head = (slot + 1) % kMaxCranksOnDisk;
   if (h.used < kMaxCranksOnDisk) ++h.used;
   writeHeader(kCrankFs, h);
-  LOG("Store: crank #", c.seq, "saved to flash (", h.used, "on disk )");
+  LOG("Store: crank #", c.seq, "-> slot", slot, "(", h.used, "waveforms,",
+      metaCount(), "summaries )");
   return true;
+}
+
+/* ---------------------------------------------------------------------- *
+ * The history ring: summaries only.
+ * ---------------------------------------------------------------------- */
+bool StoreClass::appendMeta(const CrankMeta &m) {
+  if (!mounted_) return false;
+  RingHeader h{};
+  if (!readHeader(kMetaFs, &h, kMetaMagic)) {
+    h = RingHeader{ kMetaMagic, 0, 0 };
+    writeHeader(kMetaFs, h);
+  }
+  File f = LittleFS.open(kMetaFs, "r+");
+  if (!f) f = LittleFS.open(kMetaFs, "w+");
+  if (!f) return false;
+  const size_t off = sizeof(RingHeader) + (size_t)h.head * sizeof(CrankMeta);
+  if (f.size() < off) { f.seek(f.size()); while (f.size() < off) f.write((uint8_t)0); }
+  f.seek(off);
+  const bool ok = f.write((const uint8_t *)&m, sizeof(m)) == sizeof(m);
+  f.close();
+  if (!ok) { LOG("Store: crank summary write FAILED"); return false; }
+  h.head = (h.head + 1) % kMaxCrankMetas;
+  if (h.used < kMaxCrankMetas) ++h.used;
+  writeHeader(kMetaFs, h);
+  return true;
+}
+
+uint16_t StoreClass::metaCount() const {
+  RingHeader h{};
+  if (!mounted_ || !readHeader(kMetaFs, &h, kMetaMagic)) return 0;
+  return (uint16_t)h.used;
+}
+
+bool StoreClass::loadMeta(uint16_t i, CrankMeta *out) const {
+  RingHeader h{};
+  if (!mounted_ || !out || !readHeader(kMetaFs, &h, kMetaMagic)) return false;
+  if (i >= h.used) return false;
+  // This ring IS append-only, so head-relative ordering is correct here - the
+  // caveat that applies to the waveform slots does not apply to it.
+  const uint32_t slot = (h.head + kMaxCrankMetas - 1 - i) % kMaxCrankMetas;
+  File f = LittleFS.open(kMetaFs, "r");
+  if (!f) return false;
+  f.seek(sizeof(RingHeader) + (size_t)slot * sizeof(CrankMeta));
+  const bool ok = f.read((uint8_t *)out, sizeof(*out)) == (int)sizeof(*out);
+  f.close();
+  return ok;
+}
+
+bool StoreClass::hasWaveform(uint32_t seq) const {
+  CrankMeta m;
+  for (uint32_t slot = 0; slot < kMaxCranksOnDisk; ++slot)
+    if (readSlotMeta(slot, &m) && m.seq == seq) return true;
+  return false;
 }
 
 uint16_t StoreClass::crankCount() const {
@@ -468,10 +762,13 @@ uint16_t StoreClass::crankCount() const {
 }
 
 bool StoreClass::loadCrank(uint8_t i, CrankRecord *out) const {
-  RingHeader h{};
-  if (!mounted_ || !out || !readHeader(kCrankFs, &h, kCrankMagic)) return false;
-  if (i >= h.used) return false;
-  const uint32_t slot = (h.head + kMaxCranksOnDisk - 1 - i) % kMaxCranksOnDisk;
+  if (!mounted_ || !out) return false;
+  // ⚠️ BY seq, NOT BY HEAD. chooseWaveformSlot can now take a durable slot out
+  // of the middle of the ring, so slot position stopped meaning age.
+  uint32_t order[kMaxCranksOnDisk];
+  const uint8_t n = orderSlotsByAge(order);
+  if (i >= n) return false;
+  const uint32_t slot = order[i];
   File f = LittleFS.open(kCrankFs, "r");
   if (!f) return false;
   f.seek(sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord));
@@ -491,10 +788,11 @@ CrankRecord *StoreClass::scratch() {
 }
 
 bool StoreClass::loadCrankMeta(uint8_t i, CrankMeta *out) const {
-  RingHeader h{};
-  if (!mounted_ || !out || !readHeader(kCrankFs, &h, kCrankMagic)) return false;
-  if (i >= h.used) return false;
-  const uint32_t slot = (h.head + kMaxCranksOnDisk - 1 - i) % kMaxCranksOnDisk;
+  if (!mounted_ || !out) return false;
+  uint32_t order[kMaxCranksOnDisk];
+  const uint8_t n = orderSlotsByAge(order);
+  if (i >= n) return false;
+  const uint32_t slot = order[i];
   File f = LittleFS.open(kCrankFs, "r");
   if (!f) return false;
   // The scalars are the first sizeof(CrankMeta) bytes of the record, because

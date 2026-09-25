@@ -53,6 +53,13 @@ static_assert(sizeof(LogSample) == 12, "LogSample must match the app's 12-byte L
 // cranks is a test session; `crank csv` exports them before the ring wraps.
 constexpr uint8_t kMaxCranksOnDisk = 12;
 
+// How many crank SUMMARIES the history ring holds. 512 x 96 B = 49 KB, which
+// at two to four starts a day is four to eight months. Sized against the 896 KB
+// partition alongside 395 KB of waveforms and 120 KB of slow log, leaving
+// comfortable headroom - LittleFS needs free blocks to write at all, and a full
+// filesystem fails in ways that are much harder to read than a wrapped ring.
+constexpr uint16_t kMaxCrankMetas = 512;
+
 class StoreClass {
  public:
   bool begin();
@@ -84,6 +91,47 @@ class StoreClass {
   // so sequence numbers stay monotonic ACROSS REBOOTS - see the warning in
   // Sampler::begin().
   uint32_t highestCrankSeq() const;
+
+  /* ---- the crank HISTORY, separate from the waveforms ------------------- *
+   * ⚠️ A CRANK IS TWO VERY DIFFERENT THINGS STUCK TOGETHER: a 96-byte summary
+   * and a 32 KB waveform, so the waveform is 340x the size of the fact that a
+   * start happened. The record ring holds twelve because twelve is what fits;
+   * at two to four starts a day that is three to six days of memory, and a
+   * week away from the car loses the earliest ones for good.
+   *
+   * The summaries alone are cheap. This ring holds kMaxCrankMetas of them in
+   * 49 KB - months rather than days - so losing a waveform to the wrap stops
+   * meaning losing the knowledge that the crank happened, what its resistance
+   * was, or how cold it was. That is most of the value at 0.3% of the size.
+   * ----------------------------------------------------------------------- */
+  uint16_t metaCount() const;
+  /** Newest first, from the history ring. */
+  bool loadMeta(uint16_t index_from_newest, CrankMeta *out) const;
+  /** Is the full waveform for this seq still on the device? */
+  bool hasWaveform(uint32_t seq) const;
+
+  /* ---- durability, which is the phone's to declare ---------------------- *
+   * ⚠️ THE DEVICE CANNOT SEE SUPABASE. It has no WiFi; there are two hops -
+   * device to phone, phone to cloud - and it can only observe the first. So
+   * the phone tells it, and the two facts are kept SEPARATE:
+   *
+   *   ackedSeq    the phone has received this crank
+   *   durableSeq  the phone has confirmed the cloud has it
+   *
+   * Only the second authorises reuse. Freeing a waveform on the ack alone
+   * means a phone that is reinstalled, or never gets signal, takes the only
+   * copy with it - and the failure is silent and total.
+   *
+   * ⚠️ BOTH ONLY EVER MOVE FORWARD. A phone that has just been restored from
+   * a backup, or a second phone that has synced less, would otherwise wind the
+   * watermark back and re-protect waveforms that are already safe - harmless -
+   * or, if it moved durableSeq back, make the device think data was lost that
+   * is not. Monotonic is the honest reading of "somebody confirmed this".
+   * ----------------------------------------------------------------------- */
+  bool setAckedSeq(uint32_t seq);
+  bool setDurableSeq(uint32_t seq);
+  uint32_t ackedSeq() const   { return acked_seq_; }
+  uint32_t durableSeq() const { return durable_seq_; }
 
   // ---- slow log ------------------------------------------------------------
   // Call from loop(); writes a row every intervalSeconds.
@@ -120,6 +168,15 @@ class StoreClass {
   uint32_t epoch_at_boot_  = 0;
   uint32_t last_clock_save_ms_ = 0;
   CrankRecord *scratch_ = nullptr;
+  uint32_t acked_seq_   = 0;
+  uint32_t durable_seq_ = 0;
+  /** Which slot the next waveform should take. See the note on its definition. */
+  uint32_t chooseWaveformSlot(const struct RingHeader &h) const;
+  /** Read a record's scalars from a SLOT index, not an age index. */
+  bool readSlotMeta(uint32_t slot, CrankMeta *out) const;
+  bool appendMeta(const CrankMeta &m);
+  /** Slot indices ordered newest-seq first. Returns how many were filled. */
+  uint8_t orderSlotsByAge(uint32_t *out) const;
 };
 
 extern StoreClass Store;
