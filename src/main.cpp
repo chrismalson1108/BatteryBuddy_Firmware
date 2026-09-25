@@ -425,6 +425,15 @@ static void pollEstimators() {
     }
   }
 
+  // ⚠️ FAST LOGGING WHILE THE ENGINE IS UP, not only while resting. A drive is
+  // the other window where the log is the only record of what happened, and it
+  // is the one a route will eventually be coloured by. Bounded by the drive's
+  // own length, which is minutes.
+  if (st == car::State::Charging || st == car::State::RunningNotCharging
+      || st == car::State::KeyOn) {
+    Store.setDriveCapture(true);
+  }
+
   if (st != g_last_state) {
     // ⚠️ THE SAMPLE RATE FOLLOWS THE STATE, AND THIS IS THE POWER SAVING. A
     // parked car does not need 3906 conversions a second; 13 mA sustained is

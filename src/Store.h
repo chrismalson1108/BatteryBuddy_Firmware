@@ -158,6 +158,20 @@ class StoreClass {
   void beginRestCapture();
   void endRestCapture();
   bool restCapturing() const { return rest_capture_; }
+
+  /**
+   * ⚠️ A DRIVE DESERVES THE SAME RESOLUTION AS A REST, and for the same
+   * reason. At one row a minute a fifteen-minute drive is fifteen points -
+   * enough to say the alternator was up, not enough to see it cycling, to find
+   * where the load spiked, or to colour a route by what the battery was doing.
+   * A drive is minutes rather than days, so the cost is bounded the way the
+   * OCV window's is: 15 minutes at 10 s is 90 rows, 1 KB.
+   *
+   * Shares the machinery with the rest capture because they are the same
+   * thing - log faster while something is happening - and two flags racing
+   * over one interval is how it would end up stuck fast.
+   */
+  void setDriveCapture(bool on);
   uint32_t logRows() const;
   void clearLog();
 

@@ -784,6 +784,11 @@ void StoreClass::setEpochAtBoot(uint32_t e) {
 // and V2 from the raw data rather than trusting the board's arithmetic.
 constexpr uint16_t kRestLogIntervalS = 10;
 
+void StoreClass::setDriveCapture(bool on) {
+  // The same interval and the same restore path; see beginRestCapture.
+  if (on) beginRestCapture(); else endRestCapture();
+}
+
 void StoreClass::beginRestCapture() {
   if (rest_capture_) return;
   rest_capture_ = true;
