@@ -36,6 +36,7 @@
 #include "Clock.h"
 #include "Estimate.h"
 #include "Soc.h"
+#include "SocStore.h"
 #include "Store.h"          // LittleFS persistence for cranks and the slow log
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 
@@ -134,6 +135,13 @@ void setup() {
   // The clock must be up before anything timestamps a row.
   clk::begin();
   Store.begin();         // mount LittleFS so a crank survives the brownout after it
+
+  // ⚠️ AFTER Store.begin(), BECAUSE THE AGE CHECK NEEDS THE CLOCK. Store
+  // restores the persisted epoch floor; without it epochNow() is 0, every
+  // restored snapshot looks ageless, and applyTo refuses a state of charge
+  // that was perfectly good ten minutes ago.
+  socstore::begin();
+  socstore::applyTo(g_soc, Store.epochNow());
   BLE.begin();   // name and UUIDs come from the app contract, not from us
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
@@ -180,6 +188,30 @@ static float           g_temp_c = NAN;       // refreshed ~1 Hz by the monitor p
 static uint32_t        g_duty_mark_ms = 0;
 static bool            g_adc_parked = false;
 static uint16_t        g_last_crank_count = 0;
+
+/* --- anchoring and learning, which had no callers at all ------------------ *
+ * ⚠️ soc::Tracker WAS FED SAMPLES AND NEVER ANCHORED, so anchored_ stayed
+ * false, closeWindow() returned 0 on its first line every minute, learn() was
+ * never invoked, and est.socPct was never written. The whole coulomb-counting
+ * and error-learning half of the CDR ran and published nothing. Separately,
+ * g_battery_cca was declared and never assigned, so the SOH branch's
+ * `g_battery_cca > 0.0f` never passed either. Both estimators were dead code
+ * that compiled, passed their host vectors and looked healthy on the board.
+ *
+ * The anchor is a RESTED open-circuit voltage - the only thing on this board
+ * that knows the true state of charge independently of the counter. It is
+ * taken when the classifier says Resting and has said so for long enough that
+ * the surface charge has gone.
+ * -------------------------------------------------------------------------- */
+static uint32_t        g_resting_since_ms = 0;
+static bool            g_trip_open = false;
+static float           g_last_rest_temp = NAN;
+
+// How long the car must sit before its terminal voltage is a true OCV. The CDR
+// uses the settled value; surface charge on a lead-acid battery decays over
+// tens of minutes, and 30 is the usual compromise between waiting for the
+// asymptote and never getting a reading at all on a car that is driven daily.
+constexpr uint32_t kRestForOcvMs = 30u * 60u * 1000u;
 static float           g_r0_smoothed = NAN;
 // ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
 // a healthy battery of THIS rating should show, so with no rating there is no
@@ -235,10 +267,71 @@ static void pollEstimators() {
     g_soc.closeWindow();
   }
 
+  // ⚠️ THE CAPACITY THE TRACKER NEEDS, FROM THE BATTERY THE APP COMMISSIONED.
+  // Re-read rather than latched: the app can re-commission at any time, and a
+  // tracker still scaled to the old battery's Ah would report a confident
+  // wrong percentage with nothing on screen suggesting why.
+  const float cca = (float)BLE.ratedCca();
+  if (cca != g_battery_cca) {
+    g_battery_cca = cca;
+    g_soc.setCapacity(cca);
+    if (cca > 0.0f) LOG("SOC/SOH: capacity set from commissioning -", cca, "CCA");
+  }
+
+  /* ---- anchor and learn, on a true rest --------------------------------- *
+   * Resting is the only state where terminal voltage is open-circuit voltage,
+   * and OCV is the only independent measure of charge this board has. So it is
+   * both the anchor for the counter and the truth the learning step compares
+   * against.
+   * ----------------------------------------------------------------------- */
+  if (st == car::State::Resting) {
+    if (g_resting_since_ms == 0) g_resting_since_ms = now;
+    const bool settled = (now - g_resting_since_ms) >= kRestForOcvMs;
+    const float vRest = Sampler.restVolts();
+    if (settled && isfinite(vRest) && vRest > 10.0f) {
+      const float socTrue = est::socFromOcv(vRest);
+
+      // Learn from the trip that just ended, then re-anchor for the next one.
+      //
+      // ⚠️ THE ORDER OF learn() AND setSoc() DOES NOT MATTER, and I asserted
+      // that it did until a host vector disproved it. learn() compares socTrue
+      // against socAtTripStart_ and never reads soc_, so anchoring first does
+      // not zero the error. What DOES matter is that startTrip() runs after an
+      // anchor: it captures soc_ as the baseline, so a trip opened on an
+      // unanchored tracker measures against a default of 50% that nothing
+      // established. That ordering is enforced by learning only when
+      // anchored() and by startTrip firing on a drive, which can only follow a
+      // rest.
+      if (g_trip_open && g_soc.anchored()) {
+        const float tAvg = isfinite(g_last_rest_temp) ? g_last_rest_temp
+                         : (isfinite(g_temp_c) ? g_temp_c : 25.0f);
+        LOG("SOC: trip ended - counter", g_soc.soc(), "% vs OCV", socTrue,
+            "% at", vRest, "V; learning");
+        g_soc.learn(socTrue, tAvg);
+        g_trip_open = false;
+        // A learned gain is expensive to re-acquire and rare, so it is worth a
+        // write of its own rather than waiting up to ten minutes for the
+        // periodic one and losing it to a disconnect in between.
+        socstore::saveNow(g_soc, Store.epochNow());
+      }
+
+      // Re-anchor on every settled rest, not only the first. The counter drifts
+      // and this is the correction; refusing to re-anchor would make the first
+      // OCV of the install authoritative for ever.
+      g_soc.setSoc(socTrue);
+      g_resting_since_ms = now;        // one anchor per settled period
+      g_last_rest_temp = g_temp_c;
+    }
+  } else {
+    g_resting_since_ms = 0;
+  }
+
   // Publish what BLE reports. Written as whole words; see Live.h.
   live::Estimates& est = live::get();
   est.carState = (uint8_t)st;
   if (g_soc.anchored()) est.socPct = g_soc.soc();
+
+  socstore::poll(g_soc, Store.epochNow());
 
   // ⚠️ SOH ONLY FROM A CRANK THAT PASSES THE CDR's GATES: SOC > 70%, T > 0 C,
   // and the car rested beforehand. An R0 measured on a half-flat battery, or a
@@ -272,7 +365,10 @@ static void pollEstimators() {
     // between ACC and the starter, which is the margin this relies on.
     LOG("Car:", car::name(g_last_state), "->", car::name(st),
         "at", a.volts, "V", a.amps, "A; ADC duty", car::dutyPercent(st), "%");
-    if (st == car::State::Cranking || st == car::State::Charging) g_soc.startTrip();
+    if (st == car::State::Cranking || st == car::State::Charging) {
+      g_soc.startTrip();
+      g_trip_open = true;      // so the next settled rest can learn from it
+    }
     // ⚠️ RE-APPLIED ON EVERY TRANSITION, INCLUDING INTO Resting. The saving
     // only exists if the rate actually comes back DOWN after a drive - a board
     // that speeds up for a crank and never slows again advertises at 7 mA for

@@ -572,6 +572,11 @@ class OtaDataCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
+uint16_t Ble::ratedCca()  const { return g_comm.rated_cca; }
+uint16_t Ble::ratedAh()   const { return g_comm.rated_ah; }
+uint8_t  Ble::chemistry() const { return g_comm.chemistry; }
+bool     Ble::commissioned() const { return g_comm.rated_cca > 0; }
+
 void Ble::startAdvertising() {
   BLEAdvertising *adv = BLEDevice::getAdvertising();
   // ⚠️ THE SERVICE UUID MUST BE IN THE ADVERTISEMENT. bleTransport.ts calls
