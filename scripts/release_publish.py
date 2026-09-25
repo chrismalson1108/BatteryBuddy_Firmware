@@ -14,6 +14,7 @@ boots is how a board is bricked in an engine bay. The length alone does not
 catch it.
 """
 
+import binascii
 import hashlib
 import json
 import os
@@ -57,6 +58,11 @@ def main() -> None:
 
     blob = BIN.read_bytes()
     digest = hashlib.sha256(blob).hexdigest()
+    # CRC-32/IEEE, the check the DEVICE performs. binascii.crc32 is the same
+    # algorithm as crc32Update() in src/Ota.cpp - verified against it on the
+    # host, including incremental chaining. Masked to unsigned because Postgres
+    # `integer` is signed and a high bit would arrive negative.
+    crc = binascii.crc32(blob) & 0xFFFFFFFF
 
     if len(blob) > APP_PARTITION_BYTES:
         raise SystemExit(
@@ -71,7 +77,7 @@ def main() -> None:
     # exactly which bytes it is.
     obj = f"{channel}/batterybuddy-{version}-{digest[:12]}.bin"
 
-    print(f"release_publish.py: {len(blob)} bytes, sha256 {digest}")
+    print(f"release_publish.py: {len(blob)} bytes, sha256 {digest}, crc32 {crc}")
     print(f"release_publish.py: -> firmware/{obj}")
 
     status, body = post(
@@ -88,6 +94,7 @@ def main() -> None:
         "bin_path": obj,
         "size_bytes": len(blob),
         "sha256": digest,
+        "crc32": crc,
         "channel": channel,
         "notes": notes or None,
     }

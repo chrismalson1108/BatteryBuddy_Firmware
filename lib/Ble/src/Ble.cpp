@@ -3,6 +3,7 @@
 #include "../../../src/CarState.h"
 #include "../../../src/Live.h"
 #include "../../../src/Version.h"
+#include "../../../src/Ota.h"
 
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -34,6 +35,16 @@ static constexpr const char *CHR_COMMAND      = BB_UUID("0005");   // WRITE
 static constexpr const char *CHR_BULK_CTRL    = BB_UUID("0006");   // WRITE
 static constexpr const char *CHR_BULK_DATA    = BB_UUID("0007");   // NOTIFY
 static constexpr const char *CHR_STATUS       = BB_UUID("0008");   // READ|NOTIFY
+static constexpr const char *CHR_OTA_DATA     = BB_UUID("0009");   // WRITE
+static constexpr const char *CHR_OTA_STATUS   = BB_UUID("000a");   // READ|NOTIFY
+
+// ⚠️ OTA DATA IS ITS OWN CHARACTERISTIC AND NOT AN OPCODE ON CHR_COMMAND.
+// A command frame is opcode + argLen + arg + crc16, and argLen is ONE BYTE -
+// so the largest payload it can carry is 255 and the frame overhead is paid on
+// every chunk. A 1.2 MB image is thousands of chunks; at 244 bytes each that
+// is already ~5000 round trips, and squeezing them through the command
+// characteristic would both slow it down and put megabytes of firmware through
+// the same path that carries SetTime.
 
 // ⚠️ 2 SINCE THE CRANK RECORD GREW FROM 44 TO 64 BYTES. The app reads this out
 // of DeviceInfo and picks the record layout from it, so an older app talking to
@@ -67,6 +78,11 @@ enum : uint8_t {
   CMD_SET_TIME = 0x01, CMD_ZERO_COULOMB = 0x02, CMD_FORCE_OCV = 0x03,
   CMD_REBOOT = 0x04, CMD_FACTORY_RESET = 0x05, CMD_CLEAR_CRANKS = 0x08,
   CMD_SET_STREAM_RATE = 0x09,
+  // OTA control. The IMAGE travels on CHR_OTA_DATA; only begin/finish/abort
+  // come through here, so they inherit the command frame's CRC seal - which
+  // matters most for BEGIN, whose length and checksum decide how the whole
+  // transfer is validated.
+  CMD_OTA_BEGIN = 0x0A, CMD_OTA_FINISH = 0x0B, CMD_OTA_ABORT = 0x0C,
 };
 
 static BLEServer         *g_server     = nullptr;
@@ -75,6 +91,8 @@ static BLECharacteristic *g_status     = nullptr;
 static volatile bool      g_connected  = false;
 static volatile bool      g_need_adv   = false;
 static BLECharacteristic *g_bulk        = nullptr;
+static BLECharacteristic *g_ota_status  = nullptr;
+static void notifyOtaStatus();   // defined with the OTA block, below
 static uint32_t           g_epoch_at_boot = 0;   // 0 = never synced
 
 // A bulk request is PARKED here and serviced from poll(), never run inside the
@@ -435,6 +453,43 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
       case CMD_SET_STREAM_RATE:
         if (arglen >= 2) { uint16_t ms; memcpy(&ms, arg, 2); BLE.setStreamRateMs(ms); }
         break;
+      case CMD_OTA_BEGIN: {
+        // total(4) + crc32(4). Both come from the release row, so the image
+        // is validated against what was PUBLISHED rather than against
+        // whatever arrived.
+        if (arglen < 8) { LOG("BLE: ota begin needs 8 bytes, got", arglen); break; }
+        uint32_t total, crc;
+        memcpy(&total, arg, 4);
+        memcpy(&crc, arg + 4, 4);
+        LOG("BLE: ota begin,", total, "bytes, crc32", crc);
+        // ota::begin rejects a size that cannot fit the inactive partition,
+        // so an oversized image is refused here rather than after a
+        // multi-minute transfer.
+        if (!ota::begin(total, crc)) LOG("BLE: ota begin REFUSED -", ota::status().error);
+        notifyOtaStatus();
+        break;
+      }
+      case CMD_OTA_FINISH:
+        // ⚠️ THIS REBOOTS ON SUCCESS AND THE CALL DOES NOT RETURN. The status
+        // notify has to go out FIRST or the app never learns the transfer
+        // completed - it just sees the link drop, which is indistinguishable
+        // from a failure at the last chunk.
+        LOG("BLE: ota finish requested");
+        if (ota::finish()) {
+          notifyOtaStatus();
+          delay(200);            // let the notification leave the radio
+          esp_restart();
+        } else {
+          LOG("BLE: ota finish FAILED -", ota::status().error);
+          notifyOtaStatus();
+        }
+        break;
+      case CMD_OTA_ABORT:
+        // Nothing to undo: the partial image is in the inactive partition and
+        // the boot pointer was never moved.
+        ota::abort("aborted by the app");
+        notifyOtaStatus();
+        break;
       case CMD_REBOOT:
         LOG("BLE: reboot requested");
         delay(100);
@@ -444,6 +499,76 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         LOG("BLE: unhandled command", op);
         break;
     }
+  }
+};
+
+/* ---------------------------------------------------------------------- *
+ * OTA over BLE
+ *
+ * The receiving half - ota::begin/write/finish, with three rollback layers -
+ * was written before this and had NO CALLER. This is the caller.
+ *
+ * SHAPE: control on CHR_COMMAND (CRC-sealed), image bytes on CHR_OTA_DATA,
+ * progress on CHR_OTA_STATUS (notify). Twelve bytes of status:
+ *
+ *   0    state (ota::State)   2-5  received   10  error length
+ *   1    reserved             6-9  total      11  reserved
+ *
+ * ⚠️ THE ERROR STRING IS NOT IN THE PACKET. ota::Status carries 48 bytes of
+ * it, and the phone only needs to know THAT it failed. Putting 48 bytes of
+ * text in a notification that fires throughout the transfer quadruples a
+ * packet for something that changes once. The state byte carries Failed and
+ * the console log carries the sentence.
+ * ---------------------------------------------------------------------- */
+static constexpr uint16_t SIZE_OTA_STATUS = 12;
+
+static void notifyOtaStatus() {
+  if (!g_ota_status) return;
+  const ota::Status &st = ota::status();
+  uint8_t b[SIZE_OTA_STATUS] = {0};
+  put_u8 (b, 0, static_cast<uint8_t>(st.state));
+  put_u32(b, 2, st.received);
+  put_u32(b, 6, st.total);
+  put_u8 (b, 10, static_cast<uint8_t>(strnlen(st.error, sizeof(st.error))));
+  g_ota_status->setValue(b, SIZE_OTA_STATUS);
+  if (g_connected) g_ota_status->notify();
+}
+
+class OtaDataCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    std::string v = c->getValue();
+    if (v.size() < 4) return;                     // offset(4) + payload
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
+    uint32_t offset; memcpy(&offset, p, 4);
+    const size_t len = v.size() - 4;
+
+    // A bare offset with no payload is not an error - it is how the app asks
+    // where we think we are after a write it is unsure about.
+    if (len == 0) { notifyOtaStatus(); return; }
+
+    // ⚠️ A REPEATED CHUNK IS NOT A FAILURE. ota::write refuses anything but
+    // the exact next offset, deliberately, because a silently mis-assembled
+    // image is a valid-looking binary that does not run. But BLE retries, and
+    // a write that lands entirely BEHIND us is a duplicate, not a gap -
+    // aborting on it would kill transfers that are going perfectly well. Ack
+    // it by re-reporting progress instead.
+    const uint32_t have = ota::status().received;
+    if (offset + len <= have) { notifyOtaStatus(); return; }
+
+    if (!ota::write(offset, p + 4, len)) {
+      // A genuine gap. Report, and let the app rewind to `received`. The
+      // partial image is only in the INACTIVE partition, so the running
+      // firmware is untouched whatever happens next.
+      notifyOtaStatus();
+      return;
+    }
+
+    // ⚠️ NOT EVERY CHUNK. One notify per 244-byte write is ~5000
+    // notifications for one image, each competing with the writes themselves
+    // for connection events - it measurably slows the transfer it is
+    // reporting on. Every 32 chunks is ~8 KB, fine enough for a progress bar.
+    static uint16_t since = 0;
+    if (++since >= 32) { since = 0; notifyOtaStatus(); }
   }
 };
 
@@ -522,10 +647,17 @@ void Ble::begin() {
   }
   g_server->setCallbacks(new ServerCallbacks());
 
-  // numHandles must cover 7 characteristics + their descriptors. The default
+  // numHandles must cover 9 characteristics + their descriptors. The default
   // of 15 is not enough and the later createCharacteristic calls fail SILENTLY,
   // leaving the app connected to a service with missing characteristics.
-  BLEService *svc = g_server->createService(BLEUUID(SVC_UUID), 40, 0);
+  //
+  // ⚠️ RAISED 40 -> 48 WHEN OTA ADDED TWO. The arithmetic is 2 handles per
+  // characteristic plus 1 per descriptor plus 1 for the service: 9*2 + 5 + 1 =
+  // 24, so 40 would still have fitted. It is raised anyway because the failure
+  // is silent and the characteristics that would go missing are the LAST ones
+  // declared - which are now the OTA pair, i.e. exactly the ones whose absence
+  // looks like "this board does not support updates" rather than like a bug.
+  BLEService *svc = g_server->createService(BLEUUID(SVC_UUID), 48, 0);
 
   svc->createCharacteristic(CHR_DEVICE_INFO, BLECharacteristic::PROPERTY_READ);
 
@@ -551,6 +683,21 @@ void Ble::begin() {
   g_status = svc->createCharacteristic(
       CHR_STATUS, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   g_status->addDescriptor(new BLE2902());
+
+  // ⚠️ WRITE, NOT WRITE_NR, FOR THE IMAGE. Write-without-response is faster
+  // and silently lossy: a dropped chunk leaves a gap, ota::write refuses
+  // every subsequent offset, and the transfer stalls at a number the app has
+  // to discover by polling. With response, iOS paces itself to one write per
+  // connection event - about 16 KB/s, so ~75 s for a 1.2 MB image. That is
+  // the right trade for something whose failure mode is a board in an engine
+  // bay.
+  BLECharacteristic *otad = svc->createCharacteristic(
+      CHR_OTA_DATA, BLECharacteristic::PROPERTY_WRITE);
+  otad->setCallbacks(new OtaDataCallbacks());
+
+  g_ota_status = svc->createCharacteristic(
+      CHR_OTA_STATUS, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  g_ota_status->addDescriptor(new BLE2902());
 
   // ---- DeviceInfo, static for the life of a boot (codec.ts offsets) --------
   {

@@ -1,6 +1,7 @@
 // Store - crank records and the slow log on LittleFS (see Store.h).
 
 #include "Store.h"
+#include "Ota.h"
 #include "Clock.h"
 
 #include <LittleFS.h>
@@ -526,6 +527,21 @@ void StoreClass::clearCranks() {
 // ---------------------------------------------------------------------------
 
 void StoreClass::poll() {
+  // ⚠️ STAY OFF THE FLASH WHILE AN UPDATE IS LANDING. Ota.h's busy() exists
+  // for this and had no callers: the slow log writes LittleFS every 60 s and
+  // the clock floor writes NVS every 10 minutes, both on the same SPI flash
+  // the OTA image is streaming into. The driver serialises them so nothing
+  // corrupts, but each write stalls the transfer while it completes, and an
+  // erase is milliseconds - across a multi-minute update that is a lot of
+  // stolen connection events for a log row nobody will miss.
+  //
+  // Skipping rather than queueing is deliberate: the log is a 60-second
+  // sample of a resting car, and the update takes about that long times
+  // seventy. Dropping those rows costs a gap in a chart. Crank records are
+  // NOT skipped - saveCrank() is called from the event itself and a crank
+  // during an update is exactly the measurement we cannot recreate.
+  if (ota::busy()) return;
+
   // Keep the persisted floor moving even when nothing else is happening, so an
   // unexpected reboot loses minutes rather than however long the board has been
   // up. Ten minutes is a compromise against NVS write wear - the alternative,
