@@ -70,7 +70,11 @@ static constexpr uint16_t SIZE_STATUS      = 40;
 // an older app talking to this board gets a short-read and returns null rather
 // than decoding 96 bytes as 80 and reporting nonsense - which is why
 // decodeRawState checks rather than trusts.
-static constexpr uint16_t SIZE_RAW_STATE   = 96;
+// ⚠️ 96 -> 104 AT FIRMWARE 0.17.0, for the board's own rest timer. The decoder
+// keys on LENGTH and accepts 80, 96 and 104, so an older app reading a newer
+// board takes the prefix it understands and a newer app reading an older board
+// gets nulls. Never renumber an existing offset; only append.
+static constexpr uint16_t SIZE_RAW_STATE   = 104;
 
 // Telemetry flag bits (TFlag).
 static constexpr uint8_t TF_ENGINE_RUNNING    = 1 << 0;
@@ -642,6 +646,8 @@ static void publishRawState() {
   put_f32(b, 80, r.ocvV1);
   put_f32(b, 84, r.ocvV2);
   put_f32(b, 88, r.ocvExtrapolated);
+  put_u8 (b, 92, r.resting);
+  put_u32(b, 96, r.restedS);
   put_u16(b, SIZE_RAW_STATE - 2, crc16_ccitt(b, SIZE_RAW_STATE - 2));
   g_raw_state->setValue(b, SIZE_RAW_STATE);
 }

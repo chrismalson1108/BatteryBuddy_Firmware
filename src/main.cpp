@@ -402,6 +402,10 @@ static void pollEstimators() {
     rs.reboots      = socstore::snapshot().reboots;
     rs.ratedCca     = g_battery_cca;
     rs.anchored     = g_soc.anchored() ? 1 : 0;
+    // The board's own rest clock, so the app can show the 65-minute progress
+    // instead of guessing from a timer that only runs while it is connected.
+    rs.resting      = (st == car::State::Resting) ? 1 : 0;
+    rs.restedS      = g_resting_since_ms ? (millis() - g_resting_since_ms) / 1000u : 0u;
   }
 
   socstore::poll(g_soc, Store.epochNow());

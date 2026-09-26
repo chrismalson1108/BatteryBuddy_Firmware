@@ -73,6 +73,22 @@ struct RawState {
   /** The extrapolation, kept even after a 12-hour reading supersedes it. */
   float    ocvExtrapolated = NAN;
   uint8_t  anchored = 0;
+  /**
+   * The board's OWN rest timer, and whether it is running.
+   *
+   * ⚠️ NOT lastOcvRestedS. That one is the rest BEHIND the last reading, so it
+   * is zero until a reading exists - which makes it useless as the one thing
+   * somebody standing next to a parked car actually wants: how far through the
+   * 65 minutes the CDR extrapolation needs. The app had no way to show that at
+   * all, and inferred it from its own timer, which only advances while the
+   * phone is connected.
+   *
+   * Resets to zero the moment the car leaves Resting, and on every reboot -
+   * which is exactly the behaviour that has to be visible, because 14 reboots
+   * in one session is why no reading ever landed.
+   */
+  uint8_t  resting = 0;
+  uint32_t restedS = 0;
 };
 
 inline RawState& raw() {
