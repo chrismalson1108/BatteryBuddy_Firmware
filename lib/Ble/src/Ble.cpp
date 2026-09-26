@@ -825,6 +825,13 @@ void Ble::begin() {
     // were the same one.
     put_u8 (b, 2, fwver::kMajor); put_u8(b, 3, fwver::kMinor); put_u8(b, 4, fwver::kPatch);
     memcpy(b + 6, mac, 6);                 // deviceId, 6 bytes
+    // ⚠️ BYTE 5 WAS SPARE AND THE ANSWER WAS UNREACHABLE. Whether this DevKit
+    // carries 4, 8 or 16 MB decides whether WiFi can ever be added - the image
+    // with WiFi+TLS is 1.888 MB against a 1.5 MB slot on a 4 MB part - and the
+    // only way to find out was a USB cable and esptool. It is one byte, it was
+    // already in the packet, and the module is socketed so it can change
+    // without touching the PCB.
+    put_u8 (b, 5, (uint8_t)(ESP.getFlashChipSize() / (1024u * 1024u)));
     put_u16(b, 12, 3906);                  // sampleRateHz
     put_u16(b, 14, kCrankCapacity);        // crankCapacity
     seal(b, SIZE_DEVICE_INFO);             // CRC at 30..31
