@@ -20,6 +20,7 @@
 #include "../../../src/Sampler.h"
 #include "../../../src/TempSense.h"
 #include "../../../src/Calib.h"
+#include "../../../src/AdcSense.h"
 #include "../../../src/Store.h"
 
 // ---------------------------------------------------------------------------
@@ -99,6 +100,8 @@ enum : uint8_t {
   // The phone telling the device how far its data has actually got. See
   // Store::setDurableSeq - the device cannot see the cloud, so it is told.
   CMD_SET_ACKED_SEQ = 0x0D, CMD_SET_DURABLE_SEQ = 0x0E,
+  // 0x0F is ForgetWifi on the app side and is deliberately not handled here.
+  CMD_ZERO_CURRENT = 0x10,
 };
 
 static BLEServer         *g_server     = nullptr;
@@ -525,6 +528,18 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         ota::abort("aborted by the app");
         notifyOtaStatus();
         break;
+      // ⚠️ IT WILL OFTEN REFUSE, AND THAT IS THE POINT. Calib::setCurrentZero
+      // rejects anything past the amplifier's worst-case offset because that is
+      // real current through the shunt, not offset - which on a board bolted
+      // in-line at a battery terminal is the normal state of affairs. The
+      // caller cannot be told directly (commands are fire-and-forget), so it
+      // must re-read Config and look at `zeroed`. The app does.
+      case CMD_ZERO_CURRENT: {
+        const bool ok = AdcSense.zeroCurrent(64);
+        LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (load still on the shunt?)");
+        break;
+      }
+
       case CMD_REBOOT:
         LOG("BLE: reboot requested");
         delay(100);
