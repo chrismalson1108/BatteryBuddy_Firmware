@@ -32,6 +32,11 @@ static float recovery(float minutes, float vinf, float A, float tau) {
   return vinf - A * std::exp(-minutes / tau);
 }
 
+static void ok(const char* what, bool got) {
+  if (!got) fails++;
+  std::printf("%-56s %s\n", what, got ? "ok" : "FAIL");
+}
+
 static void feed(ocvw::Windows& w, float upToMinutes, float vinf, float A, float tau) {
   // One sample a second, which is far more than the window minimum and about
   // what a duty-cycled board contributes.
@@ -132,6 +137,57 @@ int main() {
     feed(w, 66.0f, VINF, 0.30f, 18.0f);
     w.reset();
     eq("reset clears it for the next rest", (int)w.evaluate(12.3f).method, (int)ocvw::Method::None);
+  }
+
+  std::printf("\n-- the shape test, from two REAL rests on 2026-09-25/26 ------------\n");
+  // Both of these came off the same battery a few hours apart. The formula
+  // accepted both; only the first is a relaxation.
+  {
+    // 20:14. Falling and DECELERATING: -43.9 mV then -16.2 mV. A real curve.
+    const bool good = ocvw::Windows::looksLikeRelaxation(
+        12.3151f, 12.2712f, 12.2550f, 12.2455f);
+    ok("a genuine decaying rest is accepted", good);
+
+    // 22:45. Falling but ACCELERATING: -1.6 mV then -2.6 mV. By then the
+    // battery had rested for hours and was merely being drained by the 80-170
+    // mA parasitic load, so the second difference went negative and the fit
+    // returned 12.187 V - ABOVE all three windows, which a falling curve
+    // cannot do. It passed the old 10..14 V band and OVERWROTE the good one.
+    const bool bad = ocvw::Windows::looksLikeRelaxation(
+        12.1797f, 12.1781f, 12.1755f, 12.1871f);
+    ok("the accelerating near-flat rest is REFUSED", !bad);
+
+    // And what evaluate() does with it instead: both steps are inside the
+    // noise floor, so the battery is SETTLED and V2 is the answer. 12.1755,
+    // not the impossible 12.1871 - and much closer to the 12.147 the terminal
+    // actually read a few hours later.
+    ocvw::Windows w;
+    for (int ms = 0; ms <= 66*60*1000; ms += 10*1000) {
+      const float m = ms / 60000.0f;
+      float v = 12.1797f;
+      if (m >= 25 && m < 45) v = 12.1781f;
+      else if (m >= 45)      v = 12.1755f;
+      w.add((uint32_t)ms, v);
+    }
+    const ocvw::Result rr = w.evaluate(12.1755f);
+    near("a settled rest reports V2, not an impossible fit", rr.volts, 12.1755f, 1e-3f);
+  }
+  {
+    // Direction must not matter: the CDR's own worked example RISES, because
+    // it recovers after a discharge rather than settling after a charge.
+    const bool rising = ocvw::Windows::looksLikeRelaxation(
+        12.2620f, 12.2980f, 12.3085f, 12.3144f);
+    ok("the CDR's own rising example is accepted", rising);
+  }
+  {
+    // Noise that happens to be monotonic and decelerating must not qualify.
+    const bool noise = ocvw::Windows::looksLikeRelaxation(
+        12.2000f, 12.1995f, 12.1993f, 12.1991f);
+    ok("sub-millivolt noise is refused", !noise);
+    // A fit landing on the wrong side of V2 is refused whatever else holds.
+    const bool wrongSide = ocvw::Windows::looksLikeRelaxation(
+        12.3151f, 12.2712f, 12.2550f, 12.2600f);
+    ok("a fit above V2 on a falling curve is refused", !wrongSide);
   }
 
   std::printf("\n%s  (%d failure%s)\n", fails ? "FAILED" : "all vectors pass",

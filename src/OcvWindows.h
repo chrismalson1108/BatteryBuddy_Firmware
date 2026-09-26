@@ -57,6 +57,10 @@ constexpr uint32_t kTrueRestMs = 12u * 3600u * 1000u;
 // worse than no answer.
 constexpr uint32_t kMinSamplesPerWindow = 60;
 
+// See Windows::looksLikeRelaxation.
+constexpr float kMinFirstStepV  = 0.004f;   // 4 mV across the first 20 minutes
+constexpr float kMaxDecayRatio  = 0.90f;    // step 2 must be meaningfully smaller
+
 enum class Method : uint8_t {
   None        = 0,   // not rested long enough to say anything
   Extrapolated = 1,  // the three-window fit, 65 min and up
@@ -113,6 +117,35 @@ class Windows {
    * tier - by then the windows are long closed and the battery is rested, so
    * the instantaneous value is the answer rather than an input to a fit.
    */
+  /**
+   * Do these three windows actually describe a battery relaxing?
+   *
+   * The CDR's extrapolation is an Aitken limit on a geometric sequence, and it
+   * is only meaningful when the samples ARE one: monotonic, and each step
+   * smaller than the last. Given anything else it still returns a number, and
+   * the number can be on the wrong side of the data.
+   *
+   * ⚠️ kMinFirstStepV EXISTS BECAUSE NOISE PASSES EVERY OTHER TEST. Three
+   * readings a few tenths of a millivolt apart can be monotonic and
+   * decelerating by chance, and the fit then divides by that noise. A real
+   * relaxation over the first twenty minutes moves millivolts.
+   *
+   * ⚠️ kMaxDecayRatio BOUNDS HOW FAR THE ASYMPTOTE MAY BE. The remaining
+   * travel past V2 is d2*k/(1-k), so a ratio near 1 puts the limit
+   * arbitrarily far away on evidence that cannot support it.
+   */
+  static bool looksLikeRelaxation(float v0, float v1, float v2, float fit) {
+    if (!isfinite(v0) || !isfinite(v1) || !isfinite(v2)) return false;
+    const float d1 = v1 - v0;
+    const float d2 = v2 - v1;
+    if (fabsf(d1) < kMinFirstStepV) return false;          // nothing but noise
+    if ((d1 > 0.0f) != (d2 > 0.0f)) return false;          // not monotonic
+    const float k = fabsf(d2) / fabsf(d1);
+    if (!(k < kMaxDecayRatio)) return false;               // flat or accelerating
+    // The asymptote lies BEYOND the last window, in the direction of travel.
+    return (d1 > 0.0f) ? (fit >= v2) : (fit <= v2);
+  }
+
   Result evaluate(float liveVolts) const {
     Result r;
     r.restedMs = rested_ms_;
@@ -122,11 +155,35 @@ class Windows {
 
     if (windowsComplete()) {
       const float e = est::ocvExtrapolate(r.v0, r.v1, r.v2);
-      // ⚠️ SANITY-BOUND THE FIT. The denominator goes to zero on a flat curve
-      // and the result runs away; est::ocvExtrapolate already falls back to V2
-      // there, but a noisy near-flat curve can still throw the answer outside
-      // anything a 12 V battery does. Refusing is better than publishing it.
-      if (isfinite(e) && e > 10.0f && e < 14.0f) r.extrapolated = e;
+      // ⚠️ A PLAUSIBILITY BAND IS NOT A VALIDITY TEST, and this used to be only
+      // `e > 10 && e < 14`. Measured on a real overnight rest, 2026-09-26:
+      //
+      //   V0 12.1797  V1 12.1781  V2 12.1755  ->  published 12.187 V
+      //
+      // The windows FALL but their steps GROW (-1.6 mV then -2.6 mV), so the
+      // denominator went NEGATIVE (-1.0 mV) and the formula returned a value
+      // ABOVE V2 - which for a falling curve is physically impossible. It sat
+      // inside 10..14 V, so it passed, and it OVERWROTE a good reading taken
+      // 2.5 hours earlier on a genuinely decaying curve.
+      //
+      // The cause is that by then the battery had been resting for hours: it
+      // was no longer relaxing, just being drained by the 80-170 mA parasitic
+      // load. Fitting a relaxation model to a slow linear discharge is
+      // meaningless, and the arithmetic says so through the sign of the second
+      // difference. So ask the shape, not just the magnitude.
+      const float d1 = r.v1 - r.v0, d2 = r.v2 - r.v1;
+      if (fabsf(d1) < kMinFirstStepV && fabsf(d2) < kMinFirstStepV) {
+        // ⚠️ SETTLED IS NOT INVALID. When all three windows sit inside the
+        // noise floor the battery has stopped moving, and the limit of a flat
+        // sequence is the sequence - so V2 IS the open-circuit voltage. The
+        // ordering of sub-millivolt steps carries no information, which is
+        // exactly why the formula must not be handed them: on the 22:45 rest
+        // it read -1.6 then -2.6 mV and returned a value ABOVE all three.
+        r.extrapolated = r.v2;
+      } else if (isfinite(e) && e > 10.0f && e < 14.0f
+                 && looksLikeRelaxation(r.v0, r.v1, r.v2, e)) {
+        r.extrapolated = e;
+      }
     }
 
     if (rested_ms_ >= kTrueRestMs && isfinite(liveVolts) && liveVolts > 10.0f) {
