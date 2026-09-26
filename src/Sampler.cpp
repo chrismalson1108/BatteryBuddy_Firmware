@@ -194,8 +194,65 @@ void seedFromPreRing() {
   g_pre_points  = n;
 }
 
+/**
+ * What every real crank is, and no false trigger was.
+ *
+ * ⚠️ 50 A IS Thresholds::crankAmps - "the |I| that only a starter draws" - and
+ * it already existed in CarState.h as the classifier's own definition. It was
+ * never applied to what gets RECORDED. The real crank measured here drew 599 A;
+ * the false ones 0.2 to 23 A, so the threshold is nowhere near either edge.
+ *
+ * ⚠️ 13.0 V IS Thresholds::runningVolts. Above it the alternator is up, so
+ * whatever "rest" voltage the record carries is not rest and the dV/dI computed
+ * from it is not a battery resistance.
+ *
+ * ⚠️ 4.0 V IS A SENSOR FLOOR, NOT A BATTERY ONE. A 12 V pack dragged below 4 V
+ * by a starter would be an open cell, not a weak battery, and the board would
+ * brown out with it - so in practice this only ever catches the ADC reporting
+ * zeros, which is exactly what it caught.
+ */
+constexpr float kMinCrankAmps  = 50.0f;
+constexpr float kMaxCrankRestV = 13.0f;
+constexpr float kMinCrankVminV = 4.0f;
+
 void finishCrank() {
   closeBucket();
+
+  // ⚠️ IS THIS A CRANK AT ALL? Measured 2026-09-25 on a real drive: of eight
+  // stored records, ONE was a crank. The other seven were recorded, synced,
+  // shown to the user and fed into the health figure.
+  //
+  //   #1-3  v_min 0.002 V, i_at_vmin 0.2 A. The ADC had dropped to returning
+  //         zero counts, so the detector saw the terminal "collapse" from
+  //         12.06 V to nothing and called it the deepest crank imaginable.
+  //         Three of them in thirteen seconds.
+  //   #5-8  recorded WHILE DRIVING. v_rest 13.09-13.25 V is the alternator, not
+  //         rest; draw 17-23 A where the real crank pulled 599. Load
+  //         transients crossing the 0.5 V dip threshold, yielding 32-60 mOhm
+  //         against the genuine 9.29.
+  //
+  // A starter is an enormous, unmistakable load. Three things are true of every
+  // real crank and of none of those seven, so they are asserted here rather
+  // than left to the detector's dip threshold, which is a sensitivity knob and
+  // cannot express "this is not physically a start".
+  //
+  // ⚠️ REJECTED AT THE RECORD, NOT AT THE TRIGGER. The trigger must stay
+  // generous - it fires on a fast fall and only the finished record knows the
+  // peak draw, the rest level it was measured against and whether the voltage
+  // was even real. Tightening the trigger instead would lose genuine weak-
+  // battery cranks, which are the ones that matter most.
+  const float i_dip = fabsf(g_live.i_at_vmin);
+  const bool no_starter   = i_dip < kMinCrankAmps;
+  const bool alternator   = isfinite(g_live.v_rest) && g_live.v_rest > kMaxCrankRestV;
+  const bool impossible_v = !isfinite(g_live.v_min) || g_live.v_min < kMinCrankVminV;
+  if (no_starter || alternator || impossible_v) {
+    LOG("CRANK rejected:", no_starter ? "draw" : alternator ? "engine was running"
+                          : "impossible v_min",
+        " Vrest", g_live.v_rest, "Vmin", g_live.v_min, "Idip", i_dip, "A");
+    return;   // nothing allocated yet: no seq consumed, no flash written
+  }
+
+
   g_live.points       = g_bucket;
   g_live.bucket_us    = bucketUs();
   g_live.pre_points   = g_pre_points;
