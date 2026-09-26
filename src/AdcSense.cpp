@@ -247,6 +247,9 @@ inline float ampsPerVolt() {
 // ---- logging ---------------------------------------------------------------
 constexpr float    kLogDeadbandV   = 0.05f;   // reprint when volts move this far
 constexpr uint32_t kPollIntervalMs = 1000;
+// Ten seconds at the 1 Hz poll. Long enough that no transient trips it, short
+// enough that a park does not spend the night reporting zero.
+constexpr uint16_t kZeroFramesBeforeReinit = 10;
 constexpr uint32_t kDrdyTimeoutUs  = 5000;    // ~19 sample periods at 3906 SPS
 
 const char* const kRule = "----------------------------------------";
@@ -345,6 +348,13 @@ bool AdcSenseClass::waitDrdy(uint32_t timeout_us) {
 // ---------------------------------------------------------------------------
 //  one-time setup
 // ---------------------------------------------------------------------------
+
+bool AdcSenseClass::reinit() {
+  // Not `begin()` - that name resolves to std::begin here through ADL and the
+  // error ("no matching function") points at range_access.h rather than at
+  // anything in this file.
+  return configure(mosi_, miso_, sclk_, cs_, drdy_, clkin_);
+}
 
 bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_pin,
                               uint8_t cs_pin, uint8_t drdy_pin, uint8_t clkin_pin) {
@@ -840,6 +850,35 @@ void AdcSenseClass::poll() {
   Fault.set(FaultId::Adc, !online_ || !fresh);
 
   if (!online_ || !fresh) return;   // never republish a stale reading as new
+
+  // !! A RUN OF EXACT ZEROS ON BOTH CHANNELS IS A FAULT, NOT A MEASUREMENT, AND
+  // NOTHING USED TO NOTICE. Observed 2026-09-25: after a STANDBY/WAKEUP cycle
+  // the part kept answering - frames arrived, CRC passed, online_ stayed true -
+  // and converted zero counts on both channels indefinitely. Every layer above
+  // faithfully reported 0.0000 V from a board bolted to a live 12 V battery,
+  // and the only cure was a human pressing reboot.
+  //
+  // The board is POWERED from the node its divider taps, so if this code is
+  // running, B+ is present and raw_v_ cannot legitimately be 0. Current alone
+  // can be - a resting car draws microvolts across the shunt - which is why
+  // BOTH channels must be zero to count, and why a real conversion's LSB noise
+  // makes a sustained run of exact zeros vanishingly unlikely.
+  //
+  // Re-running begin() is what a reboot does, minus the reboot.
+  if (raw_v_ == 0 && raw_i_ == 0) {
+    if (++zeroRun_ >= kZeroFramesBeforeReinit) {
+      zeroRun_ = 0;
+      ++reinits_;
+      LOG("AdcSense: both channels exactly zero for", kZeroFramesBeforeReinit,
+          "polls on a powered board - re-initialising (reinit #", reinits_, ")");
+      reinit();
+      printStatus();
+      return;
+    }
+  } else {
+    zeroRun_ = 0;
+  }
+
   const float v = volts();
   if (isnan(lastLogV_) || fabsf(v - lastLogV_) >= kLogDeadbandV)
     printStatus();

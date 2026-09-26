@@ -61,7 +61,36 @@ struct Duty {
   uint16_t periodMs;  // 0 = never standby
 };
 
+/**
+ * !! DUTY CYCLING IS DISABLED, 2026-09-25, BECAUSE IT WAS COSTING EVERY READING.
+ *
+ * Observed on a real board: fresh boot gives correct voltage and current for a
+ * few seconds, the classifier settles to Resting, the ADC starts cycling into
+ * STANDBY - and it comes back converting ZERO COUNTS on both channels. The part
+ * keeps talking: frames arrive, CRC passes, so nothing upstream reports a fault
+ * and the app shows a confident 0.0000 V. Only a reboot clears it, because only
+ * begin() reconfigures the part, and then it happens again on the next park.
+ *
+ * !! A MONITOR THAT READS ZERO IS WORSE THAN ONE THAT DRAWS 1.5 mA MORE. The
+ * saving here is 2.07 mA -> ~1.3 uA at 25 % duty, about 1.5 mA, which over a
+ * 30-day park is 1.1 Ah - under 2 % of a 64 Ah battery. Against that: the
+ * product does not measure. That is not a close trade.
+ *
+ * The code is KEPT, not deleted, because the reasoning above it is sound and
+ * the blind-window analysis is still correct. Before re-enabling, wake() must
+ * prove the part came back - read CLOCK and confirm CH0_EN/CH1_EN survived, and
+ * reconfigure when they did not - and that has to be demonstrated on hardware
+ * across many park cycles, not argued from the datasheet. AdcSense::poll() now
+ * carries a watchdog that re-initialises on sustained all-zero frames, which is
+ * the net rather than the fix.
+ */
 inline Duty dutyFor(State s) {
+  (void)s;
+  return { 0, 0 };   // continuous in every state - see the note above
+}
+
+/** What the duty policy WOULD be. Kept so the intent survives and can be tested. */
+inline Duty dutyForWhenProven(State s) {
   switch (s) {
     case State::Resting:      return { 250, 1000 };  // 25% - OCV needs only a trickle
     case State::ParkedActive: return { 500, 1000 };  // 50% - something is drawing

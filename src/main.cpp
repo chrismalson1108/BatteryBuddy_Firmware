@@ -250,7 +250,12 @@ static void applyDuty(car::State st) {
   const uint32_t now = millis();
   const uint32_t phase = (now - g_duty_mark_ms) % d.periodMs;
   const bool shouldConvert = phase < d.awakeMs;
-  if (shouldConvert && g_adc_parked)        { AdcSense.wake();    g_adc_parked = false; }
+  // !! HONOUR wake()'s RETURN. This discarded it and cleared g_adc_parked
+  // regardless, so a refused WAKEUP left awake_ false while this code believed
+  // the part was converting - and poll() early-returns on !awake_, so nothing
+  // upstream could notice. Staying parked on failure at least keeps the retry
+  // on the next burst instead of silently giving up.
+  if (shouldConvert && g_adc_parked)        { g_adc_parked = !AdcSense.wake(); }
   else if (!shouldConvert && !g_adc_parked) { AdcSense.standby(); g_adc_parked = true;  }
 }
 

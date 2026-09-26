@@ -47,6 +47,16 @@ class AdcSenseClass {
   // Starts CLKIN, brings up SPI, resets the ADC and verifies it answered.
   // Returns true when the device acknowledged the reset AND reported a
   // plausible ID. Call once from setup().
+  /**
+   * Re-run configure() with the pins it was first given.
+   *
+   * Everything configure() needs is already stored on the object (cs_, drdy_,
+   * miso_, mosi_, sclk_, clkin_), so recovery does not need the caller to
+   * remember anything - which matters, because the caller here is poll()'s
+   * watchdog and not setup().
+   */
+  bool reinit();
+
   bool configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_pin,
                  uint8_t cs_pin, uint8_t drdy_pin, uint8_t clkin_pin);
 
@@ -170,6 +180,11 @@ class AdcSenseClass {
   uint8_t miso_ = 0, mosi_ = 0, sclk_ = 0;   // kept for the diagnostics above
   bool    online_   = false;
   bool    awake_    = true;
+  // Consecutive good frames whose data words were both exactly zero. See the
+  // watchdog in poll(); a real conversion carries LSB noise, so a run of exact
+  // zeros on BOTH channels is a configuration fault, not a measurement.
+  uint16_t zeroRun_ = 0;
+  uint16_t reinits_ = 0;
   bool    haveData_ = false;
   void    updateZeroForTemp();    // re-derive zeroNow_ from Calib + temperature
 
