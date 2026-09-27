@@ -152,7 +152,7 @@ class Tracker {
   void startPark() {
     if (parkOpen_) return;
     parkAs_ = 0.0; parkRestAs_ = 0.0;
-    parkSeconds_ = 0.0f; parkRestSeconds_ = 0.0f;
+    parkSeconds_ = 0.0; parkRestSeconds_ = 0.0;
     parkOpen_ = true;
   }
   void endPark() { parkOpen_ = false; }
@@ -162,9 +162,9 @@ class Tracker {
 
   bool   parkOpen() const         { return parkOpen_; }
   double parkAs() const           { return parkAs_; }          // negative
-  float  parkSeconds() const      { return parkSeconds_; }
+  double parkSeconds() const      { return parkSeconds_; }
   double parkRestAs() const       { return parkRestAs_; }      // negative
-  float  parkRestSeconds() const  { return parkRestSeconds_; }
+  double parkRestSeconds() const  { return parkRestSeconds_; }
 
   /**
    * Mean quiescent draw in amps, positive, or NaN before there is enough to
@@ -178,7 +178,7 @@ class Tracker {
    */
   float parkRestMeanAmps() const {
     if (parkRestSeconds_ < kMinParkRestSeconds) return NAN;
-    return (float)(-parkRestAs_ / (double)parkRestSeconds_);
+    return (float)(-parkRestAs_ / parkRestSeconds_);
   }
 
   /** Modules keep talking after key-off; below this a mean means nothing. */
@@ -272,7 +272,7 @@ class Tracker {
   double tripChargeAs() const    { return tripChg_; }
   double tripDischargeAs() const { return tripDsg_; }
   /** Wall seconds the window has been open, so a bench blip is not a drive. */
-  float  tripSeconds() const     { return tripSeconds_; }
+  double tripSeconds() const     { return tripSeconds_; }
   /** Amp-seconds moved either way - the size of the evidence, not the net. */
   double tripThroughputAs() const { return tripChg_ - tripDsg_; }
 
@@ -318,7 +318,7 @@ class Tracker {
 
  private:
   static float clamp(float p) { return p < 0.0f ? 0.0f : (p > 100.0f ? 100.0f : p); }
-  void resetTrip() { tripChg_ = 0.0; tripDsg_ = 0.0; tripSeconds_ = 0.0f; tripOpen_ = false; }
+  void resetTrip() { tripChg_ = 0.0; tripDsg_ = 0.0; tripSeconds_ = 0.0; tripOpen_ = false; }
 
   Window w_;
   Gains  g_;
@@ -326,10 +326,18 @@ class Tracker {
   float  soc_ = 50.0f;
   bool   anchored_ = false;
   double tripChg_ = 0.0, tripDsg_ = 0.0;
-  float  tripSeconds_ = 0.0f;
+  // ⚠️ DOUBLE, NOT FLOAT, AND A PARK IS WHY. These are summed at loop rate
+  // (dt >= 0.05 s, so up to 20 a second) across a park that can last weeks. In
+  // float32 the accumulated representation error is systematic rather than
+  // random: measured over 8 simulated days at 20 Hz, a float reached 782968 s
+  // against a true 691200 - a 13 % OVER-count. parkRestMeanAmps divides by
+  // this, so the reported quiescent draw came out ~13 % LOW on exactly the
+  // long park the feature exists for. The numerators were already double; it
+  // was only ever the denominator that was wrong.
+  double tripSeconds_ = 0.0;
   bool   tripOpen_ = false;
   double parkAs_ = 0.0, parkRestAs_ = 0.0;
-  float  parkSeconds_ = 0.0f, parkRestSeconds_ = 0.0f;
+  double parkSeconds_ = 0.0, parkRestSeconds_ = 0.0;
   bool   parkOpen_ = false, quiescent_ = false;
   float  socAtTripStart_ = 50.0f;
 };

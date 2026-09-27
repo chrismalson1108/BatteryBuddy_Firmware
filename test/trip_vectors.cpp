@@ -185,6 +185,24 @@ int main() {
     near("and charging does not leak into it", t.parkRestAs(), -108.0, 0.1);
   }
 
+  std::puts("\n-- a park lasts weeks, so the clock has to survive one --");
+  {
+    // ⚠️ THIS SHIPPED WRONG IN 0.21.0 AND WAS CAUGHT ON REVIEW. parkSeconds_
+    // was a float summed at loop rate; over 8 simulated days at 20 Hz it
+    // reached 782968 s against a true 691200 - a 13 % OVER-count, systematic
+    // rather than random. parkRestMeanAmps divides by it, so the quiescent
+    // draw read ~13 % LOW on exactly the long park the feature exists for.
+    Tracker t;
+    t.setCapacity(640.0f); t.setSoc(80.0f);
+    t.startPark(); t.setQuiescent(true);
+    const int hz = 20, days = 8;
+    for (long i = 0; i < (long)hz * 86400 * days; i++) t.sample(-0.030f, 25.0f, 0.05f);
+    const double want = (double)days * 86400.0;
+    near("8 days of seconds, within 0.1 %", t.parkRestSeconds(), want, want * 0.001);
+    // And the number that actually reaches the user.
+    near("so the mean is still 30 mA", t.parkRestMeanAmps() * 1000.0, 30.0, 0.2);
+  }
+
   std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "PASSED", fails, fails == 1 ? "" : "s");
   return fails;
 }
