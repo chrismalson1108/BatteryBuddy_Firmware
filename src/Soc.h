@@ -113,6 +113,7 @@ class Tracker {
     w_.add(amps, tempC, dt);
     tripChg_ += (amps > 0.0f) ? (double)amps * dt : 0.0;
     tripDsg_ += (amps < 0.0f) ? (double)amps * dt : 0.0;
+    if (tripOpen_) tripSeconds_ += dt;
   }
 
   /**
@@ -149,6 +150,12 @@ class Tracker {
     if (!anchored_ || !(cca_ > 0.0f) || !isfinite(socTrue)) { resetTrip(); return; }
     const double total = tripChg_ - tripDsg_;          // tripDsg_ is negative
     if (!(total > 1.0)) { resetTrip(); return; }
+    // ⚠️ A TRIP TOO SMALL TO MEASURE CLOSES WITHOUT TEACHING. See
+    // tripIsInformative: the comparison is against an OCV estimate carrying
+    // about 2 % SOC of its own error, so a short drive moves the gains by
+    // noise. Closing rather than skipping matters - leaving the window open
+    // would merge this drive into the next one and mis-attribute both.
+    if (!tripIsInformative()) { resetTrip(); return; }
     const float pChg = (float)(tripChg_ / total);
     const float full = fullChargeAs(cca_, tempAvg);
     const float dTrue = socTrue - socAtTripStart_;
@@ -166,13 +173,84 @@ class Tracker {
     resetTrip();
   }
 
-  void startTrip() { resetTrip(); socAtTripStart_ = soc_; }
+  /**
+   * Open the coulomb window for a drive.
+   *
+   * ⚠️ IDEMPOTENT, AND THAT IS THE WHOLE FIX. main.cpp calls this on every
+   * transition INTO Cranking or Charging, and car::Classifier is a pure
+   * function of the instantaneous voltage with no hysteresis and no dwell -
+   * `volts >= 13.2` is Charging and anything less is not. Ordinary alternator
+   * behaviour crosses 13.2 V repeatedly (a heavy load switching in, idle, and
+   * every engine shutdown on the way down), so each crossing re-entered
+   * Charging and the old unconditional reset wiped the accumulators MID-DRIVE.
+   *
+   * Measured on Millennium Falcon, 2026-09-27, from the phone's own read
+   * timestamps: tripChgAs went 320.6 -> 1111.0 and then BACK to 1051.4, which
+   * a monotonic integral cannot do. About 1111 As - a third of that drive's
+   * charge - was discarded silently. The trip is meant to be "from the crank
+   * until the car is turned off"; it was "since the last time the voltage
+   * happened to cross 13.2 V upwards".
+   *
+   * Closing the window stays where it was: learn() on a settled rest.
+   */
+  void startTrip() {
+    if (tripOpen_) return;
+    resetTrip();
+    socAtTripStart_ = soc_;
+    tripOpen_ = true;
+  }
+
+  bool   tripOpen() const        { return tripOpen_; }
   double tripChargeAs() const    { return tripChg_; }
   double tripDischargeAs() const { return tripDsg_; }
+  /** Wall seconds the window has been open, so a bench blip is not a drive. */
+  float  tripSeconds() const     { return tripSeconds_; }
+  /** Amp-seconds moved either way - the size of the evidence, not the net. */
+  double tripThroughputAs() const { return tripChg_ - tripDsg_; }
+
+  /**
+   * Is this trip big enough for its outcome to teach us anything?
+   *
+   * ⚠️ learn() USED TO ACCEPT ANY TRIP THAT MOVED MORE THAN 1 AMP-SECOND, and
+   * that is well inside the noise of the thing it is compared against. The
+   * measurement on the other side is SOC_true from the OCV extrapolation,
+   * whose own stated error is 0.3 % of about 12.3 V, i.e. ~37 mV. Near 50 %
+   * charge the flooded OCV curve runs about 18 mV per 1 % SOC, so 37 mV is
+   * roughly 2 % SOC of pure uncertainty. Feeding the EMA a trip that moved
+   * less than that is not learning, it is stirring noise into the gains at
+   * 0.1 per trip - and the gains are what every future SOC reading is scaled
+   * by, so it degrades quietly and permanently.
+   *
+   * The floor is therefore expressed against the SAME constant the CDR uses
+   * for SOC itself - K25 amp-seconds per 1 % - rather than as a bare number,
+   * so it scales with the battery instead of being right for one size.
+   *
+   * ⚠️ AND A TIME FLOOR, because charge alone can be delivered in seconds. A
+   * 300 A crank for 4 s is 1200 As and is not a drive; without this a
+   * crank-and-switch-off would qualify on throughput.
+   *
+   * Reference: today's real drive moved ~4876 As on a 640 CCA battery, which
+   * is about 2.1 % SOC - so it correctly does NOT qualify, and the gains stay
+   * where they are until a longer drive is recorded.
+   */
+  bool tripIsInformative() const {
+    if (!(cca_ > 0.0f)) return false;
+    const double perPct = (double)k25AmpSeconds(cca_);
+    return tripThroughputAs() >= kMinTripPctSoc * perPct
+        && tripSeconds_ >= kMinTripSeconds;
+  }
+
+  /** Amp-seconds for a 1 % SOC change - the CDR's K25. 600 CCA -> 2160 As. */
+  static float k25AmpSeconds(float cca) { return cca * 3.6f; }
+
+  /** Below this the outcome is inside the OCV method's own error. */
+  static constexpr float kMinTripPctSoc  = 5.0f;
+  /** And a drive has to have lasted, not just moved charge. */
+  static constexpr float kMinTripSeconds = 600.0f;
 
  private:
   static float clamp(float p) { return p < 0.0f ? 0.0f : (p > 100.0f ? 100.0f : p); }
-  void resetTrip() { tripChg_ = 0.0; tripDsg_ = 0.0; }
+  void resetTrip() { tripChg_ = 0.0; tripDsg_ = 0.0; tripSeconds_ = 0.0f; tripOpen_ = false; }
 
   Window w_;
   Gains  g_;
@@ -180,6 +258,8 @@ class Tracker {
   float  soc_ = 50.0f;
   bool   anchored_ = false;
   double tripChg_ = 0.0, tripDsg_ = 0.0;
+  float  tripSeconds_ = 0.0f;
+  bool   tripOpen_ = false;
   float  socAtTripStart_ = 50.0f;
 };
 

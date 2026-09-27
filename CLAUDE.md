@@ -128,5 +128,5 @@ partitions_ota.csv   platformio.ini
 - Say plainly what you did not get to, and what only Chris can verify on the
   board.
 
-Current version: **0.19.0**. Verify that against `src/Version.h` rather than
+Current version: **0.20.0**. Verify that against `src/Version.h` rather than
 trusting this line.
