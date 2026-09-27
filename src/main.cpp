@@ -278,6 +278,33 @@ static void pollEstimators() {
   // transaction; at loop rate it would put ~50 bus transactions a second
   // alongside the sampler's SPI traffic to feed a value that moves over
   // minutes. TempSense.poll() already refreshes it about once a second.
+  /* ---- the park window, BEFORE the sample it governs ------------------- *
+   * ⚠️ ORDER IS LOAD-BEARING HERE, AND IT WAS WRONG IN 0.21.0. These calls
+   * lived in the `st != g_last_state` block further down, which runs AFTER
+   * g_soc.sample() in the same pass. Two consequences, both silent:
+   *
+   *   - The pass that first classifies Cranking folded the STARTER's current
+   *     into the park accumulator before endPark() closed it. One pass at
+   *     20 Hz is ~25 As of a -500 A crank, and because endPark() does not
+   *     clear the totals, that pollution stayed in the last park's figures for
+   *     the app to read. Against a healthy 180 As quiescent total it is a 14 %
+   *     error on the number the whole feature reports.
+   *   - Every sample used the PREVIOUS pass's quiescent flag.
+   *
+   * Called unconditionally rather than on a transition because both are
+   * idempotent by construction - which is what startPark() was written to be. */
+  if (st == car::State::Cranking || st == car::State::Charging) {
+    g_soc.endPark();
+  } else if (st == car::State::Resting || st == car::State::ParkedActive) {
+    g_soc.startPark();
+  }
+  // ⚠️ QUIESCENT IS Resting ALONE, NOT "engine off". ParkedActive means
+  // something is drawing more than 0.5 A and KeyOn means the key is in - a mean
+  // taken across those is somebody using the car, not a fault. A 200 mA
+  // parasitic drain sits below that 0.5 A threshold and therefore classifies as
+  // Resting, which is exactly where it needs to be counted.
+  g_soc.setQuiescent(st == car::State::Resting);
+
   g_soc.sample(a.amps, g_temp_c, dt);
 
   // The CDR reports SOC every minute; the window close is what applies it.
@@ -459,21 +486,9 @@ static void pollEstimators() {
     if (st == car::State::Cranking || st == car::State::Charging) {
       g_soc.startTrip();
       g_trip_open = true;      // so the next settled rest can learn from it
-      // The engine is running, so whatever we were counting as a park is over.
-      g_soc.endPark();
-    } else if (st == car::State::Resting || st == car::State::ParkedActive) {
-      // ⚠️ THE ENGINE IS OFF, AND THIS IS WHERE A PARASITIC FAULT LIVES.
-      // startPark() is idempotent because a parked car crosses between
-      // Resting and ParkedActive whenever a module wakes; resetting on each
-      // crossing would restart a multi-day measurement every few minutes.
-      g_soc.startPark();
     }
-    // ⚠️ QUIESCENT IS Resting ALONE, NOT "engine off". ParkedActive means
-    // something is drawing more than 0.5 A and KeyOn means the key is in - a
-    // mean taken across those is somebody using the car, not a fault. A 200 mA
-    // parasitic drain sits below the 0.5 A threshold and therefore classifies
-    // as Resting, which is exactly where we want it counted.
-    g_soc.setQuiescent(st == car::State::Resting);
+    // The park window and the quiescent flag are handled above, before
+    // g_soc.sample(), because a crank must not be counted into a park.
     // ⚠️ RE-APPLIED ON EVERY TRANSITION, INCLUDING INTO Resting. The saving
     // only exists if the rate actually comes back DOWN after a drive - a board
     // that speeds up for a crank and never slows again advertises at 7 mA for
