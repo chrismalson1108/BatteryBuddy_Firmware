@@ -114,7 +114,75 @@ class Tracker {
     tripChg_ += (amps > 0.0f) ? (double)amps * dt : 0.0;
     tripDsg_ += (amps < 0.0f) ? (double)amps * dt : 0.0;
     if (tripOpen_) tripSeconds_ += dt;
+
+    /* ---- the park accumulator ---------------------------------------- *
+     * ⚠️ INTEGRATED HERE, IN DOUBLE, AT LOOP RATE - NEVER DERIVED FROM THE
+     * LOGGED SAMPLES. The stored series quantises current at 0.1 A, so a
+     * 200 mA parasitic fault is two counts and a healthy 30 mA draw is zero;
+     * every resting sample on 2026-09-27 read exactly 0.00 A. Reconstructing
+     * a multi-day drain from that series would be summing rounding error. The
+     * ADC sees the real value every pass and this is the only place it is
+     * still at full precision.
+     *
+     * ⚠️ TWO ACCUMULATORS, NOT ONE, AND THE SECOND IS THE ONE THAT ANSWERS
+     * THE QUESTION. parkAs_ is everything taken out since the engine stopped,
+     * which is what state of charge needs. parkRestAs_ counts only the passes
+     * where the car was genuinely quiescent - so somebody sitting with the
+     * radio on does not read as a parasitic fault, and a real fault is not
+     * hidden inside a large legitimate draw. A single number cannot tell those
+     * apart, and telling them apart is the whole feature.
+     */
+    if (parkOpen_) {
+      parkSeconds_ += dt;
+      if (amps < 0.0f) parkAs_ += (double)amps * dt;
+      if (quiescent_) {
+        parkRestSeconds_ += dt;
+        if (amps < 0.0f) parkRestAs_ += (double)amps * dt;
+      }
+    }
   }
+
+  /* ---- park window -------------------------------------------------- *
+   * Opened when the engine stops and closed when it starts, so "since the car
+   * was turned off" is literal. Idempotent for the same reason startTrip is:
+   * car::Classifier has no hysteresis, so a parked car crosses between
+   * Resting and ParkedActive whenever a module wakes, and a reset on each
+   * crossing would restart a multi-day measurement every few minutes.
+   */
+  void startPark() {
+    if (parkOpen_) return;
+    parkAs_ = 0.0; parkRestAs_ = 0.0;
+    parkSeconds_ = 0.0f; parkRestSeconds_ = 0.0f;
+    parkOpen_ = true;
+  }
+  void endPark() { parkOpen_ = false; }
+
+  /** Is the car quiescent right now - no accessory load, engine off? */
+  void setQuiescent(bool q) { quiescent_ = q; }
+
+  bool   parkOpen() const         { return parkOpen_; }
+  double parkAs() const           { return parkAs_; }          // negative
+  float  parkSeconds() const      { return parkSeconds_; }
+  double parkRestAs() const       { return parkRestAs_; }      // negative
+  float  parkRestSeconds() const  { return parkRestSeconds_; }
+
+  /**
+   * Mean quiescent draw in amps, positive, or NaN before there is enough to
+   * say. This is the number a parasitic fault shows up in.
+   *
+   * ⚠️ NaN UNTIL kMinParkRestSeconds, DELIBERATELY. Over the first seconds of
+   * a park the modules have not gone to sleep - a car draws amps for several
+   * minutes after the key comes out while CAN buses time out - so an early
+   * mean is large, correct, and nothing to do with a fault. Reporting it as a
+   * quiescent draw would raise an alarm on every healthy car, every time.
+   */
+  float parkRestMeanAmps() const {
+    if (parkRestSeconds_ < kMinParkRestSeconds) return NAN;
+    return (float)(-parkRestAs_ / (double)parkRestSeconds_);
+  }
+
+  /** Modules keep talking after key-off; below this a mean means nothing. */
+  static constexpr float kMinParkRestSeconds = 1800.0f;   // 30 minutes
 
   /**
    * Close the 60 s window and advance SOC. Returns the delta applied.
@@ -260,6 +328,9 @@ class Tracker {
   double tripChg_ = 0.0, tripDsg_ = 0.0;
   float  tripSeconds_ = 0.0f;
   bool   tripOpen_ = false;
+  double parkAs_ = 0.0, parkRestAs_ = 0.0;
+  float  parkSeconds_ = 0.0f, parkRestSeconds_ = 0.0f;
+  bool   parkOpen_ = false, quiescent_ = false;
   float  socAtTripStart_ = 50.0f;
 };
 

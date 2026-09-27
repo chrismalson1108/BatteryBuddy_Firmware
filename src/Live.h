@@ -51,6 +51,14 @@ struct Estimates {
 struct RawState {
   float    tripChgAs = 0.0f;   // amp-seconds INTO the battery this trip
   float    tripDsgAs = 0.0f;   // amp-seconds OUT, kept negative
+  // Since the engine last stopped. parkAs is everything taken out (what SOC
+  // needs); parkRestAs counts only genuinely quiescent passes (what a
+  // parasitic fault shows up in). Both negative.
+  float    parkAs = 0.0f;
+  uint32_t parkSeconds = 0;
+  float    parkRestAs = 0.0f;
+  uint32_t parkRestSeconds = 0;
+  uint8_t  parkOpen = 0;
   float    gainsChg[4] = { NAN, NAN, NAN, NAN };
   float    gainsDsg[4] = { NAN, NAN, NAN, NAN };
   float    lastOcvVolts = NAN; // the rested terminal voltage the anchor used

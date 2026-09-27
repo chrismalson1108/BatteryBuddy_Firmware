@@ -119,6 +119,72 @@ int main() {
     yes("and not enough for a 950 CCA one", big.tripIsInformative(), false);
   }
 
+  std::puts("\n-- the park accumulator: what the car draws with the key out --");
+  {
+    Tracker t;
+    t.setCapacity(640.0f);
+    t.setSoc(80.0f);
+    t.startPark();
+    t.setQuiescent(true);
+    // 25 mA for an hour. THE POINT: the logged sample series quantises at
+    // 0.1 A, so this entire measurement is zero there. It only exists here.
+    drive(t, -0.025f, 3600);
+    near("an hour at 25 mA is 90 As out", t.parkRestAs(), -90.0, 0.1);
+    near("mean draw comes back as 25 mA", t.parkRestMeanAmps() * 1000.0, 25.0, 0.5);
+  }
+
+  std::puts("\n-- a mean is refused until the modules have gone to sleep --");
+  {
+    Tracker t;
+    t.setCapacity(640.0f); t.setSoc(80.0f);
+    t.startPark(); t.setQuiescent(true);
+    // ⚠️ THE CASE THAT WOULD CRY WOLF ON EVERY HEALTHY CAR. A car draws amps
+    // for minutes after key-off while its buses time out.
+    drive(t, -2.5f, 60);
+    yes("60 s in, no mean is offered", std::isnan(t.parkRestMeanAmps()), true);
+    drive(t, -0.025f, 1800);
+    yes("past 30 minutes it reports one", std::isnan(t.parkRestMeanAmps()), false);
+  }
+
+  std::puts("\n-- startPark is idempotent, or a multi-day park restarts hourly --");
+  {
+    Tracker t;
+    t.setCapacity(640.0f); t.setSoc(80.0f);
+    t.startPark(); t.setQuiescent(true);
+    drive(t, -0.030f, 3600);
+    t.startPark();                 // a module woke: Resting -> ParkedActive -> Resting
+    near("the park survives the state flap", t.parkRestAs(), -108.0, 0.1);
+  }
+
+  std::puts("\n-- the radio being on is not a parasitic fault --");
+  {
+    // ⚠️ THE DISTINCTION THE SECOND ACCUMULATOR EXISTS FOR. A large legitimate
+    // draw must land in parkAs and NOT in the quiescent figure, or sitting in
+    // the car with the radio on reads as a fault.
+    Tracker t;
+    t.setCapacity(640.0f); t.setSoc(80.0f);
+    t.startPark();
+    t.setQuiescent(false);
+    drive(t, -8.0f, 600);                       // radio on, 4800 As
+    t.setQuiescent(true);
+    drive(t, -0.030f, 3600);                    // then genuinely quiet
+    near("total out includes the radio", t.parkAs(), -(4800.0 + 108.0), 1.0);
+    near("the quiescent figure does not", t.parkRestAs(), -108.0, 0.1);
+    near("so the mean stays healthy", t.parkRestMeanAmps() * 1000.0, 30.0, 0.5);
+  }
+
+  std::puts("\n-- the engine starting ends the park --");
+  {
+    Tracker t;
+    t.setCapacity(640.0f); t.setSoc(80.0f);
+    t.startPark(); t.setQuiescent(true);
+    drive(t, -0.030f, 3600);
+    t.endPark();
+    yes("closed", t.parkOpen(), false);
+    drive(t, 11.0f, 100);
+    near("and charging does not leak into it", t.parkRestAs(), -108.0, 0.1);
+  }
+
   std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "PASSED", fails, fails == 1 ? "" : "s");
   return fails;
 }

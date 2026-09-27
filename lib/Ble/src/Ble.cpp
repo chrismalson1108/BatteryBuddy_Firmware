@@ -75,7 +75,14 @@ static constexpr uint16_t SIZE_STATUS      = 40;
 // keys on LENGTH and accepts 80, 96 and 104, so an older app reading a newer
 // board takes the prefix it understands and a newer app reading an older board
 // gets nulls. Never renumber an existing offset; only append.
-static constexpr uint16_t SIZE_RAW_STATE   = 104;
+// ⚠️ APPEND ONLY, AND EVERY EXISTING OFFSET STAYS PUT. 80 before firmware
+// 0.11.0, 96 before 0.17.0, 104 before 0.21.0, 124 since - the park
+// accumulators were added at the end. The app's decodeRawState accepts all
+// four lengths on purpose, so an older board still talks to a newer app and a
+// newer board to an older app. Moving a field instead of appending one
+// misreads everything after it, which is a CRC failure if you are lucky and
+// plausible garbage if you are not.
+static constexpr uint16_t SIZE_RAW_STATE   = 124;
 
 // Telemetry flag bits (TFlag).
 static constexpr uint8_t TF_ENGINE_RUNNING    = 1 << 0;
@@ -663,6 +670,12 @@ static void publishRawState() {
   put_f32(b, 88, r.ocvExtrapolated);
   put_u8 (b, 92, r.resting);
   put_u32(b, 96, r.restedS);
+  // The park accumulators, 0.21.0 onward. See the SIZE_RAW_STATE note.
+  put_f32(b, 104, r.parkAs);
+  put_u32(b, 108, r.parkSeconds);
+  put_f32(b, 112, r.parkRestAs);
+  put_u32(b, 116, r.parkRestSeconds);
+  put_u8 (b, 120, r.parkOpen);
   put_u16(b, SIZE_RAW_STATE - 2, crc16_ccitt(b, SIZE_RAW_STATE - 2));
   g_raw_state->setValue(b, SIZE_RAW_STATE);
 }
