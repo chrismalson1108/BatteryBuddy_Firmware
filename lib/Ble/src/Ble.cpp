@@ -77,11 +77,22 @@ static constexpr uint16_t SIZE_STATUS      = 40;
 // gets nulls. Never renumber an existing offset; only append.
 // ⚠️ APPEND ONLY, AND EVERY EXISTING OFFSET STAYS PUT. 80 before firmware
 // 0.11.0, 96 before 0.17.0, 104 before 0.21.0, 124 since - the park
-// accumulators were added at the end. The app's decodeRawState accepts all
-// four lengths on purpose, so an older board still talks to a newer app and a
-// newer board to an older app. Moving a field instead of appending one
+// accumulators were added at the end. Moving a field instead of appending one
 // misreads everything after it, which is a CRC failure if you are lucky and
 // plausible garbage if you are not.
+//
+// ⚠️ COMPATIBILITY RUNS ONE WAY ONLY, AND IT DECIDES THE DEPLOY ORDER. A NEWER
+// APP READS AN OLDER BOARD FINE - decodeRawState accepts all four lengths. AN
+// OLDER APP CANNOT READ A NEWER BOARD: the CRC is sealed at SIZE-2, so it
+// moves every time the frame grows. A build expecting 104 bytes reads the
+// checksum at offset 102, which on a 124-byte frame is padding - it computes
+// 0x5987 against a stored 0x0000 and throws. Measured, not assumed.
+//
+// SO THE APP OTA MUST SHIP BEFORE THIS FIRMWARE IS FLASHED. Flashing first
+// leaves the phone unable to decode RawState at all: readRawState is wrapped
+// in a try/catch so nothing crashes, but the estimator series, the OCV
+// provenance and the park accumulators all silently stop being recorded, which
+// looks exactly like a board that has nothing to say.
 static constexpr uint16_t SIZE_RAW_STATE   = 124;
 
 // Telemetry flag bits (TFlag).
