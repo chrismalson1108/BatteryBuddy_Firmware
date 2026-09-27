@@ -75,7 +75,25 @@ static constexpr uint16_t SIZE_STATUS      = 40;
 // keys on LENGTH and accepts 80, 96 and 104, so an older app reading a newer
 // board takes the prefix it understands and a newer app reading an older board
 // gets nulls. Never renumber an existing offset; only append.
-static constexpr uint16_t SIZE_RAW_STATE   = 104;
+// ⚠️ APPEND ONLY, AND EVERY EXISTING OFFSET STAYS PUT. 80 before firmware
+// 0.11.0, 96 before 0.17.0, 104 before 0.21.0, 124 since - the park
+// accumulators were added at the end. Moving a field instead of appending one
+// misreads everything after it, which is a CRC failure if you are lucky and
+// plausible garbage if you are not.
+//
+// ⚠️ COMPATIBILITY RUNS ONE WAY ONLY, AND IT DECIDES THE DEPLOY ORDER. A NEWER
+// APP READS AN OLDER BOARD FINE - decodeRawState accepts all four lengths. AN
+// OLDER APP CANNOT READ A NEWER BOARD: the CRC is sealed at SIZE-2, so it
+// moves every time the frame grows. A build expecting 104 bytes reads the
+// checksum at offset 102, which on a 124-byte frame is padding - it computes
+// 0x5987 against a stored 0x0000 and throws. Measured, not assumed.
+//
+// SO THE APP OTA MUST SHIP BEFORE THIS FIRMWARE IS FLASHED. Flashing first
+// leaves the phone unable to decode RawState at all: readRawState is wrapped
+// in a try/catch so nothing crashes, but the estimator series, the OCV
+// provenance and the park accumulators all silently stop being recorded, which
+// looks exactly like a board that has nothing to say.
+static constexpr uint16_t SIZE_RAW_STATE   = 124;
 
 // Telemetry flag bits (TFlag).
 static constexpr uint8_t TF_ENGINE_RUNNING    = 1 << 0;
@@ -663,6 +681,12 @@ static void publishRawState() {
   put_f32(b, 88, r.ocvExtrapolated);
   put_u8 (b, 92, r.resting);
   put_u32(b, 96, r.restedS);
+  // The park accumulators, 0.21.0 onward. See the SIZE_RAW_STATE note.
+  put_f32(b, 104, r.parkAs);
+  put_u32(b, 108, r.parkSeconds);
+  put_f32(b, 112, r.parkRestAs);
+  put_u32(b, 116, r.parkRestSeconds);
+  put_u8 (b, 120, r.parkOpen);
   put_u16(b, SIZE_RAW_STATE - 2, crc16_ccitt(b, SIZE_RAW_STATE - 2));
   g_raw_state->setValue(b, SIZE_RAW_STATE);
 }

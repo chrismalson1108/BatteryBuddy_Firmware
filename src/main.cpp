@@ -397,6 +397,11 @@ static void pollEstimators() {
     const soc::Gains& g = g_soc.gains();
     rs.tripChgAs = (float)g_soc.tripChargeAs();
     rs.tripDsgAs = (float)g_soc.tripDischargeAs();
+    rs.parkAs           = (float)g_soc.parkAs();
+    rs.parkSeconds      = (uint32_t)g_soc.parkSeconds();
+    rs.parkRestAs       = (float)g_soc.parkRestAs();
+    rs.parkRestSeconds  = (uint32_t)g_soc.parkRestSeconds();
+    rs.parkOpen         = g_soc.parkOpen() ? 1 : 0;
     for (int i = 0; i < 4; i++) { rs.gainsChg[i] = g.chg[i]; rs.gainsDsg[i] = g.dsg[i]; }
     rs.stateSavedAt = socstore::snapshot().savedAtEpoch;
     rs.reboots      = socstore::snapshot().reboots;
@@ -454,7 +459,21 @@ static void pollEstimators() {
     if (st == car::State::Cranking || st == car::State::Charging) {
       g_soc.startTrip();
       g_trip_open = true;      // so the next settled rest can learn from it
+      // The engine is running, so whatever we were counting as a park is over.
+      g_soc.endPark();
+    } else if (st == car::State::Resting || st == car::State::ParkedActive) {
+      // ⚠️ THE ENGINE IS OFF, AND THIS IS WHERE A PARASITIC FAULT LIVES.
+      // startPark() is idempotent because a parked car crosses between
+      // Resting and ParkedActive whenever a module wakes; resetting on each
+      // crossing would restart a multi-day measurement every few minutes.
+      g_soc.startPark();
     }
+    // ⚠️ QUIESCENT IS Resting ALONE, NOT "engine off". ParkedActive means
+    // something is drawing more than 0.5 A and KeyOn means the key is in - a
+    // mean taken across those is somebody using the car, not a fault. A 200 mA
+    // parasitic drain sits below the 0.5 A threshold and therefore classifies
+    // as Resting, which is exactly where we want it counted.
+    g_soc.setQuiescent(st == car::State::Resting);
     // ⚠️ RE-APPLIED ON EVERY TRANSITION, INCLUDING INTO Resting. The saving
     // only exists if the rate actually comes back DOWN after a drive - a board
     // that speeds up for a crank and never slows again advertises at 7 mA for
