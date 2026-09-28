@@ -80,6 +80,20 @@ CH0 is current, CH1 is voltage.
 
 ## 5. Why the temperature reading looks wrong
 
+⚠️ **CORRECTED 2026-09-27 BY CHRIS, WHO BUILT THE BOARD: the sensor is placed
+as far from the regulators and the ESP32 as the layout allows**, so the
+paragraph below overstates the self-heating. Treat the reading as usable. It
+was tested rather than assumed: temperature-correcting the OCV relaxation to
+25 C with it took the out-of-sample prediction error from +4.6 mV to -0.1 mV
+over a 137-minute rest, which a sensor dominated by regulator self-heating
+could not have done. It is still not ELECTROLYTE temperature - it tracks the
+engine bay with roughly a 40-minute time constant, and a battery cannot - so it
+remains the wrong thermal mass for anything that depends on the battery's own
+temperature.
+
+The original note, kept because its reasoning about self-heating is still the
+right reasoning, just not the right placement:
+
 It is probably correct, and measuring the wrong thing. The P3T1755 is on the
 PCB, a few millimetres from the LM1117, the buck and the ESP32, so it reports
 **board** temperature. Battery state-of-charge and CCA depend on **electrolyte**
