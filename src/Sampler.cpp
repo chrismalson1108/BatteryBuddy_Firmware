@@ -5,6 +5,7 @@
 #include <math.h>
 #include <string.h>
 #include <Log.h>
+#include <esp_task_wdt.h>
 
 #include "AdcSense.h"
 #include "TempSense.h"
@@ -340,6 +341,12 @@ void finishCrank() {
 
 static void samplerTask(void *) {
   for (;;) {
+    // ⚠️ FED AT THE TOP OF EVERY PASS, AND HONESTLY SO. Both paths below yield -
+    // vTaskDelay when parked, ulTaskNotifyTake with a 100 ms timeout when
+    // running - so this task cannot reach here without having given the
+    // scheduler a chance. A reset placed after a blocking call would be a
+    // watchdog that only proves the blocking call returned.
+    esp_task_wdt_reset();
     if (!g_want_run) {
       g_parked = true;
       vTaskDelay(pdMS_TO_TICKS(5));
@@ -612,6 +619,13 @@ bool SamplerClass::begin() {
       samplerTask, "sampler", 4096, nullptr, 5, &g_task, 1);
   if (ok != pdPASS) { LOG("Sampler: could not create the task"); return false; }
 
+  // ⚠️ THE SAMPLER IS THE TASK MOST WORTH WATCHING. finishCrank() runs here, and
+  // it writes 32.9 KB to LittleFS and does a blocking I2C read - so a flash or
+  // bus fault hangs the highest-priority task on the core that also runs
+  // loop(), while Bluedroid keeps advertising from core 0. That is a board
+  // which looks alive over BLE and answers nothing.
+  esp_task_wdt_add(g_task);
+
   // ⚠️ Take the pin FROM THE DRIVER, never a literal. A hardcoded 4 here would
   // keep compiling after somebody moved DRDY in main.cpp, and the interrupt
   // would attach to whatever now lives on GPIO4 - so the sampler would either
@@ -638,6 +652,12 @@ void SamplerClass::stop() {
   if (!running_) return;
   g_want_run = false;
   running_   = false;
+  // ⚠️ UNSUBSCRIBE BEFORE THE TASK PARKS. A parked task still loops and still
+  // feeds, so this is not strictly required - but the console's selfTest drives
+  // the ADC from loop() while the sampler is stopped, and leaving a subscribed
+  // task in a tight park makes the watchdog's account of who is alive harder to
+  // read rather than easier.
+  esp_task_wdt_delete(g_task);
   // Wait for the task to actually park before handing the bus over. Returning
   // early would let a diagnostic drive SPI while the sampler is mid-frame.
   for (uint8_t i = 0; i < 50 && !g_parked; ++i) delay(2);

@@ -22,7 +22,9 @@
 //   pio device monitor   serial console
 
 #include <Arduino.h>
-#include <Log.h>            // LOG(...) variadic serial logger (lib/Log)
+#include <Log.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>            // LOG(...) variadic serial logger (lib/Log)
 #include <Ble.h>            // BLE GATT server (lib/Ble)
 
 #include "TempSense.h"      // NXP P3T1755 board-temp sensor -> TempSense.<command>()
@@ -223,6 +225,36 @@ void setup() {
   // net into a three-boot delay. Reaching this line means the ADC, the store,
   // BLE and the console all came up.
   ota::markHealthy();
+
+  /* ---- the task watchdog, which was armed and watching nothing ----------- *
+   * ⚠️ IT WAS ALREADY INITIALISED AND ALREADY USELESS. arduino-esp32's sdkconfig
+   * sets CONFIG_ESP_TASK_WDT=y with a 5 s timeout, but subscribes only the
+   * CORE-0 IDLE task - and every task this project creates lives on core 1
+   * (CONFIG_ARDUINO_RUNNING_CORE=1 for loopTask, and the sampler is pinned to 1
+   * explicitly). Core 0 runs Bluedroid alone. So the watchdog fired on nothing
+   * this firmware could hang, which is exactly the class of fault Luke hit: the
+   * board kept advertising while answering nothing and needed a power cycle.
+   *
+   * ⚠️ 10 SECONDS, NOT THE DEFAULT 5. finishCrank writes 32.9 KB to LittleFS on
+   * the sampler task and a legitimate erase-heavy write can exceed 5 s. A
+   * watchdog that reboots during normal operation is worse than none - it turns
+   * a working board into a boot loop and destroys the very crank it was
+   * recording.
+   *
+   * ⚠️ AND ONLY SAFE BECAUSE THE THREE UNBOUNDED Store PADDING LOOPS ARE NOW
+   * BOUNDED (see padTo in Store.cpp). Arming a panic watchdog over a genuine
+   * infinite loop converts a hang into a reboot loop, which is not a recovery.
+   * ----------------------------------------------------------------------- */
+  esp_task_wdt_init(10, true);   // 10 s, panic on expiry
+  enableLoopWDT();               // subscribes loopTask and resets it each pass
+
+  // ⚠️ WHY THE BOARD LAST RESET, RECORDED AT BOOT. Luke's outage could not be
+  // told apart from a brownout, a panic, a watchdog or his own power cycle -
+  // and the difference decides whether the next fix is electrical or software.
+  // Serial only for now: putting it on the wire means appending to RawState,
+  // and the CRC is sealed at SIZE-2 so a longer frame needs the app to ship
+  // first. Logged here costs nothing and answers the question on a console.
+  LOG("Boot: reset reason", (int)esp_reset_reason());
 
 }
 
