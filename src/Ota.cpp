@@ -41,7 +41,7 @@ void fail(const char *why) {
 
 bool beginAndCheckRollback() {
   if (!nvs.begin(kNs, false)) {
-    // ⚠️ NO NVS MEANS NO ROLLBACK COUNTER, SO DO NOT PRETEND THERE IS ONE.
+    // WARNING: NO NVS MEANS NO ROLLBACK COUNTER, SO DO NOT PRETEND THERE IS ONE.
     // Carrying on is right - refusing to boot because bookkeeping is broken
     // would be a worse outcome than an unprotected update - but it is logged
     // loudly because the safety net is genuinely absent until it is fixed.
@@ -75,7 +75,7 @@ bool beginAndCheckRollback() {
     return false;
   }
 
-  // ⚠️ INCREMENTED ON THE WAY UP. Counting after a successful run would never
+  // WARNING: INCREMENTED ON THE WAY UP. Counting after a successful run would never
   // execute for the one image that needs counting: the one that crashes first.
   nvs.putUInt(kBootsKey, boots + 1);
   LOG("OTA: unconfirmed image, boot", boots + 1, "of", kMaxBoots);
@@ -91,7 +91,17 @@ void markHealthy() {
   LOG("OTA: image confirmed healthy");
 }
 
-bool busy() { return st.state == State::Receiving || st.state == State::Verifying; }
+bool busy() {
+  const bool inFlight = st.state == State::Receiving || st.state == State::Verifying;
+  if (!inFlight) return false;
+  // See the note in Ota.h. millis() wraps at 49.7 days; unsigned subtraction
+  // makes that harmless, so no special case is needed.
+  if ((uint32_t)(millis() - st.last_activity_ms) > kStallMs) {
+    abort("transfer went silent");
+    return false;
+  }
+  return true;
+}
 const Status &status() { return st; }
 
 bool begin(uint32_t totalBytes, uint32_t crc32) {
@@ -114,6 +124,7 @@ bool begin(uint32_t totalBytes, uint32_t crc32) {
     return false;
   }
   st.state = State::Receiving;
+  st.last_activity_ms = millis();
   LOG("OTA: receiving", totalBytes, "bytes into", target->label);
   return true;
 }
@@ -121,11 +132,14 @@ bool begin(uint32_t totalBytes, uint32_t crc32) {
 bool write(uint32_t offset, const uint8_t *data, size_t len) {
   if (st.state != State::Receiving) { fail("not receiving"); return false; }
 
-  // ⚠️ A REPEAT OF THE LAST CHUNK IS NOT AN ERROR. BLE write-with-response can
+  // WARNING: A REPEAT OF THE LAST CHUNK IS NOT AN ERROR. BLE write-with-response can
   // be retried by the stack after the peripheral has already applied it, so a
   // strict "offset must advance" test would abort a perfectly good transfer on
   // a dropped acknowledgement. Only a GAP is fatal.
-  if (offset + len <= st.received) return true;               // already have it
+  if (offset + len <= st.received) {                           // already have it
+    st.last_activity_ms = millis();   // a retry still proves the phone is there
+    return true;
+  }
   if (offset != st.received) { fail("out-of-order chunk"); return false; }
   if (st.received + len > st.total) { fail("image longer than declared"); return false; }
 
@@ -135,6 +149,7 @@ bool write(uint32_t offset, const uint8_t *data, size_t len) {
   }
   running_crc = crc32Update(running_crc, data, len);
   st.received += len;
+  st.last_activity_ms = millis();
   return true;
 }
 
@@ -144,7 +159,7 @@ bool finish() {
 
   if (st.received != st.total) { fail("short image"); return false; }
   if (expected_crc && running_crc != expected_crc) {
-    // ⚠️ CHECKED BEFORE Update.end(), WHICH IS WHAT MAKES THIS SAFE. end(true)
+    // WARNING: CHECKED BEFORE Update.end(), WHICH IS WHAT MAKES THIS SAFE. end(true)
     // is the call that moves the boot pointer; refusing here means a corrupt
     // transfer never becomes bootable and the running image is untouched.
     fail("checksum mismatch");

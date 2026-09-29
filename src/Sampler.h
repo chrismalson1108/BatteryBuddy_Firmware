@@ -23,6 +23,7 @@
 
 #pragma once
 #include <Arduino.h>
+#include "RestWindow.h"
 
 // Points kept per crank, fixed by the app's device contract
 // (src/device/contract.ts, WAVEFORM_POINTS). The device samples the crank at
@@ -100,11 +101,6 @@ constexpr uint32_t kAdcPeriodUs    = 256;
 constexpr uint16_t kBucketSampInit = 1;    // 1 x 256 us, unfiltered
 
 // One decimated waveform point. 4 bytes, matching SIZE.WAVEFORM_SAMPLE.
-struct WaveformPoint {
-  uint16_t v_mv;    // millivolts at the battery
-  int16_t  i_da;    // deci-amps, signed; + = into the battery
-};
-
 // Matches the CrankEvent the app decodes (SIZE.CRANK_RECORD = 44 bytes on the
 // wire). Held here in native units; BleLink does the byte packing.
 // ⚠️ THE SCALARS AND THE WAVEFORM ARE SEPARATE TYPES BECAUSE THE RAM RING DOES
@@ -132,7 +128,7 @@ struct CrankMeta {
   // which is what the contract's "0 = no time sync at capture" already promises
   // - it is deliberately NOT back-dated from a later sync.
   uint32_t epoch_s;
-  float    v_rest;        // V immediately before the dip
+  float    v_rest;        // the quiet pre-trigger mean - see restFromPreWindow
   float    v_min;         // V at the bottom
   float    v_max;         // V at the top - the alternator, once the engine caught
   float    i_peak;        // A, most negative = the biggest draw
