@@ -141,6 +141,69 @@ static volatile uint32_t g_bulk_a0   = 0;
 static volatile uint32_t g_bulk_a1   = 0;   // Samples: untilEpoch. Was never read.
 static volatile uint16_t g_xfer_id   = 0;
 
+/* -------------------------------------------------------------------------- *
+ * WARNING: A BULK TRANSFER MUST NOT RUN TO COMPLETION INSIDE ONE loop() PASS.
+ *
+ * serviceBulk() is called from Ble::poll(), which is the FIRST STATEMENT of
+ * loop() (main.cpp) - so everything below runs on loopTask, which
+ * enableLoopWDT() subscribes to a 10 s PANIC watchdog. sendBulkFrame ends in
+ * delay(12), and Arduino's delay() is a bare vTaskDelay: it yields, but it does
+ * NOT feed the task watchdog.
+ *
+ * The arithmetic that follows from that: 10 s / 12 ms = 833 frames = 106,368
+ * bytes. sizeof(LogSample) is 12, so the ceiling is 8,864 log rows against a
+ * kMaxLogRows of 10,000 - and one crank waveform is 32,768 bytes, which is 258
+ * frames and 3.1 s of frozen loop() every time the app asks for a trace.
+ *
+ * WARNING: AND IT WOULD HAVE BECOME SELF-SUSTAINING. The app refetches the
+ * whole log from row 0 whenever it sees the reboot counter advance, so once the
+ * ring passed about 89% full each panic would have caused the refetch that
+ * caused the next panic. Nothing would have recovered it in the field.
+ *
+ * WARNING: FEEDING THE WATCHDOG HERE WOULD NOT HAVE BEEN A FIX. It is legal -
+ * this really is loopTask - but it converts a reboot into a multi-minute stall
+ * of coulomb counting, car state, temperature, the LED and Store::poll, which
+ * is the same outage wearing a quieter face. The transfer is resumable instead:
+ * each poll spends at most kBulkBudgetMs and returns, so loop() keeps running
+ * at its normal cadence for the whole transfer.
+ * -------------------------------------------------------------------------- */
+/** Payload bytes per bulk frame. BulkXfer::stage is sized against it. */
+constexpr uint8_t kBulkPayload = 128;
+
+constexpr uint32_t kBulkBudgetMs = 150;
+
+struct BulkXfer {
+  enum class Phase : uint8_t { Idle, Probe, Header, Send, End };
+  Phase phase = Phase::Idle;
+  bool  samples = false;          // false: a flat buffer; true: the log scan
+
+  // Flat-buffer transfers (the crank list, one waveform).
+  const uint8_t *data = nullptr;
+  size_t         len  = 0;
+
+  // Log scan.
+  uint32_t since = 0, until = 0, rows_total = 0, row = 0, in_window = 0;
+  // WARNING: ONE FRAME'S WORTH OF HEADROOM ON TOP OF A BATCH, BECAUSE FRAMES
+  // MUST NOT RESTART AT A BATCH BOUNDARY. A 64-row batch is 768 B, exactly six
+  // 128-byte frames - but the window filter means `kept` varies, so a batch of
+  // 30 rows is 360 B: two full frames and a 104-byte remainder. Emitting that
+  // remainder and then starting the next batch on a fresh frame produces MORE
+  // frames than the header announced, and the `chunk < chunks` guard then
+  // silently truncated the tail of the log. Leftover bytes are carried into the
+  // next batch instead, so every frame is full except the last.
+  uint8_t  stage[64 * sizeof(LogSample) + kBulkPayload];
+  size_t   stage_len = 0, stage_off = 0;
+
+  uint16_t chunks = 0, chunk = 0;
+
+  void reset() { phase = Phase::Idle; data = nullptr; len = 0; stage_len = 0; stage_off = 0; }
+};
+static BulkXfer g_xfer;
+/** Set by the BLE task on BULK_ABORT; honoured by loopTask in pumpBulk. */
+static volatile bool g_bulk_cancel = false;
+/** Set by the BLE task on CMD_ZERO_CURRENT; performed by loopTask in poll(). */
+static volatile bool g_zero_request = false;
+
 enum : uint8_t { BULK_LIST_CRANKS = 0x01, BULK_CRANK_WAVEFORM = 0x02,
                  BULK_SAMPLES = 0x03, BULK_ACK = 0x10, BULK_ABORT = 0x1f };
 enum : uint8_t { FRAME_HEADER = 0x01, FRAME_CHUNK = 0x02, FRAME_END = 0x03,
@@ -149,7 +212,7 @@ enum : uint8_t { FRAME_HEADER = 0x01, FRAME_CHUNK = 0x02, FRAME_END = 0x03,
 // 128 fits inside the 182-byte ATT payload iOS negotiates at MTU 185, with the
 // 8-byte header and 2-byte CRC on top. Going wider would work on Android's 247
 // and silently truncate on an iPhone.
-constexpr uint8_t kBulkPayload = 128;
+
 
 Ble BLE;
 
@@ -405,7 +468,13 @@ class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
     const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
     const uint8_t op = p[0];
     if (op == BULK_ACK) return;          // flow control; we pace ourselves
-    if (op == BULK_ABORT) { g_bulk_op = 0; return; }
+    // WARNING: A FLAG, NOT A reset() CALL. This runs on the BLE host task and
+    // the cursor is owned by loopTask; touching it from here is exactly the
+    // two-writers race the rest of this file is careful about. Abort must still
+    // drop a transfer already in flight, not just a queued request - the cursor
+    // is what the app is actually waiting on - so loopTask does it on the next
+    // pump, which is at most one loop() pass away.
+    if (op == BULK_ABORT) { g_bulk_op = 0; g_bulk_cancel = true; return; }
     // encodeBulkRequest is [op u8][u32...][crc16] with NO length byte, so the
     // first argument really is at p+1 here - unlike CommandCallbacks, which has
     // one. Samples sends TWO: sinceEpoch and untilEpoch. Only the first was
@@ -552,11 +621,25 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
       // in-line at a battery terminal is the normal state of affairs. The
       // caller cannot be told directly (commands are fire-and-forget), so it
       // must re-read Config and look at `zeroed`. The app does.
-      case CMD_ZERO_CURRENT: {
-        const bool ok = AdcSense.zeroCurrent(64);
-        LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (load still on the shunt?)");
+      // WARNING: A REQUEST, NOT THE WORK. This runs on the BLE host task, and
+      // Sampler.h states the rule outright - the sampler owns the ADC while it
+      // runs. Every console path honours it with Sampler.stop() first
+      // (Console.cpp:212); this one called zeroCurrent(64) straight from the
+      // callback. waitDrdy is a busy-spin with a 5000 us timeout, so worst case
+      // was 64 x 5 ms = 320 ms of spinning on the BLE host task - and the
+      // ADS131M02's frame protocol is STATEFUL, a NULL frame being how you
+      // clock the conversion out, so two readers do not merely collide, they
+      // consume each other's data. The zero that got stored would have been
+      // measured from corrupted frames, on the one calibration that has never
+      // been established on real hardware.
+      //
+      // Commands are fire-and-forget and the app re-reads Config to learn
+      // whether the zero took, so doing it one poll later changes nothing the
+      // app can observe.
+      case CMD_ZERO_CURRENT:
+        g_zero_request = true;
+        LOG("BLE: zero current requested - queued for loop()");
         break;
-      }
 
       case CMD_REBOOT:
         LOG("BLE: reboot requested");
@@ -971,19 +1054,149 @@ static void sendBulkFrame(uint8_t type, uint16_t chunk, uint16_t total,
   delay(12);
 }
 
+/**
+ * Arm a flat-buffer transfer. The bytes are NOT copied, so `data` must outlive
+ * the transfer - every caller passes a static buffer or Store.scratch().
+ *
+ * WARNING: THIS USED TO SEND THE WHOLE BUFFER IN ONE CALL. See the note above
+ * kBulkBudgetMs for why that was a reboot waiting to happen.
+ */
 static void sendBulkBuffer(const uint8_t *data, size_t n) {
-  const uint16_t total = (uint16_t)((n + kBulkPayload - 1) / kBulkPayload);
   ++g_xfer_id;
-  sendBulkFrame(FRAME_HEADER, 0, total, nullptr, 0);
-  for (uint16_t i = 0; i < total; ++i) {
-    const size_t off = (size_t)i * kBulkPayload;
-    const uint8_t len = (uint8_t)((n - off > kBulkPayload) ? kBulkPayload : (n - off));
-    sendBulkFrame(FRAME_CHUNK, i, total, data + off, len);
+  g_xfer.reset();
+  g_xfer.samples = false;
+  g_xfer.data    = data;
+  g_xfer.len     = n;
+  g_xfer.chunks  = (uint16_t)((n + kBulkPayload - 1) / kBulkPayload);
+  g_xfer.chunk   = 0;
+  g_xfer.phase   = BulkXfer::Phase::Header;
+}
+
+/**
+ * Move one transfer forward by at most kBulkBudgetMs, then return to loop().
+ *
+ * Returns true while a transfer is still in flight. Every exit from this
+ * function is a point where loop() gets to run - Store::poll, the car state,
+ * the coulomb counter, the LED and the task watchdog all keep their cadence
+ * through a transfer that used to freeze them for seconds.
+ */
+static bool pumpBulk() {
+  if (g_bulk_cancel) {
+    g_bulk_cancel = false;
+    if (g_xfer.phase != BulkXfer::Phase::Idle) LOG("BLE: bulk transfer aborted by the app");
+    g_xfer.reset();
+    return false;
   }
-  sendBulkFrame(FRAME_END, total, total, nullptr, 0);
+  if (g_xfer.phase == BulkXfer::Phase::Idle) return false;
+  // A disconnect mid-transfer: drop the cursor rather than notifying into a
+  // closed link for the rest of the log.
+  if (!g_connected) { g_xfer.reset(); return false; }
+
+  const uint32_t started = millis();
+  // Unsigned subtraction, so the 49.7-day millis() wrap needs no special case.
+  const auto spent = [&]() { return (uint32_t)(millis() - started) >= kBulkBudgetMs; };
+
+  while (!spent()) {
+    switch (g_xfer.phase) {
+
+      case BulkXfer::Phase::Probe: {
+        // Count what falls inside the window before announcing the chunk total:
+        // the app sizes its progress and its end-of-transfer check on it.
+        LogSample probe[64];
+        if (g_xfer.row >= g_xfer.rows_total) {
+          g_xfer.chunks = (uint16_t)((g_xfer.in_window * sizeof(LogSample)
+                                      + kBulkPayload - 1) / kBulkPayload);
+          g_xfer.row    = 0;
+          g_xfer.chunk  = 0;
+          g_xfer.phase  = BulkXfer::Phase::Header;
+          break;
+        }
+        const uint16_t got = Store.readLog(g_xfer.row, probe, 64);
+        if (!got) { g_xfer.row = g_xfer.rows_total; break; }
+        for (uint16_t i = 0; i < got; ++i)
+          if (probe[i].epoch_s >= g_xfer.since && probe[i].epoch_s <= g_xfer.until)
+            ++g_xfer.in_window;
+        g_xfer.row += got;
+        break;
+      }
+
+      case BulkXfer::Phase::Header:
+        sendBulkFrame(FRAME_HEADER, 0, g_xfer.chunks, nullptr, 0);
+        g_xfer.phase = BulkXfer::Phase::Send;
+        break;
+
+      case BulkXfer::Phase::Send: {
+        if (!g_xfer.samples) {
+          if (g_xfer.chunk >= g_xfer.chunks) { g_xfer.phase = BulkXfer::Phase::End; break; }
+          const size_t off = (size_t)g_xfer.chunk * kBulkPayload;
+          const uint8_t len = (uint8_t)((g_xfer.len - off > kBulkPayload)
+                                        ? kBulkPayload : (g_xfer.len - off));
+          sendBulkFrame(FRAME_CHUNK, g_xfer.chunk, g_xfer.chunks, g_xfer.data + off, len);
+          ++g_xfer.chunk;
+          break;
+        }
+        // Log scan. Emit only FULL frames while more rows remain; the
+        // remainder is carried forward so frames never restart at a batch
+        // boundary. Once the scan is done, flush whatever is left.
+        {
+          const size_t staged = g_xfer.stage_len - g_xfer.stage_off;
+          const bool   drained = g_xfer.row >= g_xfer.rows_total;
+
+          if (g_xfer.chunk >= g_xfer.chunks || (drained && staged == 0)) {
+            g_xfer.phase = BulkXfer::Phase::End;
+            break;
+          }
+          if (staged >= kBulkPayload || (drained && staged > 0)) {
+            const uint8_t len = (uint8_t)(staged > kBulkPayload ? kBulkPayload : staged);
+            sendBulkFrame(FRAME_CHUNK, g_xfer.chunk, g_xfer.chunks,
+                          g_xfer.stage + g_xfer.stage_off, len);
+            g_xfer.stage_off += len;
+            ++g_xfer.chunk;
+            break;
+          }
+          // Compact the carried remainder to the front, then append a batch.
+          if (g_xfer.stage_off) {
+            memmove(g_xfer.stage, g_xfer.stage + g_xfer.stage_off, staged);
+            g_xfer.stage_len = staged;
+            g_xfer.stage_off = 0;
+          }
+          LogSample rows[64];
+          const uint16_t got = Store.readLog(g_xfer.row, rows, 64);
+          if (!got) { g_xfer.row = g_xfer.rows_total; break; }
+          uint16_t kept = 0;
+          for (uint16_t i = 0; i < got; ++i)
+            if (rows[i].epoch_s >= g_xfer.since && rows[i].epoch_s <= g_xfer.until)
+              rows[kept++] = rows[i];
+          g_xfer.row += got;
+          if (kept) {
+            memcpy(g_xfer.stage + g_xfer.stage_len, rows, kept * sizeof(LogSample));
+            g_xfer.stage_len += kept * sizeof(LogSample);
+          }
+        }
+        break;
+      }
+
+      case BulkXfer::Phase::End:
+        sendBulkFrame(FRAME_END, g_xfer.chunks, g_xfer.chunks, nullptr, 0);
+        LOG("BLE: bulk transfer done -", (uint32_t)g_xfer.chunks, "chunks");
+        g_xfer.reset();
+        return false;
+
+      case BulkXfer::Phase::Idle:
+        return false;
+    }
+  }
+  return true;
 }
 
 static void serviceBulk() {
+  // WARNING: PUMP BEFORE ANYTHING ELSE, AND DO NOT START A SECOND TRANSFER
+  // WHILE ONE IS IN FLIGHT. The app serialises its requests, but a retry after
+  // a timeout does not know that, and two interleaved transfers would share one
+  // xferId and one chunk counter - which the app decodes as a corrupt stream
+  // rather than as two streams.
+  if (pumpBulk()) return;
+
   const uint8_t op = g_bulk_op;
   if (!op) return;
   g_bulk_op = 0;
@@ -1060,56 +1273,24 @@ static void serviceBulk() {
   }
 
   if (op == BULK_SAMPLES) {
-    static LogSample rows[64];
-    static uint8_t   buf[sizeof(rows)];
-    // ⚠️ THE RANGE ARGUMENTS WERE PARSED AND THEN IGNORED - every request
+    // WARNING: THE RANGE ARGUMENTS WERE PARSED AND THEN IGNORED - every request
     // streamed the ENTIRE log from row 0, up to 20000 rows, over a link that
-    // paces at 12 ms per 128-byte frame. That is about 32 minutes of transfer
-    // for a full log when the app asked for the last hour. Rows are written in
-    // time order, so the window is a pair of bounds on the same scan.
-    const uint32_t since = g_bulk_a0;
-    const uint32_t until = g_bulk_a1 ? g_bulk_a1 : 0xFFFFFFFFu;
-    const uint32_t total = Store.logRows();
-    size_t n = 0;
-    uint32_t row = 0;
+    // paces at 12 ms per 128-byte frame. Rows are written in time order, so the
+    // window is a pair of bounds on the same scan.
+    //
+    // WARNING: AND THE SCAN IS NOW RESUMABLE, IN BOTH PASSES. See the note
+    // above kBulkBudgetMs. The probe pass has no delay() in it, but it is still
+    // one fseek and one 768-byte fread per 64 rows across the whole ring, so it
+    // is bounded on the same budget rather than being assumed cheap.
+    g_xfer.reset();
+    g_xfer.samples    = true;
+    g_xfer.since      = g_bulk_a0;
+    g_xfer.until      = g_bulk_a1 ? g_bulk_a1 : 0xFFFFFFFFu;
+    g_xfer.rows_total = Store.logRows();
+    g_xfer.row        = 0;
+    g_xfer.in_window  = 0;
+    g_xfer.phase      = BulkXfer::Phase::Probe;
     ++g_xfer_id;
-    // Count what actually falls inside the window before announcing the chunk
-    // total - the app sizes its progress and its end-of-transfer check on it.
-    uint32_t in_window = 0;
-    {
-      LogSample probe[64];
-      uint32_t r = 0;
-      while (r < total) {
-        const uint16_t got = Store.readLog(r, probe, 64);
-        if (!got) break;
-        for (uint16_t i = 0; i < got; ++i)
-          if (probe[i].epoch_s >= since && probe[i].epoch_s <= until) ++in_window;
-        r += got;
-      }
-    }
-    const uint16_t chunks = (uint16_t)((in_window * sizeof(LogSample) + kBulkPayload - 1) / kBulkPayload);
-    sendBulkFrame(FRAME_HEADER, 0, chunks, nullptr, 0);
-    uint16_t chunk = 0;
-    while (row < total) {
-      const uint16_t got = Store.readLog(row, rows, 64);
-      if (!got) break;
-      uint16_t kept = 0;
-      for (uint16_t i = 0; i < got; ++i)
-        if (rows[i].epoch_s >= since && rows[i].epoch_s <= until) rows[kept++] = rows[i];
-      if (!kept) { row += got; continue; }
-      memcpy(buf, rows, kept * sizeof(LogSample));
-      size_t off = 0;
-      const size_t have = kept * sizeof(LogSample);
-      while (off < have && chunk < chunks) {
-        const uint8_t len = (uint8_t)((have - off > kBulkPayload) ? kBulkPayload : (have - off));
-        sendBulkFrame(FRAME_CHUNK, chunk++, chunks, buf + off, len);
-        off += len;
-      }
-      row += got;
-      n += have;
-    }
-    sendBulkFrame(FRAME_END, chunks, chunks, nullptr, 0);
-    LOG("BLE: bulk Samples ->", (uint32_t)(n / sizeof(LogSample)), "rows");
     return;
   }
 
@@ -1123,6 +1304,18 @@ void Ble::poll() {
     LOG("BLE: advertising again");
   }
   if (!g_connected) return;
+
+  // The queued zero, done where the sampler can be stopped first. Before the
+  // bulk pump, because it is short and the app is waiting on a Config re-read.
+  if (g_zero_request) {
+    g_zero_request = false;
+    const bool was = Sampler.running();
+    if (was) Sampler.stop();
+    const bool ok = AdcSense.zeroCurrent(64);
+    if (was) Sampler.start();
+    LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (load still on the shunt?)");
+  }
+
   serviceBulk();
   if (stream_ms_ == 0) return;
 

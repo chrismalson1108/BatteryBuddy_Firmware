@@ -38,6 +38,16 @@ class TempSenseClass {
 
   // ---- temperature -------------------------------------------------------
   float readCelsius();       // NAN if not configured / not responding
+
+  /**
+   * The last value poll() fetched, with no bus traffic at all.
+   *
+   * Prefer this everywhere the reading does not have to be this instant's.
+   * Board temperature moves over minutes and poll() refreshes about once a
+   * second; readCelsius() costs two I2C transactions and can block on a mutex
+   * held by another task.
+   */
+  float cachedCelsius() const { return lastC_; }
   float readFahrenheit();    // NAN likewise
   int16_t readRaw();         // sign-extended 12-bit count, 1 LSB = 0.0625 C
 
@@ -67,6 +77,7 @@ class TempSenseClass {
   uint8_t  addr_   = 0;
   bool     online_ = false;
   float    lastLogC_ = NAN;   // last temperature printStatus() reported
+  float    lastC_    = NAN;   // last value poll() fetched - see cachedCelsius()
   uint32_t lastPollMs_ = 0;   // poll() rate-limit clock
 
   bool ok();                  // dev_ != null && ping(); updates online_

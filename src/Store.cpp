@@ -774,7 +774,21 @@ void StoreClass::poll() {
 
   if (!mounted_ || log_interval_s_ == 0) return;
   const uint32_t now = millis();
-  if (now - last_log_ms_ < (uint32_t)log_interval_s_ * 1000u) return;
+
+  // WARNING: ONE ROW AT THE FIRST POLL OF EVERY BOOT, UNCONDITIONALLY.
+  // A REBOOT LOOP USED TO ERASE ITS OWN EVIDENCE. log_interval_s_ initialises
+  // to 60 and last_log_ms_ to 0, and the 10 s drive interval is set only once
+  // pollEstimators has classified the car - and does not survive a reset. So
+  // NO BOOT THAT LIVED LESS THAN 60 SECONDS WROTE A SINGLE ROW. Luke's board
+  // rebooted at least six times inside a few minutes on 2026-09-29 and left a
+  // 100-second hole containing nothing, which reads as "the board was dead"
+  // rather than "the board booted six times". Twelve bytes per boot buys the
+  // difference, and a boot loop becomes a burst of near-identical timestamps.
+  if (!first_row_written_) {
+    first_row_written_ = true;
+  } else if (now - last_log_ms_ < (uint32_t)log_interval_s_ * 1000u) {
+    return;
+  }
   last_log_ms_ = now;
 
   const Aggregates a = Sampler.snapshot();
@@ -786,7 +800,11 @@ void StoreClass::poll() {
   s.v_mv = (uint16_t)fmaxf(0.0f, fminf(65535.0f, a.volts * 1000.0f));
   s.i_da = (int16_t)fmaxf(-32768.0f, fminf(32767.0f, a.amps * 10.0f));
   s.t_cc = isfinite(t) ? (int16_t)lroundf(t * 100.0f) : 0;
-  s.soc  = 0xFFFF;                         // "not computed" - NOT zero percent
+  // Tenths of a percent, matching the app's decode. 0xFFFF stays "not
+  // computed" whenever the estimator has no rest behind its number.
+  s.soc  = (soc_anchored_ && isfinite(soc_pct_))
+             ? (uint16_t)lroundf(fmaxf(0.0f, fminf(100.0f, soc_pct_)) * 10.0f)
+             : 0xFFFF;
 
   RingHeader l{};
   if (!readHeader(kLogFs, &l, kLogMagic)) return;
@@ -823,6 +841,11 @@ void StoreClass::setEpochAtBoot(uint32_t e) {
 // 70 minutes is 420 rows - enough to plot the recovery and to re-derive V0, V1
 // and V2 from the raw data rather than trusting the board's arithmetic.
 constexpr uint16_t kRestLogIntervalS = 10;
+
+void StoreClass::setSoc(float pct, bool anchored) {
+  soc_pct_      = pct;
+  soc_anchored_ = anchored;
+}
 
 void StoreClass::setDriveCapture(bool on) {
   // The same interval and the same restore path; see beginRestCapture.

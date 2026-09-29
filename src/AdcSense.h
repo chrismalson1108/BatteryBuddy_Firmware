@@ -184,6 +184,7 @@ class AdcSenseClass {
   // watchdog in poll(); a real conversion carries LSB noise, so a run of exact
   // zeros on BOTH channels is a configuration fault, not a measurement.
   uint16_t zeroRun_ = 0;
+  uint16_t zeroRunFast_ = 0;   // the same run, counted on the sampler path
   uint16_t reinits_ = 0;
   bool    haveData_ = false;
   void    updateZeroForTemp();    // re-derive zeroNow_ from Calib + temperature

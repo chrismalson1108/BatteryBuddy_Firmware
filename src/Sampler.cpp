@@ -45,6 +45,10 @@ volatile uint32_t g_samples = 0, g_dropped = 0;
 // own length allows instead of one width chosen for the longest crank anybody
 // might ever take. A 300 ms crank keeps 4 ms buckets; a 1.6 s crank ends up at
 // 8 ms, which is what every crank used to get regardless.
+// Mean current over the quiet pre-trigger window, set at trigger and read by
+// finishCrank's load gate. NAN when there was not enough history to judge.
+float g_pre_rest_amps = NAN;
+
 uint16_t g_bucket_samp = kBucketSampInit;   // conversions per stored point
 uint16_t g_bucket_fill = 0;                 // conversions into the current one
 inline uint32_t bucketUs() { return (uint32_t)g_bucket_samp * kAdcPeriodUs; }
@@ -286,6 +290,15 @@ void finishCrank() {
       (millis() - g_rest_quiet_since_ms) < kRestSettleMs)
     g_live.flags |= kCflagRestUncertain;
 
+  // A SECOND WAY THE BASELINE CAN BE WRONG, AND THE CLOCK CANNOT SEE IT. The
+  // test above asks how long the car has been quiet; this one asks whether it
+  // actually WAS. A long key-on before cranking, headlights, a pump priming -
+  // all leave the settle timer perfectly happy while the pre-window carries
+  // real load, and a loaded terminal voltage is not a rest. Luke's re-crank
+  // failed both tests; a cold morning with the lights on fails only this one.
+  if (isfinite(g_pre_rest_amps) && fabsf(g_pre_rest_amps) > kMaxRestAmps)
+    g_live.flags |= kCflagRestUncertain;
+
   if (g_clipped_this_crank) g_live.flags |= kCflagCurrentClipped;
 
   // Internal resistance from SIMULTANEOUS samples - this is the measurement the
@@ -437,7 +450,15 @@ static void samplerTask(void *) {
         // g_bucket_samp is NOT reset here - it is reset when a record is
         // finished, so the pre-ring and the record share one width.
         seedFromPreRing();
-        g_live.v_rest = isnan(g_v_rest) ? v : g_v_rest;
+        // The pre-trigger history is the record's own evidence of what the
+        // terminal was doing, and it is already sitting in g_live.wave. Prefer
+        // it to the filter; fall back only when there is not enough of it.
+        // See restFromPreWindow in Sampler.h for why this changed.
+        g_pre_rest_amps = NAN;
+        {
+          const float pre = restFromPreWindow(g_live.wave, g_pre_points, &g_pre_rest_amps);
+          g_live.v_rest = isfinite(pre) ? pre : (isnan(g_v_rest) ? v : g_v_rest);
+        }
         g_live.v_min  = v;
         g_live.v_max  = v;
         g_live.i_peak = a;
@@ -664,6 +685,16 @@ void SamplerClass::stop() {
 }
 
 void SamplerClass::start() {
+  // WARNING: RE-SUBSCRIBE. stop() calls esp_task_wdt_delete(g_task) and the
+  // only esp_task_wdt_add was in begin(), which early-returns once the task
+  // exists - so after ONE stop/start cycle the highest-priority task on core 1,
+  // the one that runs finishCrank and writes 32.9 KB to LittleFS, was
+  // permanently unwatched until the next reboot. Four stop/start pairs exist,
+  // all in Console::dispatch. The task kept calling esp_task_wdt_reset() while
+  // unsubscribed, which IDF answers ESP_ERR_NOT_FOUND - silently.
+  // A second add on an already-subscribed task returns ESP_ERR_INVALID_ARG and
+  // changes nothing, so this is safe to call unconditionally.
+  if (g_task) esp_task_wdt_add(g_task);
   g_want_run = true;
   running_   = true;
 }
