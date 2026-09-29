@@ -83,7 +83,32 @@ void ConsoleClass::poll() {
   }
 }
 
+/**
+ * WARNING: A CONSOLE COMMAND MAY BLOCK loop() FOR AS LONG AS IT LIKES, AND
+ * SINCE 0.23.0 THAT REBOOTS THE BOARD.
+ *
+ * enableLoopWDT() subscribed loopTask to a 10 s PANIC watchdog. netProbe()
+ * drives six nets high and low with delay(6000) between each - 72 s inside one
+ * loop() call - and `log csv` over a full ring at 115200 baud is in the same
+ * class. So the bring-up tool that exists to diagnose a misbehaving board
+ * rebooted it a sixth of the way through, and the reboot looked like the fault.
+ *
+ * Bracketing the whole dispatch is deliberate rather than tagging individual
+ * commands: an operator is present, the blocking is intentional, and the list
+ * of "long" commands is exactly the kind that grows without the guard being
+ * updated. The window is bounded by the command itself and the watchdog is
+ * re-armed on every path out, including the early returns, via the guard's
+ * destructor.
+ */
+namespace {
+struct LoopWdtPause {
+  LoopWdtPause()  { disableLoopWDT(); }
+  ~LoopWdtPause() { enableLoopWDT(); }
+};
+}  // namespace
+
 void ConsoleClass::dispatch(char *line) {
+  LoopWdtPause wdt_paused;
   char *arg = strchr(line, ' ');
   if (arg) { *arg = '\0'; ++arg; while (*arg == ' ') ++arg; }
 
@@ -206,6 +231,16 @@ void ConsoleClass::dispatch(char *line) {
     return;
   }
 
+  // The window Vmin/Vmax/Imin/Imax that `read` and `status` print. Without this
+  // resetWindow() had exactly one caller - Sampler::begin() - so "window Vmin"
+  // meant "the deepest trough since power-up", which after any crank is the
+  // crank. Its own comment said it was "the operator's to call"; this is that.
+  if (is(line, "window")) {
+    Sampler.resetWindow();
+    LOG("Window min/max/mean cleared - `read` now reports from this moment.");
+    return;
+  }
+
   if (is(line, "zero")) {
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
     LOG("This is saved to NVS with the board temperature and survives a reflash.");
@@ -305,6 +340,7 @@ void ConsoleClass::dispatch(char *line) {
 void ConsoleClass::help() const {
   LOG(kRule);
   LOG("read           volts / amps / temperature, one shot");
+  LOG("window         clear the min/max/mean `read` reports from");
   LOG("adc            ADS131M02 register dump");
   LOG("crc [on|off]   frame-CRC status and counters");
   LOG("raw            dump one SPI frame verbatim, 12 bytes");

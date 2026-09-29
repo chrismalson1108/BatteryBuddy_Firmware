@@ -300,10 +300,22 @@ static void pollEstimators() {
   if (!g_last_estimate_ms) { g_last_estimate_ms = g_window_started_ms = now; return; }
   const float dt = (now - g_last_estimate_ms) / 1000.0f;
   if (dt < 0.05f) return;
-  g_last_estimate_ms = now;
 
   const Aggregates a = Sampler.snapshot();
+  // WARNING: THE dt IS CONSUMED BELOW THIS GUARD, NOT ABOVE IT. The assignment
+  // used to sit three lines up, so on any pass where the sampler had no finite
+  // reading the elapsed time was marked spent and the sample it was meant to
+  // integrate was dropped. g_volts is NAN from boot until the first successful
+  // conversion and after any window reset, so the coulomb counter under-counted
+  // in the SAME DIRECTION every time - which is the shape that does not average
+  // out. The comment two lines above promises the opposite.
   if (!isfinite(a.volts)) return;
+  g_last_estimate_ms = now;
+
+  // The log stamps whatever the estimator last knew. Anchored-or-not travels
+  // with it, because an unanchored number must still be written as the
+  // "not computed" sentinel rather than as a percentage - see Store::setSoc.
+  Store.setSoc(g_soc.soc(), g_soc.anchored());
 
   const car::State st = g_car.update(a.volts, a.amps, dt);
   // ⚠️ THE CACHED TEMPERATURE, NOT readCelsius(). That call is a blocking I2C
@@ -542,7 +554,9 @@ void loop() {
   if (Console.monitorEnabled()) {
     TempSense.poll();    // ~1 Hz sensor read + fault reporting
     {
-      const float t = TempSense.readCelsius();
+      // The value poll() just fetched, not a second bus round trip. See
+      // TempSense::cachedCelsius.
+      const float t = TempSense.cachedCelsius();
       if (isfinite(t)) g_temp_c = t;   // cached for the estimators, see pollEstimators
     }
     // ⚠️ AdcSense.poll() is skipped while the Sampler owns the ADC. Two callers

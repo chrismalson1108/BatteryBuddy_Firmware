@@ -250,6 +250,9 @@ constexpr uint32_t kPollIntervalMs = 1000;
 // Ten seconds at the 1 Hz poll. Long enough that no transient trips it, short
 // enough that a park does not spend the night reporting zero.
 constexpr uint16_t kZeroFramesBeforeReinit = 10;
+// The same fault seen from the sampler, which runs at 3906 SPS rather than the
+// ~50 Hz poll() sees. About half a second of continuous zeros on both channels.
+constexpr uint16_t kZeroFramesFast = 2000;
 constexpr uint32_t kDrdyTimeoutUs  = 5000;    // ~19 sample periods at 3906 SPS
 
 const char* const kRule = "----------------------------------------";
@@ -645,6 +648,38 @@ bool AdcSenseClass::sampleNoWait() {
   raw_v_ = word24(&rx[6]);
   haveData_    = true;
   lastFailCrc_ = false;
+
+  // WARNING: THE ZERO-FRAME SELF-HEAL HAS TO LIVE HERE, NOT ONLY IN poll().
+  // poll() is called from loop() ONLY when the sampler is stopped AND the
+  // console monitor is enabled - and the sampler is running in every normal
+  // operating state, so the detector for the one fault this part is known to
+  // have was unreachable twice over in production. The evidence is in the
+  // cloud: board 441d644f7402 has 98 rows reading exactly 0.000 V out of 5,279.
+  //
+  // The CRC check above does not catch it. A part that has duty-cycled into
+  // STANDBY answers perfectly valid frames full of zeros, so every caller of
+  // sampleNoWait sees ok == true and publishes 0 V to the estimators, the car
+  // state machine and the permanent log ring.
+  //
+  // WARNING: A DIFFERENT THRESHOLD FROM poll()'s, BECAUSE THE RATES DIFFER BY
+  // TWO ORDERS OF MAGNITUDE. Ten polls at ~50 Hz is 200 ms; ten frames at 3906
+  // SPS is 2.6 ms, which a transient could produce. kZeroFramesFast is about
+  // half a second of continuous zeros on both channels - the board is POWERED
+  // from the node its divider taps, so raw_v_ cannot legitimately be 0 at all.
+  //
+  // No printStatus() here: this runs on the sampler task and that dump is long.
+  if (raw_v_ == 0 && raw_i_ == 0) {
+    if (++zeroRunFast_ >= kZeroFramesFast) {
+      zeroRunFast_ = 0;
+      ++reinits_;
+      LOG("AdcSense: both channels exactly zero on a powered board -"
+          " re-initialising from the sampler (reinit #", reinits_, ")");
+      reinit();
+      return false;                    // this frame was never real data
+    }
+  } else {
+    zeroRunFast_ = 0;
+  }
   return true;
 }
 

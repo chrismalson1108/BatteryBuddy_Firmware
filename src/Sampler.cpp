@@ -685,6 +685,16 @@ void SamplerClass::stop() {
 }
 
 void SamplerClass::start() {
+  // WARNING: RE-SUBSCRIBE. stop() calls esp_task_wdt_delete(g_task) and the
+  // only esp_task_wdt_add was in begin(), which early-returns once the task
+  // exists - so after ONE stop/start cycle the highest-priority task on core 1,
+  // the one that runs finishCrank and writes 32.9 KB to LittleFS, was
+  // permanently unwatched until the next reboot. Four stop/start pairs exist,
+  // all in Console::dispatch. The task kept calling esp_task_wdt_reset() while
+  // unsubscribed, which IDF answers ESP_ERR_NOT_FOUND - silently.
+  // A second add on an already-subscribed task returns ESP_ERR_INVALID_ARG and
+  // changes nothing, so this is safe to call unconditionally.
+  if (g_task) esp_task_wdt_add(g_task);
   g_want_run = true;
   running_   = true;
 }

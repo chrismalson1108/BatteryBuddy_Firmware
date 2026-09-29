@@ -8,6 +8,14 @@
 #include <Log.h>
 
 namespace socstore {
+
+/**
+ * How far ahead of the restored clock a snapshot may be stamped and still be
+ * treated as current. Store::poll advances the persisted clock floor every
+ * kSaveIntervalMs-scale interval (600 s), so a snapshot written since then is
+ * legitimately ahead of what this boot first reads. See restoredAgeSeconds.
+ */
+constexpr uint32_t kClockFloorSlackS = 900;
 namespace {
 
 // ⚠️ NVS KEYS ARE CAPPED AT 15 CHARACTERS AND A LONGER ONE FAILS SILENTLY -
@@ -87,7 +95,22 @@ const Snapshot& snapshot() { return snap_; }
 
 int32_t restoredAgeSeconds(uint32_t nowEpoch) {
   if (!restored_ || snap_.savedAtEpoch == 0 || nowEpoch == 0) return -1;
-  if (nowEpoch < snap_.savedAtEpoch) return -1;   // clock went backwards
+  // WARNING: A SNAPSHOT THAT LOOKS SLIGHTLY FUTURE-DATED IS THE NORMAL CASE,
+  // NOT A BROKEN CLOCK. At this point nowEpoch is the NVS clock floor, and
+  // Store::poll only advances that floor every ten minutes - so ANY snapshot
+  // written since the last floor write carries a stamp ahead of it. The bare
+  // `nowEpoch < savedAtEpoch` test returned -1 for exactly those, applyTo read
+  // -1 as "no usable age", and a perfectly good state of charge from minutes
+  // ago was discarded on every single boot. That, with the boot-time overwrite
+  // in poll(), is why the app has never shown a charge percentage.
+  //
+  // The slack is the floor interval plus margin. Beyond it the clock really did
+  // go backwards and refusing is right.
+  if (nowEpoch < snap_.savedAtEpoch) {
+    const uint32_t ahead = snap_.savedAtEpoch - nowEpoch;
+    if (ahead > kClockFloorSlackS) return -1;
+    return 0;                       // within the floor's own staleness: "just now"
+  }
   return (int32_t)(nowEpoch - snap_.savedAtEpoch);
 }
 
@@ -143,6 +166,17 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
 void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   if (!open_) return;
   const uint32_t now = millis();
+
+  // WARNING: NEVER WRITE AN UNANCHORED STATE OVER AN ANCHORED SNAPSHOT.
+  // On a fresh boot last_save_ms_ is 0 and last_saved_soc_ is NAN, so BOTH
+  // guards below were skipped and saveNow() ran on the first pass of every
+  // boot - committing the just-booted, unanchored state over the good one
+  // before applyTo had any chance to use it. The anchor is the one thing here
+  // that cannot be recreated on demand: it needs the car to sit still for an
+  // hour. Losing the number costs ten minutes of counting; losing the anchor
+  // costs a night in the driveway.
+  if (!t.anchored() && restored_ && snap_.anchored) return;
+
   if (last_save_ms_ && (now - last_save_ms_) < kSaveIntervalMs) return;
 
   // ⚠️ ONLY WHEN IT HAS ACTUALLY MOVED. A parked car sits at the same state of

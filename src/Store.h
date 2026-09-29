@@ -172,6 +172,19 @@ class StoreClass {
    * over one interval is how it would end up stuck fast.
    */
   void setDriveCapture(bool on);
+
+  /**
+   * The state of charge to stamp on the next log rows, from main's estimator.
+   *
+   * WARNING: THE SENTINEL IS LOAD-BEARING. s.soc was hardcoded 0xFFFF - "not
+   * computed", NOT zero percent - so the history chart has never had a charge
+   * curve for any real board: 0 non-NULL rows across 2,665 on one and 5,279 on
+   * another, against 169 of 169 on the simulator. Pushing the value in keeps
+   * Store free of the estimator, and passing `anchored` keeps the distinction
+   * the sentinel exists for: an UNANCHORED number is a guess with no rest
+   * behind it and must still be written as 0xFFFF, not as a percentage.
+   */
+  void setSoc(float pct, bool anchored);
   uint32_t logRows() const;
   void clearLog();
 
@@ -203,7 +216,10 @@ class StoreClass {
   // must not clobber a change made during the rest either.
   uint16_t base_log_interval_s_ = 60;
   bool     rest_capture_ = false;
+  float soc_pct_ = NAN;
+  bool  soc_anchored_ = false;
   uint32_t last_log_ms_    = 0;
+  bool     first_row_written_ = false;   // see the note in Store::poll
   uint32_t epoch_at_boot_  = 0;
   uint32_t last_clock_save_ms_ = 0;
   CrankRecord *scratch_ = nullptr;

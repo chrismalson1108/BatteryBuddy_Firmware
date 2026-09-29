@@ -233,6 +233,16 @@ void TempSenseClass::poll() {
     return;
 
   const float c = dev_->temp();
+  // WARNING: KEEP IT. poll() read this and threw it away, so every consumer had
+  // to call readCelsius() - which is a ping() transaction plus a temp()
+  // transaction - to get a number poll() had already fetched. loop() did that
+  // on EVERY pass at ~50 Hz, roughly 100 I2C transactions a second to maintain
+  // a value that moves over minutes, contending with finishCrank's own
+  // readCelsius() on core 1. Arduino's TwoWire serialises on a mutex taken with
+  // portMAX_DELAY and each transaction has a ~50 ms timeout, so a wedged bus
+  // blocks whichever task asks next - which can be the sampler, inside
+  // finishCrank, under the watchdog.
+  lastC_ = c;
   if (isnan(lastLogC_) || fabsf(c - lastLogC_) >= kLogDeadbandC)
     printStatus();
 }
