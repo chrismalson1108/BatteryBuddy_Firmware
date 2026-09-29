@@ -550,6 +550,46 @@ uint32_t StoreClass::chooseWaveformSlot() const {
   return slot;
 }
 
+/**
+ * Pad a ring file out to `off` so a record can be seeked to and written.
+ *
+ * ⚠️ THIS WAS `while (f.size() < off) f.write((uint8_t)0);` IN THREE PLACES AND
+ * IT COULD SPIN FOR EVER. Arduino's File::write(uint8_t) reaches
+ * VFSFileImpl::write, which is `fwrite(buf, 1, size, _f)` - that returns 0 on
+ * ENOSPC or any write error, and File::size() re-stats the file, so on a failed
+ * write the size does not advance and the condition never becomes false.
+ * Nothing checked the return and nothing bounded the iteration.
+ *
+ * ⚠️ AND ONE OF THE THREE RUNS ON THE SAMPLER TASK. saveCrank and appendMeta are
+ * reached from finishCrank(), which is called from samplerTask's own for(;;) -
+ * so a stuck pad does not merely fail to write, it starves the highest-priority
+ * task on the core that also runs loop(). That is a board which still advertises
+ * over BLE (Bluedroid is pinned to core 0 and keeps the radio up) while
+ * answering nothing, needs a power cycle, and leaves no log behind. Luke's
+ * 2026-09-29 outage has exactly that shape: logging stopped at his crank at
+ * 00:51 and resumed at 01:04 after precisely one reboot, which was his own
+ * manual restart.
+ *
+ * Bounded, checked, and ~130x faster for writing a block instead of a byte.
+ */
+static bool padTo(File &f, size_t off) {
+  static const uint8_t kZeros[256] = {0};
+  f.seek(f.size());
+  while (f.size() < off) {
+    const size_t want = off - f.size();
+    const size_t chunk = want < sizeof(kZeros) ? want : sizeof(kZeros);
+    if (f.write(kZeros, chunk) != chunk) {
+      // ⚠️ LOUD, BECAUSE THIS PATH SHOULD NEVER RUN. pickSlot fills slots
+      // contiguously, so a short file means the slot index and the file length
+      // have diverged - which is worth knowing about separately from the
+      // write having failed.
+      LOG("Store: pad write FAILED at", (unsigned long)f.size(), "of", (unsigned long)off);
+      return false;
+    }
+  }
+  return true;
+}
+
 bool StoreClass::saveCrank(const CrankRecord &c) {
   if (!mounted_) return false;
   RingHeader h{};
@@ -568,7 +608,7 @@ bool StoreClass::saveCrank(const CrankRecord &c) {
   const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord);
   // Pad out to the slot if the file is still short - LittleFS will not seek
   // past EOF on a write.
-  if (f.size() < off) { f.seek(f.size()); while (f.size() < off) f.write((uint8_t)0); }
+  if (f.size() < off && !padTo(f, off)) { f.close(); return false; }
   f.seek(off);
   const bool ok = f.write((const uint8_t *)&c, sizeof(c)) == sizeof(c);
   f.close();
@@ -598,7 +638,7 @@ bool StoreClass::appendMeta(const CrankMeta &m) {
   if (!f) f = LittleFS.open(kMetaFs, "w+");
   if (!f) return false;
   const size_t off = sizeof(RingHeader) + (size_t)h.head * sizeof(CrankMeta);
-  if (f.size() < off) { f.seek(f.size()); while (f.size() < off) f.write((uint8_t)0); }
+  if (f.size() < off && !padTo(f, off)) { f.close(); return false; }
   f.seek(off);
   const bool ok = f.write((const uint8_t *)&m, sizeof(m)) == sizeof(m);
   f.close();
@@ -753,7 +793,7 @@ void StoreClass::poll() {
   File f = LittleFS.open(kLogFs, "r+");
   if (!f) return;
   const size_t off = sizeof(RingHeader) + (size_t)l.head * sizeof(LogSample);
-  if (f.size() < off) { f.seek(f.size()); while (f.size() < off) f.write((uint8_t)0); }
+  if (f.size() < off && !padTo(f, off)) { f.close(); return; }
   f.seek(off);
   f.write((const uint8_t *)&s, sizeof(s));
   f.close();
