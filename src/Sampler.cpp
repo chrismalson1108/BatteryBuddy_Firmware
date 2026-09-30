@@ -864,15 +864,27 @@ void printCrankPhases(const CrankMeta *c) {
   // Times. 0 means the event never happened, which is different from "at 0 ms"
   // - only t_vmin_ms can legitimately be 0, and only if the very first sample
   // was the minimum.
-  if (c->t_vmin_ms || c->t_ipeak_ms || c->t_recover_ms || c->t_catch_ms) {
-    snprintf(b, sizeof(b), "  timing    voltage bottomed at %lu ms   peak draw at %lu ms",
-             (unsigned long)c->t_vmin_ms, (unsigned long)c->t_ipeak_ms);
+  // WARNING: %ld AND (long), BECAUSE THESE FOUR ARE int32_t AND ARE NORMALLY
+  // NEGATIVE. Sampler.h says so in capitals - the dip starts BEFORE the trigger
+  // does, because the detector is ~80 ms late by construction and the inrush is
+  // over in ~16 ms. Printed as unsigned they wrapped to about 4.29e9 ms, and
+  // printCrankCsv 160 lines below has always had it right, so `crank dump` has
+  // been showing a wrong summary above a correct CSV. Measured on every crank
+  // this project has ever recorded: t_vmin_ms of -4, -3, -6, -4, -4, -5, -4, -3
+  // and t_ipeak_ms of -4, -3, -7, -5, -4, -5, -4, -3 on Luke's board alone.
+  //
+  // The GUARD also changes: four legitimately-zero times are not "not
+  // recorded", they are four zeros. bucket_us is the discriminator for a
+  // modern record, which is what printCrankCsv already uses.
+  if (c->bucket_us) {
+    snprintf(b, sizeof(b), "  timing    voltage bottomed at %ld ms   peak draw at %ld ms",
+             (long)c->t_vmin_ms, (long)c->t_ipeak_ms);
     LOG(b);
     if (c->t_recover_ms) {
-      snprintf(b, sizeof(b), "            back within %.1f V of rest after %lu ms"
-               "  (%lu ms of recovery)", kRecoverBandV,
-               (unsigned long)c->t_recover_ms,
-               (unsigned long)(c->t_recover_ms - c->t_vmin_ms));
+      snprintf(b, sizeof(b), "            back within %.1f V of rest after %ld ms"
+               "  (%ld ms of recovery)", kRecoverBandV,
+               (long)c->t_recover_ms,
+               (long)(c->t_recover_ms - c->t_vmin_ms));
       LOG(b);
     } else {
       LOG("            never came back within the recovery band while recording");

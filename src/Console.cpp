@@ -159,8 +159,28 @@ void ConsoleClass::dispatch(char *line) {
     if (was) Sampler.start();
     return;
   }
-  if (is(line, "bridge"))   { AdcSense.bridgeTest(); return; }
-  if (is(line, "bitbang"))  { AdcSense.bitBangId(); return; }
+  // WARNING: THESE TWO RUN SPI.end(), SO THE SAMPLER MUST NOT BE ON THE BUS.
+  // Sampler.h states the contract - the sampler owns the ADC while it runs, and
+  // the bring-up diagnostics stop() first. selftest and probe did; these two
+  // did not. SPI.end() detaches the pins and sets _spi = NULL, while the
+  // sampler keeps driving CS from its DRDY notification at 3906 Hz, so about a
+  // dozen CS releases land inside each hand-clocked frame and abort it at the
+  // part. bitBangId then reports id 0x0000 and says "Not a peripheral problem"
+  // - the wrong verdict, from the one tool you reach for when the board goes
+  // quiet. It only bites when the ADC came up and failed LATER, which is
+  // precisely the fault this board has.
+  if (is(line, "bridge")) {
+    const bool was = Sampler.running(); if (was) Sampler.stop();
+    AdcSense.bridgeTest();
+    if (was) Sampler.start();
+    return;
+  }
+  if (is(line, "bitbang")) {
+    const bool was = Sampler.running(); if (was) Sampler.stop();
+    AdcSense.bitBangId();
+    if (was) Sampler.start();
+    return;
+  }
   if (is(line, "probe")) {
     LOG("This holds each SPI net at a fixed level for 6 s, 48 s in total.");
     LOG("Get the meter ready - it starts now.");

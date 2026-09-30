@@ -47,7 +47,15 @@ void begin() {
   // month timestamp today's cranks with last month's date - and those stamps
   // are what the app sorts on to find the earliest cranks for its health
   // baseline, so the oldest-looking record would be the newest measurement.
-  const uint32_t floorS = nvs.getUInt("floor", 0);
+  // WARNING: THE MAX OF BOTH KEYS, FOR ONE RELEASE. Store used to save its own
+  // ten-minute advance into "last_epoch" in this namespace, and begin() never
+  // read it - see saveFloor() in Clock.h. Boards in the field still hold a
+  // newer value there than in "floor", and dropping it would throw away the
+  // only good timestamp they have. saveFloor() writes "floor" from now on, so
+  // this fallback can go once every board has cycled through a release.
+  const uint32_t ownFloor = nvs.getUInt("floor", 0);
+  const uint32_t legacy   = nvs.getUInt("last_epoch", 0);
+  const uint32_t floorS   = ownFloor > legacy ? ownFloor : legacy;
   correction_ppm = nvs.getFloat("ppm", 0.0f);
   if (floorS && (uint32_t)(nowUs() / 1000000LL) < floorS) {
     setNowUs((int64_t)floorS * 1000000LL);
@@ -97,6 +105,13 @@ void syncFromPhone(uint32_t phoneEpoch) {
   last_sync_us    = nowUs();
   if (nvs_open) { nvs.putUInt("floor", phoneEpoch); last_floor_save = phoneEpoch; }
   LOG("Clock: synced to", phoneEpoch);
+}
+
+void saveFloor(uint32_t epoch) {
+  if (!nvs_open || !epoch) return;
+  if (epoch <= last_floor_save) return;      // monotonic - see the header
+  nvs.putUInt("floor", epoch);
+  last_floor_save = epoch;
 }
 
 uint32_t secondsSinceSync() {

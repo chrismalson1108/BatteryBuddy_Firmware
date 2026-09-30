@@ -36,6 +36,31 @@ enum class Confidence : uint8_t {
 /** Restore the persisted floor. Call once from setup(). */
 void begin();
 
+/**
+ * Advance the persisted floor to `epoch`, if that moves it forward.
+ *
+ * WARNING: THE PERIODIC ADVANCE USED TO BE WRITTEN TO A KEY NOTHING READ.
+ * Store::poll saved every ten minutes into "last_epoch" in this same NVS
+ * namespace, while begin() has only ever restored "floor" - and "floor" is
+ * written in exactly one other place, sync(), which runs only when a phone
+ * connects. So on a board whose RTC was cleared (battery off, blown fuse,
+ * brownout, EN reset) the clock came back at the time of the LAST BLE SYNC,
+ * not the last ten-minute save, and everything sized against that advance was
+ * sized against a mechanism that was not running.
+ *
+ * Two of those things are load-bearing. Store's own header explains that
+ * `samples` is keyed on (device_id, epoch_s) with INSERT OR IGNORE, so rows
+ * written at a stale clock collapse onto one another and all but the first is
+ * discarded. And socstore::kClockFloorSlackS is 900 s precisely because "the
+ * floor advances every ten minutes" - with the floor frozen at the last sync
+ * the real gap is the whole run since then, so restoredAgeSeconds returned -1
+ * and threw away a state of charge that was minutes old.
+ *
+ * Monotonic by construction: a floor that could move backwards would let a
+ * board that sat unpowered stamp today's cranks with last month's date.
+ */
+void saveFloor(uint32_t epoch);
+
 /** Seconds since the Unix epoch, or 0 if never synced. */
 uint32_t epochNow();
 
