@@ -2,7 +2,7 @@
 //
 //   [    61234] ----------------------------------------
 //   [    61234] ADC: online   Volts: 12.63   Amps: -0.12
-//   [    61234]   car    resting 12 min - OCV estimate at 65 min
+//   [    61234]   car    resting 12 min - OCV windows end at 65 min
 //   [    61234]   SOC    78.2 %   SOH --
 //   [    61234]   app    connected
 //   [    61234] ----------------------------------------
@@ -11,7 +11,8 @@
 // 2026-09-24. When the Sampler took the ADC, loop() stopped calling
 // AdcSense.poll() - two masters on one SPI bus corrupt each other's frames -
 // and nothing replaced the one thing on the console that said what the battery
-// was doing. From then on the voltage was visible only by typing `read`.
+// was doing. From then on the voltage appeared only when asked for (`read`,
+// `sampler`) or in the one-line "Car: a -> b" message on a state change.
 //
 // Printed at most once a second, and only when something moved: the voltage by
 // kDeadbandV (the same 0.05 V AdcSense used), the car state, the app link or a
@@ -19,8 +20,9 @@
 // `mon off` pauses it along with the rest of the background logging.
 //
 // READ-ONLY. It takes Sampler.snapshot() and what the estimators publish in
-// Live.h. It never touches SPI or I2C, and never calls intervalMean() - that
-// accumulator is telemetry's, and a second reader would halve its average.
+// Live.h. It never touches SPI or I2C, and never calls intervalMean(): that
+// call empties the accumulator, so a second caller would take conversions out
+// of telemetry's average and leave it noisier.
 //
 //   void loop() { if (Console.monitorEnabled()) Monitor.poll(); }
 
