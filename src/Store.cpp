@@ -766,10 +766,17 @@ void StoreClass::poll() {
   // unexpected reboot loses minutes rather than however long the board has been
   // up. Ten minutes is a compromise against NVS write wear - the alternative,
   // saving on every log row, is 1440 writes a day for no real gain.
-  if (epoch_at_boot_ && clock_ns_open &&
-      (millis() - last_clock_save_ms_) > 600000u) {
+  // WARNING: THIS WRITES THROUGH clk::saveFloor NOW, NOT ITS OWN NVS KEY.
+  // It used to put epochNow() into "last_epoch", which Clock::begin has never
+  // read - it restores "floor", written only by clk::sync(). So this advance
+  // was discarded on every cold boot and the clock came back at the time of
+  // the last BLE sync. See the note above clk::saveFloor.
+  //
+  // The gate is no longer epoch_at_boot_, which was only ever a proxy for
+  // "the clock has been set". Ask the clock.
+  if ((millis() - last_clock_save_ms_) > 600000u && clk::synced()) {
     last_clock_save_ms_ = millis();
-    clock_prefs.putUInt(kClockKey, epochNow());
+    clk::saveFloor(epochNow());
   }
 
   if (!mounted_ || log_interval_s_ == 0) return;
@@ -831,8 +838,8 @@ void StoreClass::setEpochAtBoot(uint32_t e) {
 
   epoch_at_boot_ = e;
   openClockNs();
-  if (clock_ns_open && e) {
-    clock_prefs.putUInt(kClockKey, epochNow());
+  if (e) {
+    clk::saveFloor(epochNow());
     last_clock_save_ms_ = millis();
   }
 }

@@ -295,6 +295,24 @@ static void applyDuty(car::State st) {
 // dt is measured rather than assumed, because loop() is not a fixed period and
 // a coulomb count built on a nominal interval accumulates a systematic error
 // in whichever direction the loop actually runs.
+/**
+ * The states that log at the drive cadence.
+ *
+ * WARNING: ONE PREDICATE, ASKED TWICE. These two sites used to state the
+ * condition separately - one ended the rest capture for everything non-Resting,
+ * the other began it for these three - and since all three ARE non-Resting,
+ * every pass through pollEstimators ended the capture and immediately began it.
+ * Both functions guard against re-entry, but the pair left the flag exactly
+ * where the other found it, so neither guard ever short-circuited. The cadence
+ * was fine; the cost was two LOG lines per pass at a ~25 ms loop, about eighty
+ * lines a second of serial, for the whole time the engine is running.
+ */
+static inline bool isDriveCapture(car::State st) {
+  return st == car::State::Charging
+      || st == car::State::RunningNotCharging
+      || st == car::State::KeyOn;
+}
+
 static void pollEstimators() {
   const uint32_t now = millis();
   if (!g_last_estimate_ms) { g_last_estimate_ms = g_window_started_ms = now; return; }
@@ -451,7 +469,24 @@ static void pollEstimators() {
     g_resting_since_ms = 0;
     g_last_ocv_method = ocvw::Method::None;
     g_ocv.reset();
-    Store.endRestCapture();
+    // WARNING: DO NOT END THE REST CAPTURE HERE. Sixty-five lines below,
+    // Charging / RunningNotCharging / KeyOn all call Store.setDriveCapture(true),
+    // which IS beginRestCapture() - and all three of those take this same
+    // non-Resting branch. So every pass ended the capture and then began it
+    // again: both functions guard against re-entry, but the pair left the flag
+    // exactly where the other found it, so neither guard ever short-circuited.
+    // The cadence was fine; the cost was two LOG lines per pass at a ~25 ms
+    // loop - roughly eighty lines a second, 5.4 kB/s against 11.5 kB/s of
+    // serial - for the whole time the engine is running. Log::operator() writes
+    // straight to Serial and BLOCKS once the 2048-byte TX buffer fills, so this
+    // perturbed loop timing on exactly the surface we are chasing reboots on.
+    //
+    // So: end it for every state EXCEPT the three that are about to begin it
+    // again. That is the original intent with the thrash removed, and it is
+    // deliberately the same three-state test as the setDriveCapture call below
+    // rather than a narrower one - ParkedActive, Cranking and Unknown all still
+    // stop the capture, exactly as before.
+    if (!isDriveCapture(st)) Store.endRestCapture();
   }
 
   // Publish what BLE reports. Written as whole words; see Live.h.
@@ -514,8 +549,7 @@ static void pollEstimators() {
   // the other window where the log is the only record of what happened, and it
   // is the one a route will eventually be coloured by. Bounded by the drive's
   // own length, which is minutes.
-  if (st == car::State::Charging || st == car::State::RunningNotCharging
-      || st == car::State::KeyOn) {
+  if (isDriveCapture(st)) {
     Store.setDriveCapture(true);
   }
 
