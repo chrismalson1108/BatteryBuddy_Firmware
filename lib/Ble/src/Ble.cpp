@@ -957,7 +957,22 @@ void Ble::begin() {
     put_u8 (b, 0, CONTRACT_VERSION);
     put_u8 (b, 1, 0);                      // WifiState::Disabled - no WiFi yet
     put_u8 (b, 3, 0);                      // ssidLen
-    put_u16(b, 28, 0);                     // lastErrorCode
+    // WARNING: THE RESET REASON, AND IT COSTS NO WIRE BYTES. This field is a
+    // u16 the firmware has always written as 0 and the app has always decoded,
+    // so carrying esp_reset_reason() here reaches the cloud with no contract
+    // change and no app update - the app stores it as devices.last_error_code
+    // since build 36. Status is otherwise FULL: bytes 0-39 are version, wifi,
+    // rssi, ssidLen, ssid[20], ip, this, uptime, free heap and the CRC, and
+    // RawState is not an option because its CRC is sealed at SIZE-2 so growing
+    // it would strand every older app.
+    //
+    // WARNING: AND IT IS THE ONLY THING THAT NAMES THE CAUSE. Every hypothesis
+    // about why this board resets has been inference from timing. 1 = POWERON,
+    // 3 = SW, 4 = PANIC, 5 = INT_WDT, 6 = TASK_WDT, 7 = WDT, 9 = BROWNOUT -
+    // and those are different faults with different fixes. It was already being
+    // captured at boot (main.cpp) and thrown away to a serial console nobody
+    // is sitting in front of, in a car.
+    put_u16(b, 28, (uint16_t)esp_reset_reason());
     put_u32(b, 30, millis());
     put_u32(b, 34, (uint32_t)esp_get_free_heap_size());
     seal(b, SIZE_STATUS);                  // CRC at 38..39
@@ -1328,6 +1343,10 @@ void Ble::poll() {
     uint8_t b[SIZE_STATUS] = {0};
     put_u8 (b, 0, CONTRACT_VERSION);
     put_u8 (b, 1, 0);
+    // The same reset reason as the boot-time copy above. Without it here the
+    // value would survive exactly one telemetry push and then read 0 for ever,
+    // which is indistinguishable from a clean power-on.
+    put_u16(b, 28, (uint16_t)esp_reset_reason());
     put_u32(b, 30, millis());
     put_u32(b, 34, (uint32_t)esp_get_free_heap_size());
     seal(b, SIZE_STATUS);
