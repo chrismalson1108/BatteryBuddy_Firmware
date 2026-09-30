@@ -63,3 +63,31 @@ class Log {
 };
 
 extern Log LOG;   // single shared instance (defined in Log.cpp)
+
+// LogBlock - several lines printed as ONE write, each stamped like LOG().
+//
+//   LogBlock b;
+//   b.line("----------------------------------------");
+//   b.line("ADC: online   Volts: %.2f   Amps: %.2f", v, a);
+//   b.line("----------------------------------------");
+//   b.print();
+//
+// WARNING: A BLOCK PRINTED WITH SEVERAL LOG() CALLS IS NOT RELIABLY A BLOCK.
+// LOG() writes a line in pieces - the stamp, then each value - and two other
+// tasks log as well: the sampler (core 1, higher priority than loop()) and
+// Bluedroid's callbacks (core 0). Either can land between two lines of a block,
+// or between two pieces of one line. Serial.write() of a single buffer holds
+// the UART lock for the whole buffer, so nothing can land inside it.
+//
+// The buffer is a member, so a LogBlock costs its size in stack: build one on
+// loop() (8 KB), never on the sampler task (4 KB). A line that does not fit is
+// dropped whole rather than split.
+class LogBlock {
+ public:
+  void line(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+  void print();   // write everything added so far, then start empty
+
+ private:
+  char   buf_[768];
+  size_t len_ = 0;
+};

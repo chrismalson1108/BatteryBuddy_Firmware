@@ -42,6 +42,7 @@
 #include "OcvWindows.h"
 #include "Store.h"          // LittleFS persistence for cranks and the slow log
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
+#include "Monitor.h"        // the ~1 Hz status block on the console -> Monitor.poll()
 
 
 // =====================================================================
@@ -605,6 +606,7 @@ void loop() {
     // 1 never touches the bus.
     if (!Sampler.running()) AdcSense.poll();
     else                    AdcSense.refreshZeroForTemperature();
+    Monitor.poll();      // the status block AdcSense.poll() used to print, from the Sampler
   }
   Store.poll();          // one slow-log row every log interval
 
