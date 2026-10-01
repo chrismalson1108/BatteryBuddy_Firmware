@@ -77,6 +77,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | build | image | slot |
 |---|---|---|
 | 0.19.0 | 1,321,717 B | 84.0 % |
+| 0.28.0 (CI-published bin, `firmware_releases.size_bytes`) | 1,356,144 B | 86.2 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -186,5 +187,6 @@ partitions_ota.csv   platformio.ini
 - Say plainly what you did not get to, and what only Chris can verify on the
   board.
 
-Current version: **0.28.0** (2026-10-01). Verify that against `src/Version.h`
-rather than trusting this line.
+Current version: **0.28.0**, published to `stable` on 2026-10-01 at 20:22 UTC
+(release run 23, git 5f6b6f4). Verify against `src/Version.h` and
+`firmware_releases` rather than trusting this line.
