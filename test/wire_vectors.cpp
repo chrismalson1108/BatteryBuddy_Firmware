@@ -535,6 +535,20 @@ int main() {
     yes("publishRawState packs live::snapshotRaw(), never live::raw()",
         s.find("live::snapshotRaw(") != std::string::npos && s.find("live::raw()") == std::string::npos);
 
+    // cross:X-05 / FW-08 / cross:X-06: the flag byte comes from the classifier
+    // through wire::telemetryFlags (pinned above), CONFIG_VALID from the
+    // commissioning, and poll() republishes Config and notifies Status at the
+    // telemetry cadence so the ADC counters and the reset reason stay current.
+    const std::string tel = functionBody(full, "void Ble::notifyTelemetry()");
+    yes("notifyTelemetry derives its flags through telemetryFlags(live carState, ...)",
+        tel.find("telemetryFlags(est.carState") != std::string::npos && tel.find("= live::get()") != std::string::npos);
+    yes("...with TF_CONFIG_VALID from BLE.commissioned()", tel.find("BLE.commissioned()") != std::string::npos);
+    yes("no hand-rolled voltage rule left in Ble.cpp (the 13.2 V fallback lives in the pure function)",
+        s.find("13.2f") == std::string::npos);
+    yes("poll() republishes Config at the telemetry cadence",
+        poll.find("publishConfig();") != std::string::npos && poll.find("publishConfig();") > poll.find("notifyTelemetry();"));
+    yes("poll() notifies STATUS when connected (cross:X-06)", poll.find("g_status->notify()") != std::string::npos);
+
     // W1-024: a dropped notify is counted and the first one per connection logged.
     yes("an onStatus override exists", s.find("onStatus(BLECharacteristic") != std::string::npos);
     yes("...installed on telemetry, bulk data and OTA status", countOf(s, "new NotifyStatusCallbacks(") == 3);

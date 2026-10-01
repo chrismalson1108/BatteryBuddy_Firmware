@@ -934,29 +934,28 @@ void Ble::notifyTelemetry() {
   Sampler.intervalMean(&mv, &ma, &mn);
   const float t = TempSense.readCelsius();
 
-  uint8_t flags = 0;
-  if (a.cranking)                       flags |= TF_CRANK_IN_PROGRESS;
-  if (isfinite(mv) && mv > 13.2f) flags |= TF_CHARGING | TF_ENGINE_RUNNING;
-  // ⚠️ AT_REST MEANS "ENGINE OFF", NOT "ENGINE OFF AND DRAWING NOTHING". It
-  // used to carry `&& fabsf(ma) < 0.5f`, derived from the very current it is
-  // packed alongside - which made both of the app's current-fault rules
-  // UNSATISFIABLE BY CONSTRUCTION. alerts.ts asks `atRest && t.amps > 2` for a
-  // sensor fault and `atRest && drain > threshold` for parasitic drain, and
-  // neither can ever be true if the flag itself requires |amps| < 0.5. The two
-  // alerts that exist to catch a car being drained overnight could not fire.
-  else if (isfinite(mv))                flags |= TF_AT_REST;
-  // ⚠️ "A PHONE SYNCED THIS BOOT", NOT clk::synced(): the latter is true after
-  // an NVS floor restore with no sync at all, and the app treats this bit as
-  // "the board's clock is the phone's" (B04).
-  if (clk::secondsSinceSync() != UINT32_MAX) flags |= TF_TIME_SYNCED;
-  // ⚠️ THESE BITS ARE THE APP'S PERMISSION TO SHOW A NUMBER AT ALL, so they
-  // follow the estimate rather than being set optimistically. The coulomb
-  // tracker refuses to report until it has been anchored to a real OCV, and no
-  // SOH exists until a crank has passed the CDR's gates - so NaN here is the
-  // normal state of a freshly powered board, not a failure.
+  // ⚠️ THE FLAGS COME FROM THE CAR CLASSIFIER, NOT FROM `volts > 13.2`. Both
+  // ENGINE_RUNNING and CHARGING used to be derived from that one threshold, so
+  // they were always set together and the wire could never say "running, not
+  // charging" - a dead alternator at 12.3 V and -35 A was flagged AT_REST and
+  // the app blamed the current sensor (W2-080). wire::telemetryFlags maps
+  // car::State (pollEstimators writes it every pass) through
+  // car::telemetryFlags, keeps the voltage fallback ONLY for Unknown (the
+  // first seconds after boot), ORs in the Sampler's live crank bit so the wire
+  // is identical to 0.27 during a crank, and never sets AT_REST while cranking.
+  // The table is pinned on the host (wire_vectors, carstate_vectors).
+  //
+  // SOC_VALID / SOH_VALID are the app's permission to show a number at all, so
+  // they follow the estimate rather than being set optimistically: NaN is the
+  // normal state of a freshly powered board. TIME_SYNCED is "a phone synced
+  // THIS boot", not clk::synced(), which is true after an NVS floor restore
+  // with no sync (B04). CONFIG_VALID: the battery has been commissioned
+  // (FW-13) - the bit existed in the contract and was never set.
   const live::Estimates& est = live::get();
-  if (isfinite(est.socPct)) flags |= TF_SOC_VALID;
-  if (isfinite(est.sohPct)) flags |= TF_SOH_VALID;
+  const uint8_t flags = telemetryFlags(est.carState, mv, a.cranking,
+                                       isfinite(est.socPct), isfinite(est.sohPct),
+                                       clk::secondsSinceSync() != UINT32_MAX,
+                                       BLE.commissioned());
 
   // The sentinels (INT32_MIN volts/amps, INT16_MIN temperature) and the
   // units are packTelemetry's; see BleWire.h for why a missing sensor is not 0.
@@ -1437,8 +1436,16 @@ void Ble::poll() {
 
   // The same reset reason as the boot-time copy. Without repacking here the
   // value would survive exactly one telemetry push and then read 0 for ever,
-  // which is indistinguishable from a clean power-on.
+  // which is indistinguishable from a clean power-on. Notified, not only set
+  // (cross:X-06): the app subscribes to STATUS and a value it has to poll for
+  // is a value it reads once at connect and never again.
   publishStatus();
+  if (g_status) g_status->notify();
+  // Config carries the ADC's CRC counters and reinit count in bytes 30-37
+  // (FW-08); they change while the board runs, and a 40-byte repack at this
+  // cadence is what keeps the app's diagnostics reading the same numbers as
+  // `crc` on the console.
+  publishConfig();
 }
 
 void Ble::setStreamRateMs(uint16_t ms) {
