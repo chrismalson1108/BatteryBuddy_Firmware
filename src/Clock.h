@@ -67,11 +67,19 @@ uint32_t epochNow();
 inline bool synced() { return epochNow() != 0; }
 
 /**
- * Accept the phone's clock.
+ * Accept the phone's clock. `phoneEpoch` is the phone's time NOW.
+ *
+ * ⚠️ NOW, NOT THE EPOCH AT BOOT. The caller used to hand this `epoch -
+ * millis()/1000` through a Store method named setEpochAtBoot, and every sync
+ * set the clock back by the board's uptime (W2-020). Store::syncClock(nowEpoch)
+ * is the only caller and passes the SetTime payload through unchanged.
  *
  * Measures drift against our own estimate before adopting it, so the error is
  * recorded rather than silently erased - that measurement is the only evidence
- * of how far a long park can wander.
+ * of how far a long park can wander. An error too large to be the oscillator
+ * (ClockMath.h, kStepFraction) is adopted as a step and NOT learned; a value
+ * outside 2020..2100 is refused. The persisted floor moves through saveFloor()
+ * so it can only advance.
  */
 void syncFromPhone(uint32_t phoneEpoch);
 

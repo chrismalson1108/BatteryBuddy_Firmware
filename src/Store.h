@@ -256,15 +256,24 @@ class StoreClass {
   void printStatus() const;
 
   // The device's wall clock, set by the app's SetTime command. 0 = never synced.
-  // Persists the resulting time to NVS so a reboot does not drop back to 0 -
-  // see the note in begin().
-  // ⚠️ BOTH NOW DELEGATE TO clk:: AND MUST NOT GO BACK TO millis(). The old
-  // body was `epoch_at_boot_ + millis()/1000`, and millis() is UPTIME - it does
-  // not advance while the board sleeps. The power work makes sleeping the
-  // normal state of a parked car, so that arithmetic would compress every
+  // ⚠️ BOTH DELEGATE TO clk:: AND MUST NOT GO BACK TO millis(). The old
+  // epochNow body was the epoch at boot plus millis()/1000, and millis() is UPTIME
+  // - it does not advance while the board sleeps. The power work makes sleeping
+  // the normal state of a parked car, so that arithmetic would compress every
   // overnight rest into the few seconds the board happened to be awake, which
   // is exactly the measurement the OCV windows depend on. See Clock.h.
-  void setEpochAtBoot(uint32_t e);
+  //
+  // ⚠️ `nowEpoch` IS THE PHONE'S TIME NOW, PASSED THROUGH UNCHANGED. This was
+  // setEpochAtBoot(uint32_t e), and the name made Ble.cpp compute
+  // `epoch - millis()/1000` to feed it - the epoch at boot - which this method
+  // then handed to the clock as NOW. Every SetTime set the clock back by the
+  // uptime (W2-020). The rename is the fix's load-bearing part: the old
+  // arithmetic no longer reads as correct against a parameter named nowEpoch.
+  void syncClock(uint32_t nowEpoch);
+  // COMPILE BRIDGE ONLY, deleted at integration: Ble.cpp still calls
+  // setEpochAtBoot until the fw-ble lane switches it to syncClock. While this
+  // line exists the Ble.cpp subtraction still reaches the clock.
+  void setEpochAtBoot(uint32_t e) { syncClock(e); }
   uint32_t epochNow() const;
 
  private:
@@ -279,13 +288,13 @@ class StoreClass {
   bool  soc_anchored_ = false;
   uint32_t last_log_ms_    = 0;
   bool     first_row_written_ = false;   // see the note in Store::poll
+  bool     floor_saved_this_boot_ = false;   // the first synced poll advances the floor once
   bool     flash_hold_ = false;          // see setFlashHold
   store::HeldRows held_{};               // rows sampled while held; reset in begin()
   /** Sample one row now. False when there is nothing worth writing. */
   bool buildRow(LogSample *out) const;
   /** The LittleFS write of one row - the part the hold keeps off the flash. */
   void writeRow(const LogSample &s);
-  uint32_t epoch_at_boot_  = 0;
   uint32_t last_clock_save_ms_ = 0;
   CrankRecord *scratch_ = nullptr;
   bool scratch_busy_ = false;    // a BLE transfer is streaming out of scratch_

@@ -90,7 +90,6 @@ namespace {
 // every ten minutes next to the calibration, on a store whose whole risk is a
 // partial write losing the zero.
 const char *const kClockNs  = "bbclock";
-const char *const kClockKey = "last_epoch";
 Preferences clock_prefs;
 bool clock_ns_open = false;
 
@@ -274,22 +273,13 @@ bool StoreClass::begin() {
   }
   held_.reset();
 
-  // ⚠️ RESTORE THE CLOCK AS A FLOOR. epoch_at_boot_ was a plain RAM member, so
-  // every reboot put the device back to epoch 0 - and the app's samples table
-  // is PRIMARY KEY (device_id, epoch_s) with INSERT OR IGNORE, so EVERY log row
-  // written before the next sync collapsed onto one another and all but the
-  // first was thrown away. There is no RTC here, so the time cannot be
-  // recovered exactly; what can be guaranteed is that it never goes BACKWARDS
-  // and is never 0 once the board has been synced even once. The next SetTime
-  // from the app corrects it to the real thing.
+  // ⚠️ THE CLOCK FLOOR IS clk::begin()'s, NOT STORE'S. Store used to restore
+  // its own "last_epoch" into a RAM member here; clk::begin reads that legacy
+  // key and "floor" and adopts the max as a floor (see Clock.cpp), so the
+  // member went with the setEpochAtBoot rename. What Store still keeps in this
+  // namespace are the durability watermarks.
   openClockNs();
   if (clock_ns_open) {
-    const uint32_t last = clock_prefs.getUInt(kClockKey, 0);
-    if (last) {
-      epoch_at_boot_ = last;
-      LOG("Store: clock restored to a floor of", last,
-          "- timestamps are at least this recent until the app re-syncs");
-    }
     acked_seq_   = clock_prefs.getUInt("acked", 0);
     durable_seq_ = clock_prefs.getUInt("durable", 0);
     // ⚠️ IF THESE ARE LOST, NOTHING IS DELETED THAT SHOULD NOT BE. Both
@@ -714,9 +704,16 @@ void StoreClass::poll() {
   // was discarded on every cold boot and the clock came back at the time of
   // the last BLE sync. See the note above clk::saveFloor.
   //
-  // The gate is no longer epoch_at_boot_, which was only ever a proxy for
-  // "the clock has been set". Ask the clock.
-  if ((millis() - last_clock_save_ms_) > 600000u && clk::synced()) {
+  // ⚠️ AND ONCE ON THE FIRST SYNCED POLL OF EVERY BOOT (W1-035). A gate of
+  // "600 s of uptime" never fires on a board that reboots more often than every
+  // ten minutes - the exact fault the floor exists for - so a boot loop
+  // restored the same floor on every boot and stamped every boot's rows from
+  // it. The first poll with a clock advances the floor once (one NVS write per
+  // boot; nvs_set_u32 does not erase for an unchanged value), then every 600 s.
+  // The gate is the clock, not a Store member: ask clk::synced().
+  if (clk::synced() &&
+      (!floor_saved_this_boot_ || (millis() - last_clock_save_ms_) > 600000u)) {
+    floor_saved_this_boot_ = true;
     last_clock_save_ms_ = millis();
     clk::saveFloor(epochNow());
   }
@@ -808,18 +805,15 @@ void StoreClass::writeRow(const LogSample &s) {
 
 uint32_t StoreClass::epochNow() const { return clk::epochNow(); }
 
-void StoreClass::setEpochAtBoot(uint32_t e) {
-  // The clock module measures drift against its own estimate before adopting
-  // the phone's value, so this is a sync rather than an overwrite.
-  clk::syncFromPhone(e);
-  (void)epoch_at_boot_;  // retained only so the old NVS floor still loads
-
-  epoch_at_boot_ = e;
-  openClockNs();
-  if (e) {
-    clk::saveFloor(epochNow());
-    last_clock_save_ms_ = millis();
-  }
+void StoreClass::syncClock(uint32_t nowEpoch) {
+  // ⚠️ UNCHANGED, STRAIGHT THROUGH. The phone's SetTime payload is its time
+  // now; the clock wants now. No uptime is added or subtracted on the way, and
+  // the parameter is named so that the old "epoch minus uptime" upstream
+  // reads as the error it was (W2-020). The clock module measures drift against
+  // its own estimate before adopting the value, refuses an implausible one, and
+  // persists the floor through its monotonic guard - so nothing is saved here.
+  clk::syncFromPhone(nowEpoch);
+  last_clock_save_ms_ = millis();   // the sync just advanced the floor; restart the 10 min cadence
 }
 
 // How fast to log while the OCV windows are open, and for how long. 10 s over
