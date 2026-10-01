@@ -195,3 +195,19 @@ constexpr uint16_t kCflagNoStart        = 1 << 4;
 // negating them does not repair them. The app's CFlag does not define this bit
 // and will ignore it, which is the right behaviour for an old client.
 constexpr uint16_t kCflagPreSignFix     = 1 << 5;
+
+/**
+ * Whether a CrankMeta read back off flash can describe a real record.
+ *
+ * ⚠️ `points` SIZES EVERY COPY AND EVERY TRANSFER OF THE WAVEFORM, AND FLASH
+ * HANDS BACK WHATEVER IS THERE. An erased slot reads 0xFFFF; a torn write
+ * reads anything. A reader that trusted it would copy or send up to 4 x 65535
+ * bytes from a buffer holding 4 x kWaveformPoints - past the end of the
+ * shared scratch record and into whatever the heap put next to it. A record
+ * that fails this is refused, never clamped: a clamped count would serve a
+ * waveform that is part real and part neighbouring memory as though it were
+ * a measurement. seq 0 is a slot that was never written - seq starts at 1.
+ */
+inline bool crankMetaSane(const CrankMeta &m) {
+  return m.points <= kWaveformPoints && m.seq != 0;
+}

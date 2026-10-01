@@ -12,11 +12,18 @@
 // them could include Sampler.cpp. The rows below were read back from
 // crank_events, not made up.
 #include "../src/CrankGate.h"
+#include "../src/CrankRecord.h"
 #include <cstdio>
 #include <cmath>
 
 static int fails = 0;
 static const char* name(crank::Reject r) { return crank::rejectName(r); }
+static void yes(const char* what, bool got, bool want) {
+  const bool ok = got == want;
+  if (!ok) fails++;
+  std::printf("%-62s got %-18s want %-18s %s\n", what, got ? "true" : "false",
+              want ? "true" : "false", ok ? "ok" : "FAIL");
+}
 static void is(const char* what, crank::Reject got, crank::Reject want) {
   const bool ok = got == want;
   if (!ok) fails++;
@@ -77,6 +84,22 @@ int main() {
   // here, so this is unreachable on the board; it is pinned so that a draw
   // nobody measured can never be read as a starter.
   is("draw NaN   -> no starter (fails closed)",                    gate(NAN, 12.4f, 8.0f), Reject::NoStarter);
+
+  std::printf("\n--- a stored record is only trusted when its header can be true ---\n");
+  // crankMetaSane is what Store's readers check before they size a copy or a
+  // transfer off `points`: a slot of erased flash reads 0xFFFF there, and a
+  // reader that believed it would walk 4 x 65535 bytes past the record.
+  CrankMeta m = {};
+  m.seq = 1; m.points = 0;
+  yes("seq 1, points 0 (a RAM-ring summary)          -> sane", crankMetaSane(m), true);
+  m.points = kWaveformPoints;
+  yes("seq 1, points 8192 (a full waveform)          -> sane", crankMetaSane(m), true);
+  m.points = kWaveformPoints + 1;
+  yes("seq 1, points 8193                            -> refused", crankMetaSane(m), false);
+  m.points = 0xFFFF;
+  yes("seq 1, points 0xFFFF (erased flash)           -> refused", crankMetaSane(m), false);
+  m.points = 100; m.seq = 0;
+  yes("seq 0 (a never-written slot)                  -> refused", crankMetaSane(m), false);
 
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);
   return fails ? 1 : 0;
