@@ -59,13 +59,102 @@ inline float ocvExtrapolate(float v0, float v1, float v2) {
   return ocv;
 }
 
-/**
- * Rested OCV -> state of charge, percent.
+/* ------------------------------------------------------------------ *
+ * Rested OCV -> state of charge (cross:X-01, D1, 2026-10-01)
  *
- * CDR: "Rested Voc to SOC% - very linear relation", 11.82 V at 0% to 12.80 V
- * at 100% (Qays et al. 2020, reproduced in the CDR).
+ * ⚠️ ONE CURVE, WRITTEN TWICE, PINNED TO ONE SET OF GOLDEN ROWS. This table
+ * is byte-for-byte the app's OCV_TABLE in src/domain/chemistry.ts, and
+ * test/ocvsoc_vectors.cpp asserts the same rows as the app's
+ * __tests__/fixtures/ocvSocVectors.json. Before this the board used the CDR's
+ * straight line and the app an unsourced table with a tempco of the wrong
+ * sign, so the two SOC figures the user sees disagreed by 10-20 points from
+ * the SAME anchor and nobody could tell method drift from coulomb drift.
+ *
+ * Source: docs/research/soc-soh-science.md Appendix A/C (app repo).
+ *   Flooded  BCI table, verified          (doc:422/455)
+ *   EFB      Flooded + 0.03 V             [ROT] "weakest number in section 1" (doc:442)
+ *   AGM      11.80..12.85 V linear        [ROT] 12.85 = midpoint of 12.8-12.9, 10.5 mV/%
+ *   Gel      11.77..12.85 V linear        [ROT] 12.85 anchor, 10.8 mV/% (D1 option a)
+ * Piecewise-linear through SOC 0/25/50/75/100 % at 25 C.
+ *
+ * ⚠️ WIRE ORDER, NOT THE RESEARCH DOC'S. The wire Chemistry enum is
+ * {Flooded=0, AGM=1, EFB=2, Gel=3}; the doc's chem_t is {FLOODED, EFB, AGM,
+ * GEL}. Rows here are indexed by the WIRE byte. Copying the doc's arrays by
+ * position hands an AGM battery the EFB curve.
+ * ------------------------------------------------------------------ */
+constexpr float kOcvTable[4][5] = {
+  { 11.89f, 12.06f,   12.24f,  12.45f,   12.65f },   // 0 Flooded (BCI)
+  { 11.80f, 12.0625f, 12.325f, 12.5875f, 12.85f },   // 1 AGM     [ROT]
+  { 11.92f, 12.09f,   12.27f,  12.48f,   12.68f },   // 2 EFB     [ROT]
+  { 11.77f, 12.04f,   12.31f,  12.58f,   12.85f },   // 3 Gel     [ROT]
+};
+
+/**
+ * OCV temperature coefficient, volts per degree C, for a 12 V pack.
+ *
+ * ⚠️ POSITIVE. A warm battery reads a few millivolts HIGHER at the same
+ * charge, so a reading at T is brought to 25 C with v25 = v - K*(T-25). The
+ * app shipped -0.0022 V/C for weeks: that is the charging-voltage coefficient
+ * (-3..-5 mV/C per cell) with the sign carried over, and it biased every warm
+ * reading optimistic. The 45 C and -10 C rows in ocvsoc_vectors pin the sign.
+ * (doc:322,424)
  */
-inline float socFromOcv(float ocv) {
+constexpr float kOcvTempcoVPerC = 0.0013f;
+
+/** Is this wire chemistry byte one the tables know? Callers LOG when not. */
+inline bool isChemistry(uint8_t chem) { return chem <= 3; }
+
+/**
+ * Rested OCV -> state of charge, percent, clamped 0..100.
+ *
+ * `tempC` is the temperature the voltage was read at; non-finite means
+ * unknown and is treated as 25 C (no correction), never as 0 C.
+ *
+ * ⚠️ AN UNKNOWN CHEMISTRY FALLS BACK TO FLOODED AND THE CALLER MUST LOG IT.
+ * The app refuses outright (RangeError) and its callers guard with
+ * isChemistry(); a board whose byte is out of range still has to count
+ * coulombs between anchors, so this returns the Flooded figure - but it is a
+ * defence, not a path. The byte is written by the app and is always 0-3. Check
+ * isChemistry() at the call site and say so on the console when it fails.
+ */
+inline float socFromOcv(float ocv, uint8_t chem, float tempC) {
+  if (!isfinite(ocv)) return NAN;
+  const float* t = kOcvTable[isChemistry(chem) ? chem : 0];
+  const float v25 = ocv - kOcvTempcoVPerC * ((isfinite(tempC) ? tempC : 25.0f) - 25.0f);
+  if (v25 <= t[0]) return 0.0f;
+  if (v25 >= t[4]) return 100.0f;
+  for (int i = 0; i < 4; i++) {
+    if (v25 <= t[i + 1]) return 25.0f * (i + (v25 - t[i]) / (t[i + 1] - t[i]));
+  }
+  return 100.0f;   // unreachable: v25 < t[4] was handled by the loop
+}
+
+/** The exact inverse: percent (clamped 0..100) -> terminal volts at tempC. */
+inline float ocvFromSoc(float pct, uint8_t chem, float tempC) {
+  if (!isfinite(pct)) return NAN;
+  const float* t = kOcvTable[isChemistry(chem) ? chem : 0];
+  const float p = pct < 0.0f ? 0.0f : (pct > 100.0f ? 100.0f : pct);
+  int i = (int)(p / 25.0f);
+  if (i > 3) i = 3;
+  const float v25 = t[i] + (p - 25.0f * i) / 25.0f * (t[i + 1] - t[i]);
+  return v25 + kOcvTempcoVPerC * ((isfinite(tempC) ? tempC : 25.0f) - 25.0f);
+}
+
+/**
+ * LEGACY: the one-argument form main.cpp calls until fw-main-wiring switches
+ * it to socFromOcv(volts, BLE.chemistry(), tempC). Flooded, 25 C, i.e. the
+ * BCI table uncorrected. The lead deletes this at integration (B08).
+ */
+inline float socFromOcv(float ocv) { return socFromOcv(ocv, 0 /*Flooded*/, 25.0f); }
+
+/**
+ * SUPERSEDED, COMPARISON ONLY. The CDR's straight line: "Rested Voc to SOC% -
+ * very linear relation", 11.82 V at 0% to 12.80 V at 100% (Qays et al. 2020,
+ * reproduced in the CDR). This was the board's curve through 0.27; the app
+ * shows it as an explicitly labelled 'superseded' row so the method change is
+ * visible rather than hidden. Not used for any published number.
+ */
+inline float socFromOcvCdrLine(float ocv) {
   const float pct = (ocv - 11.82f) / (12.80f - 11.82f) * 100.0f;
   return pct < 0.0f ? 0.0f : (pct > 100.0f ? 100.0f : pct);
 }
