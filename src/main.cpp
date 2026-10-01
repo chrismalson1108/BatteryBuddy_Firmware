@@ -217,11 +217,13 @@ void setup() {
   {
     live::RawState& rs = live::raw();
     const soc::Gains& g = g_soc.gains();
+    live::beginRawWrite(rs);   // seqlock: see Live.h, never a bare seq++
     for (int i = 0; i < 4; i++) { rs.gainsChg[i] = g.chg[i]; rs.gainsDsg[i] = g.dsg[i]; }
     rs.reboots      = socstore::snapshot().reboots;
     rs.stateSavedAt = socstore::lastSaveEpoch();
     rs.ratedCca     = BLE.ratedCca() > 0 ? (float)BLE.ratedCca() : NAN;
     rs.anchored     = g_soc.anchored() ? 1 : 0;
+    live::endRawWrite(rs);
   }
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
@@ -493,6 +495,11 @@ static void pollEstimators() {
         g_last_rest_temp = g_temp_c;
 
         live::RawState& rs = live::raw();
+        // ⚠️ BRACKETED, NOT BARE (W2-073). The BLE task copies this struct from
+        // another core; V0/V1/V2 and the method describe ONE reading and a copy
+        // landing between two of these stores pairs this rest's V0 with the
+        // last one's V2. Live.h explains why the helpers, and never `seq++`.
+        live::beginRawWrite(rs);
         rs.lastOcvVolts   = ocv.volts;
         rs.lastOcvTempC   = g_temp_c;
         rs.lastOcvEpoch   = Store.epochNow();
@@ -506,6 +513,7 @@ static void pollEstimators() {
         // CDR's 0.3% into something measurable on this battery rather than
         // cited from a slide.
         rs.ocvExtrapolated = ocv.extrapolated;
+        live::endRawWrite(rs);
 
         LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
             ocv.method == ocvw::Method::TrueRested ? "12h rest" : "extrapolation",
@@ -552,6 +560,13 @@ static void pollEstimators() {
   {
     live::RawState& rs = live::raw();
     const soc::Gains& g = g_soc.gains();
+    // ⚠️ THE SEQLOCK, WRITER SIDE (W2-073). parkRestAs and parkRestSeconds are
+    // divided one by the other on the phone, and startPark() zeroes both in
+    // consecutive stores; a BLE-task copy taken between them paired one park's
+    // amp-seconds with the next park's seconds and the app stored the result.
+    // Odd while this block runs, even when done; snapshotRaw() retries on odd
+    // or changed. Nothing may return between these two calls.
+    live::beginRawWrite(rs);
     // Both bits stated explicitly: bit 1 is the parkRestAs semantics this
     // firmware uses (Live.h), bit 0 is whether a finite reading has been seen.
     rs.flags = live::kRawParkRestIsNet | (g_estimators_ran ? live::kRawEstimatorsRan : 0);
@@ -574,6 +589,7 @@ static void pollEstimators() {
     // instead of guessing from a timer that only runs while it is connected.
     rs.resting      = (st == car::State::Resting) ? 1 : 0;
     rs.restedS      = g_resting_since_ms ? (millis() - g_resting_since_ms) / 1000u : 0u;
+    live::endRawWrite(rs);
   }
 
   socstore::poll(g_soc, Store.epochNow());
