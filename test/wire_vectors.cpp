@@ -597,18 +597,32 @@ int main() {
     yes("RawStateCallbacks::onRead opens with BleScope(BP_RawStateRead)",
         raw.find("override {\n    crash::BleScope scope(crash::BP_RawStateRead);") != std::string::npos
         || raw.find("override { crash::BleScope scope(crash::BP_RawStateRead);") != std::string::npos);
-    yes("NotifyStatusCallbacks::onStatus opens with BleScope(BP_OnStatus)",
-        stat.find("override {\n    crash::BleScope scope(crash::BP_OnStatus);") != std::string::npos);
+    // ⚠️ RE-PINNED: onStatus holds NO scope, of either kind. The framework's
+    // BLECharacteristic::notify() calls m_pCallbacks->onStatus() synchronously
+    // on the CALLER's task, and NotifyStatusCallbacks sits on g_telemetry and
+    // g_bulk, which loopTask notifies (1 Hz, and ~80/s during a sync). A
+    // BleScope there made loopTask a second writer of the host task's byte -
+    // the same cross-core save/restore overlap the two-byte split removed, in
+    // a smaller window: host-callback enter, loop onStatus enter, host exit,
+    // loop exit leaves blePhase at the callback's value until the next reboot,
+    // and a later death with loopTask fed names a callback that was not
+    // running. onStatus is a counter increment that cannot stall, and the
+    // enclosing LoopNotifyScope (loopTask) or BleScope(BP_NotifyOta) (host
+    // task) already names the site, so it writes neither byte.
+    // test/crashreport_vectors.cpp drives the overlap through the scopes.
+    yes("NotifyStatusCallbacks::onStatus holds NO crash scope (BP_OnStatus is reserved, never set)",
+        countOf(stat, "crash::BleScope") == 0 && countOf(stat, "crash::LoopNotifyScope") == 0
+        && countOf(stat, "BP_OnStatus") == 0 && countOf(stat, "crash::") == 0);
     yes("ServerCallbacks: onConnect opens with BleScope(BP_OnConnect) and stamps crash::connected(true)",
         srv.find("onConnect(BLEServer *) override {\n    crash::BleScope scope(crash::BP_OnConnect);") != std::string::npos
         && srv.find("crash::connected(true);") != std::string::npos);
     yes("ServerCallbacks: onDisconnect opens with BleScope(BP_OnDisconnect) and stamps crash::connected(false)",
         srv.find("onDisconnect(BLEServer *) override {\n    crash::BleScope scope(crash::BP_OnDisconnect);") != std::string::npos
         && srv.find("crash::connected(false);") != std::string::npos);
-    yes("one BleScope per callback entry point: 7 callbacks + 2 OTA branches = 9 in the classes",
+    yes("one BleScope per host-task callback entry point: 7 callbacks + 2 OTA branches = 9 in the classes, none in onStatus",
         countOf(cmd, "crash::BleScope") == 3 && countOf(cfg, "crash::BleScope") == 1 && countOf(bulk, "crash::BleScope") == 1
         && countOf(srv, "crash::BleScope") == 2 && countOf(raw, "crash::BleScope") == 1 && countOf(otad, "crash::BleScope") == 1
-        && countOf(stat, "crash::BleScope") == 1);
+        && countOf(stat, "crash::BleScope") == 0);
 
     // ⚠️ THE NOTIFY SITES ON loopTask USE crash::LoopNotifyScope, NOT BleScope.
     // The callbacks run on the Bluedroid host task (core 0), the notifies on

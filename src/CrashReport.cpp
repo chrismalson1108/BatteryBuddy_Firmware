@@ -141,9 +141,13 @@ void samplerPhase(uint8_t p)  { g_crumbs.samplerPhase = p; }
 void samplerSubscribed(bool on) { g_sampler_subscribed = on; }
 // ⚠️ ONE WRITER TASK PER BYTE. blePhase is written only from Bluedroid callbacks
 // (core 0), bleNotifyPhase only from loopTask (core 1): that is what makes a
-// plain load+store swap, and the save/restore pairs built on it, correct. A
-// scope of the wrong kind at a call site reintroduces the cross-core stale
-// value that test/wire_vectors.cpp pins against.
+// plain load+store swap, and the save/restore pairs built on it, correct. The
+// invariant had to be ENFORCED rather than assumed: NotifyStatusCallbacks::
+// onStatus is a "callback" that the framework runs on whichever task called
+// notify() - loopTask for telemetry and bulk - and a BleScope in it made
+// loopTask a second writer of blePhase; it now holds no scope. A scope of the
+// wrong kind at any call site reintroduces the cross-core stale value that
+// test/wire_vectors.cpp and test/crashreport_vectors.cpp pin against.
 uint8_t blePhaseSwap(uint8_t p) {
   const uint8_t prev = g_crumbs.blePhase;
   g_crumbs.blePhase = p;

@@ -250,6 +250,45 @@ int main() {
     eq("the same overlap on ONE shared byte: stale NotifyTelemetry - why loopTask has its own", g_sim.blePhase, BP_NotifyTelemetry);
     g_sim = Crumbs{};
 
+    // ⚠️ WHY onStatus HOLDS NO SCOPE (BP_OnStatus = 10 is reserved, never set).
+    // BLECharacteristic::notify() calls onStatus() synchronously on the task
+    // that called notify, and NotifyStatusCallbacks is installed on the
+    // telemetry and bulk characteristics that loopTask notifies - so a
+    // BleScope inside onStatus made loopTask a second writer of the HOST
+    // task's byte, and the split above was not the whole fix. Driven here: the
+    // bulk pump is inside its notify (its own byte, correct), a bulk-control
+    // write lands on the host task, loopTask's onStatus opens a BleScope, the
+    // host callback returns, loopTask's onStatus returns.
+    {
+      LoopNotifyScope* pump   = new LoopNotifyScope(BP_NotifyBulk);   // loopTask, in sendBulkFrame's notify
+      BleScope*        host   = new BleScope(BP_BulkCtrlWrite);       // the host task's callback enters
+      BleScope*        status = new BleScope(BP_OnStatus);            // loopTask's onStatus, had it a scope
+      delete host;                                                    // host callback returns -> restores None
+      delete status;                                                  // loopTask's onStatus returns -> restores BulkCtrlWrite
+      delete pump;
+      eq("a BleScope in onStatus (loop side): host byte stale at BulkCtrlWrite after the overlap", g_sim.blePhase, BP_BulkCtrlWrite);
+      eq("...loopTask's own byte is None, as it should be", g_sim.bleNotifyPhase, BP_None);
+      // The consequence: a later TASK_WDT death with loopTask FED (sampler or
+      // IDLE0 starved) publishes byte 19 = a callback that was not running.
+      Crumbs later = {};
+      later.magic = kDeathMagic; later.loopFedMs = 30995; later.samplerFedMs = 20000; later.lastConnectMs = 20000;
+      later.deathMs = 31000; later.loopPhase = LP_StorePoll; later.blePhase = g_sim.blePhase; later.bleNotifyPhase = BP_None;
+      later.connected = 1; later.starved = starvedBits(later.deathMs, later.loopFedMs, later.samplerFedMs, true);
+      eq("...and a later death with loopTask fed would publish BulkCtrlWrite: the host task was idle",
+         buildReport(RR_TaskWdt, later, false, false, 0).blePhase, BP_BulkCtrlWrite);
+      // The mirror order leaves OnStatus itself behind.
+      g_sim = Crumbs{};
+      status = new BleScope(BP_OnStatus); host = new BleScope(BP_BulkCtrlWrite);
+      delete status; delete host;
+      eq("mirror order: host byte stale at OnStatus", g_sim.blePhase, BP_OnStatus);
+      // Without the scope, onStatus touches nothing and the overlap is clean.
+      g_sim = Crumbs{};
+      pump = new LoopNotifyScope(BP_NotifyBulk); host = new BleScope(BP_BulkCtrlWrite);
+      delete host; delete pump;
+      yes("no scope in onStatus: both bytes None after the same overlap", g_sim.blePhase == BP_None && g_sim.bleNotifyPhase == BP_None);
+      g_sim = Crumbs{};
+    }
+
     // Byte 19 from the two: the starved task's own site when loopTask is the
     // victim; otherwise the callback in progress, if any; else the notify site.
     eq("reportedBlePhase(none, none, loop not starved) = None",             reportedBlePhase(BP_None, BP_None, false),                  BP_None);

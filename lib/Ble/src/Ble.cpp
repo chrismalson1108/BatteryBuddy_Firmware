@@ -7,7 +7,7 @@
 #include "../../../src/Live.h"
 #include "../../../src/Version.h"
 #include "../../../src/Ota.h"
-#include "../../../src/CrashReport.h"   // crash::BleScope on every callback and notify; the DeviceInfo report
+#include "../../../src/CrashReport.h"   // crash::BleScope on every callback (but onStatus) and notify; the DeviceInfo report
 
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -324,8 +324,11 @@ static void publishConfig() {
  * places with a bare store at the top would leave a stale phase behind and the
  * report would name the wrong callback for the next death. notifyOtaStatus is
  * only ever called from inside a callback, so it nests on the host task's
- * byte. test/wire_vectors.cpp pins the guard as the first statement of each
- * callback and the scope kind at every notify site.
+ * byte. The one exception is NotifyStatusCallbacks::onStatus, which notify()
+ * invokes on the CALLER's task - loopTask for telemetry and bulk - so it holds
+ * no scope at all (see the class). test/wire_vectors.cpp pins the guard as the
+ * first statement of each callback, the scope kind at every notify site, and
+ * the absence of any scope in onStatus.
  * -------------------------------------------------------------------------- */
 class ConfigCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
@@ -408,8 +411,17 @@ class ServerCallbacks : public BLEServerCallbacks {
 class NotifyStatusCallbacks : public BLECharacteristicCallbacks {
  public:
   explicit NotifyStatusCallbacks(const char *what) : what_(what) {}
+  // ⚠️ NO crash SCOPE HERE, ON PURPOSE. BLECharacteristic::notify() calls this
+  // synchronously on the task that called notify - loopTask for telemetry and
+  // bulk, the host task for OTA status - so a BleScope here made loopTask a
+  // second writer of the host task's crumb byte and the cross-core overlap the
+  // two-byte split removed came back in a smaller window (host callback enter,
+  // this enter on loopTask, host exit, this exit: blePhase stale until the next
+  // reboot, and a later death names a callback that was not running). The
+  // enclosing LoopNotifyScope or BleScope(BP_NotifyOta) already names the site,
+  // and a counter increment cannot stall. BP_OnStatus (10) stays in the enum
+  // and the name table so the wire and the app's copied tables are unchanged.
   void onStatus(BLECharacteristic *, Status s, uint32_t code) override {
-    crash::BleScope scope(crash::BP_OnStatus);
     if (s == SUCCESS_NOTIFY || s == SUCCESS_INDICATE) return;
     ++g_notify_fail_count;
     if (g_notify_fail_logged) return;

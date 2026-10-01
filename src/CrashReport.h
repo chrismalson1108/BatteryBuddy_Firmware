@@ -75,20 +75,26 @@ constexpr int kLoopPhaseCount = 16;
  *
  *  - Crumbs::blePhase is the Bluedroid host task's (core 0): 1-9 are its GATT
  *    callbacks, 14 the OTA status notify that only ever runs inside one of
- *    them. 10 (onStatus) is invoked synchronously from inside notify() on
- *    whichever task called notify - the host task for the OTA status, loopTask
- *    for telemetry, status and bulk - and nests correctly either way.
+ *    them.
  *  - Crumbs::bleNotifyPhase is loopTask's (core 1): 11-13, the three notify()
  *    sites that post to the BTC queue with an infinite timeout. Hypothesis 2 of
  *    the root-cause report is loopTask blocked there, so each has its own value.
+ *  - 10 (OnStatus) is RESERVED AND NEVER SET. onStatus is invoked synchronously
+ *    from inside notify() on whichever task called notify - loopTask for
+ *    telemetry, status and bulk, the host task for the OTA status - so a scope
+ *    there would make loopTask a second writer of the host task's byte (the
+ *    overlap below, in a smaller window). It is a counter increment that cannot
+ *    stall, and the enclosing notify scope already names the site. The value
+ *    stays so the wire and the app's copied name table do not move.
  *
- * ⚠️ TWO BYTES BECAUSE THE TWO TASKS RUN CONCURRENTLY. With one byte saved and
- * restored by both, the overlap loop-enter / callback-enter / loop-exit /
- * callback-exit left it holding the loopTask value until the next reboot, and
- * every later death read "loopTask in notify()" - a false confirmation of the
- * very hypothesis the byte exists to test. Byte 19 of the wire is derived from
- * the two at boot (reportedBlePhase). Set on entry and restored on every exit
- * (crash::BleScope on the host task, crash::LoopNotifyScope on loopTask).
+ * ⚠️ TWO BYTES BECAUSE THE TWO TASKS RUN CONCURRENTLY, AND ONE WRITER TASK PER
+ * BYTE. With one byte saved and restored by both, the overlap loop-enter /
+ * callback-enter / loop-exit / callback-exit left it holding the loopTask value
+ * until the next reboot, and every later death read "loopTask in notify()" - a
+ * false confirmation of the very hypothesis the byte exists to test. Byte 19 of
+ * the wire is derived from the two at boot (reportedBlePhase). Set on entry and
+ * restored on every exit (crash::BleScope on the host task,
+ * crash::LoopNotifyScope on loopTask), and nowhere that runs on both.
  */
 enum BlePhase : uint8_t {
   BP_None            = 0,
@@ -101,7 +107,7 @@ enum BlePhase : uint8_t {
   BP_BulkCtrlWrite   = 7,
   BP_OtaDataWrite    = 8,    // an image chunk written to the inactive partition
   BP_RawStateRead    = 9,
-  BP_OnStatus        = 10,   // the refused-notify counter; on the task that called notify()
+  BP_OnStatus        = 10,   // RESERVED, never set: onStatus runs on the notify caller's task (see above)
   BP_NotifyTelemetry = 11,   // loopTask in g_telemetry->notify()        (bleNotifyPhase)
   BP_NotifyStatus    = 12,   // loopTask in g_status->notify()           (bleNotifyPhase)
   BP_NotifyBulk      = 13,   // loopTask in g_bulk->notify(), sendBulkFrame (bleNotifyPhase)
