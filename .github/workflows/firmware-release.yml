@@ -154,9 +154,20 @@ jobs:
           NOTES: ${{ github.event.head_commit.message }}
         run: python3 scripts/release_publish.py
 
-      - name: Keep the binary on the run as well
+      # ⚠️ THE ELF IS KEPT TOO, AND IT IS THE ONE THAT MATTERS FOR A CRASH. The
+      # board writes an ELF core dump of every panic to its coredump partition,
+      # and decoding its backtraces needs the exact ELF of the image that
+      # crashed. A rebuild never matches byte for byte (kBuildDate is __DATE__
+      # __TIME__, and the app descriptor carries the ELF's own SHA-256), so a
+      # release whose ELF was not kept can never have its crashes symbolised.
+      # 0.25.0's was not, so a dump its connect-time resets left on the board
+      # gives task names and raw addresses but no function names. Artifacts expire with
+      # the repository's retention setting; download any you need to keep.
+      - name: Keep the binary and its ELF on the run as well
         uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ steps.ver.outputs.version }}
-          path: .pio/build/batterybuddy/firmware.bin
+          path: |
+            .pio/build/batterybuddy/firmware.bin
+            .pio/build/batterybuddy/firmware.elf
           if-no-files-found: error
