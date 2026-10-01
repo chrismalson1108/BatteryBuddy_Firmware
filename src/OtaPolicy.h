@@ -6,9 +6,19 @@
 // notice a C++14 construct here, because the host suites compile with gnu++17.
 
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 namespace ota {
+
+/** Where a transfer is. Lives here, not in Ota.h, so the transitions below can be pinned. */
+enum class State : uint8_t {
+  Idle      = 0,
+  Receiving = 1,
+  Verifying = 2,   // finish() is running; the counter may be armed
+  Ready     = 3,   // verified, armed, boot pointer moved; the caller reboots
+  Failed    = 4,
+};
 
 /**
  * How long an OTA'd image must RUN, not merely boot, before it confirms itself.
@@ -95,5 +105,42 @@ inline bool shouldRevert(uint32_t boots, uint32_t maxBoots) { return boots >= ma
 inline bool beginAllowed(uint32_t total, uint32_t partitionSize, uint32_t crc) {
   return total != 0 && total <= partitionSize && crc != 0;
 }
+
+/**
+ * Did arming the rollback counter actually happen?
+ *
+ * finish() writes boots = 1 and reads it back BEFORE Update.end(true), the
+ * call that moves the boot pointer. Only if this holds does it go on.
+ *
+ * ⚠️ AN OPEN HANDLE IS NOT ENOUGH. A full or failing NVS returns 0 from
+ * putUInt with the handle open, and the counter is then exactly as absent as
+ * if nvs.begin() had failed: the new image boots with boots == 0, reads as
+ * "already confirmed", and the rollback net is gone for the one image that
+ * has never run. Refusing the update ("update over USB") is the honest
+ * outcome; moving the boot pointer without a net is not.
+ */
+inline bool armVerified(bool nvsOpen, size_t bytesWritten, uint32_t readBack) {
+  return nvsOpen && bytesWritten > 0 && readBack == 1;
+}
+
+/**
+ * Must an abort in this state put the counter back?
+ *
+ * Verifying and Ready are the states in which finish() may have armed it.
+ * Leaving it armed after the update was abandoned makes the RUNNING image
+ * look unconfirmed on its next boot, and three quick resets would then
+ * "revert" it to the half-written or abandoned slot.
+ */
+inline bool abortMustDisarm(State s) { return s == State::Verifying || s == State::Ready; }
+
+/**
+ * Has Update.end(true) already pointed the bootloader at the new image?
+ *
+ * ⚠️ IN Ready, DISARMING ALONE IS WORSE THAN DOING NOTHING. The boot pointer
+ * has moved, so the next boot is the new image either way; with the counter
+ * cleared it would boot UNPROTECTED. An abort in Ready therefore restores the
+ * pointer to the running partition first and disarms only if that worked.
+ */
+inline bool bootPointerMoved(State s) { return s == State::Ready; }
 
 }  // namespace ota

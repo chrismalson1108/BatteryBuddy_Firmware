@@ -23,6 +23,11 @@
 //  3. THE COUNTER IS WRITTEN BEFORE THE BOOT, NOT AFTER. Incrementing on the
 //     way up means a crash during early init still counts; incrementing on the
 //     way down would never run for exactly the image that needs counting.
+//     And it is ARMED before the boot pointer moves: finish() writes boots = 1
+//     and reads it back before Update.end(true), and refuses the update
+//     ("update over USB") if it cannot. Until 0.28 it was written after
+//     end(true) with the result ignored, so a full or unopened NVS produced
+//     a new boot image with boots == 0 and no net under it.
 //
 // WARNING: WHAT THIS CANNOT PROTECT AGAINST is a partition table change, which is why
 // partitions_ota.csv must be flashed over USB once. The running image cannot
@@ -47,13 +52,7 @@
 
 namespace ota {
 
-enum class State : uint8_t {
-  Idle      = 0,
-  Receiving = 1,
-  Verifying = 2,
-  Ready     = 3,   // verified, reboot pending
-  Failed    = 4,
-};
+// enum class State is in OtaPolicy.h, with the transitions that read it.
 
 struct Status {
   State    state = State::Idle;
@@ -147,9 +146,31 @@ bool begin(uint32_t totalBytes, uint32_t crc32);
  */
 bool write(uint32_t offset, const uint8_t *data, size_t len);
 
-/** Verify and arm. On success the board reboots into the new image. */
+/**
+ * Verify and arm. On success the board reboots into the new image.
+ *
+ * ORDER, and why each step is where it is:
+ *   1. length, CRC-32 and Update.isFinished() - refusals that touch nothing;
+ *   2. arm: boots = 1 written AND read back (OtaPolicy.h armVerified), else
+ *      refuse with "no rollback counter - update over USB";
+ *   3. Update.end(true), which moves the boot pointer only if it succeeds.
+ * Every failure after step 2 DISARMS before returning - the counter goes back
+ * to what it held before step 2, not to 0, so an update that fails on a
+ * still-unconfirmed running image does not confirm that image by accident.
+ */
 bool finish();
 
+/**
+ * Abandon the transfer. In Verifying or Ready the counter may be armed, and
+ * it is put back (OtaPolicy.h abortMustDisarm). In Ready the boot pointer has
+ * already moved, so it is restored to the running partition FIRST and the
+ * counter disarmed only if that worked - otherwise the new image stays the
+ * boot image AND stays protected, which beats booting it unprotected.
+ *
+ * busy() calls this from loop()'s task when a transfer stalls; finish() runs
+ * on the BLE task. finish() refreshes the stall timer on entry so the two
+ * cannot meet in Verifying unless finish() itself ran for kStallMs.
+ */
 void abort(const char *why);
 
 }  // namespace ota

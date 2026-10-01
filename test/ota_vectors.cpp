@@ -54,6 +54,35 @@ int main() {
   boolv("image exactly the slot size accepted", beginAllowed(0x180000, 0x180000, 1), true);
   boolv("image one byte over the slot refused", beginAllowed(0x180001, 0x180000, 1), false);
 
+  std::puts("\n-- arming the counter before Update.end(true) moves the boot pointer --");
+  // ⚠️ AN UNVERIFIED WRITE IS NOT AN ARMED COUNTER. A full or failing NVS
+  // returns 0 from putUInt with the handle open; arming on that and then
+  // moving the boot pointer gives an image that boots with boots == 0 - read
+  // as "already confirmed" - and no rollback at all.
+  boolv("NVS never opened: not armed", armVerified(false, 4, 1), false);
+  boolv("put wrote nothing: not armed", armVerified(true, 0, 1), false);
+  boolv("read back 0: not armed", armVerified(true, 4, 0), false);
+  boolv("read back 2: not armed", armVerified(true, 4, 2), false);
+  boolv("put wrote 4 bytes and 1 reads back: armed", armVerified(true, 4, 1), true);
+
+  std::puts("\n-- abort() and the armed counter --");
+  boolv("abort while Idle leaves the counter", abortMustDisarm(State::Idle), false);
+  boolv("abort while Receiving leaves the counter (never armed)", abortMustDisarm(State::Receiving), false);
+  boolv("abort while Verifying disarms", abortMustDisarm(State::Verifying), true);
+  boolv("abort while Ready disarms", abortMustDisarm(State::Ready), true);
+  boolv("abort while Failed leaves the counter", abortMustDisarm(State::Failed), false);
+  // Ready is the one state in which Update.end(true) has already moved the
+  // boot pointer: disarming WITHOUT putting the pointer back would boot the
+  // new image with no rollback, which is worse than not aborting.
+  boolv("Ready: boot pointer already moved", bootPointerMoved(State::Ready), true);
+  boolv("Verifying: boot pointer not moved", bootPointerMoved(State::Verifying), false);
+
+  std::puts("\n-- shouldRevert(boots, kMaxBoots) --");
+  boolv("boots 0 (confirmed or USB-flashed): stay", shouldRevert(0, kMaxBoots), false);
+  boolv("boots 2: stay, count a third", shouldRevert(2, kMaxBoots), false);
+  boolv("boots 3: revert (the fourth unconfirmed boot)", shouldRevert(3, kMaxBoots), true);
+  boolv("boots 7 (corrupt or overshot): revert", shouldRevert(7, kMaxBoots), true);
+
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }

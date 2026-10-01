@@ -22,6 +22,17 @@ constexpr const char *kBootsKey   = "boots";      // unconfirmed boots of this i
 
 bool confirm_done = false;   // pollHealth() has called markHealthy() this boot
 
+// ⚠️ WHETHER THE ROLLBACK COUNTER EXISTS AT ALL. Set by beginAndCheckRollback().
+// Every NVS call below is a silent no-op on a handle that never opened, so
+// without this flag finish() would "arm" a counter that is not there.
+bool nvs_open = false;
+
+// finish() armed the counter (boots = 1, read back) and nothing has undone it.
+bool armed = false;
+// What the counter said before arming, so a failed or abandoned update puts
+// the RUNNING image's count back rather than blessing it with a 0.
+uint32_t boots_before_arm = 0;
+
 /** CRC-32 (IEEE), computed as the image streams so a bad transfer is caught. */
 uint32_t crc32Update(uint32_t crc, const uint8_t *d, size_t n) {
   crc = ~crc;
@@ -30,6 +41,14 @@ uint32_t crc32Update(uint32_t crc, const uint8_t *d, size_t n) {
     for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (-(int32_t)(crc & 1)));
   }
   return ~crc;
+}
+
+/** Put the counter back to what it was before finish() armed it. */
+void disarm() {
+  if (!armed) return;
+  armed = false;
+  if (nvs.putUInt(kBootsKey, boots_before_arm) == 0)
+    LOG("OTA: could not disarm the rollback counter - the running image counts this boot as unconfirmed");
 }
 
 void fail(const char *why) {
@@ -48,8 +67,10 @@ bool beginAndCheckRollback() {
     // would be a worse outcome than an unprotected update - but it is logged
     // loudly because the safety net is genuinely absent until it is fixed.
     LOG("OTA: NVS unavailable - rollback protection is NOT active");
+    nvs_open = false;   // and finish() will refuse to arm an update it cannot undo
     return false;
   }
+  nvs_open = true;
 
   const esp_partition_t *running = esp_ota_get_running_partition();
   const uint32_t boots = nvs.getUInt(kBootsKey, 0);
@@ -92,8 +113,14 @@ void pollHealth(uint32_t uptimeMs, uint32_t loopPasses, uint32_t samplesSinceBoo
 }
 
 void markHealthy() {
+  if (!nvs_open) return;                            // no counter to clear
   if (nvs.getUInt(kBootsKey, 0) == 0) return;      // already confirmed
-  nvs.putUInt(kBootsKey, 0);
+  if (nvs.putUInt(kBootsKey, 0) == 0) {
+    // Not confirmed, and saying so: the next boot will count against an
+    // image that is in fact healthy, and the log is the only place that shows.
+    LOG("OTA: could not write the confirmation - this image is still counted as unconfirmed");
+    return;
+  }
   // Best-effort: only meaningful when the bootloader was built with rollback
   // support, and harmless otherwise.
   esp_ota_mark_app_valid_cancel_rollback();
@@ -115,6 +142,10 @@ const Status &status() { return st; }
 
 bool begin(uint32_t totalBytes, uint32_t crc32) {
   if (busy()) { fail("already receiving"); return false; }
+  // A verified image is armed and the boot pointer has moved; its reboot is
+  // moments away. Starting another transfer would write into the slot the
+  // bootloader now points at. Refused without touching the state.
+  if (st.state == State::Ready) { LOG("OTA: begin refused - a verified image is waiting for its reboot"); return false; }
 
   const esp_partition_t *target = esp_ota_get_next_update_partition(nullptr);
   if (!target) { fail("no OTA partition - flash partitions_ota.csv over USB"); return false; }
@@ -167,6 +198,7 @@ bool write(uint32_t offset, const uint8_t *data, size_t len) {
 bool finish() {
   if (st.state != State::Receiving) { fail("not receiving"); return false; }
   st.state = State::Verifying;
+  st.last_activity_ms = millis();   // busy()'s stall timer must not fire mid-verify
 
   if (st.received != st.total) { fail("short image"); return false; }
   if (running_crc != expected_crc) {
@@ -179,12 +211,34 @@ bool finish() {
     fail("checksum mismatch");
     return false;
   }
-
-  if (!Update.end(true)) { fail(Update.errorString()); return false; }
+  // ⚠️ CHECKED HERE, NOT AFTER end(). It used to follow Update.end(true), where
+  // it could never fail: a successful end() resets the Updater, leaving
+  // _progress == _size == 0. Before end() it means what it says - every byte
+  // was accepted and flushed.
   if (!Update.isFinished()) { fail("update did not finish"); return false; }
 
-  // Arm the rollback counter for the image we are about to boot into.
-  nvs.putUInt(kBootsKey, 1);
+  // ⚠️ ARM THE COUNTER BEFORE THE BOOT POINTER MOVES, AND PROVE IT ARMED.
+  // It used to be written after Update.end(true) with the result ignored, so
+  // a closed handle or a full NVS moved the boot pointer to an image with
+  // boots == 0 - "already confirmed" - and no rollback. Now: write, read back,
+  // and refuse the update outright if the counter is not there. A board that
+  // cannot be protected is updated over USB, where a person is watching.
+  boots_before_arm = nvs_open ? nvs.getUInt(kBootsKey, 0) : 0;
+  const size_t wrote = nvs_open ? nvs.putUInt(kBootsKey, 1) : 0;
+  armed = wrote > 0;   // something may have been written; disarm() puts it back
+  if (!armVerified(nvs_open, wrote, nvs_open ? nvs.getUInt(kBootsKey, 0) : 0)) {
+    disarm();
+    fail("no rollback counter - update over USB");
+    return false;
+  }
+  armed = true;
+
+  // ⚠️ EVERY FAILURE FROM HERE ON DISARMS FIRST. Update.end(true) does not move
+  // the boot pointer unless it succeeds (esp_ota_set_boot_partition is its
+  // last step), so on failure the running image stays the boot image - and a
+  // counter left at 1 would make IT look unconfirmed on the next boot.
+  if (!Update.end(true)) { disarm(); fail(Update.errorString()); return false; }
+
   st.state = State::Ready;
   LOG("OTA: verified and armed - rebooting");
   delay(250);
@@ -193,6 +247,18 @@ bool finish() {
 }
 
 void abort(const char *why) {
+  // ⚠️ ORDER: pointer back, THEN counter back. See OtaPolicy.h bootPointerMoved:
+  // in Ready the new image is already the boot image, and clearing its
+  // counter without restoring the pointer would boot it unprotected.
+  if (armed && abortMustDisarm(st.state)) {
+    if (!bootPointerMoved(st.state)) {
+      disarm();
+    } else {
+      const esp_partition_t *running = esp_ota_get_running_partition();
+      if (running && esp_ota_set_boot_partition(running) == ESP_OK) disarm();
+      else LOG("OTA: abort could not restore the boot pointer - the new image stays armed and protected");
+    }
+  }
   if (Update.isRunning()) Update.abort();
   st = Status{};
   snprintf(st.error, sizeof(st.error), "%s", why ? why : "aborted");
