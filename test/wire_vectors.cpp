@@ -646,6 +646,15 @@ int main() {
     yes("sendBulkError() (a refused request) clears it too", berr.find("crash::bulkReq(0);") != std::string::npos);
     yes("the unhandled-op path clears it", functionBody(full, "static void serviceBulk() {").find("crash::bulkReq(0);") != std::string::npos);
 
+    // ⚠️ THE CORE DUMP IS EVIDENCE AND THE GATT SERVER IS UNAUTHENTICATED. The
+    // only eraser is the serial console's `crash erase` (Console.cpp, pinned by
+    // test/mainwiring_vectors.cpp); no opcode, no callback and no poll path in
+    // Ble.cpp may reach it, directly or through the IDF call it wraps.
+    yes("Ble.cpp never erases the core dump: no eraseCoredump, no esp_core_dump_image_erase",
+        s.find("eraseCoredump") == std::string::npos && s.find("esp_core_dump") == std::string::npos);
+    yes("Ble.cpp only READS the report: crash::report() / packDeathReport, never printReport or bootReport",
+        s.find("crash::printReport") == std::string::npos && s.find("crash::bootReport") == std::string::npos);
+
     // DeviceInfo carries the report.
     const std::string beg = functionBody(full, "void Ble::begin()");
     yes("Ble::begin packs the report into DeviceInfo: crash::packDeathReport(in.death, crash::report())",

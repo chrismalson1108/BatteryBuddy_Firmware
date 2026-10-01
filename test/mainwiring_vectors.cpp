@@ -229,6 +229,34 @@ int main() {
   boolv("no crumb inside the per-conversion critical section",
         !has(task.substr(task.find("portENTER_CRITICAL(&g_mux);"), task.find("portEXIT_CRITICAL(&g_mux);") - task.find("portENTER_CRITICAL(&g_mux);")), "crash::"));
 
+  /* ---- fw-diag: the console's `crash` and `crash erase` ---------------------- *
+   * The boot report is printed once, at boot, before anything else; on a bench
+   * that scrolls away. `crash` reprints it on demand; `crash erase` is the ONLY
+   * eraser of the core-dump image and lives on the serial console alone -
+   * never behind a BLE opcode (test/wire_vectors.cpp pins Ble.cpp free of it),
+   * because the GATT server is unauthenticated and the dump is the evidence.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- fw-diag: Console `crash` prints the report, `crash erase` is the only eraser --");
+  const std::string console = readAll("src/Console.cpp");
+  const std::string disp    = functionBody(console, "void ConsoleClass::dispatch(char *line) {");
+  const std::string helpB   = functionBody(console, "void ConsoleClass::help() const {");
+  boolv("src/Console.cpp readable; dispatch() and help() found",   !console.empty() && !disp.empty() && !helpB.empty());
+  boolv("Console.cpp includes CrashReport.h",                       has(console, "#include \"CrashReport.h\""));
+  boolv("dispatch handles `crash`",                                 has(disp, "is(line, \"crash\")"));
+  boolv("`crash` prints the boot report: crash::printReport()",     has(disp, "crash::printReport();"));
+  boolv("`crash erase` erases the image: crash::eraseCoredump()",   has(disp, "is(arg, \"erase\")") && has(disp, "crash::eraseCoredump();"));
+  boolv("...and the erase is gated on the argument, not the bare command",
+        before(disp, "is(arg, \"erase\")", "crash::eraseCoredump();")
+        && disp.find("is(line, \"crash\")") < disp.find("is(arg, \"erase\")"));
+  boolv("a `crash` argument that is not `erase` prints a usage line", has(disp, "usage: crash | crash erase"));
+  boolv("help lists `crash`",                                        has(helpB, "LOG(\"crash "));
+  boolv("help lists `crash erase`",                                  has(helpB, "LOG(\"crash erase"));
+  boolv("eraseCoredump is called from Console.cpp and nowhere else in src/",
+        count(console, "crash::eraseCoredump(") == 1 && !has(mainCpp, "eraseCoredump") && !has(sampler, "eraseCoredump"));
+  boolv("the console never touches the crumbs or the ISR's verdict (read-only diagnostics)",
+        !has(console, "crash::loopPhase") && !has(console, "crash::loopFed") && !has(console, "crash::connected")
+        && !has(console, "crash::bulkReq") && !has(console, "crash::blePhaseSwap"));
+
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }

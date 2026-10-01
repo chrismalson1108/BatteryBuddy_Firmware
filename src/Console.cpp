@@ -10,6 +10,7 @@
 
 #include "AdcSense.h"
 #include "Calib.h"
+#include "CrashReport.h"   // `crash` reprints the boot report; `crash erase` is the only core-dump eraser
 #include "Sampler.h"
 #include "Store.h"
 #include "TempSense.h"
@@ -426,6 +427,30 @@ void ConsoleClass::dispatch(char *line) {
     return;
   }
 
+  // crash | crash erase
+  if (is(line, "crash")) {
+    if (!arg) {
+      // The report setup() printed at boot - reset reason by name, every flag
+      // decoded, each phase by name, the ms stamps, the core-dump summary and
+      // whether it is stale, then the esptool/esp-coredump procedure. It
+      // scrolls off a bench terminal before anyone reads it; this brings it
+      // back without a reboot (CrashReport.h).
+      crash::printReport();
+      return;
+    }
+    if (is(arg, "erase")) {
+      // ⚠️ CONSOLE ONLY, NEVER BEHIND A BLE OPCODE. The dump is the evidence
+      // of the last death and the GATT server is unauthenticated; the only
+      // way to erase it is a cable and this word. Pull it first (`crash`
+      // prints how). Idempotent: with no image on the partition the IDF
+      // call fails and says so.
+      crash::eraseCoredump();
+      return;
+    }
+    LOG("usage: crash | crash erase");
+    return;
+  }
+
   if (is(line, "faults")) {
     LOG("Fault mask:", Hex(Fault.mask()),
         " TempSense:", Fault.raised(FaultId::TempSense),
@@ -473,6 +498,10 @@ void ConsoleClass::help() const {
   LOG("log every <s>  set the slow-log interval (0 = off)");
   LOG("scan           I2C bus scan");
   LOG("faults         current fault flags");
+  LOG("crash          why the board last reset: reason, which task the watchdog");
+  LOG("               found starved, the phase each task was in, the core dump's");
+  LOG("               task/pc/cause, and how to decode the full dump over USB");
+  LOG("crash erase    erase the core-dump image once it has been pulled (console only)");
   LOG(kRule);
 }
 

@@ -13,6 +13,9 @@
 //   mon on|off      pause the 1 Hz background PRINTING so output stays readable
 //                   (measurement carries on - only the printing is gated)
 //   scan            I2C bus scan
+//   crash           why the board last reset (CrashReport.h): the starved task,
+//                   the phases, the core-dump summary, the USB decode procedure
+//   crash erase     erase the core-dump image - console only, never over BLE
 //
 //   void setup() { Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B); }
 //   void loop()  { Console.poll(); }
