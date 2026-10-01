@@ -166,6 +166,8 @@ static uint32_t        g_last_soh_seq = 0;
 static uint32_t        g_key_since_ms   = 0;
 static uint32_t        g_left_key_ms    = 0;
 static bool            g_left_key_valid = false;
+// Completed loop() passes since boot, for ota::pollHealth's cadence test.
+static uint32_t        g_loop_passes    = 0;
 // Set on the first pass that saw a finite voltage this boot and published as
 // live::kRawEstimatorsRan, so a RAW_STATE frame from a board whose ADC never
 // answered is marked as such instead of read as a measurement (W1-031).
@@ -332,6 +334,10 @@ void setup() {
   ota::beginAndCheckRollback();
 
   LOG.begin(SERIAL_BAUD);
+  // The decision above ran before Serial existed; this is its one console
+  // line - a revert, an unconfirmed boot, NVS missing, or nothing pending -
+  // printed by exactly one boot (Ota.h, bootReport).
+  LOG(ota::bootReport());
   StatusLed.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);   // RGB LED starts off
 
   LOG();
@@ -415,11 +421,15 @@ void setup() {
     if (Store.loadCrankMeta(0, &m)) evaluateCrankForSoh(m);
     g_last_soh_seq = Store.highestCrankSeq();
   }
-  // ⚠️ LAST, AND ONLY HERE. Confirming at the top of setup() would bless an
-  // image that is about to crash two functions later, which turns the rollback
-  // net into a three-boot delay. Reaching this line means the ADC, the store,
-  // BLE and the console all came up.
-  ota::markHealthy();
+  // ⚠️ NO ota::markHealthy() HERE ANY MORE (W1-097, W2-018). It sat at this
+  // line, "last, and only here", and that was the same mistake it was written
+  // to avoid, one function later: loop() had not run once and the task
+  // watchdog below was not yet armed, so an image that panicked in loop()
+  // thirty seconds after every boot was blessed on boot 1 and the fallback
+  // slot - the whole point of the dual-OTA layout - was never used. The image
+  // now confirms itself from loop(), through ota::pollHealth(), only after
+  // 90 s of uptime with loop() keeping its cadence and the sampler producing
+  // conversions (OtaPolicy.h, confirmCriteria).
 
   /* ---- the task watchdog, which was armed and watching nothing ----------- *
    * ⚠️ IT WAS ALREADY INITIALISED AND ALREADY USELESS. arduino-esp32's sdkconfig
@@ -897,6 +907,13 @@ void loop() {
 
   if (!Console.ledOverride())
     StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)
+
+  // ⚠️ THE IMAGE CONFIRMS ITSELF HERE, AT THE END OF A COMPLETED PASS, NOT IN
+  // setup(). Argument order is pollHealth's (uptime, passes, samples, adc),
+  // which differs from confirmCriteria's - see Ota.h. Sampler.snapshot().samples
+  // counts since the last resetWindow(), so an operator `window reset` only
+  // delays confirmation by ~70 s; it cannot confirm early. Cheap once confirmed.
+  ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline());
 
   delay(20);             // yield to the BLE stack
 }
