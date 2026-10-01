@@ -112,7 +112,7 @@ void fmtDs(char *out, size_t n, uint16_t ds) {
  * abort()s into the panic handler, which writes the core dump and restarts.
  * It runs with the TWDT spinlock HELD, so: no TWDT API, no LOG, no flash, no
  * malloc, no FreeRTOS call. What it does: one esp_timer_get_time (IRAM), one
- * __divdi3 (ROM) for the /1000, three loads and four stores to RTC memory -
+ * __divdi3 (ROM) for the /1000, three loads and three stores to RTC memory -
  * nowMs() and starvedBits() are both always_inline, so nothing of ours is
  * called out of line (see nowMs for the build that got this wrong). The
  * verdict is computed HERE, at the instant of death, because nothing after

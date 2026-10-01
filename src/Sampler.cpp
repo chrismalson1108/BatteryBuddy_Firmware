@@ -678,6 +678,7 @@ static void samplerTask(void *) {
         // so every crank lost its final point and the next record opened with a
         // stray sample from the previous event in its history.
         finishCrank();
+        crash::samplerPhase(crash::SP_Accumulate);   // finishCrank leaves its own phase; the rest of this conversion is accumulate
         g_in_crank = false;
         // Back to the finest width for the next event, and drop the history
         // that belongs to this one - it is already in the record, and carrying

@@ -232,7 +232,10 @@ inline uint16_t deciseconds(uint32_t fromMs, uint32_t toMs, bool known) {
  * esp_restart_noos; the RTC and other watchdogs, power-on, EXT, SW and deep
  * sleep never run it (checked against the symbols libesp_system.a references).
  * So an image found after any other reason is from an EARLIER crash - reported,
- * but flagged STALE rather than attributed to this reset.
+ * but flagged STALE rather than attributed to this reset. The converse is not
+ * detectable: after a TASK_WDT whose dump write failed, an older image present
+ * reads as this reset's - the flash holds one image and no timestamp, so the
+ * flag can only say "a reason that writes none", never "this one wrote it".
  */
 inline bool resetWritesCoredump(uint8_t reason) {
   return reason == RR_Panic || reason == RR_IntWdt || reason == RR_TaskWdt;

@@ -221,6 +221,11 @@ int main() {
         fin.find("crash::samplerPhase(crash::SP_FinishCrank);") < fin.find("closeBucket();")
         && before(fin, "crash::samplerPhase(crash::SP_CrankTemp);", "TempSense.readCelsius()")
         && before(fin, "crash::samplerPhase(crash::SP_SaveCrank);", "Store.saveCrank("));
+  // finishCrank ends on SP_FinishCrank (restored after SaveCrank) and returns
+  // early from the gate, so the caller restores SP_Accumulate for the rest of
+  // the conversion - otherwise the arithmetic after it reported FinishCrank.
+  boolv("the caller restores SP_Accumulate right after finishCrank() returns",
+        has(task, "finishCrank();\n        crash::samplerPhase(crash::SP_Accumulate);"));
   boolv("the subscribed flag follows every esp_task_wdt_add / _delete of the sampler task",
         count(sampler, "esp_task_wdt_add(g_task);\n  crash::samplerSubscribed(true);") == count(sampler, "esp_task_wdt_add(g_task);")
         && count(sampler, "esp_task_wdt_add(g_task);") == 2
