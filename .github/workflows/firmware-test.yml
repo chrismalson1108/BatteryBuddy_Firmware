@@ -1,0 +1,84 @@
+# Build the firmware and run every host test, before anything merges or ships.
+#
+# Until this existed nothing ran on a pull request at all: the only workflow was
+# the publish one, which fires AFTER a merge to main and, on the stable channel,
+# offers the result to every phone. CLAUDE.md says every change arrives as a PR
+# that Chris reads first and flashes second - this is the automated half of that
+# read. A change that breaks OcvWindows or Soc logic but still compiles now fails
+# its PR instead of being published.
+#
+# What it runs (and nothing else - no secrets, no publish):
+#   1. scripts/run_host_tests.sh   the C++ vector suites, the Python script tests,
+#                                  and a gnu++11 syntax check of the pure headers
+#   2. pio run -e batterybuddy     the real ESP32 build (-std=gnu++11, -Wall -Wextra)
+#
+# firmware-release.yml calls this same workflow as its `test` job (workflow_call)
+# and its `publish` job needs it, so the test that gates a PR and the test that
+# gates a publish cannot drift apart.
+#
+# WHAT IT DOES NOT COVER: Ble.cpp, Store.cpp and Ota.cpp are Arduino-bound and
+# have host coverage only for whatever has been extracted into a pure header.
+# A green check means "the maths and the wire codec still hold and it compiles",
+# not "the board still works" - only flashing it proves that.
+#
+# !! TOOLCHAIN IS NOT PINNED YET. platformio.ini says `platform = espressif32`
+# and the install below is `pip install platformio`, so a cache miss builds on
+# whatever resolves that day. The exact versions could not be read from a
+# previous run's log from where this was written. The "Record the resolved
+# toolchain" step prints what THIS run resolved into the job summary: copy those
+# versions into platformio.ini (`platform = espressif32@X.Y.Z`, exact lib_deps)
+# and `pip install platformio==X.Y.Z` here and in firmware-release.yml. Pin to
+# what the last published release was built with, so the first pinned image is
+# byte-comparable to it.
+
+name: Firmware tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Host tests
+        run: scripts/run_host_tests.sh
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build
+        run: pio run -e batterybuddy
+
+      - name: Record the resolved toolchain
+        if: always()
+        run: |
+          {
+            echo '### Toolchain this run resolved'
+            echo
+            echo 'Copy these into platformio.ini and the `pip install` lines to pin them.'
+            echo
+            echo '```'
+            pio --version || true
+            pio pkg list -e batterybuddy || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

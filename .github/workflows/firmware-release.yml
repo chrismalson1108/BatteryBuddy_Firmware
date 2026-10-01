@@ -18,12 +18,39 @@
 # encoding is cp1252, so a Linux runner cannot reproduce it natively. The guard
 # inspects bytes rather than relying on the decoder, so it fails here too.
 #
+# !! A MERGE TO main PUBLISHES A STABLE RELEASE. A push (as opposed to a manual
+# run) always uses the `stable` channel, and every phone running the app is then
+# offered it. That is Chris's policy decision (kept as it is; only
+# workflow_dispatch can choose `beta`), so the protection has to be in front of
+# the merge: the `test` job below builds the firmware and runs every host suite
+# before `publish` may start, and firmware-test.yml runs the same thing on each
+# pull request so a failure is seen before the merge rather than after it.
+#
+# !! WHO CAN REACH THE SECRET. The workflow has no pull_request trigger and fork
+# PRs are never given secrets, but any collaborator with WRITE access can push a
+# branch that edits this file and start it with workflow_dispatch - a run from
+# that branch executes the edited workflow with the secret in scope, and could
+# read it or insert a firmware_releases row. The mitigation is the
+# `firmware-publish` environment on the publish job: create it under
+# Settings > Environments with required reviewers and the service-role key is
+# not exposed to a run until a named reviewer approves it, and approval shows
+# the branch and commit. Until that environment exists the line is harmless and
+# protects nothing. THE SECRETS MUST MOVE ONTO THAT ENVIRONMENT TOO: a branch
+# that deletes the `environment:` line still reads any REPOSITORY secret, so the
+# gate only holds once the two secrets below are environment secrets and have
+# been removed from the repository level. Branch protection on main (PR plus one
+# review, no direct push) is the other half and is a repository setting, not
+# something this file can enforce.
+#
 # SETUP - two repository secrets are required and the workflow refuses without
 # them rather than skipping, because a release pipeline that quietly does
-# nothing is worse than one that is visibly broken:
+# nothing is worse than one that is visibly broken. Put them on the
+# `firmware-publish` environment rather than the repository so only an approved
+# run can read them:
 #   SUPABASE_URL                 https://<ref>.supabase.co
-#   SUPABASE_SERVICE_ROLE_KEY    service_role key (bypasses RLS; nothing else
-#                                may write firmware_releases)
+#   SUPABASE_SERVICE_ROLE_KEY    service_role key (bypasses RLS for the whole
+#                                BatteryBuddy project; nothing else may write
+#                                firmware_releases)
 
 name: Publish firmware
 
@@ -33,9 +60,12 @@ on:
     paths:
       - 'src/**'
       - 'lib/**'
+      - 'test/**'
+      - 'scripts/**'
       - 'platformio.ini'
       - 'partitions_ota.csv'
       - '.github/workflows/firmware-release.yml'
+      - '.github/workflows/firmware-test.yml'
   workflow_dispatch:
     inputs:
       channel:
@@ -52,8 +82,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The same build-and-host-tests job that runs on every pull request. Publishing
+  # waits for it: a change that compiles but breaks the maths must not become the
+  # stable release.
+  test:
+    uses: ./.github/workflows/firmware-test.yml
+
   publish:
+    needs: [test]
     runs-on: ubuntu-latest
+    # See the header: with required reviewers on this environment, the secrets
+    # are withheld until someone approves the run.
+    environment: firmware-publish
     steps:
       - uses: actions/checkout@v4
 

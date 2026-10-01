@@ -20,3 +20,7 @@ compile_commands.json
 Thumbs.db
 *.swp
 *~
+
+# Python
+__pycache__/
+*.pyc
