@@ -125,7 +125,7 @@ The two hardenings that shipped stop a malformed client, not an attacker:
 `ota::begin` refuses `crc32 == 0`, and SetTime is refused outside 2020..2100.
 The proposal is in the app repo's `OPEN_WORK.md`, "D2 - BLE/OTA authentication
 proposal (not built)". Do not describe the board as protected, and do not
-implement FactoryReset (0x0D, which only LOGs) before D2 exists.
+implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) before D2 exists.
 
 ## Hard-won faults, so they are not re-diagnosed from scratch
 
