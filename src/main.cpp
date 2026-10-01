@@ -878,28 +878,49 @@ void loop() {
   pollEstimators();      // car state, coulomb counting, sample-rate policy
   Console.poll();        // serial command line; non-blocking
 
-  // `mon off` pauses the background pollers so command output stays readable,
+  /* ---- the temperature every estimator uses, read WHATEVER `mon` SAYS ----- *
+   * ⚠️ IT WAS INSIDE THE monitorEnabled BLOCK BELOW (W1-054). `mon off` is
+   * the documented way to read command output cleanly on the bench, and it
+   * silently froze g_temp_c at the bench value for the whole drive that
+   * followed: at a 60 C board the SOH normalisation then divided by
+   * tempFactor(24 C) instead of (60 C), about 6 % on R25, and the gain band
+   * and capacity factor were the bench's too - every figure published with
+   * nothing saying the temperature was hours old. poll() is self-rate-limited
+   * to one I2C transaction a second, so reading it every pass costs the same
+   * as `mon on` always did. Only the PRINTING follows the monitor flag now,
+   * through setVerbose(); the fault is raised either way.
+   * ----------------------------------------------------------------------- */
+  TempSense.setVerbose(Console.monitorEnabled());
+  TempSense.poll();      // ~1 Hz sensor read + fault reporting; prints only when verbose
+  {
+    // The value poll() just fetched, not a second bus round trip. See
+    // TempSense::cachedCelsius. Kept at its last finite value rather than
+    // following a transient NaN: Soc.h's window averages count a NaN sample
+    // in the divisor, so one dropped I2C ping would bias a minute's
+    // temperature average toward zero.
+    const float t = TempSense.cachedCelsius();
+    if (isfinite(t)) g_temp_c = t;   // cached for the estimators, see pollEstimators
+  }
+  // ⚠️ THE CURRENT ZERO'S TEMPERATURE CORRECTION, EVERY PASS, FROM THE CACHED
+  // VALUE (W1-054, FW-06). This too lived under `mon`, and it is as
+  // temperature-dependent as the estimators: the MAX40056's offset through a
+  // 100 uOhm shunt is the parasitic draw this board exists to measure. The
+  // overload taking the cached temperature is pure arithmetic - the
+  // parameterless one reads the sensor over I2C per call. cachedCelsius()
+  // rather than g_temp_c, deliberately: it is NaN when the sensor is offline,
+  // and AdcSense then falls back to the uncorrected zero instead of a stale
+  // correction (fw-sense-console's recommendation).
+  AdcSense.refreshZeroForTemperature(TempSense.cachedCelsius());
+
+  // `mon off` pauses the background PRINTING so command output stays readable,
   // and `led r|g|b` takes the pins so StatusLed must stand down while it does.
   if (Console.monitorEnabled()) {
-    TempSense.poll();    // ~1 Hz sensor read + fault reporting
-    {
-      // The value poll() just fetched, not a second bus round trip. See
-      // TempSense::cachedCelsius.
-      const float t = TempSense.cachedCelsius();
-      if (isfinite(t)) g_temp_c = t;   // cached for the estimators, see pollEstimators
-    }
     // ⚠️ AdcSense.poll() is skipped while the Sampler owns the ADC. Two callers
     // driving the same SPI bus corrupts frames, and the Sampler already has
     // every conversion - a second reader would add nothing but collisions.
-    //
-    // But poll() was also the only caller of updateZeroForTemp(), so skipping
-    // it froze the current channel's temperature correction at whatever the
-    // board was when it booted - which on a car warming up is exactly when the
-    // correction is needed. Refresh it here instead: this is the loop thread,
-    // where TempSense's I2C traffic already lives, so the sampler task on core
-    // 1 never touches the bus.
+    // With the sampler stopped (the bring-up diagnostics) it is the only
+    // reader, and its status block is what `mon` is for.
     if (!Sampler.running()) AdcSense.poll();
-    else                    AdcSense.refreshZeroForTemperature();
     Monitor.poll();      // the status block AdcSense.poll() used to print, from the Sampler
   }
   applyFlashHold();      // may the log touch the flash this pass? Decided BEFORE poll()
