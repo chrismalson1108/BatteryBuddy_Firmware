@@ -302,7 +302,7 @@ void finishCrank() {
   // all leave the settle timer perfectly happy while the pre-window carries
   // real load, and a loaded terminal voltage is not a rest. Luke's re-crank
   // failed both tests; a cold morning with the lights on fails only this one.
-  if (isfinite(g_pre_rest_amps) && fabsf(g_pre_rest_amps) > kMaxRestAmps)
+  if (restWindowLoaded(g_pre_rest_amps))
     g_live.flags |= kCflagRestUncertain;
 
   if (g_clipped_this_crank) g_live.flags |= kCflagCurrentClipped;

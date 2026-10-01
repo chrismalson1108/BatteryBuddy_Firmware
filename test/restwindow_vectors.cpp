@@ -83,6 +83,22 @@ int main() {
   restFromPreWindow(kPre1, 0, &a);
   yes("and it clears outAmps when it refuses", std::isnan(a), true);
 
+  std::printf("\n--- the load gate itself, at its edge (the predicate finishCrank calls) ---\n");
+  // ⚠️ THE SEQ1-4 LINES ABOVE COMPARE AGAINST kMaxRestAmps INSIDE THE TEST, so
+  // they could not fail if finishCrank's own comparison drifted - from > to >=,
+  // from fabsf to a signed test, or to a different constant. These call the
+  // same restWindowLoaded() finishCrank calls. Mutation: kMaxRestAmps 5.0 ->
+  // 5.2 fails the 5.1 A lines; dropping fabsf fails the -5.1 A line.
+  yes("4.9 A over the window  -> not loaded", restWindowLoaded(4.9f), false);
+  yes("5.1 A over the window  -> loaded",     restWindowLoaded(5.1f), true);
+  yes("-4.9 A (a draw)        -> not loaded", restWindowLoaded(-4.9f), false);
+  yes("-5.1 A (a draw)        -> loaded",     restWindowLoaded(-5.1f), true);
+  yes("-12.581 A (seq2, the re-crank) -> loaded", restWindowLoaded(-12.581f), true);
+  // NAN is what restFromPreWindow reports when there was too little history to
+  // judge. The REST_UNCERTAIN settle-timer test still applies to that crank;
+  // this gate simply has no evidence, and does not invent any.
+  yes("NAN (no history)       -> not loaded", restWindowLoaded(NAN), false);
+
   std::printf("\n%s (%d failures)\n", fails ? "FAILED" : "all ok", fails);
   return fails ? 1 : 0;
 }
