@@ -874,9 +874,7 @@ bool StoreClass::buildRow(LogSample *out) const {
   s.t_cc = logcodec::encodeCentiC(t);   // INT16_MIN when the sensor is not answering
   // Tenths of a percent, matching the app's decode. 0xFFFF stays "not
   // computed" whenever the estimator has no rest behind its number.
-  s.soc  = (soc_anchored_ && isfinite(soc_pct_))
-             ? (uint16_t)lroundf(fmaxf(0.0f, fminf(100.0f, soc_pct_)) * 10.0f)
-             : 0xFFFF;
+  s.soc  = logcodec::encodeSocPermille(soc_anchored_, soc_pct_);
   return true;
 }
 

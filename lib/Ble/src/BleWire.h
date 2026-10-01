@@ -313,8 +313,9 @@ inline uint8_t telemetryFlags(uint8_t carState, float volts, bool cranking,
   if (known) {
     flags |= car::telemetryFlags((car::State)carState);
   } else if (isfinite(volts)) {
-    // Unknown (or a byte this build does not name): today's voltage fallback.
-    flags |= (volts > 13.2f) ? (uint8_t)(TF_CHARGING | TF_ENGINE_RUNNING) : TF_AT_REST;
+    // Unknown (or a byte this build does not name): today's voltage fallback,
+    // on the classifier's own charging threshold rather than a second literal.
+    flags |= (volts > car::Thresholds().chargingVolts) ? (uint8_t)(TF_CHARGING | TF_ENGINE_RUNNING) : TF_AT_REST;
   }
   if (cranking)    flags |= TF_CRANK_IN_PROGRESS;
   if (socValid)    flags |= TF_SOC_VALID;

@@ -25,6 +25,7 @@
 // diff it against the fixture without reading the assertions.
 #include "../lib/Ble/src/BleWire.h"
 #include "../src/LogCodec.h"
+#include "../src/SocStore.h"   // socstore::kMaxRestoreAgeS, a constant the app mirrors
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -78,9 +79,13 @@ static const char* kBulkReqSamples = "03803bb16ae08fb16a3a48";
 static const char* kLogSamplesSoc =
   "803bb16a4231ffffa2080000bc3bb16a4231ffffa2087d00f83bb16a4231ffffa208f401343cb16a4231ffffa208bb03703cb16a4231ffffa208e803";
 static const char* kLogSampleTempSentinel = "ac3cb16ac0305cfe0080ffff";
+// Constants the app restates, as little-endian bytes, so an edit on either side
+// fails a test on that side (the same rule as the packet goldens).
+static const char* kSocRestoreMaxAge = "c0a80000";   // uint32 43200 = 12 h: estimation.ts MAX_OCV_SEED_AGE_S
+static const char* kChargingVolts    = "33335341";   // float32 13.2: trips.ts / contract.ts CHARGING_VOLTS
 
 struct Emitted { const char* name; std::string hex; };
-static Emitted g_out[16];
+static Emitted g_out[24];
 static int g_nout = 0;
 static void emit(const char* name, const std::string& h) { g_out[g_nout++] = { name, h }; }
 
@@ -370,6 +375,31 @@ int main() {
        telemetryFlags((uint8_t)State::Resting, 12.6f, false, true, true, true, true),
        TF_AT_REST | TF_SOC_VALID | TF_SOH_VALID | TF_TIME_SYNCED | TF_CONFIG_VALID);
     eq("an out-of-range state byte is treated as Unknown", f((State)200, 12.4f), TF_AT_REST);
+    // The fallback threshold is car::Thresholds' chargingVolts, strictly above.
+    eq("Unknown at exactly 13.2 V -> AT_REST (strictly above, as contract.ts)", f(State::Unknown, 13.2f), TF_AT_REST);
+    eq("Unknown at 13.25 V -> CHARGING | ENGINE_RUNNING", f(State::Unknown, 13.25f), TF_CHARGING | TF_ENGINE_RUNNING);
+  }
+
+  std::printf("\n-- constants the app restates (cross-repo goldens) -----------------\n");
+  {
+    // ⚠️ THESE WERE COMMENT-ONLY MIRRORS (W2-098). The app pinned its own copy
+    // and nothing here pinned this one, so an edit on this side failed nothing.
+    const uint32_t age = (uint32_t)socstore::kMaxRestoreAgeS;
+    hexeq("socstore::kMaxRestoreAgeS is 43200 s (12 h)", hex((const uint8_t*)&age, sizeof age), kSocRestoreMaxAge);
+    emit("socRestoreMaxAge", hex((const uint8_t*)&age, sizeof age));
+    const float cv = car::Thresholds().chargingVolts;
+    hexeq("car::Thresholds().chargingVolts is 13.2f", hex((const uint8_t*)&cv, sizeof cv), kChargingVolts);
+    emit("chargingVolts", hex((const uint8_t*)&cv, sizeof cv));
+    const std::string bw = [] {
+      FILE* f = std::fopen("lib/Ble/src/BleWire.h", "rb");
+      std::string t; if (!f) return t;
+      char buf[4096]; size_t n;
+      while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) t.append(buf, n);
+      std::fclose(f); return t;
+    }();
+    yes("BleWire.h readable (run from the repo root)", !bw.empty());
+    yes("the telemetry fallback reads car::Thresholds().chargingVolts, not a second 13.2f",
+        bw.find("> car::Thresholds().chargingVolts)") != std::string::npos && bw.find("13.2f") == std::string::npos);
   }
 
   std::printf("\n-- OTA status, 12 bytes, no CRC ------------------------------------\n");
@@ -426,20 +456,24 @@ int main() {
   std::printf("\n-- LogSample rows ship as the struct's bytes -----------------------\n");
   {
     // The samples transfer sends /log.bin verbatim; the struct IS the wire.
+    // ⚠️ THE soc FIELD GOES THROUGH THE SAME CONVERSION Store::buildRow USES
+    // (re-audit round 2). These rows were built from hand-written permille, so
+    // the percent-to-permille step ran in no test on either side; the app's
+    // fields.socPct are the percentages given here.
     LogSample rows[5];
-    const uint16_t permille[5] = { 0, 125, 500, 955, 1000 };
+    const float socPct[5] = { 0.0f, 12.5f, 50.0f, 95.5f, 100.0f };
     for (int i = 0; i < 5; ++i) {
       rows[i].epoch_s = 1790000000u + 60u * i;
       rows[i].v_mv = 12610;
       rows[i].i_da = logcodec::encodeDeciAmps(-0.1f);
       rows[i].t_cc = logcodec::encodeCentiC(22.1f);
-      rows[i].soc  = permille[i];
+      rows[i].soc  = logcodec::encodeSocPermille(true, socPct[i]);
     }
     hexeq("logSamplesSoc (five rows, 0..1000 permille)", hex((const uint8_t*)rows, sizeof rows), kLogSamplesSoc);
     emit("logSamplesSoc", hex((const uint8_t*)rows, sizeof rows));
     LogSample s;
     s.epoch_s = 1790000300; s.v_mv = 12480; s.i_da = logcodec::encodeDeciAmps(-42.0f);
-    s.t_cc = logcodec::encodeCentiC(NAN); s.soc = 0xFFFF;
+    s.t_cc = logcodec::encodeCentiC(NAN); s.soc = logcodec::encodeSocPermille(false, 50.0f);
     hexeq("logSampleTempSentinel (INT16_MIN temp, 0xffff soc)", hex((const uint8_t*)&s, sizeof s), kLogSampleTempSentinel);
     emit("logSampleTempSentinel", hex((const uint8_t*)&s, sizeof s));
   }

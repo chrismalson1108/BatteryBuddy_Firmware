@@ -50,4 +50,18 @@ inline int16_t encodeCentiC(float celsius) {
   return (int16_t)lroundf(c);
 }
 
+/**
+ * State of charge in tenths of a percent, or 0xFFFF ("not computed") unless
+ * the estimator is anchored to a real rest and the number is finite.
+ *
+ * Clamped to 0..1000, rounded to nearest, so no finite input reaches the
+ * sentinel. The app decodes soc / 1000 as a fraction (contract.ts LOG_SAMPLE).
+ * ⚠️ IT WAS INLINE IN Store::buildRow AND RAN IN NO TEST: the golden
+ * logSamplesSoc rows in test/wire_vectors.cpp are now built through here.
+ */
+inline uint16_t encodeSocPermille(bool anchored, float pct) {
+  if (!anchored || !isfinite(pct)) return 0xFFFF;
+  return (uint16_t)lroundf(fmaxf(0.0f, fminf(100.0f, pct)) * 10.0f);
+}
+
 }  // namespace logcodec
