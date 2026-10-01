@@ -69,9 +69,9 @@ constexpr uint8_t kRawParkRestIsNet = 0x02;   // parkRestAs is a signed net inte
  * pass both are zeroed in consecutive stores. A read landing between them
  * pairs the previous park's amp-seconds with the new park's seconds, and the
  * app stores the result. So the writer brackets each publish block with
- * `seq++` (odd while writing, even when done) and readers use snapshotRaw(),
- * which copies the whole struct only when seq was even before and unchanged
- * after. The gain arrays were already tolerant of a torn read - a gain moves
+ * beginRawWrite()/endRawWrite() (seq odd while writing, even when done, with
+ * a fence inside each mark) and readers use snapshotRaw(), which copies the
+ * whole struct only when seq was even before and unchanged after. The gain arrays were already tolerant of a torn read - a gain moves
  * by 10% of its error per learn and any mixture of two adjacent generations is
  * still a usable table - and now they get the same protection for free.
  * ------------------------------------------------------------------ */
@@ -142,8 +142,18 @@ struct RawState {
   uint32_t restedS = 0;
   /**
    * The seqlock. NOT ON THE WIRE. Odd while the loop task is inside a publish
-   * block, even otherwise; advances by two per completed write. The writer
-   * does `rs.seq++;` before its first store and `rs.seq++;` after its last.
+   * block, even otherwise; advances by two per completed write.
+   *
+   * ⚠️ THE WRITER MUST BRACKET EVERY PUBLISH BLOCK WITH beginRawWrite() AND
+   * endRawWrite() - NEVER A BARE `seq++`. volatile orders only volatile
+   * accesses against each other; it says nothing about the ORDINARY stores to
+   * parkRestAs, parkRestSeconds and the rest, which the compiler may legally
+   * sink below or hoist above a bare `seq++`. With the writer on the loop task
+   * and the reader on the BLE task - different cores - a reader could then see
+   * seq even and unchanged while one store of a pair had landed and the other
+   * had not: the exact tear the lock exists to prevent. The helpers put a full
+   * fence on the inside of each increment. In a snapshot (see snapshotRaw) this
+   * field is zeroed and means nothing.
    */
   volatile uint32_t seq = 0;
 };
@@ -151,6 +161,33 @@ struct RawState {
 inline RawState& raw() {
   static RawState r;
   return r;
+}
+
+/* ------------------------------------------------------------------ *
+ * The writer side of the seqlock. Use these, in this order, around EVERY
+ * block of stores into live::raw():
+ *
+ *     live::RawState& rs = live::raw();
+ *     live::beginRawWrite(rs);
+ *     rs.parkRestAs = 0.0f;         // ... the block's stores ...
+ *     rs.parkRestSeconds = 0;
+ *     live::endRawWrite(rs);
+ *
+ * beginRawWrite takes seq odd and then fences, so no store of the block can
+ * be hoisted above the "write in progress" mark; endRawWrite fences and then
+ * takes seq even, so no store can sink below the "done" mark. On the ESP32
+ * __sync_synchronize() is a `memw`, a full barrier for both the compiler and
+ * the Xtensa pipeline. Never nest them (seq would read even mid-write), and
+ * never return between them.
+ * ------------------------------------------------------------------ */
+inline void beginRawWrite(RawState& r) {
+  r.seq++;                 // odd: a write is in progress
+  __sync_synchronize();    // ...and nothing of it may be seen before this mark
+}
+
+inline void endRawWrite(RawState& r) {
+  __sync_synchronize();    // every store of the block has landed...
+  r.seq++;                 // ...before the even "done" mark
 }
 
 /**
@@ -165,10 +202,16 @@ inline RawState& raw() {
  * the loop task having been pre-empted mid-write, and the right answer is to
  * try again on the next read rather than spin on the BLE task.
  *
- * ⚠️ volatile ORDERS NOTHING ACROSS CORES. The two tasks can be on different
- * cores, so the seq reads are fenced from the copy with __sync_synchronize();
- * without the fences the compiler, or the pipeline, may hoist the second seq
- * read above the copy and the check proves nothing.
+ * ⚠️ volatile ORDERS NOTHING ACROSS CORES, ON EITHER SIDE. Here the seq reads
+ * are fenced from the copy with __sync_synchronize(); without the fences the
+ * compiler, or the pipeline, may hoist the second seq read above the copy and
+ * the check proves nothing. The reader's fences are only half the lock: they
+ * assume the writer used beginRawWrite()/endRawWrite(), whose fences keep the
+ * block's stores inside the odd window. A writer doing a bare `seq++` defeats
+ * this function no matter how it is fenced.
+ *
+ * `out->seq` is zeroed: the snapshot is a value, not a generation, and two
+ * snapshots' seq fields must never be compared.
  */
 inline bool snapshotRaw(RawState* out) {
   const RawState& r = raw();
@@ -179,6 +222,7 @@ inline bool snapshotRaw(RawState* out) {
     RawState copy = r;
     __sync_synchronize();
     if (r.seq != before) continue;         // a write began or ended under us
+    copy.seq = 0;                          // not a generation counter to the caller
     *out = copy;
     return true;
   }
