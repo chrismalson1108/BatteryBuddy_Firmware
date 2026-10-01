@@ -146,10 +146,6 @@ uint32_t       g_last_miss_ms = 0;
 uint32_t       g_rest_quiet_since_ms = 0;
 constexpr uint32_t kRestSettleMs = 10000;
 
-// A crank that never recovered - it closed because the waveform buffer ran out
-// rather than because the voltage came back - is an engine that did not catch.
-constexpr uint32_t kLongCrankMs = 3000;
-
 // The hard stop. With compression the window doubles as needed, so a record is
 // bounded by TIME rather than by storage. 30 s is far past any real crank and
 // short of a stuck detector recording for ever.
@@ -284,11 +280,11 @@ void finishCrank() {
   // filled the waveform was reported as a failure to start even when the engine
   // had caught and the alternator was already up. The record knows whether the
   // current reversed; that is the actual question.
-  // ⚠️ THE CATCH TEST ALONE. The `|| duration >= kLongCrankMs` arm contradicted
-  // the comment directly above it and mislabelled a SUCCESSFUL long start: a
-  // cold diesel, a flooded engine that eventually fires, anything over three
-  // seconds got NO_START even though the current had reversed and the
-  // alternator was up. The app's isMeasurementGrade() then DISCARDS the record
+  // ⚠️ THE CATCH TEST ALONE. A `|| duration >= 3 s` arm, and the kLongCrankMs
+  // constant it used, are gone: the arm contradicted the comment directly
+  // above it and mislabelled a SUCCESSFUL long start - a cold diesel, a
+  // flooded engine that eventually fires, anything over three seconds got
+  // NO_START even though the current had reversed and the alternator was up. The app's isMeasurementGrade() then DISCARDS the record
   // entirely - so the hardest starts, which are the most diagnostic cranks a
   // battery ever produces, were the ones excluded from its health.
   if (g_live.t_catch_ms == 0) g_live.flags |= kCflagNoStart;
