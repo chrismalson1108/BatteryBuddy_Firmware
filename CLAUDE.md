@@ -9,10 +9,11 @@ bay measuring a 12 V lead-acid battery's voltage, current and temperature, and
 serving it over BLE to an Expo app. PlatformIO / Arduino framework. Senior
 design project by Impulse Engineering (Chris Malson, Luke Voelker).
 
-**This is the tree that reaches the hardware.** The app repo also contains a
+**This is the tree that reaches the hardware.** The app repo used to contain a
 directory called `firmware/` - an ESP-IDF prototype, abandoned since 2026-09-24,
-with no `Version.h` and none of the current opcodes. Anything committed there is
-dead code. If you can see `src/Version.h`, you are in the right place.
+with no `Version.h` and none of the current opcodes. It was removed from the app
+repo on 2026-09-28 (24488c9); if one ever reappears there, it is dead code. If
+you can see `src/Version.h`, you are in the right place.
 
 The counterpart repo is `chrismalson1108/BatteryBuddy` (the app + Supabase),
 normally at `~/Documents/BatteryBuddy`. Clone it if you need it; a change to the
@@ -36,19 +37,37 @@ lucky, plausible garbage if you are not. When you touch either:
   transfer with whatever followed read as its size and CRC. Nothing sent it, but
   the enum exists precisely so that cannot happen.
 
-`SIZE_RAW_STATE` and the other packet sizes in `Ble.cpp` are part of that
-contract; the app's decoder accepts several lengths on purpose so an older
-board still talks to a newer app.
+`SIZE_RAW_STATE` and the other packet sizes are part of that contract; the
+app's decoder accepts several lengths on purpose so an older board still talks
+to a newer app. Since 0.28.0 the packers live in `lib/Ble/src/BleWire.h` (pure,
+host-tested by `test/wire_vectors.cpp` against the app's golden hex) and the
+opcodes in `lib/Ble/src/Opcodes.h`. **It is `BleWire.h`, not `Wire.h`, on
+purpose:** under `lib_ldf_mode=deep+` a `lib/Ble/src/Wire.h` shadows Arduino's
+I2C `<Wire.h>` for every file that includes `Ble.h`, and only the ESP32 build
+notices.
 
 ## The gate
 
 ```bash
-pio run              # builds; watch the flash percentage in the output
-pio test -e native   # the vector suites in test/
+scripts/run_host_tests.sh   # every test/*_vectors.cpp, the scripts/test_*.py, and a
+                            # gnu++11 compile of each pure header
+pio run                     # the real ESP32 build; watch the flash percentage
 ```
 
-Both must pass before you claim anything works. Flashing and anything touching
-the board is Chris's - a cloud session has no USB, no serial, and no ESP32.
+Both must pass before you claim anything works. There is NO `native` PlatformIO
+environment - `pio test -e native` fails; the host script is the test gate, and
+CI (`.github/workflows/firmware-test.yml`) runs it then `pio run` on every PR.
+
+⚠️ **THE HOST SUITES BUILD WITH gnu++17; THE BOARD BUILDS WITH gnu++11.** A C++14
+feature in a header passes every suite and fails only the ESP32 compile. The
+script's last step compiles each pure header as gnu++11 - add every new pure
+header to its list.
+
+⚠️ **A MERGE TO `main` PUBLISHES A STABLE RELEASE THAT EVERY PHONE IS OFFERED**
+(`.github/workflows/firmware-release.yml`). Merge only what Chris has flashed.
+
+Flashing and anything touching the board is Chris's - a cloud session has no USB,
+no serial, and no ESP32.
 
 ## Flash budget - the ceiling that decides features
 
@@ -57,7 +76,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 
 | build | image | slot |
 |---|---|---|
-| today (0.19.0) | 1,321,717 B | 84.0 % |
+| 0.19.0 | 1,321,717 B | 84.0 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -79,8 +98,9 @@ measurement rather than timing error. **Never propose anything that multiplexes
 one converter between the two channels.**
 
 `OcvWindows.h` implements the CDR's three-window extrapolation -
-`V_OCV = (V0*V2 - V1^2) / (V0 - 2*V1 + V2)` over 5-25, 25-45 and 45-65 minutes
-after a five-minute settle - and `looksLikeRelaxation()` **refuses** a fit that
+`V_OCV = (V0*V2 - V1^2) / (V0 - 2*V1 + V2)`, with V0, V1, V2 averaged over 5-25,
+25-45 and 45-65 minutes since the load came off (the first five minutes are a
+discarded settle, not an offset) - and `looksLikeRelaxation()` **refuses** a fit that
 is not physically a relaxation curve rather than publishing it. A fit whose
 result sits above every window it was built from is not an estimate, it is a
 wrong number that looks right. Do not loosen that guard.
@@ -91,6 +111,20 @@ larger than the parasitic draw the board exists to measure - and the coulomb
 counter integrates it into about 8 % of a 64 Ah battery per day of pure drift.
 Every current and amp-hour figure carries that until `zero` is run with the
 vehicle cable off the busbar.
+
+## Known, accepted risk: the BLE GATT server is unauthenticated
+
+As of 0.28.0 the GATT server has no encryption, bonding or authentication. Any
+BLE central in range can issue every command (clear cranks, reboot, zero the
+current channel, set the clock) and can flash firmware. OTA integrity is a
+client-supplied CRC-32. That is integrity, not authenticity: the release row's
+sha256 is provenance, and nothing in the field checks it.
+
+The two hardenings that shipped stop a malformed client, not an attacker:
+`ota::begin` refuses `crc32 == 0`, and SetTime is refused outside 2020..2100.
+The proposal is in the app repo's `OPEN_WORK.md`, "D2 - BLE/OTA authentication
+proposal (not built)". Do not describe the board as protected, and do not
+implement FactoryReset (0x0D, which only LOGs) before D2 exists.
 
 ## Hard-won faults, so they are not re-diagnosed from scratch
 
@@ -104,16 +138,40 @@ vehicle cable off the busbar.
   `++g_seq`: `kMinCrankAmps`, `kMaxCrankRestV`, `kMinCrankVminV`.
 - `AdcSense::begin()` had to become `reinit()` - ADL resolves `begin()` to
   `std::begin`.
+- **The ~13 s connect-time resets (0.23.0-0.25.0) are NOT solved.** They are real
+  resets, ~11 s after ANY app sync starts, consistent with the 10 s task watchdog
+  (`esp_task_wdt_init(10, true)`). It watches loopTask, the sampler, and IDLE0
+  (`CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y`). Which one starves is unknown.
+  Read `docs/RESET_INVESTIGATION_2026-10-01.md` before touching this. From
+  0.28.0 every reset describes itself: `crash` on the console, and DeviceInfo
+  bytes 16-29 to the app (src/CrashReport.h).
+- **Every panic leaves an ELF core dump** in the `coredump` partition (0x3F0000,
+  64 KB; `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y`). Read it over USB without
+  reflashing:
+
+  ```bash
+  esptool.py --chip esp32 read_flash 0x3F0000 0x10000 coredump.bin
+  esp-coredump --chip esp32 info_corefile --core coredump.bin --core-format raw firmware.elf
+  ```
+
+  The ELF must be the exact build that crashed. Release CI keeps it as a run
+  artifact from 0.28.0; earlier releases kept only the .bin.
 
 ## Layout
 
 ```
-src/      Sampler AdcSense TempSense Calib VoltScale Soc SocStore Estimate
-          OcvWindows CarState CrankSlots Clock Store Ota Console
-          StatusLed LEDInterface Live Version main
-lib/      Ble (the GATT server and wire codec) Fault Log
-test/     *_vectors.cpp - the native suites
+src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store Ota
+          Console Monitor StatusLed LEDInterface CrashReport main
+          PURE (host-tested, gnu++11-checked): Estimate OcvWindows RestWindow
+          VoltScale Soc CarState CrankRecord CrankGate CrankAnalysis CrankSlots
+          CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
+          Live CrashReport.h Version
+lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
+          BulkStage.h (the resumable bulk stager)   Fault   Log
+test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
 docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER STORAGE_POLICY
+          RESET_INVESTIGATION_2026-10-01
+scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
 partitions_ota.csv   platformio.ini
 ```
 
@@ -128,5 +186,5 @@ partitions_ota.csv   platformio.ini
 - Say plainly what you did not get to, and what only Chris can verify on the
   board.
 
-Current version: **0.20.0**. Verify that against `src/Version.h` rather than
-trusting this line.
+Current version: **0.28.0** (2026-10-01). Verify that against `src/Version.h`
+rather than trusting this line.
