@@ -154,6 +154,21 @@ int main() {
   boolv("reset reason comment says it is on the wire as STATUS byte 28",   has(mainCpp, "STATUS byte 28"));
   boolv("'placeholder' gone from main.cpp",                     !has(mainCpp, "placeholder"));
 
+  std::puts("\n-- W2-094: live::Estimates.r0Ohm was written and read nowhere - deleted --");
+  {
+    // ⚠️ A WRITE-ONLY FIELD IN A STRUCT NAMED "Estimates" READS AS PUBLISHED.
+    // r0Ohm was set in pollEstimators() and read by nothing - not the wire,
+    // not the console - so a reader of Live.h believed the board published
+    // its smoothed R25. The SOH path keeps g_r0_smoothed; only the dead copy
+    // goes. If a reader is ever wanted, add the field back WITH the reader.
+    const std::string liveH = readAll("src/Live.h");
+    boolv("src/Live.h readable",                                   !liveH.empty());
+    boolv("Live.h no longer declares r0Ohm",                       !has(liveH, "r0Ohm"));
+    boolv("main.cpp no longer writes est.r0Ohm",                   !has(mainCpp, "r0Ohm"));
+    boolv("...and SOH still comes from the smoothed R25 (g_r0_smoothed)",
+          has(mainCpp, "est::sohRatioPct(g_r0_smoothed, rNew)"));
+  }
+
   std::puts("\n-- Sampler.cpp (wave-2 hand-off): seq seed and the busy-scratch message --");
   boolv("Sampler::begin seeds g_seq from BOTH rings",
         has(functionBody(sampler, "bool SamplerClass::begin() {"), "Store.highestMetaSeq()"));

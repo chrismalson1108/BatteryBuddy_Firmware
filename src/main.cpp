@@ -318,7 +318,6 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
   const float rNew = est::rNewRuleOfThumb(cca);
   g_r0_smoothed    = est::smoothR0(r25, g_r0_smoothed);
   live::Estimates& est = live::get();
-  est.r0Ohm  = g_r0_smoothed;
   est.sohPct = est::sohRatioPct(g_r0_smoothed, rNew);
   LOG("SOH:", est.sohPct, "% = Rnew", rNew * 1000.0f, "/ R25", g_r0_smoothed * 1000.0f,
       "mOhm (crank #", m.seq, ": Rint", m.r_int * 1000.0f, "mOhm at", m.temp_c,

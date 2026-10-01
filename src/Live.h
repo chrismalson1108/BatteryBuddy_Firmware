@@ -21,7 +21,6 @@ namespace live {
 struct Estimates {
   float   socPct   = NAN;   // continuous coulomb count, corrected by OCV
   float   sohPct   = NAN;   // from the most recent qualifying crank
-  float   r0Ohm    = NAN;   // temperature-normalised internal resistance
   uint8_t carState = 0;     // car::State
 };
 
