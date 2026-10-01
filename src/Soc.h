@@ -149,19 +149,29 @@ class Tracker {
      * still at full precision.
      *
      * ⚠️ TWO ACCUMULATORS, NOT ONE, AND THE SECOND IS THE ONE THAT ANSWERS
-     * THE QUESTION. parkAs_ is everything taken out since the engine stopped,
-     * which is what state of charge needs. parkRestAs_ counts only the passes
-     * where the car was genuinely quiescent - so somebody sitting with the
-     * radio on does not read as a parasitic fault, and a real fault is not
-     * hidden inside a large legitimate draw. A single number cannot tell those
-     * apart, and telling them apart is the whole feature.
+     * THE QUESTION. parkAs_ is everything that flowed since the engine
+     * stopped, which is what state of charge needs. parkRestAs_ counts only
+     * the passes where the car was genuinely quiescent - so somebody sitting
+     * with the radio on does not read as a parasitic fault, and a real fault
+     * is not hidden inside a large legitimate draw. A single number cannot
+     * tell those apart, and telling them apart is the whole feature.
+     *
+     * ⚠️ BOTH SIGNS, A SIGNED NET INTEGRAL (cross:X-09, L-002, 2026-10-01).
+     * This used to add only passes with amps < 0. The current channel sits
+     * in about +/-81 mA of noise at rest, so with NOTHING drawn half the
+     * passes were summed and half dropped, and the "mean quiescent draw" was
+     * ~40 mA of rectified noise before any real load - the board said ~97 mA
+     * for a car whose signed mean is ~45. A rectified statistic is an upper
+     * bound, not a measurement. Net, the noise cancels and a trickle charger
+     * shows up as the negative draw it is. RawState byte 2 bit 1
+     * (kRawParkRestIsNet) tells the app which semantics it is looking at.
      */
     if (parkOpen_) {
       parkSeconds_ += dt;
-      if (amps < 0.0f) parkAs_ += (double)amps * dt;
+      parkAs_ += (double)amps * dt;
       if (quiescent_) {
         parkRestSeconds_ += dt;
-        if (amps < 0.0f) parkRestAs_ += (double)amps * dt;
+        parkRestAs_ += (double)amps * dt;
       }
     }
   }
@@ -185,14 +195,15 @@ class Tracker {
   void setQuiescent(bool q) { quiescent_ = q; }
 
   bool   parkOpen() const         { return parkOpen_; }
-  double parkAs() const           { return parkAs_; }          // negative
+  double parkAs() const           { return parkAs_; }          // signed net; negative = out
   double parkSeconds() const      { return parkSeconds_; }
-  double parkRestAs() const       { return parkRestAs_; }      // negative
+  double parkRestAs() const       { return parkRestAs_; }      // signed net; negative = out
   double parkRestSeconds() const  { return parkRestSeconds_; }
 
   /**
-   * Mean quiescent draw in amps, positive, or NaN before there is enough to
-   * say. This is the number a parasitic fault shows up in.
+   * Mean quiescent draw in amps - SIGNED, positive = net draw, negative = net
+   * charge (a maintainer) - or NaN before there is enough to say. This is the
+   * number a parasitic fault shows up in.
    *
    * ⚠️ NaN UNTIL kMinParkRestSeconds, DELIBERATELY. Over the first seconds of
    * a park the modules have not gone to sleep - a car draws amps for several
