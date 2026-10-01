@@ -82,6 +82,51 @@ static Emitted g_out[16];
 static int g_nout = 0;
 static void emit(const char* name, const std::string& h) { g_out[g_nout++] = { name, h }; }
 
+// ---- Ble.cpp as text, for the hygiene pins below ------------------------------
+static std::string bleSource() {
+  const char* paths[] = { "lib/Ble/src/Ble.cpp", "../lib/Ble/src/Ble.cpp" };
+  for (const char* p : paths) {
+    FILE* f = std::fopen(p, "rb");
+    if (!f) continue;
+    std::string s; char buf[4096]; size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+    std::fclose(f);
+    return s;
+  }
+  return "";
+}
+/** The source with comments and string literals blanked, so prose is not code. */
+static std::string codeOnly(const std::string& s) {
+  std::string out; out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    if (s.compare(i, 2, "//") == 0) { while (i < s.size() && s[i] != '\n') ++i; continue; }
+    if (s.compare(i, 2, "/*") == 0) { const size_t e = s.find("*/", i + 2); i = (e == std::string::npos) ? s.size() : e + 2; continue; }
+    if (s[i] == '"') { out += '"'; ++i; while (i < s.size() && s[i] != '"') { if (s[i] == '\\') ++i; ++i; } out += '"'; ++i; continue; }
+    out += s[i++];
+  }
+  return out;
+}
+/** The CODE of `class Name ... };` (the first `};` at column 0 after it). */
+static std::string classBody(const std::string& s, const char* name) {
+  const size_t at = s.find(std::string("class ") + name);
+  if (at == std::string::npos) return "";
+  const size_t end = s.find("\n};", at);
+  return end == std::string::npos ? "" : codeOnly(s.substr(at, end - at));
+}
+/** The text from `signature` to the next `\n}` at column 0. */
+static std::string functionBody(const std::string& s, const char* signature) {
+  const size_t at = s.find(signature);
+  if (at == std::string::npos) return "";
+  const size_t end = s.find("\n}", at);
+  return end == std::string::npos ? "" : codeOnly(s.substr(at, end - at));
+}
+static size_t countOf(const std::string& s, const char* needle) {
+  size_t c = 0, at = 0;
+  const size_t n = std::strlen(needle);
+  while ((at = s.find(needle, at)) != std::string::npos) { ++c; at += n; }
+  return c;
+}
+
 static const uint8_t* unhex(const char* s, uint8_t* out, size_t* n) {
   *n = std::strlen(s) / 2;
   for (size_t i = 0; i < *n; ++i) { unsigned v; std::sscanf(s + 2 * i, "%2x", &v); out[i] = (uint8_t)v; }
@@ -415,6 +460,85 @@ int main() {
   eq("TF_SOH_VALID", TF_SOH_VALID, 0x20);
   eq("TF_TIME_SYNCED", TF_TIME_SYNCED, 0x40);
   eq("TF_CONFIG_VALID", TF_CONFIG_VALID, 0x80);
+
+  std::printf("\n-- Ble.cpp: callbacks REQUEST, loopTask performs (FW-02, W1-021) ------\n");
+  {
+    // ⚠️ SOURCE-TEXT PINS, because Bluedroid cannot run here. On arduino-esp32
+    // the task watchdog panics the board when IDLE0 starves for 10 s, and
+    // Bluedroid runs on core 0 above it - so a GATT callback that writes NVS
+    // or LittleFS, or waits, is a reset waiting for a page compaction. Live
+    // 0.25.0 data: deaths 10-11 s after a sync started, regardless of transfer
+    // size; the one long session was on a boot where NVS failed to open. Every
+    // callback below must only set a request and return; Ble::poll services
+    // the requests BEFORE its connected check so a SetTime followed by an
+    // immediate disconnect is still applied.
+    const std::string full = bleSource();
+    yes("Ble.cpp was found and read", !full.empty());
+    const std::string s = codeOnly(full);   // the whole-file pins look at code, not prose
+    const std::string cmd  = classBody(full, "CommandCallbacks");
+    const std::string cfg  = classBody(full, "ConfigCallbacks");
+    const std::string bulk = classBody(full, "BulkCtrlCallbacks");
+    const std::string srv  = classBody(full, "ServerCallbacks");
+    const std::string raw  = classBody(full, "RawStateCallbacks");
+    yes("all five callback classes found", !cmd.empty() && !cfg.empty() && !bulk.empty() && !srv.empty() && !raw.empty());
+    const char* flashy[] = { "Store.", "Calib.", "clk::", "Preferences", "LittleFS", "saveCommissioning(", "g_comm_prefs", "AdcSense.", "Sampler.clearCranks", "Sampler.stop" };
+    for (const char* f : flashy) {
+      std::string what = std::string("CommandCallbacks has no ") + f;
+      yes(what.c_str(), cmd.find(f) == std::string::npos);
+    }
+    yes("CommandCallbacks has no delay() outside CMD_OTA_FINISH (the one the brief keeps)",
+        countOf(cmd, "delay(") == 1 && cmd.find("delay(200)") != std::string::npos);
+    yes("CommandCallbacks has exactly one esp_restart() - OTA finish, after its status notify",
+        countOf(cmd, "esp_restart()") == 1 && cmd.find("notifyOtaStatus();\n          delay(200)") != std::string::npos);
+    yes("CMD_REBOOT is a request", cmd.find("g_reboot_request = true") != std::string::npos);
+    yes("CMD_SET_TIME writes the epoch BEFORE raising the flag",
+        cmd.find("g_time_epoch = epoch") != std::string::npos
+        && cmd.find("g_time_epoch = epoch") < cmd.find("g_time_request = true"));
+    yes("CMD_CLEAR_CRANKS / SET_ACKED_SEQ / SET_DURABLE_SEQ are requests",
+        cmd.find("g_clear_cranks_request = true") != std::string::npos
+        && cmd.find("g_acked_request = true") != std::string::npos
+        && cmd.find("g_durable_request = true") != std::string::npos);
+    yes("ConfigCallbacks marks the commissioning dirty instead of writing NVS",
+        cfg.find("g_comm_dirty = true") != std::string::npos && cfg.find("saveCommissioning(") == std::string::npos);
+    yes("BulkCtrlCallbacks touches no Store", bulk.find("Store.") == std::string::npos);
+    yes("ServerCallbacks: no Store, no delay, no NVS",
+        srv.find("Store.") == std::string::npos && srv.find("delay(") == std::string::npos && srv.find("Preferences") == std::string::npos);
+    yes("onConnect clears the parked bulk request, the cancel latch and the zero request",
+        srv.find("g_bulk_op = 0") != std::string::npos && srv.find("g_bulk_cancel = false") != std::string::npos
+        && srv.find("g_zero_request = false") != std::string::npos);
+    yes("onDisconnect does NOT latch g_bulk_cancel (it would abort the next session's first transfer)",
+        srv.find("g_bulk_cancel = true") == std::string::npos);
+    yes("RawStateCallbacks only repacks", raw.find("Store.") == std::string::npos && raw.find("publishRawState()") != std::string::npos);
+
+    // W2-020: the phone's epoch goes to the clock UNCHANGED, on loopTask.
+    yes("no g_epoch_at_boot anywhere", s.find("g_epoch_at_boot") == std::string::npos);
+    yes("no Store.setEpochAtBoot anywhere", s.find("setEpochAtBoot") == std::string::npos);
+    yes("Store.syncClock() is called with the request's epoch, not epoch - uptime",
+        s.find("Store.syncClock(") != std::string::npos && s.find("millis() / 1000") == std::string::npos);
+    yes("TF_TIME_SYNCED comes from clk::secondsSinceSync() != UINT32_MAX (synced THIS boot)",
+        s.find("clk::secondsSinceSync() != UINT32_MAX") != std::string::npos && s.find("clk::synced()") == std::string::npos);
+
+    // The service point: before the connected check.
+    const std::string poll = functionBody(full, "void Ble::poll()");
+    yes("Ble::poll found", !poll.empty());
+    yes("servicePending() runs BEFORE `if (!g_connected) return;`",
+        poll.find("servicePending();") != std::string::npos
+        && poll.find("servicePending();") < poll.find("if (!g_connected) return;"));
+    const std::string svc = functionBody(full, "static void servicePending()");
+    yes("servicePending performs syncClock, setAckedSeq, setDurableSeq, saveCommissioning, clearCranks, the zero and the reboot",
+        svc.find("Store.syncClock(") != std::string::npos && svc.find("Store.setAckedSeq(") != std::string::npos
+        && svc.find("Store.setDurableSeq(") != std::string::npos && svc.find("saveCommissioning()") != std::string::npos
+        && svc.find("Sampler.clearCranks()") != std::string::npos && svc.find("Store.clearCranks()") != std::string::npos
+        && svc.find("AdcSense.zeroCurrent(") != std::string::npos && svc.find("esp_restart()") != std::string::npos);
+
+    // W2-016: RawState is packed from a seqlock snapshot, never the live struct.
+    yes("publishRawState packs live::snapshotRaw(), never live::raw()",
+        s.find("live::snapshotRaw(") != std::string::npos && s.find("live::raw()") == std::string::npos);
+
+    // W1-024: a dropped notify is counted and the first one per connection logged.
+    yes("an onStatus override exists", s.find("onStatus(BLECharacteristic") != std::string::npos);
+    yes("...installed on telemetry, bulk data and OTA status", countOf(s, "new NotifyStatusCallbacks(") == 3);
+  }
 
   std::printf("\n-- JSON (for diffing against __tests__/fixtures/firmware_vectors.json) --\n{\n");
   for (int i = 0; i < g_nout; ++i)

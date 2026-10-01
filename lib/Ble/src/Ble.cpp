@@ -25,6 +25,7 @@
 #include "../../../src/Calib.h"
 #include "../../../src/AdcSense.h"
 #include "../../../src/Store.h"
+#include "../../../src/Clock.h"   // clk::secondsSinceSync, for TF_TIME_SYNCED
 
 // ⚠️ THE BYTE LAYOUTS ARE NOT IN THIS FILE ANY MORE. Everything that decides
 // where a field sits on the wire is in BleWire.h, with no Arduino include, so a
@@ -70,7 +71,42 @@ static BLECharacteristic *g_bulk        = nullptr;
 static BLECharacteristic *g_ota_status  = nullptr;
 static BLECharacteristic *g_raw_state   = nullptr;
 static void notifyOtaStatus();   // defined with the OTA block, below
-static uint32_t           g_epoch_at_boot = 0;   // 0 = never synced
+
+/* -------------------------------------------------------------------------- *
+ * THE PENDING-REQUEST BLOCK. A GATT callback runs on the Bluedroid host task;
+ * everything here is PERFORMED on loopTask, in servicePending() from Ble::poll.
+ *
+ * WARNING: NO FLASH WORK ON THE BLUEDROID TASK, AND NOTHING THAT WAITS. On
+ * arduino-esp32 2.0.17 the task watchdog watches IDLE0 and the sampler task;
+ * Bluedroid runs on core 0 ABOVE IDLE0's priority, so a callback that keeps
+ * core 0 busy for 10 s panics the board, and every flash erase or write - an
+ * NVS page compaction, a LittleFS block - stalls the OTHER core's tasks for
+ * its duration (the instruction cache is off while the flash is being written).
+ * Five command paths used to do exactly that inside onWrite: SetTime wrote the
+ * clock floor to NVS on EVERY connect, ClearCranks deleted a LittleFS file that
+ * the sampler task may have been writing, the two watermarks and the
+ * commissioning wrote NVS too (W1-021, W2-015). The live 0.25.0 data has the
+ * board dying 10-11 s after a sync STARTS whatever the transfer size, and the
+ * one long-lived session was on a boot where NVS had failed to open - so the
+ * SetTime/NVS path is the first suspect, and this block is how it is removed
+ * from the callback entirely.
+ *
+ * Protocol: the VALUE is written before the FLAG (both volatile; the reader
+ * reads the flag, then the value). Two requests of the same kind before a
+ * poll collapse to the last one, which is correct for every one of them -
+ * the watermarks are monotonic, the clock wants the latest epoch, the rest are
+ * idempotent. Serviced BEFORE the connected check in poll(), so a SetTime
+ * followed by an immediate disconnect is still applied.
+ * -------------------------------------------------------------------------- */
+static volatile bool     g_time_request         = false;
+static volatile uint32_t g_time_epoch           = 0;
+static volatile bool     g_clear_cranks_request = false;
+static volatile bool     g_acked_request        = false;
+static volatile uint32_t g_acked_val            = 0;
+static volatile bool     g_durable_request      = false;
+static volatile uint32_t g_durable_val          = 0;
+static volatile bool     g_comm_dirty           = false;   // commissioning changed in RAM; save it
+static volatile bool     g_reboot_request       = false;
 
 // A bulk request is PARKED here and serviced from poll(), never run inside the
 // write callback. A transfer is dozens of notifies; doing that on the BLE
@@ -289,7 +325,7 @@ class ConfigCallbacks : public BLECharacteristicCallbacks {
     memcpy(&g_comm.rated_ah,    p + 4, 2);
     memcpy(&g_comm.reserve_min, p + 6, 2);
     memcpy(&g_comm.installed_at, p + 8, 4);
-    saveCommissioning();
+    g_comm_dirty = true;             // NVS write on loopTask - see the pending block
     LOG("BLE: commissioned -", g_comm.rated_cca, "CCA,", g_comm.rated_ah,
         "Ah, chemistry", g_comm.chemistry);
     // ⚠️ shuntMicroOhm, vGain, vOffset, iGain and iOffset are DELIBERATELY NOT
@@ -303,16 +339,60 @@ class ConfigCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
+/** W1-024: how many notifies the stack refused this connection, and whether one was logged. */
+static volatile uint32_t g_notify_fail_count = 0;
+static volatile bool     g_notify_fail_logged = false;
+
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override {
     g_connected = true;
+    // ⚠️ A REQUEST PARKED BY THE LAST SESSION MUST NOT BE SERVICED AGAINST THIS
+    // ONE. The phone writes BULK_CTRL (a WRITE_NR, accepted at once) and the
+    // link drops before loopTask's next serviceBulk(); on reconnect the stale
+    // op would start streaming the OLD window to a session that never asked
+    // (W1-028). Cleared here, and the cancel latch with it - g_bulk_cancel
+    // left true from an abort that nothing consumed would kill this session's
+    // first transfer. The zero request likewise: the app re-reads Config to
+    // learn whether a zero took, and a zero nobody is waiting on is noise.
+    g_bulk_op = 0;
+    g_bulk_cancel = false;
+    g_zero_request = false;
+    g_notify_fail_count = 0;
+    g_notify_fail_logged = false;
     LOG("BLE: app connected");
   }
   void onDisconnect(BLEServer *) override {
     g_connected = false;
     g_need_adv  = true;
+    // The parked request dies with the session. ⚠️ NOT g_bulk_cancel = true:
+    // it is consumed by pumpBulk, which does not run while disconnected, so it
+    // would stay latched and abort the NEXT session's first transfer. pumpBulk
+    // already drops an in-flight cursor on !g_connected.
+    g_bulk_op = 0;
     LOG("BLE: app disconnected");
   }
+};
+
+/**
+ * W1-024: the stack can refuse a notify (no client, CCCD not enabled, GATT
+ * error) and the firmware never knew - a dropped telemetry push or bulk frame
+ * was invisible except as a gap the app reported. Observability only: count
+ * every non-success and LOG the first per connection, so a log that says
+ * "notify refused" sits beside the app's "missing chunk N". No wire change.
+ */
+class NotifyStatusCallbacks : public BLECharacteristicCallbacks {
+ public:
+  explicit NotifyStatusCallbacks(const char *what) : what_(what) {}
+  void onStatus(BLECharacteristic *, Status s, uint32_t code) override {
+    if (s == SUCCESS_NOTIFY || s == SUCCESS_INDICATE) return;
+    ++g_notify_fail_count;
+    if (g_notify_fail_logged) return;
+    g_notify_fail_logged = true;
+    LOG("BLE: !! notify refused on", what_, "- status", (int)s, "code", code,
+        "(first this connection; later ones are counted, not logged)");
+  }
+ private:
+  const char *what_;
 };
 
 class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
@@ -382,11 +462,19 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
 
     switch (op) {
       case CMD_SET_TIME:
+        // ⚠️ THE PHONE'S EPOCH GOES THROUGH UNCHANGED. This computed
+        // `epoch - millis()/1000` - the epoch at boot - and handed it to a
+        // Store method named setEpochAtBoot, which gave it to the clock as NOW.
+        // Every SetTime set the clock BACK by the board's uptime; cranks and log
+        // rows were stamped hours into the past and some were inserted as
+        // fabricated history (W2-020). Store::syncClock(nowEpoch) is the whole
+        // fix: nothing is added or subtracted. And it is a REQUEST: the clock
+        // module writes the NVS floor, which is not this task's to touch.
         if (arglen >= 4) {
           uint32_t epoch; memcpy(&epoch, arg, 4);
-          g_epoch_at_boot = epoch - (millis() / 1000u);
-          Store.setEpochAtBoot(g_epoch_at_boot);
-          LOG("BLE: time synced, epoch", epoch);
+          g_time_epoch = epoch;         // value first...
+          g_time_request = true;        // ...then the flag
+          LOG("BLE: time sync requested, epoch", epoch);
         }
         break;
       case CMD_ZERO_COULOMB: {
@@ -410,8 +498,12 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         LOG("BLE: rest voltage re-anchored to the present reading");
         break;
       case CMD_CLEAR_CRANKS:
-        Sampler.clearCranks();
-        Store.clearCranks();
+        // Two rings on two tasks: the sampler clears its own on its next pass
+        // (Sampler::clearCranks is itself a request), Store deletes the file
+        // after waiting, bounded, for a crank in progress - and that wait is
+        // a delay() loop, which is exactly what must not run here (W2-015).
+        g_clear_cranks_request = true;
+        LOG("BLE: clear cranks requested - queued for loop()");
         break;
       case CMD_SET_STREAM_RATE:
         if (arglen >= 2) { uint16_t ms; memcpy(&ms, arg, 2); BLE.setStreamRateMs(ms); }
@@ -433,10 +525,16 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         break;
       }
       case CMD_OTA_FINISH:
-        // ⚠️ THIS REBOOTS ON SUCCESS AND THE CALL DOES NOT RETURN. The status
-        // notify has to go out FIRST or the app never learns the transfer
-        // completed - it just sees the link drop, which is indistinguishable
-        // from a failure at the last chunk.
+        // ⚠️ ota::finish() VERIFIES AND ARMS; IT DOES NOT REBOOT (W1-037). It
+        // used to - so the notify below was unreachable and the app only ever
+        // saw the link drop, indistinguishable from a failure at the last
+        // chunk. Now the status notify goes out FIRST, carrying state Ready,
+        // and THIS is the restart. delay(200) lets the notification leave the
+        // radio; it holds the BLE host task, not loopTask, and the board is
+        // about to reboot anyway - the one wait this callback is allowed.
+        // finish() itself stays here by design: the image bytes arrive on
+        // this task (OtaDataCallbacks), and the final Update.end(true) is the
+        // tail of that same stream.
         LOG("BLE: ota finish requested");
         if (ota::finish()) {
           notifyOtaStatus();
@@ -450,7 +548,8 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
       case CMD_SET_ACKED_SEQ:
         if (arglen >= 4) {
           uint32_t seq; memcpy(&seq, arg, 4);
-          Store.setAckedSeq(seq);
+          g_acked_val     = seq;        // monotonic in Store, so last-write-wins is right
+          g_acked_request = true;
         }
         break;
       case CMD_SET_DURABLE_SEQ:
@@ -461,7 +560,8 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         // cannot free anything it should not.
         if (arglen >= 4) {
           uint32_t seq; memcpy(&seq, arg, 4);
-          Store.setDurableSeq(seq);
+          g_durable_val     = seq;
+          g_durable_request = true;
         }
         break;
       case CMD_OTA_ABORT:
@@ -508,9 +608,10 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         break;
 
       case CMD_REBOOT:
-        LOG("BLE: reboot requested");
-        delay(100);
-        esp_restart();
+        // Performed by loopTask on its next pass, after the pending block has
+        // been serviced - a SetTime written in the same breath is not lost.
+        LOG("BLE: reboot requested - queued for loop()");
+        g_reboot_request = true;
         break;
       default:
         LOG("BLE: unhandled command", op);
@@ -605,8 +706,17 @@ class OtaDataCallbacks : public BLECharacteristicCallbacks {
  * ---------------------------------------------------------------------- */
 static void publishRawState() {
   if (!g_raw_state) return;
+  // ⚠️ A SNAPSHOT, NOT THE LIVE STRUCT. The loop task writes RawState in blocks
+  // whose fields are only meaningful together (parkRestAs / parkRestSeconds
+  // are divided); a read landing between two stores paired one park's
+  // amp-seconds with the next park's seconds and the app stored it as raw
+  // truth (W2-016). snapshotRaw copies only when the seqlock was even before
+  // and unchanged after; three tries, then the previous frame stands rather
+  // than a mixture of two generations - the phone re-reads next sync.
+  live::RawState snap;
+  if (!live::snapshotRaw(&snap)) return;
   uint8_t b[SIZE_RAW_STATE];
-  packRawState(live::raw(), b);
+  packRawState(snap, b);
   g_raw_state->setValue(b, SIZE_RAW_STATE);
 }
 
@@ -736,6 +846,7 @@ void Ble::begin() {
   g_telemetry = svc->createCharacteristic(
       CHR_TELEMETRY, BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ);
   g_telemetry->addDescriptor(new BLE2902());
+  g_telemetry->setCallbacks(new NotifyStatusCallbacks("telemetry"));
 
   BLECharacteristic *cfg = svc->createCharacteristic(
       CHR_CONFIG, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
@@ -751,6 +862,7 @@ void Ble::begin() {
   bctl->setCallbacks(new BulkCtrlCallbacks());
   g_bulk = svc->createCharacteristic(CHR_BULK_DATA, BLECharacteristic::PROPERTY_NOTIFY);
   g_bulk->addDescriptor(new BLE2902());
+  g_bulk->setCallbacks(new NotifyStatusCallbacks("bulk data"));
 
   g_status = svc->createCharacteristic(
       CHR_STATUS, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
@@ -770,6 +882,7 @@ void Ble::begin() {
   g_ota_status = svc->createCharacteristic(
       CHR_OTA_STATUS, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   g_ota_status->addDescriptor(new BLE2902());
+  g_ota_status->setCallbacks(new NotifyStatusCallbacks("OTA status"));
 
   g_raw_state = svc->createCharacteristic(
       CHR_RAW_STATE, BLECharacteristic::PROPERTY_READ);
@@ -832,7 +945,10 @@ void Ble::notifyTelemetry() {
   // neither can ever be true if the flag itself requires |amps| < 0.5. The two
   // alerts that exist to catch a car being drained overnight could not fire.
   else if (isfinite(mv))                flags |= TF_AT_REST;
-  if (g_epoch_at_boot)                  flags |= TF_TIME_SYNCED;
+  // ⚠️ "A PHONE SYNCED THIS BOOT", NOT clk::synced(): the latter is true after
+  // an NVS floor restore with no sync at all, and the app treats this bit as
+  // "the board's clock is the phone's" (B04).
+  if (clk::secondsSinceSync() != UINT32_MAX) flags |= TF_TIME_SYNCED;
   // ⚠️ THESE BITS ARE THE APP'S PERMISSION TO SHOW A NUMBER AT ALL, so they
   // follow the estimate rather than being set optimistically. The coulomb
   // tracker refuses to report until it has been anchored to a real OCV, and no
@@ -1252,14 +1368,38 @@ static void serviceBulk() {
   LOG("BLE: unhandled bulk op", op);
 }
 
-void Ble::poll() {
-  if (g_need_adv) {
-    g_need_adv = false;
-    startAdvertising();
-    LOG("BLE: advertising again");
+/**
+ * Perform what the callbacks only requested. loopTask, from Ble::poll, BEFORE
+ * the connected check: a command written just before a disconnect is still
+ * applied. Each flag is cleared before its work so a request that arrives
+ * during the work is kept for the next pass, not lost. Order: the clock first
+ * (everything else stamps with it), the reboot last (everything else must
+ * have landed).
+ */
+static void servicePending() {
+  if (g_time_request) {
+    g_time_request = false;
+    const uint32_t epoch = g_time_epoch;
+    Store.syncClock(epoch);          // the phone's NOW, unchanged - see CMD_SET_TIME
+    LOG("BLE: time synced, epoch", epoch);
   }
-  if (!g_connected) return;
-
+  if (g_acked_request) {
+    g_acked_request = false;
+    Store.setAckedSeq(g_acked_val);
+  }
+  if (g_durable_request) {
+    g_durable_request = false;
+    Store.setDurableSeq(g_durable_val);
+  }
+  if (g_comm_dirty) {
+    g_comm_dirty = false;
+    saveCommissioning();
+  }
+  if (g_clear_cranks_request) {
+    g_clear_cranks_request = false;
+    Sampler.clearCranks();           // a request: the sampler task clears its ring between cranks
+    Store.clearCranks();             // waits, bounded, for a crank in progress; refuses otherwise
+  }
   // The queued zero, done where the sampler can be stopped first. Before the
   // bulk pump, because it is short and the app is waiting on a Config re-read.
   if (g_zero_request) {
@@ -1270,6 +1410,22 @@ void Ble::poll() {
     if (was) Sampler.start();
     LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (load still on the shunt?)");
   }
+  if (g_reboot_request) {
+    g_reboot_request = false;
+    LOG("BLE: rebooting");
+    delay(100);                      // let the log line and any pending notify leave
+    esp_restart();
+  }
+}
+
+void Ble::poll() {
+  if (g_need_adv) {
+    g_need_adv = false;
+    startAdvertising();
+    LOG("BLE: advertising again");
+  }
+  servicePending();                  // BEFORE the connected check - see the pending block
+  if (!g_connected) return;
 
   serviceBulk();
   if (stream_ms_ == 0) return;
