@@ -1,6 +1,7 @@
 // The OTA rollback decisions, pinned as pure functions (src/OtaPolicy.h).
 //
 //   c++ -std=c++17 -O1 -Wall -Wextra -o /tmp/otav test/ota_vectors.cpp && /tmp/otav
+//   (run from the repository root: the last section reads src/Ota.cpp)
 //
 // ⚠️ THE FAILURE THESE GUARD IS AN IMAGE THAT CONFIRMS ITSELF TOO EARLY. Until
 // 0.28 markHealthy() ran at the end of setup(), before loop() had run once and
@@ -12,8 +13,24 @@
 #include "../src/OtaPolicy.h"
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 static int fails = 0;
+
+/** The text of one function in a source file, from its signature to the first "\n}\n". */
+static std::string functionBody(const char* path, const char* signature) {
+  std::FILE* f = std::fopen(path, "rb");
+  if (!f) return std::string();
+  std::string all;
+  char chunk[4096];
+  size_t n;
+  while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) all.append(chunk, n);
+  std::fclose(f);
+  const size_t at = all.find(signature);
+  if (at == std::string::npos) return std::string();
+  const size_t end = all.find("\n}\n", at);
+  return end == std::string::npos ? std::string() : all.substr(at, end - at);
+}
 static void boolv(const char* what, bool got, bool want) {
   if (got != want) fails++;
   std::printf("%-66s got %-5s want %-5s %s\n", what, got ? "true" : "false",
@@ -145,6 +162,27 @@ int main() {
     char tiny[8];
     formatBootReports(rev, unc, tiny, sizeof(tiny));
     boolv("a short buffer is truncated and terminated", std::strlen(tiny) == 7, true);
+  }
+
+  std::puts("\n-- finish() hands the reboot to its caller (source-text pin on src/Ota.cpp) --");
+  // ⚠️ finish() CANNOT BE RUN ON A HOST (Update.h, NVS), SO ITS SHAPE IS PINNED
+  // AS TEXT. It used to call esp_restart() itself, which made the caller's
+  // notify-then-restart in Ble.cpp CMD_OTA_FINISH unreachable: the app never
+  // received the Ready status and saw only the link drop - indistinguishable
+  // from a failure at the last chunk. finish() now returns true in Ready and
+  // the BLE handler notifies, waits for the radio, and restarts.
+  {
+    const std::string body = functionBody("src/Ota.cpp", "bool finish() {");
+    boolv("src/Ota.cpp readable and finish() found (run from the repo root)", !body.empty(), true);
+    boolv("finish() does not call esp_restart()", body.find("esp_restart") == std::string::npos, true);
+    const size_t ready = body.find("st.state = State::Ready;");
+    boolv("finish() returns true after entering Ready",
+          ready != std::string::npos && body.find("return true;", ready) != std::string::npos, true);
+    // The CALL, not the words: comments in finish() mention end(true) first.
+    const size_t endCall = body.find("if (!Update.end(true))");
+    boolv("finish() arms before calling Update.end(true)",
+          body.find("armVerified(") != std::string::npos && endCall != std::string::npos &&
+          body.find("armVerified(") < endCall, true);
   }
 
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);

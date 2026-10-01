@@ -165,7 +165,10 @@ bool begin(uint32_t totalBytes, uint32_t crc32);
 bool write(uint32_t offset, const uint8_t *data, size_t len);
 
 /**
- * Verify and arm. On success the board reboots into the new image.
+ * Verify and arm. On success it returns true in State::Ready and does NOT
+ * reboot: the caller must tell the phone first (a status notify) and then
+ * call esp_restart() itself, or the phone sees only the link drop. Until the
+ * caller does, the boot pointer already names the new image, armed.
  *
  * ORDER, and why each step is where it is:
  *   1. length, CRC-32 and Update.isFinished() - refusals that touch nothing;

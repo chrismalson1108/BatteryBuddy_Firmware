@@ -290,10 +290,13 @@ bool finish() {
   if (!Update.end(true)) { disarm(); fail(Update.errorString()); return false; }
 
   st.state = State::Ready;
-  LOG("OTA: verified and armed - rebooting");
-  delay(250);
-  esp_restart();
-  return true;                 // not reached
+  LOG("OTA: verified and armed - the caller reboots");
+  // ⚠️ NO RESTART HERE. It used to restart the chip from inside finish(), which
+  // made the BLE handler's notify-then-restart unreachable: the app never got
+  // the Ready status, only a dropped link - indistinguishable from a failure
+  // at the last chunk. The caller (Ble.cpp CMD_OTA_FINISH) notifies, gives
+  // the radio ~200 ms, and restarts. Pinned as text in test/ota_vectors.cpp.
+  return true;
 }
 
 void abort(const char *why) {
