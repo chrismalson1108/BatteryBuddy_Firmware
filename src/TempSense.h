@@ -46,6 +46,9 @@ class TempSenseClass {
    * Board temperature moves over minutes and poll() refreshes about once a
    * second; readCelsius() costs two I2C transactions and can block on a mutex
    * held by another task.
+   *
+   * NAN before the first successful poll and whenever the most recent poll
+   * found the sensor offline - never a stale reading from before it dropped.
    */
   float cachedCelsius() const { return lastC_; }
   float readFahrenheit();    // NAN likewise

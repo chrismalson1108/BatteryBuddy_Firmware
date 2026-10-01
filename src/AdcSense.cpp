@@ -722,20 +722,34 @@ int32_t AdcSenseClass::currentZeroCounts() const { return Calib.currentZeroCount
 // temperature is wrong at another, and at 100 uOhm ten degrees is 50 mA -
 // which is the entire signal when hunting a parasitic drain.
 //
-// Called from poll(), NOT from amps(): amps() is a const accessor that callers
-// use freely, and reading the temperature costs an I2C transaction. Putting it
-// here also keeps zeroCurrent()'s 256-frame loop from doing 256 I2C reads.
+// Called from poll() and refreshZeroForTemperature(), NOT from amps(): amps()
+// is a const accessor that callers use freely, and reading the temperature
+// costs an I2C transaction. Putting it here also keeps zeroCurrent()'s
+// 256-frame loop from doing 256 I2C reads.
+bool AdcSenseClass::zeroTempCorrectionOn() const {
+  return Calib.currentTcCountsPerC() != 0.0f && !isnan(Calib.currentZeroTempC());
+}
+
 void AdcSenseClass::updateZeroForTemp() {
+  // No bus traffic unless the correction is actually on: with tempco 0 (the
+  // default) or no stamp, the answer is the stored zero whatever the sensor
+  // says.
+  if (!zeroTempCorrectionOn()) { zeroNow_ = Calib.currentZeroCounts(); return; }
+  updateZeroForTempAt(TempSense.readCelsius());
+}
+
+void AdcSenseClass::updateZeroForTempAt(float now) {
   const int32_t z  = Calib.currentZeroCounts();
   const float   tc = Calib.currentTcCountsPerC();
   const float   t0 = Calib.currentZeroTempC();
-  if (tc == 0.0f || isnan(t0)) { zeroNow_ = z; return; }   // correction disabled
+  if (!zeroTempCorrectionOn()) { zeroNow_ = z; return; }   // correction disabled
   // isnan() alone is not enough. TempSense::readCelsius() returns NAN only when
   // the address-only ping fails; a sensor that ACKs and then returns rubbish on
   // the data phase yields a finite, wrong number - which is the likelier
   // in-car failure, and would extrapolate the zero somewhere absurd. Bound it
   // to a range a car can actually be in and fall back to the uncorrected zero.
-  const float now = TempSense.readCelsius();
+  // The cached value from TempSense.poll() is the same reading, so the same
+  // bound applies to it; NAN there means no successful poll yet.
   if (!isfinite(now) || now < -45.0f || now > 130.0f) { zeroNow_ = z; return; }
   zeroNow_ = z + static_cast<int32_t>(lroundf((now - t0) * tc));
 }

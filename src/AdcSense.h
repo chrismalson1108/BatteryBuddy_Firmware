@@ -106,6 +106,18 @@ class AdcSenseClass {
   // a stale zero. Any path that reports a current outside poll() calls this.
   void  refreshZeroForTemperature() { updateZeroForTemp(); }
 
+  // The same correction from a temperature the caller already has - normally
+  // TempSense.cachedCelsius(), which TempSense.poll() refreshes about once a
+  // second. ⚠️ USE THIS ONE FROM loop(). The parameterless form reads the
+  // sensor (a ping plus a read, on a bus whose mutex is taken with
+  // portMAX_DELAY), and calling it every loop pass put back ~100 I2C
+  // transactions a second - the load TempSense.cpp's poll() comment records
+  // removing - to track a value that moves over minutes. Same -45..130 C bound
+  // and the same fallback to the uncorrected zero for NAN or out-of-range.
+  void  refreshZeroForTemperature(float cachedCelsius) {
+    updateZeroForTempAt(cachedCelsius);
+  }
+
   // ---- power ---------------------------------------------------------------
   // STANDBY drops the analog supply from 1.8 mA to 0.3 uA and the digital from
   // 270 uA to 1 uA. On a parked car that is not a rounding error: the whole
@@ -187,7 +199,9 @@ class AdcSenseClass {
   uint16_t zeroRunFast_ = 0;   // the same run, counted on the sampler path
   uint16_t reinits_ = 0;
   bool    haveData_ = false;
-  void    updateZeroForTemp();    // re-derive zeroNow_ from Calib + temperature
+  void    updateZeroForTemp();    // re-derive zeroNow_ from Calib + a sensor read
+  void    updateZeroForTempAt(float celsius);   // ... from a temperature given
+  bool    zeroTempCorrectionOn() const;         // tempco set AND a stamp recorded
 
   int32_t raw_i_ = 0, raw_v_ = 0;
   int32_t zeroNow_ = 0;           // Calib's zero, corrected for temperature drift
