@@ -195,6 +195,13 @@ int main() {
     feedWindows(w60, 12.3151f, 12.2712f, 12.2550f, ocvw::kMinSamplesPerWindow, 66.0f);
     eq("59 samples per window at 66 min is None (F16)", (int)w59.evaluate(12.255f).method, (int)ocvw::Method::None);
     eq("60 samples per window is the boundary and is accepted", (int)w60.evaluate(12.255f).method, (int)ocvw::Method::Extrapolated);
+    // ⚠️ The two cases above are stated RELATIVE to the constant, so they catch
+    // the check being deleted but not the constant being LOWERED - 60 -> 30 and
+    // 60 -> 1 both pass them. One absolute pin closes that: 60 is one sample
+    // every 20 s across a 20-minute window that should have seen thousands
+    // (OcvWindows.h), the figure W2-036 named. Lowering it is a loosening and
+    // needs a reason written here.
+    eq("kMinSamplesPerWindow is 60 (absolute pin, W2-036)", (int)ocvw::kMinSamplesPerWindow, 60);
   }
   {
     // Mutation: delete the 10..14 V band. A textbook relaxation at 9 V is a
