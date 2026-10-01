@@ -37,13 +37,18 @@ inline float capacityFactor(float tempC) {
 }
 
 /**
- * Amp-seconds for a FULL charge at this temperature.
+ * Amp-seconds for a FULL charge of `ah` amp-hours at this temperature.
  *
  * CDR worked example lives one derivative away: 600 CCA -> 60 Ah, and 1% of
  * that is 2160 As, so a full charge is 216000 As at 25 C.
  */
+inline float fullChargeAsFromAh(float ah, float tempC) {
+  return 3600.0f * ah * capacityFactor(tempC);
+}
+
+/** The CCA/10 form of the same thing, for callers that only have a CCA. */
 inline float fullChargeAs(float cca, float tempC) {
-  return 3600.0f * est::ahFromCca(cca) * capacityFactor(tempC);
+  return fullChargeAsFromAh(est::ahFromCca(cca), tempC);
 }
 
 /* ------------------------------------------------------------------ *
@@ -101,7 +106,26 @@ struct Window {
 
 class Tracker {
  public:
-  void setCapacity(float cca) { cca_ = cca; }
+  /**
+   * The capacity the counter divides by, in amp-hours.
+   *
+   * ⚠️ THE RATED Ah WINS; CCA/10 IS ONLY THE FALLBACK (cross:X-03, W2-002).
+   * The app has sent rated_ah in the commissioning write since the start and
+   * this tracker ignored it, scaling to CCA/10 instead - 62.5 Ah for
+   * Lukesmobile's 625 CCA / 50 Ah battery, +25 %; +42 % on the 640 CCA / 45 Ah
+   * Toyota. The phone divided by the real Ah, so the two SOC figures diverged
+   * from the same anchor before either re-anchored. Both sides now apply
+   * `ratedAh > 0 ? ratedAh : cca / 10`, and the Ah in use goes out in RawState
+   * bytes 73-74 so a disagreement is visible rather than inferred.
+   */
+  void setCapacity(float cca, float ratedAh) {
+    const float ah = (ratedAh > 0.0f) ? ratedAh : est::ahFromCca(cca);
+    capacityAh_ = (isfinite(ah) && ah > 0.0f) ? ah : 0.0f;
+  }
+  /** The CCA-only form every pre-0.28 caller used: the CCA/10 fallback. */
+  void setCapacity(float cca) { setCapacity(cca, 0.0f); }
+  /** Amp-hours in use; 0 until something has been commissioned. */
+  float capacityAh() const    { return capacityAh_; }
   void setSoc(float pct)      { soc_ = clamp(pct); anchored_ = true; }
   bool anchored() const       { return anchored_; }
   float soc() const           { return soc_; }
@@ -191,9 +215,9 @@ class Tracker {
    * discharge term subtracts on its own.
    */
   float closeWindow() {
-    if (w_.n == 0 || !anchored_ || !(cca_ > 0.0f)) { w_.reset(); return 0.0f; }
+    if (w_.n == 0 || !anchored_ || !(capacityAh_ > 0.0f)) { w_.reset(); return 0.0f; }
     const float t = w_.tempAvg();
-    const float full = fullChargeAs(cca_, isfinite(t) ? t : 25.0f);
+    const float full = fullChargeAsFromAh(capacityAh_, isfinite(t) ? t : 25.0f);
     if (!(full > 0.0f)) { w_.reset(); return 0.0f; }
     const int b = tempBand(isfinite(t) ? t : 25.0f);
     const float d = (float)((w_.asChg * g_.chg[b] + w_.asDsg * g_.dsg[b]) / full) * 100.0f;
@@ -215,7 +239,7 @@ class Tracker {
    * Applied as 0.9*old + 0.1*new, per the CDR.
    */
   void learn(float socTrue, float tempAvg) {
-    if (!anchored_ || !(cca_ > 0.0f) || !isfinite(socTrue)) { resetTrip(); return; }
+    if (!anchored_ || !(capacityAh_ > 0.0f) || !isfinite(socTrue)) { resetTrip(); return; }
     const double total = tripChg_ - tripDsg_;          // tripDsg_ is negative
     if (!(total > 1.0)) { resetTrip(); return; }
     // ⚠️ A TRIP TOO SMALL TO MEASURE CLOSES WITHOUT TEACHING. See
@@ -225,7 +249,7 @@ class Tracker {
     // would merge this drive into the next one and mis-attribute both.
     if (!tripIsInformative()) { resetTrip(); return; }
     const float pChg = (float)(tripChg_ / total);
-    const float full = fullChargeAs(cca_, tempAvg);
+    const float full = fullChargeAsFromAh(capacityAh_, tempAvg);
     const float dTrue = socTrue - socAtTripStart_;
     const int b = tempBand(tempAvg);
 
@@ -291,7 +315,10 @@ class Tracker {
    *
    * The floor is therefore expressed against the SAME constant the CDR uses
    * for SOC itself - K25 amp-seconds per 1 % - rather than as a bare number,
-   * so it scales with the battery instead of being right for one size.
+   * so it scales with the battery instead of being right for one size. And
+   * against the SAME capacity the counter divides by: this used to take
+   * k25AmpSeconds(cca) while closeWindow used the Ah, so on a 625 CCA / 50 Ah
+   * battery the floor was 2250 As per percent against a counter at 1800.
    *
    * ⚠️ AND A TIME FLOOR, because charge alone can be delivered in seconds. A
    * 300 A crank for 4 s is 1200 As and is not a drive; without this a
@@ -302,13 +329,15 @@ class Tracker {
    * where they are until a longer drive is recorded.
    */
   bool tripIsInformative() const {
-    if (!(cca_ > 0.0f)) return false;
-    const double perPct = (double)k25AmpSeconds(cca_);
+    if (!(capacityAh_ > 0.0f)) return false;
+    const double perPct = (double)k25FromAh(capacityAh_);
     return tripThroughputAs() >= kMinTripPctSoc * perPct
         && tripSeconds_ >= kMinTripSeconds;
   }
 
-  /** Amp-seconds for a 1 % SOC change - the CDR's K25. 600 CCA -> 2160 As. */
+  /** Amp-seconds for a 1 % SOC change at 25 C. 60 Ah -> 2160 As, 50 Ah -> 1800. */
+  static float k25FromAh(float ah) { return 36.0f * ah; }
+  /** The CDR's K25 from a CCA alone - the CCA/10 fallback. 600 CCA -> 2160 As. */
   static float k25AmpSeconds(float cca) { return cca * 3.6f; }
 
   /** Below this the outcome is inside the OCV method's own error. */
@@ -322,7 +351,7 @@ class Tracker {
 
   Window w_;
   Gains  g_;
-  float  cca_ = 0.0f;
+  float  capacityAh_ = 0.0f;   // 0 = not commissioned: the tracker stays inert
   float  soc_ = 50.0f;
   bool   anchored_ = false;
   double tripChg_ = 0.0, tripDsg_ = 0.0;

@@ -19,6 +19,38 @@ int main() {
   near("full charge at 25 C (As)", fullChargeAs(600, 25.0f), 216000.0f, 1.0f);
   near("1% of it is the CDR's K_25", fullChargeAs(600, 25.0f) / 100.0f, 2160.0f, 0.5f);
 
+  std::puts("\n-- the capacity the counter is scaled to: rated Ah first, CCA/10 only without it --");
+  {
+    // ⚠️ THE BOARD DIVIDED BY CCA/10 WHILE THE PHONE DIVIDED BY THE COMMISSIONED
+    // Ah (cross:X-03, W2-002). Lukesmobile is 625 CCA / 50 Ah: the board used
+    // 62.5 Ah, +25 %, so a 10 Ah discharge read -16 % on the board and -20 % in
+    // the app from the same anchor. The rated Ah the app already sends wins;
+    // CCA/10 is the fallback for a battery whose label gave none.
+    Tracker t;
+    t.setCapacity(625.0f, 50.0f);
+    near("setCapacity(625, 50) -> 50 Ah in use", t.capacityAh(), 50.0f, 1e-4f);
+    near("...full charge at 25 C is 180000 As", fullChargeAsFromAh(t.capacityAh(), 25.0f), 180000.0f, 1.0f);
+    near("...so 1 % is 1800 As (the figure the app must agree on)", Tracker::k25FromAh(t.capacityAh()), 1800.0f, 1e-3f);
+    Tracker u;
+    u.setCapacity(625.0f, 0.0f);
+    near("setCapacity(625, 0) falls back to CCA/10 = 62.5 Ah", u.capacityAh(), 62.5f, 1e-4f);
+    Tracker v;
+    v.setCapacity(625.0f);
+    near("the one-argument form is the (cca, 0) fallback", v.capacityAh(), 62.5f, 1e-4f);
+    Tracker w;
+    w.setCapacity(0.0f, 0.0f);
+    near("nothing commissioned: capacity 0, and the tracker stays inert", w.capacityAh(), 0.0f, 1e-6f);
+    near("fullChargeAs(cca) is fullChargeAsFromAh(cca/10)", fullChargeAs(600.0f, 25.0f),
+         fullChargeAsFromAh(60.0f, 25.0f), 1e-3f);
+    near("k25FromAh(60) is the CDR's 2160", Tracker::k25FromAh(60.0f), 2160.0f, 1e-3f);
+  }
+  {
+    // The same 2160 As out of a 50 Ah battery is 1.2 %, not 1 %.
+    Tracker t; t.setCapacity(625.0f, 50.0f); t.setSoc(80.0f);
+    for (int i = 0; i < 60; i++) t.sample(-36.0f, 25.0f, 1.0f);
+    near("2160 As out of 50 Ah is -1.2 %", t.closeWindow(), -1.2f, 0.01f);
+  }
+
   std::puts("\n-- discharge 2160 As at 25 C must move SOC by exactly 1% --");
   {
     Tracker t;

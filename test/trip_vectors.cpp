@@ -119,6 +119,25 @@ int main() {
     yes("and not enough for a 950 CCA one", big.tripIsInformative(), false);
   }
 
+  std::puts("\n-- the informative-trip floor scales with the Ah in use, not the CCA --");
+  {
+    // ⚠️ THE SECOND HARD-CODED CCA CONSTANT (W2-002, verifier item 2). The
+    // floor used k25AmpSeconds(cca) = 3.6*cca, which for 625 CCA / 50 Ah is
+    // 2250 As per percent against the counter's own 1800. A drive could move
+    // the counter 6 % and still be judged too small to teach from.
+    near("k25FromAh(50) is 1800 As per percent", Tracker::k25FromAh(50.0f), 1800.0, 0.5);
+    near("k25AmpSeconds(625) stays 2250 for the CCA/10 fallback", Tracker::k25AmpSeconds(625.0f), 2250.0, 0.5);
+    Tracker ah, cca;
+    ah.setCapacity(625.0f, 50.0f);  ah.setSoc(50.0f);  ah.startTrip();
+    cca.setCapacity(625.0f, 0.0f);  cca.setSoc(50.0f); cca.startTrip();
+    // 5 % of 50 Ah is 9000 As; 5 % of 62.5 Ah is 11250 As. 10000 As over 20
+    // minutes clears the first floor and not the second.
+    drive(ah,  10.0f, 1000);
+    drive(cca, 10.0f, 1000);
+    yes("10000 As is informative for the 50 Ah battery", ah.tripIsInformative(), true);
+    yes("...and not for the same battery scaled as 62.5 Ah", cca.tripIsInformative(), false);
+  }
+
   std::puts("\n-- the park accumulator: what the car draws with the key out --");
   {
     Tracker t;

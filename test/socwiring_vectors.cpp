@@ -73,6 +73,24 @@ int main() {
     near("no capacity: SOC cannot move", t.soc() - 50.0f, 0.0f, 1e-6f);
   }
 
+  std::printf("\n-- anchored with capacity 0 must not be PUBLISHED (W2-008) ---------\n");
+  {
+    // A board whose commissioning write never landed: anchored at 80 % from a
+    // rested OCV, then 10 h at -30 A. closeWindow() cannot move SOC without a
+    // capacity, so soc() sits at 80 % through a 300 Ah discharge - and it was
+    // published with TF_SOC_VALID. main.cpp now publishes only when
+    // `anchored() && capacityAh() > 0`; this is the predicate it tests.
+    soc::Tracker t;
+    t.setSoc(80.0f);
+    for (int m = 0; m < 600; m++) runMinute(t, -30.0f, 25.0f);
+    boolv("anchored", t.anchored(), true);
+    near("...and frozen at the anchor", t.soc(), 80.0f, 1e-6f);
+    boolv("capacityAh() is 0, so the publish predicate is false",
+          t.anchored() && t.capacityAh() > 0.0f, false);
+    t.setCapacity(600.0f, 0.0f);
+    boolv("...and true once a capacity arrives", t.anchored() && t.capacityAh() > 0.0f, true);
+  }
+
   std::printf("\n-- what the learning step actually depends on --------------------\n");
   {
     // ⚠️ I ASSERTED AN ORDERING TRAP HERE THAT DOES NOT EXIST, and this vector
