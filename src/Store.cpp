@@ -542,6 +542,28 @@ uint16_t StoreClass::metaCount() const {
   return (uint16_t)h.used;
 }
 
+/**
+ * ⚠️ REFUSE, DO NOT CLAMP. `points` sizes every copy and every transfer of the
+ * waveform; a record that claims more than kWaveformPoints is torn or erased
+ * (0xFFFF), and a clamped count would stream a trace that is part record and
+ * part whatever the heap held past the scratch buffer (W1-018). Said once,
+ * loudly, per read - a corrupt slot is worth a line on the console every time
+ * something asks for it, because the alternative is that it quietly vanishes
+ * from the app's list.
+ *
+ * ⚠️ EVERY READER, BOTH RINGS. The summary ring is read by the same rule: a
+ * CrankMeta that fails crankMetaSane() is a torn or erased entry whichever
+ * file it came from, and the seed of the crank counter reads this ring (see
+ * highestMetaSeq). `ring` names the file in the log line, because a "slot 3"
+ * means a waveform slot of twelve or a summary slot of 512.
+ */
+static bool refuseInsane(const CrankMeta &m, uint32_t slot, const char *ring = "waveform") {
+  if (crankMetaSane(m)) return false;
+  LOG("Store: !!", ring, "slot", slot, "holds a record that fails validation (seq", m.seq,
+      ", points", m.points, ") - REFUSED, not served");
+  return true;
+}
+
 bool StoreClass::loadMeta(uint16_t i, CrankMeta *out) const {
   RingHeader h{};
   if (!mounted_ || !out || !readHeader(kMetaFs, &h, kMetaMagic)) return false;
@@ -554,7 +576,13 @@ bool StoreClass::loadMeta(uint16_t i, CrankMeta *out) const {
   f.seek(sizeof(RingHeader) + (size_t)slot * sizeof(CrankMeta));
   const bool ok = f.read((uint8_t *)out, sizeof(*out)) == (int)sizeof(*out);
   f.close();
-  return ok;
+  if (!ok) return false;
+  // ⚠️ THE SUMMARY RING USED TO BE SERVED UNCHECKED. An erased newest entry
+  // reads seq 0xFFFFFFFF and points 0xFFFF; served as the seed of the crank
+  // counter, the next crank became #0 - a record every loader refuses, so the
+  // crank happened and nothing could show it. Refused here, the entry costs
+  // one summary and a console line, not a crank.
+  return !refuseInsane(*out, slot, "summary");
 }
 
 bool StoreClass::hasWaveform(uint32_t seq) const { return findSlotBySeq(seq) >= 0; }
@@ -563,22 +591,6 @@ uint16_t StoreClass::crankCount() const {
   RingHeader h{};
   if (!mounted_ || !readHeader(kCrankFs, &h, kCrankMagic)) return 0;
   return (uint16_t)h.used;
-}
-
-/**
- * ⚠️ REFUSE, DO NOT CLAMP. `points` sizes every copy and every transfer of the
- * waveform; a record that claims more than kWaveformPoints is torn or erased
- * (0xFFFF), and a clamped count would stream a trace that is part record and
- * part whatever the heap held past the scratch buffer (W1-018). Said once,
- * loudly, per read - a corrupt slot is worth a line on the console every time
- * something asks for it, because the alternative is that it quietly vanishes
- * from the app's list.
- */
-static bool refuseInsane(const CrankMeta &m, uint32_t slot) {
-  if (crankMetaSane(m)) return false;
-  LOG("Store: !! slot", slot, "holds a record that fails validation (seq", m.seq,
-      ", points", m.points, ") - REFUSED, not served");
-  return true;
 }
 
 bool StoreClass::loadCrankBySlot(uint32_t slot, CrankRecord *out) const {
@@ -645,8 +657,17 @@ uint32_t StoreClass::highestCrankSeq() const {
 }
 
 uint32_t StoreClass::highestMetaSeq() const {
+  // The ring is append-only, so the newest entry is index 0 and holds the
+  // highest seq - WHEN IT PASSES VALIDATION. loadMeta refuses an entry that
+  // does not, so walk newest-first to the first one it accepts; a seq that
+  // reached this line always went through crankMetaSane(). A ring whose every
+  // entry is refused seeds nothing (0), and the waveform ring's max still
+  // applies - see Sampler::begin.
+  const uint16_t n = metaCount();
   CrankMeta m;
-  return loadMeta(0, &m) ? m.seq : 0;   // the ring is append-only: newest is index 0
+  for (uint16_t i = 0; i < n; ++i)
+    if (loadMeta(i, &m)) return m.seq;
+  return 0;
 }
 
 // How long clearCranks waits for a crank in progress before refusing. The

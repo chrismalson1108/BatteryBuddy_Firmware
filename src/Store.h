@@ -130,6 +130,10 @@ class StoreClass {
   // Highest seq in the SUMMARY ring - the one written FIRST in saveCrank, so a
   // crank whose 32.9 KB waveform write failed or was cut short by a reset is
   // still counted and its seq is never reused (W2-019).
+  // ⚠️ ONLY FROM AN ENTRY THAT PASSED crankMetaSane(). The newest entry
+  // unchecked would have seeded 0xFFFFFFFF from one erased summary; the next
+  // crank's ++seq wrapped to 0 and was written as a record every loader
+  // refuses. Walks newest-first to the first accepted entry; 0 when none.
   uint32_t highestMetaSeq() const;
 
   /* ---- the crank HISTORY, separate from the waveforms ------------------- *
@@ -145,7 +149,12 @@ class StoreClass {
    * was, or how cold it was. That is most of the value at 0.3% of the size.
    * ----------------------------------------------------------------------- */
   uint16_t metaCount() const;
-  /** Newest first, from the history ring. */
+  /**
+   * Newest first, from the history ring. REFUSES an entry that fails
+   * crankMetaSane(), like every other loader: an erased or torn summary (seq
+   * 0xFFFFFFFF, points 0xFFFF) is logged and returns false, never served - and
+   * never seeds the crank counter (see highestMetaSeq).
+   */
   bool loadMeta(uint16_t index_from_newest, CrankMeta *out) const;
   /** Is the full waveform for this seq still on the device? */
   bool hasWaveform(uint32_t seq) const;

@@ -227,6 +227,26 @@ int main() {
     const std::string sc = functionBody("src/Store.cpp", "CrankRecord *StoreClass::scratch(");
     boolv("scratch() refuses a second reader while a transfer holds it",
           sc.find("scratch_busy_") != std::string::npos, true);
+
+    // ⚠️ THE SUMMARY RING IS A READER TOO. loadMeta served whatever
+    // /crankmeta.bin held, and highestMetaSeq returned loadMeta(0).seq
+    // unchecked. An erased newest entry (seq 0xFFFFFFFF) would then seed the
+    // sampler's counter at 0xFFFFFFFF, the next crank's ++seq would wrap to 0,
+    // and saveCrank would write a record every loader refuses: a crank
+    // invisible to the app and the console, looking like nothing happened.
+    const std::string lmeta = functionBody("src/Store.cpp", "bool StoreClass::loadMeta(");
+    boolv("loadMeta exists", !lmeta.empty(), true);
+    boolv("loadMeta refuses a summary crankMetaSane rejects",
+          lmeta.find("refuseInsane(") != std::string::npos ||
+          lmeta.find("crankMetaSane(") != std::string::npos, true);
+    const std::string hms = functionBody("src/Store.cpp", "uint32_t StoreClass::highestMetaSeq(");
+    boolv("highestMetaSeq exists", !hms.empty(), true);
+    boolv("highestMetaSeq never returns an UNVALIDATED loadMeta(0).seq",
+          hms.find("loadMeta(0, &m) ? m.seq") == std::string::npos, true);
+    boolv("highestMetaSeq walks newest-first to the first ACCEPTED entry",
+          hms.find("for (") != std::string::npos && hms.find("loadMeta(") != std::string::npos, true);
+    boolv("...bounded by metaCount(), returning 0 when none is accepted",
+          hms.find("metaCount()") != std::string::npos && hms.find("return 0;") != std::string::npos, true);
   }
 
   std::free(dst);
