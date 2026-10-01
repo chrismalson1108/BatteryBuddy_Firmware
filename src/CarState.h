@@ -36,6 +36,38 @@ inline const char* name(State s) {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * The telemetry flag bits this state implies (cross:X-05, W2-080).
+ *
+ * ⚠️ ENGINE_RUNNING WITHOUT CHARGING IS A DEAD ALTERNATOR, AND THE WIRE COULD
+ * NEVER SAY IT. Ble.cpp derived both bits from `volts > 13.2`, so they were
+ * always set together, and AT_REST was set whenever they were not - including
+ * mid-crank and while running on the battery with the alternator gone. The
+ * classifier already knows all of this; the mapping lives here, pure, so
+ * test/carstate_vectors.cpp can pin it, and Ble.cpp applies it. Ble.cpp keeps
+ * the voltage fallback ONLY for Unknown (the first seconds after boot) and
+ * still ORs in the Sampler's own crank-in-progress bit as today.
+ *
+ * The values are the wire's (contract.ts TFlag); the other bits (SOC_VALID,
+ * SOH_VALID, TIME_SYNCED, CONFIG_VALID) are not a function of the car state.
+ * ------------------------------------------------------------------ */
+constexpr uint8_t kTfEngineRunning   = 0x01;
+constexpr uint8_t kTfAtRest          = 0x02;
+constexpr uint8_t kTfCharging        = 0x04;
+constexpr uint8_t kTfCrankInProgress = 0x08;
+
+inline uint8_t telemetryFlags(State s) {
+  switch (s) {
+    case State::Resting:
+    case State::ParkedActive:       return kTfAtRest;
+    case State::KeyOn:              return 0;   // engine off, not at rest either
+    case State::Cranking:           return kTfEngineRunning | kTfCrankInProgress;   // never AT_REST
+    case State::Charging:           return kTfEngineRunning | kTfCharging;
+    case State::RunningNotCharging: return kTfEngineRunning;   // the fault: running, not charging
+    default:                        return 0;   // Unknown: the caller's voltage fallback
+  }
+}
+
 /**
  * How hard to run the front end in each state.
  *

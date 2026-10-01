@@ -62,6 +62,40 @@ int main() {
     is("crank still detected after the drain", p.state(), State::Cranking);
   }
 
+  std::puts("\n-- telemetry flags come from the classifier, not the bus voltage (X-05) --");
+  {
+    // ⚠️ ENGINE_RUNNING WITHOUT CHARGING IS A DEAD ALTERNATOR, AND THE WIRE
+    // COULD NEVER SAY IT. Ble.cpp derived both bits from `volts > 13.2`, so
+    // they were always set together and AT_REST was set whenever they were
+    // not - including while cranking and while running on the battery with
+    // the alternator gone (W2-080). The mapping now lives here, where a host
+    // can pin it; Ble.cpp applies it and keeps the voltage fallback only for
+    // Unknown, the first seconds after boot.
+    using car::telemetryFlags;
+    const uint8_t R = car::kTfEngineRunning, A = car::kTfAtRest, C = car::kTfCharging,
+                  K = car::kTfCrankInProgress;
+    auto flags = [&](const char* what, State s, uint8_t want) {
+      const uint8_t got = telemetryFlags(s);
+      if (got != want) fails++;
+      std::printf("%-52s got 0x%02x want 0x%02x %s\n", what, got, want, got == want ? "ok" : "FAIL");
+    };
+    if (R != 0x01 || A != 0x02 || C != 0x04 || K != 0x08) { fails++; std::puts("   FAIL: bit values must match the wire (0x01/0x02/0x04/0x08)"); }
+    flags("RunningNotCharging -> ENGINE_RUNNING only (the fault)", State::RunningNotCharging, R);
+    flags("Charging -> ENGINE_RUNNING|CHARGING",                  State::Charging,           R | C);
+    flags("Cranking -> ENGINE_RUNNING|CRANK, never AT_REST",      State::Cranking,           R | K);
+    flags("Resting -> AT_REST",                                   State::Resting,            A);
+    flags("ParkedActive -> AT_REST (engine off, something drawing)", State::ParkedActive,    A);
+    flags("KeyOn sets neither",                                   State::KeyOn,              0);
+    flags("Unknown sets nothing (Ble.cpp's voltage fallback applies)", State::Unknown,       0);
+    // CHARGING never appears without ENGINE_RUNNING, and AT_REST never with it.
+    for (auto s : { State::Unknown, State::Resting, State::ParkedActive, State::KeyOn,
+                    State::Cranking, State::Charging, State::RunningNotCharging }) {
+      const uint8_t f = telemetryFlags(s);
+      if ((f & C) && !(f & R)) { fails++; std::printf("   FAIL: %s charging without running\n", car::name(s)); }
+      if ((f & A) && (f & R))  { fails++; std::printf("   FAIL: %s at rest while running\n", car::name(s)); }
+    }
+  }
+
   std::puts("\n-- duty cycle tracks the state, and the rate never changes --");
   std::printf("  resting %u%%, parked %u%%, key-on %u%%, cranking %u%%, charging %u%%\n",
               car::dutyPercent(State::Resting), car::dutyPercent(State::ParkedActive),
