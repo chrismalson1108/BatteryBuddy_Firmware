@@ -18,7 +18,9 @@ uint32_t running_crc = 0;
 
 constexpr const char *kNs         = "bbota";
 constexpr const char *kBootsKey   = "boots";      // unconfirmed boots of this image
-constexpr uint32_t    kMaxBoots   = 3;
+// kMaxBoots lives in OtaPolicy.h with the rest of the decision.
+
+bool confirm_done = false;   // pollHealth() has called markHealthy() this boot
 
 /** CRC-32 (IEEE), computed as the image streams so a bad transfer is caught. */
 uint32_t crc32Update(uint32_t crc, const uint8_t *d, size_t n) {
@@ -55,7 +57,7 @@ bool beginAndCheckRollback() {
   // 0 means the running image already confirmed itself on an earlier boot.
   if (boots == 0) return false;
 
-  if (boots >= kMaxBoots) {
+  if (shouldRevert(boots, kMaxBoots)) {
     const esp_partition_t *other = esp_ota_get_next_update_partition(nullptr);
     if (other && other != running) {
       LOG("OTA: image booted", boots, "times without confirming - reverting to", other->label);
@@ -80,6 +82,13 @@ bool beginAndCheckRollback() {
   nvs.putUInt(kBootsKey, boots + 1);
   LOG("OTA: unconfirmed image, boot", boots + 1, "of", kMaxBoots);
   return false;
+}
+
+void pollHealth(uint32_t uptimeMs, uint32_t loopPasses, uint32_t samplesSinceBoot, bool adcOnline) {
+  if (confirm_done) return;
+  if (!confirmCriteria(uptimeMs, samplesSinceBoot, adcOnline, loopPasses)) return;
+  confirm_done = true;   // once per boot, whatever markHealthy() finds
+  markHealthy();
 }
 
 void markHealthy() {
@@ -109,8 +118,10 @@ bool begin(uint32_t totalBytes, uint32_t crc32) {
 
   const esp_partition_t *target = esp_ota_get_next_update_partition(nullptr);
   if (!target) { fail("no OTA partition - flash partitions_ota.csv over USB"); return false; }
-  if (totalBytes == 0 || totalBytes > target->size) {
-    fail("image does not fit the partition");
+  if (!beginAllowed(totalBytes, target->size, crc32)) {
+    // Refused BEFORE Update.begin() and before a byte is transferred, so the
+    // phone learns in one round trip rather than after a multi-minute upload.
+    fail(crc32 == 0 ? "no checksum published (crc32 0)" : "image does not fit the partition");
     return false;
   }
 
@@ -158,10 +169,13 @@ bool finish() {
   st.state = State::Verifying;
 
   if (st.received != st.total) { fail("short image"); return false; }
-  if (expected_crc && running_crc != expected_crc) {
+  if (running_crc != expected_crc) {
     // WARNING: CHECKED BEFORE Update.end(), WHICH IS WHAT MAKES THIS SAFE. end(true)
     // is the call that moves the boot pointer; refusing here means a corrupt
     // transfer never becomes bootable and the running image is untouched.
+    // ⚠️ UNCONDITIONAL. It was `expected_crc && ...`, so a begin frame with
+    // crc32 0 switched verification off; begin() now refuses 0, and this no
+    // longer trusts that it did.
     fail("checksum mismatch");
     return false;
   }

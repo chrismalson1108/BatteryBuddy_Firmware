@@ -11,11 +11,14 @@
 //     untouched and the next boot is the same image as before.
 //
 //  2. A VALID IMAGE THAT DOES NOT WORK IS REVERTED. Layer 1 cannot catch an
-//     image that flashes perfectly and then crashes on boot, so the new build
-//     must CONFIRM itself: markHealthy() is called only once the board has
-//     reached a working state. Until then a boot counter in NVS increments on
-//     every start, and at the third unconfirmed boot the previous partition is
-//     restored and the board reboots into it.
+//     image that flashes perfectly and then crashes, so the new build must
+//     CONFIRM itself, and it does that from loop() - pollHealth() - only after
+//     90 s of uptime with loop() keeping its cadence and the sampler producing
+//     conversions (OtaPolicy.h, confirmCriteria). Until then a boot counter in
+//     NVS increments on every start, and on the fourth unconfirmed boot (the
+//     counter reads kMaxBoots = 3) the previous partition is restored and the
+//     board reboots into it. So the net now covers a reset loop inside the
+//     first 90 s of loop(), not only a crash inside setup().
 //
 //  3. THE COUNTER IS WRITTEN BEFORE THE BOOT, NOT AFTER. Incrementing on the
 //     way up means a crash during early init still counts; incrementing on the
@@ -24,10 +27,23 @@
 // WARNING: WHAT THIS CANNOT PROTECT AGAINST is a partition table change, which is why
 // partitions_ota.csv must be flashed over USB once. The running image cannot
 // rewrite the map it is executing from.
+//
+// ⚠️ NOR A USB-FLASHED IMAGE. The counter is armed only by finish(), i.e. only
+// by an update that arrived over BLE. An image written with `pio run -t upload`
+// boots with boots == 0, reads as "already confirmed", and has no rollback at
+// all - there is also nothing known-good in the other slot to roll back to.
+// That is by design (USB is the recovery path, not a thing to recover from),
+// but it means a bad image flashed at the bench reset-loops until re-flashed.
+//
+// ⚠️ NOR A FAULT THAT APPEARS AFTER CONFIRMATION. An image that runs 90 s
+// cleanly and then panics every ten minutes is confirmed, permanently. The
+// net catches images that cannot run, not images that run badly.
 
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+
+#include "OtaPolicy.h"
 
 namespace ota {
 
@@ -73,9 +89,28 @@ bool beginAndCheckRollback();
  *
  * WARNING: CALL IT LATE, FROM A STATE THAT PROVES SOMETHING. Calling it at the top of
  * setup() would confirm an image that is about to crash in the next function,
- * which converts the whole safety net into a delay.
+ * which converts the whole safety net into a delay - and calling it at the END
+ * of setup(), where it lived until 0.28, was the same mistake one function
+ * later: loop() had not run once and the task watchdog was not yet armed, so
+ * an image that panicked in loop() was blessed on its first boot. Call
+ * pollHealth() from loop() instead; this stays public only for the transition
+ * (main.cpp still calls it from setup() until the 0.28 wiring lands) and for
+ * pollHealth() itself.
  */
 void markHealthy();
+
+/**
+ * Call on EVERY pass of loop(), after the watchdog is fed. Confirms the image
+ * (markHealthy(), once) the first time ota::confirmCriteria() holds: 90 s of
+ * uptime, at least 1000 loop passes, and the sampler past 270 000 conversions
+ * since boot unless there is no ADC. Cheap when there is nothing to do.
+ *
+ * `samplesSinceBoot` is Sampler.snapshot().samples. ⚠️ That counter is reset
+ * by resetWindow() (Sampler::begin and the console's window reset), so an
+ * operator reset during the first minute only delays confirmation by the
+ * ~70 s it takes to pass 270 000 again; it cannot confirm early.
+ */
+void pollHealth(uint32_t uptimeMs, uint32_t loopPasses, uint32_t samplesSinceBoot, bool adcOnline);
 
 /**
  * True while an update is in flight - callers should stay off the flash.
@@ -98,7 +133,11 @@ bool busy();
 
 const Status& status();
 
-/** Start receiving. Rejects a size that cannot fit the inactive partition. */
+/**
+ * Start receiving. Rejects a size that cannot fit the inactive partition, and
+ * a crc32 of 0 (OtaPolicy.h, beginAllowed) - every published release carries
+ * a real CRC-32, and 0 used to switch verification off.
+ */
 bool begin(uint32_t totalBytes, uint32_t crc32);
 
 /**
