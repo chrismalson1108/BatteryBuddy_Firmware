@@ -231,6 +231,23 @@ static uint8_t commissionedChemistry() {
   return chem;
 }
 
+/**
+ * How an OCV result was arrived at, for the console. ⚠️ THREE METHODS, THREE
+ * NAMES (cross:X-10). The settled branch - both window steps flat, V2 reported
+ * because the limit of a flat sequence is the sequence - was printed as
+ * "extrapolation", which it is not: no fit was made and looksLikeRelaxation
+ * was never consulted. The app qualifies a settled reading BELOW a fit, so the
+ * console must not describe it as one. Anchoring treats it like Extrapolated.
+ */
+static const char* ocvMethodName(ocvw::Method m) {
+  switch (m) {
+    case ocvw::Method::TrueRested:      return "12h rest";
+    case ocvw::Method::Extrapolated:    return "extrapolation";
+    case ocvw::Method::SettledTerminal: return "settled window-2 mean";
+    default:                            return "none";
+  }
+}
+
 /** The Ah in use as the wire carries it: u16, 0 = not reported. */
 static uint16_t capacityAhForWire() {
   const float ah = g_soc.capacityAh();
@@ -543,7 +560,7 @@ static void pollEstimators() {
                          : (isfinite(g_temp_c) ? g_temp_c : 25.0f);
         LOG("SOC: trip ended - counter", g_soc.soc(), "% vs OCV", socTrue,
             "% (", ocv.volts, "V by",
-            ocv.method == ocvw::Method::TrueRested ? "12h rest" : "extrapolation", "); learning");
+            ocvMethodName(ocv.method), "); learning");
         g_soc.learn(socTrue, tAvg);
         g_trip_open = false;
         socstore::saveNow(g_soc, Store.epochNow());
@@ -581,8 +598,7 @@ static void pollEstimators() {
         live::endRawWrite(rs);
 
         LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
-            ocv.method == ocvw::Method::TrueRested ? "12h rest" : "extrapolation",
-            "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ")");
+            ocvMethodName(ocv.method), "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ")");
       }
     }
   } else {
