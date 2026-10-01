@@ -109,7 +109,8 @@ int main() {
 
   std::printf("\n--- conversions a crank lost, from the gap between the ones it got ---\n");
   // samplerTask feeds lostConversions() the microseconds between consecutive
-  // good conversions while a crank is recording. The rule is the shared
+  // good conversions on every pass - into the crank's count while one is
+  // recording, into PreLossRing (below) while none is. The rule is the shared
   // contract's: a gap of up to two ADC periods is jitter, beyond that every
   // whole period past the first is a conversion that never reached the record.
   eq("dt 0 (first conversion of the boot)             -> 0", lostConversions(0), 0);
@@ -120,6 +121,80 @@ int main() {
   eq("dt 768 us (two periods missing)                 -> 2", lostConversions(768), 2);
   // A 46 ms stall: 179 periods elapsed, one of them is the conversion we got.
   eq("dt 46000 us (a 46 ms stall)                     -> 178", lostConversions(46000), 178);
+
+  std::printf("\n--- losses in the pre-trigger history the record opens with ---\n");
+  // ⚠️ THE LOSS THAT MATTERS IS USUALLY BEFORE THE TRIGGER. On all 15 genuine
+  // cranks in crank_events the trough sits at t_vmin -1 to -7 ms, i.e. in the
+  // pre-ring seedFromPreRing copies into the record, because the detector
+  // needs ~8 ms of v_fast falling before it fires. A count that started at the
+  // trigger could not see a stall over the trough at all and stamped the
+  // record "0 lost". PreLossRing is fed exactly as samplerTask feeds it: one
+  // addGap per conversion that arrived, one closeBucket per pre-ring bucket.
+  {
+    static PreLossRing r;
+    r.reset();
+    for (int k = 0; k < kPreBuckets; ++k) { r.addGap(256); r.closeBucket(); }
+    eq("977 clean buckets                              -> seed 0", r.seed(kPreBuckets), 0);
+
+    // The reviewer's case: a 46 ms stall over the inrush trough, ending 31
+    // buckets (about 8 ms) before the trigger.
+    r.reset();
+    for (int k = 0; k < 900; ++k) { r.addGap(256); r.closeBucket(); }
+    r.addGap(46000); r.closeBucket();
+    for (int k = 0; k < 31; ++k) { r.addGap(256); r.closeBucket(); }
+    eq("46 ms stall ending 8 ms before the trigger      -> 178", r.seed(kPreBuckets), 178);
+
+    // Boundary: the gap's bucket is the OLDEST one the record will hold...
+    r.reset();
+    for (int k = 0; k < 50; ++k) { r.addGap(256); r.closeBucket(); }
+    r.addGap(46000); r.closeBucket();
+    for (int k = 0; k < kPreBuckets - 1; ++k) { r.addGap(256); r.closeBucket(); }
+    eq("gap in the oldest bucket still in the window    -> 178", r.seed(kPreBuckets), 178);
+    // ...and one bucket later it has rolled out of the ring, so out of the record.
+    r.addGap(256); r.closeBucket();
+    eq("gap one bucket older than the window            -> 0", r.seed(kPreBuckets), 0);
+
+    // Only the buckets the record is seeded with count.
+    r.reset();
+    for (int k = 0; k < 500; ++k) { r.addGap(256); r.closeBucket(); }
+    r.addGap(768); r.closeBucket();
+    for (int k = 0; k < 200; ++k) { r.addGap(256); r.closeBucket(); }
+    eq("gap 201 buckets back, record seeded with 100    -> 0", r.seed(100), 0);
+    eq("gap 201 buckets back, record seeded with 201    -> 2", r.seed(201), 2);
+    eq("seed asks for more than the ring holds          -> all of it", r.seed(kWaveformPoints), 2);
+
+    // ⚠️ THE TRIGGER PASS'S OWN GAP. At one conversion per bucket the trigger
+    // conversion closes into the ring before the trigger test runs; at wider
+    // buckets it sits in the open bucket. Both are in the record.
+    r.reset();
+    for (int k = 0; k < kPreBuckets; ++k) { r.addGap(256); r.closeBucket(); }
+    r.addGap(46000); r.closeBucket();
+    eq("trigger conversion ends a stall (closed bucket) -> 178", r.seed(kPreBuckets), 178);
+    r.reset();
+    for (int k = 0; k < kPreBuckets; ++k) { r.addGap(256); r.closeBucket(); }
+    r.addGap(46000);
+    eq("trigger conversion ends a stall (open bucket)   -> 178", r.seed(kPreBuckets), 178);
+
+    // Two stalls in the window add; a stall past a u16 saturates rather than
+    // wrapping to a small number.
+    r.reset();
+    r.addGap(46000); r.closeBucket();
+    r.addGap(768);   r.closeBucket();
+    eq("two gaps in the window add                      -> 180", r.seed(kPreBuckets), 180);
+    r.reset();
+    r.addGap(30000000u); r.closeBucket();   // 30 s parked
+    eq("a 30 s gap saturates its bucket                 -> 65535", r.seed(kPreBuckets), 65535);
+
+    // reset() is what samplerTask calls when it drops the history after a
+    // crank: nothing from before it can reach the next record.
+    r.reset();
+    r.addGap(46000); r.closeBucket();
+    r.reset();
+    eq("after reset                                     -> 0", r.seed(kPreBuckets), 0);
+    r.addGap(46000);
+    r.reset();
+    eq("open bucket cleared by reset                    -> 0", r.seed(kPreBuckets), 0);
+  }
 
   std::printf("\n--- where the new fields sit in the 96-byte record ---\n");
   // Carved out of reserved[14], so every earlier offset is unchanged and a

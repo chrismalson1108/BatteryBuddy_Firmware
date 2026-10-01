@@ -162,8 +162,13 @@ bool g_clipped_this_crank = false;
 // the gap between consecutive conversions that did arrive, so it sees every
 // way of losing one: a DRDY the task was too late for (the notification
 // count is cleared, not queued), a frame the ADC refused, a non-finite
-// reading. Reset at the trigger with the clip flag.
+// reading. SEEDED at the trigger from g_pre_loss - not zeroed - because the
+// record opens with the pre-trigger history, and that is where the trough is.
 uint32_t g_lost_this_crank = 0;
+// Losses per pre-ring bucket, moved in step with g_pre: pushed beside it in
+// closeBucket, emptied beside it when a crank finishes. See PreLossRing in
+// CrankRecord.h for why the count cannot start at the trigger. 1.96 KB.
+PreLossRing g_pre_loss;
 // Set once the draw has been real, so the catch test cannot fire on the
 // current ringing either side of zero as the starter disengages.
 bool g_catch_armed = false;
@@ -210,6 +215,7 @@ void closeBucket() {
       g_pre[g_pre_head] = p;
       g_pre_head = (uint16_t)((g_pre_head + 1) % kPreBuckets);
       if (g_pre_used < kPreBuckets) ++g_pre_used;
+      g_pre_loss.closeBucket();   // same bucket, same step - see g_pre_loss
     }
   }
   g_bucket_vmin = NAN;
@@ -284,9 +290,10 @@ void finishCrank() {
   // constant it used, are gone: the arm contradicted the comment directly
   // above it and mislabelled a SUCCESSFUL long start - a cold diesel, a
   // flooded engine that eventually fires, anything over three seconds got
-  // NO_START even though the current had reversed and the alternator was up. The app's isMeasurementGrade() then DISCARDS the record
-  // entirely - so the hardest starts, which are the most diagnostic cranks a
-  // battery ever produces, were the ones excluded from its health.
+  // NO_START even though the current had reversed and the alternator was up.
+  // The app's isMeasurementGrade() then DISCARDS the record entirely - so the
+  // hardest starts, which are the most diagnostic cranks a battery ever
+  // produces, were the ones excluded from its health.
   if (g_live.t_catch_ms == 0) g_live.flags |= kCflagNoStart;
 
   // The rest voltage this record is measured against is only as good as the
@@ -442,6 +449,17 @@ static void samplerTask(void *) {
     ++g_samples;
     portEXIT_CRITICAL(&g_mux);
 
+    // ---- conversions that never arrived, on EVERY pass ---------------------
+    // ⚠️ BEFORE THE BUCKET BELOW CAN CLOSE, AND NOT ONLY WHILE RECORDING. The
+    // gap ending at this conversion belongs to this conversion's bucket - the
+    // trigger conversion's included - and the record will open with the
+    // pre-trigger history, where every real crank's trough has been. Counting
+    // only inside the crank missed a stall over the trough entirely.
+    if (g_in_crank)
+      g_lost_this_crank = addLost(g_lost_this_crank, lostConversions(dt_us));
+    else
+      g_pre_loss.addGap(dt_us);
+
     // Two trackers of the same signal. Fast follows in ~80 ms; rest takes ~3 s
     // and is frozen during a crank so the dip cannot drag the reference down
     // with it.
@@ -547,7 +565,9 @@ static void samplerTask(void *) {
         g_live.temp_c = NAN;
         g_live.r_int  = NAN;
         g_clipped_this_crank = false;
-        g_lost_this_crank = 0;
+        // Every loss inside the history just copied into the record, plus the
+        // trigger pass's own gap - see PreLossRing.
+        g_lost_this_crank = g_pre_loss.seed(g_pre_points);
         g_catch_armed = false;
         g_crank_len_ms = 0;
         LOG("CRANK: triggered at", v, "V (rest", g_live.v_rest, "V)");
@@ -574,11 +594,6 @@ static void samplerTask(void *) {
       const uint32_t since_ms = (now_us - g_crank_start_us) / 1000u;
       g_crank_len_ms = since_ms;
 
-      // Conversions that never arrived since the last one that did. Saturates
-      // far above the u16 the record stores, so the sum cannot wrap.
-      const uint32_t lost = lostConversions(dt_us);
-      if (lost) g_lost_this_crank = (g_lost_this_crank + lost > 0x00FFFFFFu)
-                                        ? 0x00FFFFFFu : g_lost_this_crank + lost;
       if (v < g_live.v_min) {
         g_live.v_min      = v;
         g_live.i_at_vmin  = a;              // SAME conversion - see finishCrank
@@ -657,6 +672,7 @@ static void samplerTask(void *) {
         g_pre_used   = 0;
         g_pre_head   = 0;
         g_pre_points = 0;
+        g_pre_loss.reset();   // the losses go with the history they belong to
         // The rest tracker starts converging again from here, so the next
         // crank's REST_UNCERTAIN is timed from this moment.
         g_rest_quiet_since_ms = millis();
@@ -901,8 +917,9 @@ namespace {
 // wave[] - once a long crank has compressed, the stored waveform is buckets of
 // several conversions that preserve the voltage MINIMUM (8 ms on old records),
 // so re-deriving Vmax or a transition time from it would quantise a 16 ms
-// inrush to the bucket and report a bucket's extreme as a sample's. A record migrated from an older layout has no such measurements
-// and says so rather than showing a derived number in the same column.
+// inrush to the bucket and report a bucket's extreme as a sample's. A record
+// migrated from an older layout has no such measurements and says so rather
+// than showing a derived number in the same column.
 void printCrankPhases(const CrankMeta *c) {
   char b[104];
   LOG("  --- summary ---------------------------------------------------");
@@ -1033,8 +1050,9 @@ void SamplerClass::printCrank(uint8_t i) const {
   if (c->flags & kCflagRestUncertain)  LOG("  ! rest voltage had not settled - Rint is soft");
   if (c->flags & kCflagCurrentClipped) LOG("  ! current CLIPPED - Ipeak is a lower bound");
   if (c->flags & kCflagSamplesLost)
-    LOG("  ! LOST", c->lost_samples, "conversions while recording - the trace has a"
-        " hole it does not show, and Vmin / Rint may miss the dip");
+    LOG("  ! LOST", c->lost_samples, "conversions in the span this record covers"
+        " (pre-trigger history included) - the trace has a hole it does not"
+        " show, and Vmin / Rint may miss the dip");
   LOG("  raw samples", c->sample_count, "  waveform points",
       have_wave ? c->points : 0);
   printCrankPhases(c);

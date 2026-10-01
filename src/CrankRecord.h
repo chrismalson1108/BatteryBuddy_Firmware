@@ -179,9 +179,13 @@ struct CrankMeta {
   // were not there, so a record missing the inrush edge looked exactly like a
   // complete one, and its v_min and dV/dI were whatever survived. Counted by
   // samplerTask from the gap between consecutive conversions (lostConversions
-  // below), saturating at 65535, and announced by kCflagSamplesLost.
-  // 0 on a record written before the field existed, which reads as "not
-  // counted", never as "none lost" - the flag is what says it was counted.
+  // below) over the WHOLE span the record covers - the pre-trigger history
+  // included, see PreLossRing - saturating at 65535, and announced by
+  // kCflagSamplesLost, which is set only when the count is above 0.
+  // ⚠️ SO 0 IS AMBIGUOUS ON ITS OWN: a record that lost nothing and a record
+  // written before the field existed both read count 0, flag clear. Neither
+  // the count nor the flag can tell them apart; the firmware version that
+  // wrote the record can.
   uint16_t lost_samples;
   // ⚠️ A SECOND, LABELLED RESISTANCE, NOT A REPLACEMENT FOR r_int. Ohms, from
   // the starter's PLATEAU 150-400 ms after the trigger rather than the inrush
@@ -245,6 +249,64 @@ inline uint32_t lostConversions(uint32_t dt_us) {
   if (dt_us <= 2u * kAdcPeriodUs) return 0;
   return dt_us / kAdcPeriodUs - 1u;
 }
+
+// The ceiling every running loss count saturates at. Far above the u16 the
+// record stores, so a sum of several saturated terms cannot wrap.
+constexpr uint32_t kLostCountCeiling = 0x00FFFFFFu;
+inline uint32_t addLost(uint32_t sum, uint32_t more) {
+  return (more > kLostCountCeiling - sum) ? kLostCountCeiling : sum + more;
+}
+
+/**
+ * Lost conversions per pre-trigger bucket, kept in step with Sampler's g_pre.
+ *
+ * ⚠️ THE TROUGH IS IN THE PRE-TRIGGER HISTORY, SO ITS LOSSES MUST BE TOO. The
+ * detector needs about 30 conversions (~8 ms) of v_fast falling before it
+ * fires, and on every genuine crank recorded so far t_vmin is -1 to -7 ms -
+ * inside the history seedFromPreRing copies into the front of the record. The
+ * first version of SAMPLES_LOST counted only from the trigger on, so a stall
+ * over the inrush trough - the one loss that understates r_int - produced a
+ * record with lost_samples 0 and no flag: a wrong number with a false
+ * assurance attached. So losses are kept per pre-ring bucket while no crank is
+ * recording, and the trigger seeds the crank's count with every loss inside
+ * the window the record actually holds.
+ *
+ * Fed exactly as the ring is: addGap() once per conversion that arrived
+ * (BEFORE that conversion's bucket can close, so the gap that ENDS at a
+ * conversion belongs to that conversion's bucket - including the trigger
+ * conversion's own), closeBucket() wherever a point is pushed into g_pre, and
+ * reset() wherever g_pre is emptied. A gap is attributed to the bucket of the
+ * conversion that ended it, so a gap ending at the record's oldest point is
+ * counted even though part of its hole lies before the record: it errs toward
+ * the flag, never away from it.
+ */
+struct PreLossRing {
+  uint16_t lost[kPreBuckets];   // saturated at 65535 per bucket
+  uint16_t head;                // next bucket to write
+  uint16_t used;                // closed buckets held, <= kPreBuckets
+  uint32_t open;                // losses in the bucket still being filled
+
+  void reset() { head = 0; used = 0; open = 0; }
+
+  void addGap(uint32_t dt_us) { open = addLost(open, lostConversions(dt_us)); }
+
+  void closeBucket() {
+    lost[head] = (uint16_t)(open > 65535u ? 65535u : open);
+    head = (uint16_t)((head + 1) % kPreBuckets);
+    if (used < kPreBuckets) ++used;
+    open = 0;
+  }
+
+  // Losses in the newest `points` closed buckets plus the open one - the
+  // window seedFromPreRing copies, and the bucket the record continues.
+  uint32_t seed(uint16_t points) const {
+    const uint16_t n = points < used ? points : used;
+    uint32_t sum = open;
+    for (uint16_t k = 1; k <= n; ++k)
+      sum = addLost(sum, lost[(uint16_t)((head + kPreBuckets - k) % kPreBuckets)]);
+    return sum;
+  }
+};
 
 /**
  * Whether a CrankMeta read back off flash can describe a real record.

@@ -44,6 +44,14 @@ constexpr uint16_t kPlateauMinPoints = 50;
  * ordinary resistance. Only points whose current is a real discharge belong to
  * the plateau.
  *
+ * ⚠️ A BUCKET'S VOLTAGE IS ITS MINIMUM, SO A COMPRESSED RECORD READS SLIGHTLY
+ * HIGH. Up to 2.097 s every point in the window is one conversion and the mean
+ * is exact. A crank that runs longer compresses the WHOLE record, the window
+ * included, so its plateau points become min-of-2 (then min-of-4) buckets: the
+ * mean voltage is biased low by the plateau's sample-to-sample noise and
+ * r_plateau is biased slightly high. Small against the dip, and this figure
+ * does not reach SOH - but it is not exact on a long crank.
+ *
  * Refuses - returns false, *rOut = NAN, *nUsed = 0 - rather than publish a
  * number it cannot stand behind: no waveform, no time axis (bucketUs 0, a
  * migrated record), a pre-trigger count past the end, a non-finite rest, fewer
