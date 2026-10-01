@@ -2,11 +2,14 @@
 // the event does not take the record of it with them.
 //
 // ⚠️ NOT NVS, AND THE REASON MATTERS. NVS is 20 KB in this partition table
-// (huge_app.csv), it is a key-value config store with wear levelling, and it is
-// ALREADY shared between Calib and the BLE bonding database. Eight crank
-// records with their waveforms are 8.6 KB; a slow log at one row a minute is
-// 17 KB a day. Putting either in NVS would crowd out the calibration and the
-// bonds, on a store that was never meant to hold a log.
+// (partitions_ota.csv), it is a key-value config store with wear levelling, and
+// it is ALREADY shared between Calib, the clock floor, the SOC store and the OTA
+// counter. (It used to say "the BLE bonding database" here: there is no
+// bonding - nothing in lib/Ble pairs, encrypts or stores a key - and a comment
+// that names a protection that does not exist is how it gets assumed.) A crank
+// record with its waveform is 32.9 KB; a slow log at one row a minute is 17 KB
+// a day. Putting either in NVS would crowd out the calibration, on a store that
+// was never meant to hold a log.
 //
 // The same partition table already carries a 896 KB `spiffs` partition that
 // nothing has ever used. LittleFS is mounted on it here - LittleFS rather than
@@ -77,14 +80,59 @@ class StoreClass {
   // fields are the first 96 bytes of the stored record and can be read alone.
   bool loadCrankMeta(uint8_t index_from_newest, CrankMeta *out) const;
 
+  /* ---- the same ring, addressed by SLOT, for a caller that walks it ------ *
+   * ⚠️ EVERY age-indexed load above SORTS THE RING FIRST - twelve 96-byte
+   * reads and twelve file opens - so a loop of twelve loadCrank(i) calls did
+   * 156 opens, and the waveform transfer, which only wanted the one record
+   * holding a seq, read all twelve 32.9 KB records to find it (W1-019). A
+   * caller that needs the whole ring takes the order ONCE with slotOrder() and
+   * loads by slot; a caller that needs one seq asks findSlotBySeq() and loads
+   * that one slot.
+   *
+   * ⚠️ THE ORDER IS ONLY GOOD WITHIN ONE CALL. finishCrank, on the sampler
+   * task, can rewrite a slot between two loop() passes - so compute the order
+   * and consume it inside the same serviceBulk/print call, never cache it in a
+   * member. A stale order presents the wrong crank under the right seq, which
+   * is worse than a missed one.
+   *
+   * Every loader REFUSES a record that fails crankMetaSane() (CrankRecord.h):
+   * a `points` above kWaveformPoints or a seq of 0 is a torn or erased slot,
+   * and clamping it would serve part record, part neighbouring heap as a
+   * measurement. It logs, returns false, and the BLE layer answers FRAME_ERROR
+   * code 3 ("record failed validation") rather than a trace.
+   * ----------------------------------------------------------------------- */
+  /** Slot indices, newest seq first. Returns how many hold a record. */
+  uint8_t slotOrder(uint32_t *out) const;
+  bool loadCrankBySlot(uint32_t slot, CrankRecord *out) const;
+  bool loadCrankMetaBySlot(uint32_t slot, CrankMeta *out) const;
+  /** The slot holding `seq`, or -1. Reads the twelve metas, never a waveform. */
+  int findSlotBySeq(uint32_t seq) const;
+
   // ⚠️ ONE SHARED 32.9 KB SCRATCH RECORD, ON THE HEAP, FOR EVERY READER THAT
   // NEEDS A WAVEFORM. A CrankRecord cannot be a local (4 KB task stacks) and
   // cannot be a static either - three of them overflowed dram0_0_seg, which
-  // holds far less than the chip's 320 KB of RAM suggests. The console dump and
-  // the BLE waveform transfer are both brief and neither is re-entrant, so one
-  // buffer serves both. Returns nullptr if the heap cannot give it up, and
-  // every caller must check rather than assume.
+  // holds far less than the chip's 320 KB of RAM suggests. Returns nullptr if
+  // the heap cannot give it up, and every caller must check rather than assume.
+  //
+  // ⚠️ IT IS NOT RE-ENTRANT, AND THIS COMMENT USED TO SAY IT DID NOT NEED TO
+  // BE. "The console dump and the BLE waveform transfer are both brief" was
+  // true when a transfer was one call; it now streams across ~22 loop()
+  // passes, and Console.poll() runs in each of them. A `crank dump` typed
+  // during a download loaded a second crank into the SAME buffer, and the
+  // remaining frames went out with the other crank's samples - every CRC
+  // valid, every frame a splice of two measurements (W1-017). So the transfer
+  // HOLDS the buffer: holdScratch() after the transfer is armed, and scratch()
+  // returns nullptr to anyone else until releaseScratchHold() at the
+  // transfer's end, cancel or disconnect. The console already treats nullptr
+  // as "summary only" and now says why.
+  //
+  // ⚠️ ALLOCATED ONCE AND NEVER FREED, ON PURPOSE. Freeing it at the end of
+  // each transfer and re-mallocing 32 KB on a heap Bluedroid is fragmenting is
+  // exactly how the next malloc fails; the one-time cost is the honest one.
   CrankRecord *scratch();
+  bool scratchBusy() const { return scratch_busy_; }
+  void holdScratch()        { scratch_busy_ = true; }
+  void releaseScratchHold() { scratch_busy_ = false; }
   void clearCranks();
 
   // Highest seq ever written to flash. The Sampler seeds its counter from this
@@ -130,6 +178,10 @@ class StoreClass {
    * ----------------------------------------------------------------------- */
   bool setAckedSeq(uint32_t seq);
   bool setDurableSeq(uint32_t seq);
+  // ackedSeq is RECORDED FOR DIAGNOSTICS ONLY; only durable_seq_ gates reclaim
+  // (chooseWaveformSlot never reads acked_seq_). It is kept because "the phone
+  // has it but the cloud does not" is the state worth seeing on the console
+  // when a waveform is about to be overwritten.
   uint32_t ackedSeq() const   { return acked_seq_; }
   uint32_t durableSeq() const { return durable_seq_; }
 
@@ -223,7 +275,8 @@ class StoreClass {
   uint32_t epoch_at_boot_  = 0;
   uint32_t last_clock_save_ms_ = 0;
   CrankRecord *scratch_ = nullptr;
-  uint32_t acked_seq_   = 0;
+  bool scratch_busy_ = false;    // a BLE transfer is streaming out of scratch_
+  uint32_t acked_seq_   = 0;     // diagnostics only - see ackedSeq()
   uint32_t durable_seq_ = 0;
   /**
    * Which slot the next waveform should take. See the note on its definition.

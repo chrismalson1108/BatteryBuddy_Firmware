@@ -94,6 +94,23 @@ int main() {
     eq("newest of the two", order[0], 2);
   }
 
+  std::printf("\n-- seq -> slot, the lookup the waveform transfer uses (W1-019) --\n");
+  {
+    // ⚠️ THE TRANSFER USED TO LOAD ALL TWELVE 32.9 KB RECORDS TO FIND ONE SEQ,
+    // re-sorting the ring before each: 156 file opens and 394 KB of flash reads
+    // in a single loop() pass when the seq was not there - which is the normal
+    // case once the app's history is deeper than the ring. The lookup now reads
+    // twelve 96-byte metas and this decides which ONE record to load.
+    Entry e[4] = { {10, true}, {0, false}, {14, true}, {9, true} };
+    eq("a present seq returns its slot (14 -> slot 2)", (uint32_t)slots::findSeq(e, 4, 14), 2);
+    eq("the oldest present seq too (9 -> slot 3)",      (uint32_t)slots::findSeq(e, 4, 9), 3);
+    eq("an absent seq is -1, not a guess",              (uint32_t)slots::findSeq(e, 4, 11), (uint32_t)-1);
+    // seq 0 is "never written"; an invalid slot also carries seq 0, so a
+    // lookup for 0 must never match an empty slot and serve its bytes.
+    eq("seq 0 is -1 even though an empty slot holds 0", (uint32_t)slots::findSeq(e, 4, 0), (uint32_t)-1);
+    eq("no entries -> -1",                              (uint32_t)slots::findSeq(nullptr, 0, 14), (uint32_t)-1);
+  }
+
   std::printf("\n-- degenerate inputs --------------------------------------------\n");
   {
     uint32_t order[1];

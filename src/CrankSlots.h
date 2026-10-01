@@ -88,4 +88,22 @@ inline uint32_t orderByAge(const Entry *e, uint32_t n, uint32_t *order) {
   return m;
 }
 
+/**
+ * The slot holding `seq`, or -1.
+ *
+ * ⚠️ THE WAVEFORM TRANSFER USED TO FIND A SEQ BY LOADING EVERY RECORD. Twelve
+ * 32.9 KB reads, each preceded by its own twelve-meta sort, to answer a
+ * question the metas alone answer - and when the seq was no longer in the ring
+ * (the normal case once the phone's history is deeper than twelve) every one of
+ * the 156 opens ran to completion inside a single loop() pass. The caller reads
+ * the twelve 96-byte metas once, asks this, and loads the ONE record it names.
+ * seq 0 never matches: it is the "never written" value and an invalid slot's.
+ */
+inline int findSeq(const Entry *e, uint32_t n, uint32_t seq) {
+  if (!e || seq == 0) return -1;
+  for (uint32_t i = 0; i < n; i++)
+    if (e[i].valid && e[i].seq == seq) return (int)i;
+  return -1;
+}
+
 }  // namespace slots

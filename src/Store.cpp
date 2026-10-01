@@ -3,6 +3,7 @@
 #include "Store.h"
 #include "Ota.h"
 #include "CrankSlots.h"
+#include "CrankLayouts.h"
 #include "Clock.h"
 
 #include <LittleFS.h>
@@ -58,104 +59,9 @@ constexpr uint32_t kMetaMagic = 0x4d455441u ^ (uint32_t)sizeof(CrankMeta);
 // overflow warning from being lost in the noise of an expected one.
 constexpr uint32_t kLogMagic   = 0x424c4f47;   // low 32 bits of "BBLOG"
 
-// ⚠️ THE LAYOUT THIS RING HELD BEFORE epoch_s WAS ADDED. Records are stored as
-// raw struct bytes, so widening CrankRecord shifts every field after the
-// insertion point - and the magic now folds sizeof(CrankRecord) in precisely so
-// that stale bytes are never read back as the new shape. But "never read back"
-// must not mean "silently destroyed": a board that has been on a car has crank
-// records on it that cannot be re-measured, and the first build to carry this
-// change would have reset the ring on boot and thrown four real cranks away.
-//
-// Field order is a copy of the old struct. It is declared rather than computed
-// so the compiler works out the offsets; hand-counting them is how a migration
-// puts i_peak where r_int should be and produces plausible wrong numbers.
-struct CrankRecordV1 {
-  uint32_t seq;
-  uint32_t uptime_ms;
-  float    v_rest;
-  float    v_min;
-  float    i_peak;
-  uint32_t duration_ms;
-  float    r_int;
-  uint16_t cca_est;
-  float    temp_c;
-  uint16_t sample_count;
-  uint16_t flags;
-  uint16_t points;
-  // ⚠️ 256 HARDCODED, LIKE V3 BELOW. This said kWaveformPoints, which WAS 256
-  // when it was written and is 1024 now - so the snapshot silently grew to
-  // 4192 bytes and stopped describing the layout it exists to describe. Its
-  // magic is derived from sizeof(), so the ring on a real board would have
-  // matched nothing, been read as an unrecognisable layout, and reset itself:
-  // four cranks off a vehicle deleted because a constant changed elsewhere.
-  WaveformPoint wave[256];
-};
-// The layout as it stood between adding epoch_s and adding the summary fields.
-// ⚠️ ONE SNAPSHOT PER SHIPPED LAYOUT, KEPT FOR EVER. A board in a car is not
-// reflashed in lockstep with this repo, so any of these may be what is actually
-// on its flash. CrankRecord now carries reserved[] precisely so this list stops
-// growing - the next field comes out of the reserve and costs no migration.
-struct CrankRecordV2 {
-  uint32_t seq;
-  uint32_t uptime_ms;
-  uint32_t epoch_s;
-  float    v_rest;
-  float    v_min;
-  float    i_peak;
-  uint32_t duration_ms;
-  float    r_int;
-  uint16_t cca_est;
-  float    temp_c;
-  uint16_t sample_count;
-  uint16_t flags;
-  uint16_t points;
-  // ⚠️ 256 HARDCODED, LIKE V3 BELOW. This said kWaveformPoints, which WAS 256
-  // when it was written and is 1024 now - so the snapshot silently grew to
-  // 4192 bytes and stopped describing the layout it exists to describe. Its
-  // magic is derived from sizeof(), so the ring on a real board would have
-  // matched nothing, been read as an unrecognisable layout, and reset itself:
-  // four cranks off a vehicle deleted because a constant changed elsewhere.
-  WaveformPoint wave[256];
-};
-// The layout as it stood with the summary fields but only 256 waveform points.
-// ⚠️ ITS wave[] IS A DIFFERENT LENGTH FROM THE CURRENT ONE, which is why this
-// snapshot hardcodes 256 rather than using kWaveformPoints - that constant is
-// now 1024, and writing it here would silently make this struct describe the
-// new layout while claiming to describe the old one.
-struct CrankRecordV3 {
-  uint32_t seq, uptime_ms, epoch_s;
-  float    v_rest, v_min, v_max, i_peak, i_max;
-  uint32_t duration_ms, t_vmin_ms, t_ipeak_ms, t_recover_ms, t_catch_ms;
-  float    r_int;
-  uint16_t cca_est;
-  float    temp_c;
-  uint16_t sample_count, flags, points;
-  uint16_t bucket_ms, pre_points;
-  uint8_t  reserved[20];
-  WaveformPoint wave[256];
-};
-// The 1024-point layout from f55fd5b. It was on git for under an hour and
-// probably never reached a board, but a snapshot is ten lines and the
-// alternative is a silent ring reset on whoever did pull it.
-struct CrankRecordV4 {
-  uint32_t seq, uptime_ms, epoch_s;
-  float    v_rest, v_min, v_max, i_peak, i_max;
-  uint32_t duration_ms, t_vmin_ms, t_ipeak_ms, t_recover_ms, t_catch_ms;
-  float    r_int;
-  uint16_t cca_est;
-  float    temp_c;
-  uint16_t sample_count, flags, points, bucket_ms, pre_points;
-  uint8_t  reserved[20];
-  WaveformPoint wave[1024];
-};
-// ⚠️ THE RING DEPTH EVERY OLD LAYOUT WAS WRITTEN WITH. v1 through v4 all used
-// 32 slots; only the current layout uses kMaxCranksOnDisk (12). A migration
-// reads the OLD file, so it must use the OLD geometry.
-constexpr uint32_t kOldCranksOnDisk = 32;
-constexpr uint32_t kCrankMagicV1 = 0x43524e4b;   // the pre-epoch_s magic
-constexpr uint32_t kCrankMagicV2 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV2);
-constexpr uint32_t kCrankMagicV3 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV3);
-constexpr uint32_t kCrankMagicV4 = 0x43524e4b ^ (uint32_t)sizeof(CrankRecordV4);
+// The old layouts, their magics and the per-record conversions live in
+// CrankLayouts.h, where the host can run them under AddressSanitizer - see the
+// note at the top of that file for the 31 KB over-read that lived here.
 const char *const kCrankTmp = "/cranks.mig";
 
 bool readHeader(const char *path, RingHeader *h, uint32_t magic) {
@@ -259,100 +165,20 @@ bool migrateCrankRing() {
                 : (from == 3) ? (void *)v3s : (void *)v4s;
       if (in.read((uint8_t *)dst, src_size) != (int)src_size) break;
 
-      memset(v2, 0, sizeof(*v2));
-      if (from == 1) {
-        if (v1->seq == 0) continue;               // never-written slot
-        v2->seq          = v1->seq;
-        v2->uptime_ms    = v1->uptime_ms;
-        // ⚠️ 0, NOT back-dated from the clock we happen to hold now. The
-        // contract is explicit that 0 means "no time sync at capture", and
-        // inventing a time for a record captured under a board whose clock read
-        // 2066 would put a confident wrong date on a real measurement.
-        v2->epoch_s      = 0;
-        v2->v_rest       = v1->v_rest;
-        v2->v_min        = v1->v_min;
-        v2->i_peak       = v1->i_peak;
-        v2->duration_ms  = v1->duration_ms;
-        v2->r_int        = v1->r_int;
-        v2->cca_est      = v1->cca_est;
-        v2->temp_c       = v1->temp_c;
-        v2->sample_count = v1->sample_count;
-        v2->flags        = v1->flags;
-        v2->points       = (v1->points > kWaveformPoints) ? kWaveformPoints : v1->points;
-        memcpy(v2->wave, v1->wave, sizeof(v2->wave));
-      } else if (from == 3 || from == 4) {
-        // v3 and v4 differ only in wave[]'s length, so one branch serves both
-        // by reading the scalars through the base-compatible prefix.
-        const CrankRecordV3 *src = (from == 3) ? v3s : (const CrankRecordV3 *)v4s;
-        const WaveformPoint *sw  = (from == 3) ? v3s->wave : v4s->wave;
-        const uint16_t swn       = (from == 3) ? 256 : 1024;
-        (void)src;
-        const CrankRecordV3 *v3x = src;
-        if (v3x->seq == 0) continue;
-        // Straight field copy - the only difference is wave[]'s length, and a
-        // 256-point record keeps its own `points` and its own bucket_ms, so it
-        // still renders on exactly the axis it was captured on.
-        v2->seq          = v3x->seq;
-        v2->uptime_ms    = v3x->uptime_ms;
-        v2->epoch_s      = v3x->epoch_s;
-        v2->v_rest       = v3x->v_rest;
-        v2->v_min        = v3x->v_min;
-        v2->v_max        = v3x->v_max;
-        v2->i_peak       = v3x->i_peak;
-        v2->i_max        = v3x->i_max;
-        v2->duration_ms  = v3x->duration_ms;
-        v2->t_vmin_ms    = v3x->t_vmin_ms;
-        v2->t_ipeak_ms   = v3x->t_ipeak_ms;
-        v2->t_recover_ms = v3x->t_recover_ms;
-        v2->t_catch_ms   = v3x->t_catch_ms;
-        v2->r_int        = v3x->r_int;
-        v2->cca_est      = v3x->cca_est;
-        v2->temp_c       = v3x->temp_c;
-        v2->sample_count = v3x->sample_count;
-        v2->flags        = v3x->flags;
-        v2->bucket_us    = (uint32_t)v3x->bucket_ms * 1000u;
-        v2->pre_points   = v3x->pre_points;
-        v2->points       = (v3x->points > swn) ? swn : v3x->points;
-        memcpy(v2->wave, sw, (size_t)swn * sizeof(WaveformPoint));
-      } else {
-        if (v2s->seq == 0) continue;
-        v2->seq          = v2s->seq;
-        v2->uptime_ms    = v2s->uptime_ms;
-        v2->epoch_s      = v2s->epoch_s;
-        v2->v_rest       = v2s->v_rest;
-        v2->v_min        = v2s->v_min;
-        v2->i_peak       = v2s->i_peak;
-        v2->duration_ms  = v2s->duration_ms;
-        v2->r_int        = v2s->r_int;
-        v2->cca_est      = v2s->cca_est;
-        v2->temp_c       = v2s->temp_c;
-        v2->sample_count = v2s->sample_count;
-        v2->flags        = v2s->flags;
-        v2->points       = (v2s->points > kWaveformPoints) ? kWaveformPoints : v2s->points;
-        memcpy(v2->wave, v2s->wave, sizeof(v2->wave));
-      }
-      // ⚠️ THE SUMMARY FIELDS STAY AT THEIR ZERO/NaN DEFAULTS FOR A MIGRATED
-      // RECORD, AND THE CONSOLE PRINTS THEM AS "not recorded". They were taken
-      // at 3906 SPS by firmware that did not exist when these were captured, so
-      // the only alternative is to derive them from the 8 ms waveform and
-      // present a quantised guess in the same column as a real measurement.
-      if (from < 3) {
-        v2->v_max = NAN;
-        // ⚠️ THE v1/v2 RECORDS PREDATE THE CURRENT-SIGN FIX, AND COPYING THEIR
-        // i_peak / r_int / cca_est FORWARD PRESENTS THEM AS MEASUREMENTS. They
-        // are finite and plausible, so no isfinite() guard downstream can ever
-        // catch them: the board printed "Rint 87.87 mOhm, CCA est 10 A" for a
-        // battery whose real figure is about 12 mOhm. i_peak latched the most
-        // negative sample and discharge read positive then, so what it actually
-        // measured was the peak ALTERNATOR CHARGE - which is a real reading, of
-        // the other thing, and is moved to i_max where it belongs.
-        v2->i_max     = v2->i_peak;
-        v2->i_peak    = NAN;
-        v2->i_at_vmin = NAN;
-        v2->r_int     = NAN;
-        v2->cca_est   = 0;
-        v2->flags    |= kCflagPreSignFix;
-      }
+      // ⚠️ THE CONVERSION IS PURE AND LIVES IN CrankLayouts.h, because the copy
+      // that used to be written out here read 31,744 bytes past a v1/v2 record
+      // (W1-016) and nothing on the board could ever have told us. A migrated
+      // record's summary fields stay at their zero/NaN defaults and the
+      // console prints them as "not recorded": they were taken at 3906 SPS by
+      // firmware that did not exist when these were captured.
+      bool converted;
+      if      (from == 1) converted = cranklayout::migrateV1(*v1, v2);
+      else if (from == 2) converted = cranklayout::migrateV2(*v2s, v2);
+      else                converted = cranklayout::migrateV34(
+                              (from == 3) ? v3s : (const CrankRecordV3 *)v4s,
+                              (from == 3) ? v3s->wave : v4s->wave,
+                              (from == 3) ? 256 : 1024, v2);
+      if (!converted) continue;                   // never-written slot
 
       out.seek(sizeof(RingHeader) + (size_t)moved * sizeof(CrankRecord));
       if (out.write((const uint8_t *)v2, sizeof(*v2)) != sizeof(*v2)) break;
@@ -483,6 +309,19 @@ uint8_t StoreClass::orderSlotsByAge(uint32_t *out) const {
   for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i)
     if (readSlotMeta(i, &m) && m.seq != 0) { e[i].seq = m.seq; e[i].valid = true; }
   return (uint8_t)slots::orderByAge(e, kMaxCranksOnDisk, out);
+}
+
+uint8_t StoreClass::slotOrder(uint32_t *out) const { return orderSlotsByAge(out); }
+
+int StoreClass::findSlotBySeq(uint32_t seq) const {
+  if (!mounted_ || seq == 0) return -1;
+  // Twelve 96-byte reads, then the pure lookup - never a 32.9 KB record. The
+  // decision is slots::findSeq so the host pins it (crankslots_vectors).
+  slots::Entry e[kMaxCranksOnDisk];
+  CrankMeta m;
+  for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i)
+    if (readSlotMeta(i, &m) && m.seq != 0) { e[i].seq = m.seq; e[i].valid = true; }
+  return slots::findSeq(e, kMaxCranksOnDisk, seq);
 }
 
 /* ---------------------------------------------------------------------- *
@@ -670,17 +509,48 @@ bool StoreClass::loadMeta(uint16_t i, CrankMeta *out) const {
   return ok;
 }
 
-bool StoreClass::hasWaveform(uint32_t seq) const {
-  CrankMeta m;
-  for (uint32_t slot = 0; slot < kMaxCranksOnDisk; ++slot)
-    if (readSlotMeta(slot, &m) && m.seq == seq) return true;
-  return false;
-}
+bool StoreClass::hasWaveform(uint32_t seq) const { return findSlotBySeq(seq) >= 0; }
 
 uint16_t StoreClass::crankCount() const {
   RingHeader h{};
   if (!mounted_ || !readHeader(kCrankFs, &h, kCrankMagic)) return 0;
   return (uint16_t)h.used;
+}
+
+/**
+ * ⚠️ REFUSE, DO NOT CLAMP. `points` sizes every copy and every transfer of the
+ * waveform; a record that claims more than kWaveformPoints is torn or erased
+ * (0xFFFF), and a clamped count would stream a trace that is part record and
+ * part whatever the heap held past the scratch buffer (W1-018). Said once,
+ * loudly, per read - a corrupt slot is worth a line on the console every time
+ * something asks for it, because the alternative is that it quietly vanishes
+ * from the app's list.
+ */
+static bool refuseInsane(const CrankMeta &m, uint32_t slot) {
+  if (crankMetaSane(m)) return false;
+  LOG("Store: !! slot", slot, "holds a record that fails validation (seq", m.seq,
+      ", points", m.points, ") - REFUSED, not served");
+  return true;
+}
+
+bool StoreClass::loadCrankBySlot(uint32_t slot, CrankRecord *out) const {
+  if (!mounted_ || !out || slot >= kMaxCranksOnDisk) return false;
+  File f = LittleFS.open(kCrankFs, "r");
+  if (!f) return false;
+  const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord);
+  if (f.size() < off + sizeof(CrankRecord)) { f.close(); return false; }
+  f.seek(off);
+  const bool ok = f.read((uint8_t *)out, sizeof(*out)) == sizeof(*out);
+  f.close();
+  if (!ok) return false;
+  return !refuseInsane(*out, slot);
+}
+
+bool StoreClass::loadCrankMetaBySlot(uint32_t slot, CrankMeta *out) const {
+  // The scalars are the first sizeof(CrankMeta) bytes of the record, because
+  // CrankRecord derives from CrankMeta and adds only the trailing array.
+  if (!readSlotMeta(slot, out)) return false;
+  return !refuseInsane(*out, slot);
 }
 
 bool StoreClass::loadCrank(uint8_t i, CrankRecord *out) const {
@@ -690,23 +560,7 @@ bool StoreClass::loadCrank(uint8_t i, CrankRecord *out) const {
   uint32_t order[kMaxCranksOnDisk];
   const uint8_t n = orderSlotsByAge(order);
   if (i >= n) return false;
-  const uint32_t slot = order[i];
-  File f = LittleFS.open(kCrankFs, "r");
-  if (!f) return false;
-  f.seek(sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord));
-  const bool ok = f.read((uint8_t *)out, sizeof(*out)) == sizeof(*out);
-  f.close();
-  return ok;
-}
-
-CrankRecord *StoreClass::scratch() {
-  if (!scratch_) {
-    scratch_ = (CrankRecord *)malloc(sizeof(CrankRecord));
-    if (!scratch_)
-      LOG("Store: could not allocate the", (uint32_t)(sizeof(CrankRecord) / 1024),
-          "KB waveform scratch buffer - waveform reads will fail");
-  }
-  return scratch_;
+  return loadCrankBySlot(order[i], out);
 }
 
 bool StoreClass::loadCrankMeta(uint8_t i, CrankMeta *out) const {
@@ -714,15 +568,20 @@ bool StoreClass::loadCrankMeta(uint8_t i, CrankMeta *out) const {
   uint32_t order[kMaxCranksOnDisk];
   const uint8_t n = orderSlotsByAge(order);
   if (i >= n) return false;
-  const uint32_t slot = order[i];
-  File f = LittleFS.open(kCrankFs, "r");
-  if (!f) return false;
-  // The scalars are the first sizeof(CrankMeta) bytes of the record, because
-  // CrankRecord derives from CrankMeta and adds only the trailing array.
-  f.seek(sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord));
-  const bool ok = f.read((uint8_t *)out, sizeof(*out)) == (int)sizeof(*out);
-  f.close();
-  return ok;
+  return loadCrankMetaBySlot(order[i], out);
+}
+
+CrankRecord *StoreClass::scratch() {
+  // ⚠️ nullptr WHILE A TRANSFER HOLDS IT - see the note in Store.h. The
+  // caller falls back to a summary; the alternative was a spliced trace.
+  if (scratch_busy_) return nullptr;
+  if (!scratch_) {
+    scratch_ = (CrankRecord *)malloc(sizeof(CrankRecord));
+    if (!scratch_)
+      LOG("Store: could not allocate the", (uint32_t)(sizeof(CrankRecord) / 1024),
+          "KB waveform scratch buffer - waveform reads will fail");
+  }
+  return scratch_;
 }
 
 uint32_t StoreClass::highestCrankSeq() const {
