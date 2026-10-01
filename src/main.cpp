@@ -41,6 +41,7 @@
 #include "SocStore.h"
 #include "OcvWindows.h"
 #include "Store.h"          // LittleFS persistence for cranks and the slow log
+#include "StorePolicy.h"    // store::flashHold - when the slow log may touch the flash
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 #include "Monitor.h"        // the ~1 Hz status block on the console -> Monitor.poll()
 
@@ -154,6 +155,17 @@ static uint32_t        g_duty_mark_ms = 0;
 static bool            g_adc_parked = false;
 // The newest crank seq SOH has been evaluated for - see evaluateCrankForSoh.
 static uint32_t        g_last_soh_seq = 0;
+/* ---- the flash hold's clocks (fw:FW-04, StorePolicy.h) -------------------- *
+ * When the car ENTERED a key state (KeyOn/Cranking) and when it last LEFT one.
+ * g_left_key_valid is false until it has left one and is cleared again once
+ * the post-key window has passed, so the never-left case is passed to
+ * store::flashHold as UINT32_MAX (0 would read as "left it this instant" and
+ * hold the first five seconds of every boot) and a millis() wrap 49 days
+ * after a key-off cannot re-arm a 5 s hold out of nowhere.
+ * -------------------------------------------------------------------------- */
+static uint32_t        g_key_since_ms   = 0;
+static uint32_t        g_left_key_ms    = 0;
+static bool            g_left_key_valid = false;
 // Set on the first pass that saw a finite voltage this boot and published as
 // live::kRawEstimatorsRan, so a RAW_STATE frame from a board whose ADC never
 // answered is marked as such instead of read as a measurement (W1-031).
@@ -489,6 +501,35 @@ static inline bool isDriveCapture(car::State st) {
       || st == car::State::KeyOn;
 }
 
+/** The states in which a starter may engage at any moment - the flash is held. */
+static inline bool isKeyState(car::State st) {
+  return st == car::State::KeyOn || st == car::State::Cranking;
+}
+
+/**
+ * Decide, THIS pass and BEFORE Store.poll(), whether the slow log may touch
+ * the flash. Called from loop() every pass, finite reading or not.
+ *
+ * ⚠️ A LOG ROW IS A MULTI-SECOND FLASH REWRITE AND IT WAS SCHEDULED AT THE
+ * MOMENT THE KEY TURNED (W2-011). KeyOn switched the drive capture on, the
+ * 10 s interval made a row due in the same pass, Store::poll wrote it - 46
+ * sector erases on a full ring - and the starter engaged while the erases
+ * ran; the sampler saw about one conversion per 46 ms erase through the
+ * inrush. Three of nine live cranks lost conversions that way with no flag on
+ * the record. store::flashHold holds the flash through KeyOn and Cranking and
+ * for kPostKeyHoldMs after leaving either (a failed start is retried within
+ * seconds), with a kMaxHoldMs ceiling so a stuck KeyOn classification cannot
+ * hold the log for ever. The rows are not dropped: Store keeps them in RAM and
+ * flushes one per pass once the hold lifts. The crank RECORD is never held.
+ */
+static void applyFlashHold() {
+  const uint32_t now = millis();
+  if (g_left_key_valid && (now - g_left_key_ms) >= store::kPostKeyHoldMs) g_left_key_valid = false;
+  const uint32_t sinceLeft = g_left_key_valid ? (now - g_left_key_ms) : UINT32_MAX;
+  const uint32_t inKey     = isKeyState(g_last_state) ? (now - g_key_since_ms) : 0u;
+  Store.setFlashHold(store::flashHold(g_last_state, sinceLeft, inKey));
+}
+
 static void pollEstimators() {
   const uint32_t now = millis();
   if (!g_last_estimate_ms) { g_last_estimate_ms = g_window_started_ms = now; return; }
@@ -782,6 +823,12 @@ static void pollEstimators() {
   // the other window where the log is the only record of what happened, and it
   // is the one a route will eventually be coloured by. Bounded by the drive's
   // own length, which is minutes.
+  //
+  // ⚠️ AT KeyOn THIS MAKES A ROW DUE IN THE SAME PASS, AND THAT ROW USED TO BE
+  // THE FLASH WRITE THE STARTER ENGAGED OVER (W2-011). It still becomes due -
+  // the KeyOn window belongs in the chart - but applyFlashHold() has already
+  // told Store to keep it in RAM, so it reaches the flash about five seconds
+  // after the key state ends, never while a crank is plausible.
   if (isDriveCapture(st)) {
     Store.setDriveCapture(true);
   }
@@ -798,6 +845,11 @@ static void pollEstimators() {
       g_soc.startTrip();
       g_trip_open = true;      // so the next settled rest can learn from it
     }
+    // The flash hold's clocks - see applyFlashHold(). KeyOn -> Cranking is one
+    // continuous key period, so only the edges into and out of the pair count.
+    const bool wasKey = isKeyState(g_last_state), nowKey = isKeyState(st);
+    if (nowKey && !wasKey) g_key_since_ms = now;
+    if (wasKey && !nowKey) { g_left_key_ms = now; g_left_key_valid = true; }
     // The park window and the quiescent flag are handled above, before
     // g_soc.sample(), because a crank must not be counted into a park.
     // ⚠️ RE-APPLIED ON EVERY TRANSITION, INCLUDING INTO Resting. The saving
@@ -840,7 +892,8 @@ void loop() {
     else                    AdcSense.refreshZeroForTemperature();
     Monitor.poll();      // the status block AdcSense.poll() used to print, from the Sampler
   }
-  Store.poll();          // one slow-log row every log interval
+  applyFlashHold();      // may the log touch the flash this pass? Decided BEFORE poll()
+  Store.poll();          // one slow-log row every log interval (RAM while held)
 
   if (!Console.ledOverride())
     StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)
