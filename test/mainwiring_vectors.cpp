@@ -229,6 +229,30 @@ int main() {
   boolv("no crumb inside the per-conversion critical section",
         !has(task.substr(task.find("portENTER_CRITICAL(&g_mux);"), task.find("portEXIT_CRITICAL(&g_mux);") - task.find("portENTER_CRITICAL(&g_mux);")), "crash::"));
 
+  /* ---- fw-diag: the watchdog ISR hook makes no call into flash ---------------- *
+   * esp_task_wdt_isr_user_handler is IRAM_ATTR, but an IRAM function that CALLS
+   * a flash-resident helper is only as IRAM as its callee. The first build of
+   * the hook did exactly that: its ms helper was a plain `inline` that -Os kept
+   * out of line (five call sites), so the hook's one call went to
+   * .flash.text (0x400da214, found with nm/objdump on the ELF). A host cannot
+   * see the linker's placement, so this pins the source: the helper must be
+   * always_inline, which leaves no out-of-line body for the linker to place
+   * anywhere, and the ISR must call nothing else of ours. The objdump of each
+   * build is the real check; the commit that fixed it quotes one.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- fw-diag: the TWDT ISR hook calls nothing in flash --");
+  const std::string crashCpp = readAll("src/CrashReport.cpp");
+  const std::string hook     = functionBody(crashCpp, "extern \"C\" void IRAM_ATTR esp_task_wdt_isr_user_handler(void) {");
+  boolv("src/CrashReport.cpp readable; the hook found",             !crashCpp.empty() && !hook.empty());
+  boolv("the ms helper is always_inline (no out-of-line copy for the linker to put in flash)",
+        has(crashCpp, "inline __attribute__((always_inline)) uint32_t nowMs()"));
+  boolv("the hook calls only nowMs() and crash::starvedBits() (both always_inline)",
+        count(hook, "(") == count(hook, "nowMs()") + count(hook, "crash::starvedBits(") + 1 /* its own signature */
+        && has(hook, "nowMs()") && has(hook, "crash::starvedBits("));
+  boolv("the hook's comment names its real callees (esp_timer_get_time, the ROM __divdi3), not 'one ROM divide'",
+        !has(crashCpp, "Four stores and one ROM divide") && has(crashCpp, "esp_timer_get_time") && has(crashCpp, "__divdi3")
+        && !has(crashCpp, "__udivdi3"));
+
   /* ---- fw-diag: the console's `crash` and `crash erase` ---------------------- *
    * The boot report is printed once, at boot, before anything else; on a bench
    * that scrolls away. `crash` reprints it on demand; `crash erase` is the ONLY

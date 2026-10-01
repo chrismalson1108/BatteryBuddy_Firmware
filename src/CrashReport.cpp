@@ -45,8 +45,22 @@ uint8_t                 g_reason        = crash::RR_Unknown;
 crash::Report           g_report        = {};
 crash::Crumbs           g_last          = {};
 
-/** esp_timer_get_time()/1000 as u32. IRAM (.iram1 in libesp_timer.a); the 64-bit divide is ROM __udivdi3. */
-inline uint32_t nowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
+/**
+ * esp_timer_get_time()/1000 as u32.
+ *
+ * ⚠️ always_inline, NOT plain inline. The watchdog ISR hook below is IRAM_ATTR
+ * and calls this; a plain `inline` with five call sites is one -Os keeps out of
+ * line, and the linker then puts that body in .flash.text - the first build
+ * did exactly that (nm: `400da214 t nowMs`, inside .flash.text at 0x400d0020+),
+ * so the hook's first instruction was a call into flash. With always_inline
+ * there is no body to place, and what the hook calls is esp_timer_get_time
+ * (.iram0.text, 0x4008xxxx) and the signed 64-bit divide __divdi3 (ROM,
+ * 0x4000ca84 in esp32.rom.libgcc.ld; signed because esp_timer_get_time returns
+ * int64_t) - both resident whether or not the cache is up. Check it on every build:
+ *   xtensa-esp32-elf-objdump -d firmware.elf | sed -n '/<esp_task_wdt_isr_user_handler>:/,/^$/p'
+ * every call target must be 0x4008xxxx / 0x4009xxxx (IRAM) or 0x4000xxxx (ROM).
+ */
+inline __attribute__((always_inline)) uint32_t nowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
 
 void clearCrumbs() {
   g_crumbs.magic = 0;
@@ -96,9 +110,12 @@ void fmtDs(char *out, size_t n, uint16_t ds) {
  * prints the starved task list, calls this, sets the TASK_WDT reset hint and
  * abort()s into the panic handler, which writes the core dump and restarts.
  * It runs with the TWDT spinlock HELD, so: no TWDT API, no LOG, no flash, no
- * malloc, no FreeRTOS call. Four stores and one ROM divide. The verdict is
- * computed HERE, at the instant of death, because nothing after abort() runs
- * our code again until the next boot.
+ * malloc, no FreeRTOS call. What it does: one esp_timer_get_time (IRAM), one
+ * __divdi3 (ROM) for the /1000, three loads and four stores to RTC memory -
+ * nowMs() and starvedBits() are both always_inline, so nothing of ours is
+ * called out of line (see nowMs for the build that got this wrong). The
+ * verdict is computed HERE, at the instant of death, because nothing after
+ * abort() runs our code again until the next boot.
  *
  * ⚠️ IT IS IN A src/ FILE ON PURPOSE. PlatformIO links src/ objects directly;
  * an object in lib/ goes into an archive, and the linker only pulls an archive
