@@ -140,7 +140,7 @@ constexpr uint8_t kStarvedSampler = 0x02;
 constexpr uint8_t kStarvedIdle0   = 0x04;   // neither of ours: IDLE0, by elimination
 
 // Byte 17 of DeviceInfo.
-constexpr uint8_t kFlagPresent        = 0x01;   // ALWAYS set from 0.28.0; 0 means "older firmware"
+constexpr uint8_t kFlagPresent        = 0x01;   // ALWAYS set from 0.29.0; 0 means "older firmware"
 constexpr uint8_t kFlagCoreSummaryOk  = 0x02;   // esp_core_dump_get_summary() succeeded; excPc is real
 constexpr uint8_t kFlagCrumbsValid    = 0x04;   // phases, bulkOp and the deciseconds describe THIS death
 constexpr uint8_t kFlagStarvedLoop    = 0x08;

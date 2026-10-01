@@ -312,6 +312,14 @@ bool StoreClass::begin() {
     seq_floor_ = clock_prefs.getUInt(kSeqFloorKey, 0);
     if (seq_floor_)
       LOG("Store: crank numbering continues above #", seq_floor_, "(the floor a clear left)");
+  } else {
+    // ⚠️ SAID LOUDLY, BECAUSE THE FAILURE IS SILENT DOWNSTREAM. Without this
+    // namespace the floor a clearCranks() left is unknown, so a board emptied by
+    // a clear would number its next crank #1 - and the phone keys cranks by
+    // (device, seq) with INSERT OR IGNORE, so it would drop every new crank as a
+    // duplicate. 0.25.0's data has one boot where NVS failed to open.
+    LOG("Store: WARNING - the 'bbclock' NVS namespace did not open: the crank-number floor, the "
+        "acked and durable watermarks are unavailable this boot, and a cleared board may reuse crank numbers");
   }
 
   LOG("Store: LittleFS mounted,", (uint32_t)(LittleFS.totalBytes() / 1024), "KB total,",
