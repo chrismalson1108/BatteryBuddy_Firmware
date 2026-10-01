@@ -1,5 +1,7 @@
 #include "Ble.h"
-#include "Opcodes.h"   // CMD_* / BULK_* / FRAME_* / BULK_ERR_*, pinned by test/opcodes_vectors.cpp
+#include "Opcodes.h"     // CMD_* / BULK_* / FRAME_* / BULK_ERR_*, pinned by test/opcodes_vectors.cpp
+#include "BleWire.h"     // the packers and SIZE_*/TF_* - pure, pinned by test/wire_vectors.cpp
+#include "BulkStage.h"   // the frame-boundary carry of a streamed transfer, pinned by test/bulkpack_vectors.cpp
 
 #include "../../../src/CarState.h"
 #include "../../../src/Live.h"
@@ -23,6 +25,13 @@
 #include "../../../src/Calib.h"
 #include "../../../src/AdcSense.h"
 #include "../../../src/Store.h"
+
+// ⚠️ THE BYTE LAYOUTS ARE NOT IN THIS FILE ANY MORE. Everything that decides
+// where a field sits on the wire is in BleWire.h, with no Arduino include, so a
+// host suite can pack the same bytes the board does and compare them with the
+// hex the app pins (W2-039). This file gathers the live values and calls the
+// packers; it must not grow a put_* of its own.
+using namespace wire;
 
 // ---------------------------------------------------------------------------
 //  The contract. Quoted from BatteryBuddy/src/device/contract.ts.
@@ -48,63 +57,9 @@ static constexpr const char *CHR_RAW_STATE    = BB_UUID("000b");   // READ
 // is already ~5000 round trips, and squeezing them through the command
 // characteristic would both slow it down and put megabytes of firmware through
 // the same path that carries SetTime.
-
-// ⚠️ 2 SINCE THE CRANK RECORD GREW FROM 44 TO 64 BYTES. The app reads this out
-// of DeviceInfo and picks the record layout from it, so an older app talking to
-// this board still parses telemetry and simply sees the shorter record it knows
-// - the version byte is the whole mechanism that makes the change safe.
-static constexpr uint8_t  CONTRACT_VERSION = 2;
-
-// ⚠️ THE 44-BYTE RECORD HAD NO ROOM LEFT AND THE FIRMWARE WAS MEASURING MORE
-// THAN IT COULD SEND. v_max, i_max, i_at_vmin and the four phase times are all
-// taken at 3906 SPS and none of them fit, so the phone could show a dip depth
-// and a duration and nothing about the shape of the event. 64 bytes carries
-// them; bytes 40-41 keep the time axis they already had.
-static constexpr size_t SIZE_CRANK_RECORD = 64;
-static constexpr uint16_t SIZE_DEVICE_INFO = 32;
-static constexpr uint16_t SIZE_TELEMETRY   = 28;
-static constexpr uint16_t SIZE_CONFIG      = 40;
-static constexpr uint16_t SIZE_STATUS      = 40;
-// The raw estimator accumulators. 80 bytes, well inside one MTU-247 read, so
-// the phone gets a consistent snapshot in a single ATT transaction rather than
-// stitching one together across several.
-// ⚠️ GREW FROM 80 TO 96 FOR THE OCV PROVENANCE. The app checks the length, so
-// an older app talking to this board gets a short-read and returns null rather
-// than decoding 96 bytes as 80 and reporting nonsense - which is why
-// decodeRawState checks rather than trusts.
-// ⚠️ 96 -> 104 AT FIRMWARE 0.17.0, for the board's own rest timer. The decoder
-// keys on LENGTH and accepts 80, 96 and 104, so an older app reading a newer
-// board takes the prefix it understands and a newer app reading an older board
-// gets nulls. Never renumber an existing offset; only append.
-// ⚠️ APPEND ONLY, AND EVERY EXISTING OFFSET STAYS PUT. 80 before firmware
-// 0.11.0, 96 before 0.17.0, 104 before 0.21.0, 124 since - the park
-// accumulators were added at the end. Moving a field instead of appending one
-// misreads everything after it, which is a CRC failure if you are lucky and
-// plausible garbage if you are not.
 //
-// ⚠️ COMPATIBILITY RUNS ONE WAY ONLY, AND IT DECIDES THE DEPLOY ORDER. A NEWER
-// APP READS AN OLDER BOARD FINE - decodeRawState accepts all four lengths. AN
-// OLDER APP CANNOT READ A NEWER BOARD: the CRC is sealed at SIZE-2, so it
-// moves every time the frame grows. A build expecting 104 bytes reads the
-// checksum at offset 102, which on a 124-byte frame is padding - it computes
-// 0x5987 against a stored 0x0000 and throws. Measured, not assumed.
-//
-// SO THE APP OTA MUST SHIP BEFORE THIS FIRMWARE IS FLASHED. Flashing first
-// leaves the phone unable to decode RawState at all: readRawState is wrapped
-// in a try/catch so nothing crashes, but the estimator series, the OCV
-// provenance and the park accumulators all silently stop being recorded, which
-// looks exactly like a board that has nothing to say.
-static constexpr uint16_t SIZE_RAW_STATE   = 124;
-
-// Telemetry flag bits (TFlag).
-static constexpr uint8_t TF_ENGINE_RUNNING    = 1 << 0;
-static constexpr uint8_t TF_AT_REST           = 1 << 1;
-static constexpr uint8_t TF_CHARGING          = 1 << 2;
-static constexpr uint8_t TF_CRANK_IN_PROGRESS = 1 << 3;
-static constexpr uint8_t TF_SOC_VALID         = 1 << 4;
-static constexpr uint8_t TF_SOH_VALID         = 1 << 5;
-static constexpr uint8_t TF_TIME_SYNCED       = 1 << 6;
-static constexpr uint8_t TF_CONFIG_VALID      = 1 << 7;
+// CONTRACT_VERSION, the SIZE_* of every packet and the TF_* bits live in
+// BleWire.h, beside the packers that use them.
 
 static BLEServer         *g_server     = nullptr;
 static BLECharacteristic *g_telemetry  = nullptr;
@@ -151,9 +106,6 @@ static volatile uint16_t g_xfer_id   = 0;
  * each poll spends at most kBulkBudgetMs and returns, so loop() keeps running
  * at its normal cadence for the whole transfer.
  * -------------------------------------------------------------------------- */
-/** Payload bytes per bulk frame. BulkXfer::stage is sized against it. */
-constexpr uint8_t kBulkPayload = 128;
-
 constexpr uint32_t kBulkBudgetMs = 150;
 
 struct BulkXfer {
@@ -167,20 +119,14 @@ struct BulkXfer {
 
   // Log scan.
   uint32_t since = 0, until = 0, rows_total = 0, row = 0, in_window = 0;
-  // WARNING: ONE FRAME'S WORTH OF HEADROOM ON TOP OF A BATCH, BECAUSE FRAMES
-  // MUST NOT RESTART AT A BATCH BOUNDARY. A 64-row batch is 768 B, exactly six
-  // 128-byte frames - but the window filter means `kept` varies, so a batch of
-  // 30 rows is 360 B: two full frames and a 104-byte remainder. Emitting that
-  // remainder and then starting the next batch on a fresh frame produces MORE
-  // frames than the header announced, and the `chunk < chunks` guard then
-  // silently truncated the tail of the log. Leftover bytes are carried into the
-  // next batch instead, so every frame is full except the last.
-  uint8_t  stage[64 * sizeof(LogSample) + kBulkPayload];
-  size_t   stage_len = 0, stage_off = 0;
+  // The frame-boundary carry: frames must not restart at a batch boundary, or
+  // the stream has more frames than the header announced and the tail is lost.
+  // The arithmetic is BulkStage.h's, where the host suite drives it.
+  wire::Stager st;
 
   uint16_t chunks = 0, chunk = 0;
 
-  void reset() { phase = Phase::Idle; data = nullptr; len = 0; stage_len = 0; stage_off = 0; }
+  void reset() { phase = Phase::Idle; data = nullptr; len = 0; st.reset(); }
 };
 static BulkXfer g_xfer;
 /** Set by the BLE task on BULK_ABORT; honoured by loopTask in pumpBulk. */
@@ -189,136 +135,7 @@ static volatile bool g_bulk_cancel = false;
 static volatile bool g_zero_request = false;
 
 
-// 128 fits inside the 182-byte ATT payload iOS negotiates at MTU 185, with the
-// 8-byte header and 2-byte CRC on top. Going wider would work on Android's 247
-// and silently truncate on an iPhone.
-
-
 Ble BLE;
-
-// ---- little-endian writers. The ESP32 is LE, so these are just stores, but
-// writing them out keeps the wire format visible at every call site. ---------
-static inline void put_u8 (uint8_t *b, size_t o, uint8_t v)  { b[o] = v; }
-static inline void put_u16(uint8_t *b, size_t o, uint16_t v) { memcpy(b + o, &v, 2); }
-static inline void put_i16(uint8_t *b, size_t o, int16_t v)  { memcpy(b + o, &v, 2); }
-static inline void put_u32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, 4); }
-static inline void put_f32(uint8_t *b, size_t o, float v)    { memcpy(b + o, &v, 4); }
-static inline void put_i32(uint8_t *b, size_t o, int32_t v)  { memcpy(b + o, &v, 4); }
-
-// ---------------------------------------------------------------------------
-//  ⚠️ EVERY FIXED-SIZE FRAME ENDS IN A CRC AND THE APP CHECKS IT.
-//
-//  codec.ts wraps every encode in seal(), which writes crc16 over
-//  bytes[0 .. len-2) into the LAST TWO BYTES, little-endian; checkFrame() on the
-//  way in recomputes it and throws on mismatch. Leaving those bytes zero is not
-//  a soft failure - the app refuses the whole characteristic. The first build
-//  of this file did exactly that, and the phone reported
-//  "DeviceInfo: CRC mismatch (computed 0xb099, frame says 0x0)" while happily
-//  seeing the board in the scan list: discovered, named correctly, and unable
-//  to complete a single read.
-//
-//  CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final XOR -
-//  the same algorithm the ADS131M02 uses on its own frames, which is a
-//  coincidence worth not being confused by.
-// ---------------------------------------------------------------------------
-static uint16_t crc16_ccitt(const uint8_t *d, size_t n) {
-  uint16_t crc = 0xFFFF;
-  for (size_t i = 0; i < n; ++i) {
-    crc ^= (uint16_t)d[i] << 8;
-    for (uint8_t b = 0; b < 8; ++b)
-      crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
-  }
-  return crc;
-}
-
-// Writes the trailing CRC. Call this on EVERY frame before it leaves.
-static void seal(uint8_t *b, size_t len) {
-  const uint16_t c = crc16_ccitt(b, len - 2);
-  memcpy(b + len - 2, &c, 2);
-}
-
-// Saturating conversion to the contract's micro-units. A NaN reading must not
-// become a large negative integer that the app renders as a real measurement.
-static int32_t micros_of(float v) {
-  if (!isfinite(v)) return 0;
-  const double u = (double)v * 1e6;
-  if (u >  2147483000.0) return  2147483000;
-  if (u < -2147483000.0) return -2147483000;
-  // ⚠️ ROUND, DO NOT TRUNCATE. A cast floors, and a float never lands exactly
-  // on a decimal: 12.330f is 12.3299999237, so `(int32_t)(v*1e6)` sent
-  // 12329999 uV and every micro-unit field on the wire was biased one LSB LOW,
-  // always in the same direction. Sub-LSB per field, but it is a free
-  // correctness win and it makes the firmware/app round-trip test exact
-  // instead of approximately right.
-  return (int32_t)llround(u);
-}
-
-// Packs a CrankRecord into the app's 44-byte wire form (codec.ts
-// decodeCrankEvent). Native floats become the contract's micro-units here and
-// nowhere else.
-// Scalars only - the waveform goes out in its own bulk transfer, so a
-// CrankMeta from the RAM ring packs exactly as well as a flash record.
-static void packCrank(const CrankMeta &c, uint8_t *b) {
-  memset(b, 0, SIZE_CRANK_RECORD);
-  put_u32(b, 0,  c.seq);
-  put_u32(b, 4,  c.uptime_ms);
-  // ⚠️ THE CRANK'S CAPTURE TIME, NOT epochNow(). This read Store.epochNow() -
-  // the clock at the moment of the DOWNLOAD - so every record in one transfer
-  // carried the same second and the app's "sort by time, take the earliest"
-  // health anchor silently became "take the newest".
-  put_u32(b, 8,  c.epoch_s);
-  put_i32(b, 12, micros_of(c.v_rest));
-  put_i32(b, 16, micros_of(c.v_min));
-  put_i32(b, 20, micros_of(c.i_peak));
-  put_u32(b, 24, c.duration_ms);
-  // Same rounding as micros_of, for the same reason - this one is the headline
-  // measurement, so a systematic downward bias is the worst place for it.
-  put_u32(b, 28, isfinite(c.r_int) ? (uint32_t)llround((double)c.r_int * 1e6) : 0);
-  put_u16(b, 32, c.cca_est);
-  put_i16(b, 34, (c.flags & kCflagTempValid) ? (int16_t)lroundf(c.temp_c * 100.0f) : 0);
-  put_u16(b, 36, c.sample_count);
-  put_u16(b, 38, c.flags);
-  // ⚠️ BYTES 40-41 WERE DEAD SPACE AND THE APP WAS GUESSING WHAT THEY MEANT BY
-  // NOT HAVING THEM. decodeWaveform spreads the points evenly across
-  // duration_ms, which was approximately right while every record used one
-  // fixed 8 ms bucket and is simply wrong now that the width adapts and the
-  // record starts before the trigger. Point i is at
-  // (i - pre_points) * bucket_ms ms from the trigger.
-  // A reader that gets 0 here is talking to firmware older than this and must
-  // fall back to the old estimate - which is exactly what 0 meant before.
-  // ⚠️ UNITS OF 64 us, NOT MILLISECONDS. Buckets are counted in ADC conversions
-  // now, so the width is a multiple of 256 us and 1.024 ms does not fit a
-  // whole-millisecond field - it would round to 1 and put a 2.4% stretch back
-  // into the chart, which is the exact defect this pair of bytes was added to
-  // remove. 64 us divides every possible width exactly; 255 caps at 16.3 ms,
-  // far past anything the 30 s record cap can produce.
-  const uint32_t bw64 = c.bucket_us / 64u;
-  put_u8(b, 40, (uint8_t)(bw64 > 255 ? 255 : bw64));
-  // ⚠️ UNITS OF FOUR POINTS, BECAUSE 977 DOES NOT FIT A BYTE. kPreBuckets was
-  // raised 250 -> 977 to cover the detector's ~80 ms latency at one conversion
-  // per point, straight past the u8 this field is - and the comment in
-  // Sampler.h that records the constraint is the one I wrote and then violated.
-  // Saturating at 255 told the app there were 255 points of history when there
-  // were 977, shifting EVERY time on the trace by (977-255) x 0.256 ms = 185 ms:
-  // the dip would draw 185 ms late and the trigger line would sit inside the
-  // crank. Four-point units cap at 1020 and cost at most 3 points of rounding,
-  // which is 0.77 ms - smaller than one stored sample was before today.
-  put_u8(b, 41, (uint8_t)((c.pre_points / 4 > 255) ? 255 : c.pre_points / 4));
-  // ---- contract v2: what the 44-byte frame had no room for ----------------
-  // NaN travels as INT32_MIN, which no real reading can reach: the micro-volt
-  // and micro-amp fields saturate at +/-2147483000 in micros_of(). A migrated
-  // record genuinely has no v_max, and 0 would read as zero volts.
-  put_i32(b, 42, isfinite(c.v_max)     ? micros_of(c.v_max)     : INT32_MIN);
-  put_i32(b, 46, isfinite(c.i_max)     ? micros_of(c.i_max)     : INT32_MIN);
-  put_i32(b, 50, isfinite(c.i_at_vmin) ? micros_of(c.i_at_vmin) : INT32_MIN);
-  // Milliseconds, signed: the voltage minimum can sit BEFORE the trigger,
-  // because the detector needs ~80 ms of fall to notice one.
-  put_i16(b, 54, (int16_t)c.t_vmin_ms);
-  put_i16(b, 56, (int16_t)c.t_ipeak_ms);
-  put_i16(b, 58, (int16_t)c.t_recover_ms);
-  put_i16(b, 60, (int16_t)c.t_catch_ms);
-  seal(b, SIZE_CRANK_RECORD);
-}
 
 // ---- commissioning ---------------------------------------------------------
 // ⚠️ CHR_CONFIG WAS CREATED WITH PROPERTY_WRITE AND NO CALLBACK. The BLE stack
@@ -369,33 +186,30 @@ static void publishConfig() {
   // nothing and the app's first read would throw "Empty read from ...".
   BLECharacteristic *chr = g_config_chr;
   if (!chr) return;
-  uint8_t b[SIZE_CONFIG] = {0};
-  put_u8 (b, 0, CONTRACT_VERSION);
-  put_u8 (b, 1, g_comm.chemistry);
-  put_u16(b, 2, g_comm.rated_cca);
-  put_u16(b, 4, g_comm.rated_ah);
-  put_u16(b, 6, g_comm.reserve_min);
-  put_u32(b, 8, g_comm.installed_at);      // 0 = uncommissioned
   // ⚠️ THE CALIBRATION FIELDS ARE REPORTED, NEVER ACCEPTED. See ConfigCallbacks.
-  put_u32(b, 12, (uint32_t)lroundf(Calib.shuntOhms() * 1e6f));
-  put_i32(b, 16, (int32_t)lroundf((Calib.voltGain() - 1.0f) * 1e6f));
-  put_i32(b, 20, (int32_t)lroundf(Calib.voltOffset() * 1e6f));
-  // ⚠️ CALIBRATION PROVENANCE, NOT JUST THE VALUES. The numbers were already
-  // reported and there was no way to tell a board that had been measured from
-  // one running the compiled-in defaults - and the defaults produce entirely
-  // plausible readings, which is the worst kind of wrong. Byte 28 is the flag
-  // set the app gates commissioning on; bytes 24-27 say when.
-  put_u32(b, 24, Calib.calibratedAt());
-  put_u8 (b, 28, (uint8_t)((Calib.voltsCalibrated() ? 0x01 : 0)
-                         | (Calib.hasZero()         ? 0x02 : 0)
-                         | (Calib.complete()        ? 0x04 : 0)));
-  // Zero temperature as a signed byte: the offset drifts 5 mA per degree C, so
-  // how far the board is from its zero temperature bounds how much a parasitic
-  // reading can be trusted.
-  put_u8 (b, 29, (uint8_t)(int8_t)lroundf(fmaxf(-128.0f, fminf(127.0f, Calib.currentZeroTempC()))));
-  put_u16(b, 30, 0);
-  put_u16(b, 32, 0);
-  seal(b, SIZE_CONFIG);
+  // The layout, the byte-29 sentinel and the ADC provenance in 30-37 are
+  // packConfig's (BleWire.h); this only gathers what the board knows right now.
+  ConfigInputs in = {};
+  in.chemistry       = g_comm.chemistry;
+  in.ratedCca        = g_comm.rated_cca;
+  in.ratedAh         = g_comm.rated_ah;
+  in.reserveMin      = g_comm.reserve_min;
+  in.installedAt     = g_comm.installed_at;      // 0 = uncommissioned
+  in.shuntOhms       = Calib.shuntOhms();
+  in.voltGain        = Calib.voltGain();
+  in.voltOffset      = Calib.voltOffset();
+  in.calibratedAt    = Calib.calibratedAt();
+  in.voltsCalibrated = Calib.voltsCalibrated();
+  in.hasZero         = Calib.hasZero();
+  in.complete        = Calib.complete();
+  in.zeroTempC       = Calib.currentZeroTempC();
+  in.adcCrcProven    = AdcSense.crcProven();
+  in.adcCrcEnforced  = AdcSense.crcEnforced();
+  in.reinits         = AdcSense.reinits();
+  in.crcBad          = AdcSense.crcBadCount();
+  in.zeroCounts      = Calib.currentZeroCounts();
+  uint8_t b[SIZE_CONFIG];
+  packConfig(in, b);
   chr->setValue(b, SIZE_CONFIG);
 }
 
@@ -444,10 +258,13 @@ class ServerCallbacks : public BLEServerCallbacks {
 class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
     std::string v = chr->getValue();
-    if (v.empty()) return;
     const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
-    const uint8_t op = p[0];
-    if (op == BULK_ACK) return;          // flow control; we pace ourselves
+    uint8_t op = 0; uint32_t a0 = 0, a1 = 0;
+    if (!parseBulkRequest(p, v.size(), &op, &a0, &a1)) return;
+    // ⚠️ RESERVED, DISCARDED. The sender paces itself (delay(12) per frame);
+    // the app stopped sending ACKs in build 38 and the End-frame gap check is
+    // the integrity net. Flow control would be a contract change on both sides.
+    if (op == BULK_ACK) return;
     // WARNING: A FLAG, NOT A reset() CALL. This runs on the BLE host task and
     // the cursor is owned by loopTask; touching it from here is exactly the
     // two-writers race the rest of this file is careful about. Abort must still
@@ -456,12 +273,10 @@ class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
     // pump, which is at most one loop() pass away.
     if (op == BULK_ABORT) { g_bulk_op = 0; g_bulk_cancel = true; return; }
     // encodeBulkRequest is [op u8][u32...][crc16] with NO length byte, so the
-    // first argument really is at p+1 here - unlike CommandCallbacks, which has
-    // one. Samples sends TWO: sinceEpoch and untilEpoch. Only the first was
-    // ever captured, and the responder then ignored that one too.
-    uint32_t a0 = 0, a1 = 0;
-    if (v.size() >= 7)  memcpy(&a0, p + 1, 4);
-    if (v.size() >= 11) memcpy(&a1, p + 5, 4);
+    // first argument really is at p+1 - unlike CommandCallbacks, which has
+    // one (parseBulkRequest, BleWire.h). Samples sends TWO: sinceEpoch and
+    // untilEpoch. Only the first was ever captured, and the responder then
+    // ignored that one too.
     g_bulk_a0 = a0;
     g_bulk_a1 = a1;
     g_bulk_op = op;                      // poll() picks it up
@@ -662,16 +477,16 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
  * packet for something that changes once. The state byte carries Failed and
  * the console log carries the sentence.
  * ---------------------------------------------------------------------- */
-static constexpr uint16_t SIZE_OTA_STATUS = 12;
-
 static void notifyOtaStatus() {
   if (!g_ota_status) return;
   const ota::Status &st = ota::status();
-  uint8_t b[SIZE_OTA_STATUS] = {0};
-  put_u8 (b, 0, static_cast<uint8_t>(st.state));
-  put_u32(b, 2, st.received);
-  put_u32(b, 6, st.total);
-  put_u8 (b, 10, static_cast<uint8_t>(strnlen(st.error, sizeof(st.error))));
+  OtaStatusInputs in = {};
+  in.state    = static_cast<uint8_t>(st.state);
+  in.received = st.received;
+  in.total    = st.total;
+  in.errLen   = static_cast<uint8_t>(strnlen(st.error, sizeof(st.error)));
+  uint8_t b[SIZE_OTA_STATUS];
+  packOtaStatus(in, b);
   g_ota_status->setValue(b, SIZE_OTA_STATUS);
   if (g_connected) g_ota_status->notify();
 }
@@ -730,38 +545,8 @@ class OtaDataCallbacks : public BLECharacteristicCallbacks {
  * ---------------------------------------------------------------------- */
 static void publishRawState() {
   if (!g_raw_state) return;
-  const live::RawState &r = live::raw();
-  uint8_t b[SIZE_RAW_STATE] = {0};
-  put_u8 (b, 0, 1);                 // packet version
-  put_u8 (b, 1, r.anchored);
-  put_f32(b, 4,  r.tripChgAs);
-  put_f32(b, 8,  r.tripDsgAs);
-  for (int i = 0; i < 4; i++) {
-    put_f32(b, 12 + i * 4, r.gainsChg[i]);
-    put_f32(b, 28 + i * 4, r.gainsDsg[i]);
-  }
-  put_f32(b, 44, r.lastOcvVolts);
-  put_f32(b, 48, r.lastOcvTempC);
-  put_u32(b, 52, r.lastOcvEpoch);
-  put_u32(b, 56, r.lastOcvRestedS);
-  put_u32(b, 60, r.stateSavedAt);
-  put_u32(b, 64, r.reboots);
-  put_f32(b, 68, r.ratedCca);
-  // The OCV provenance, in the space reserved for exactly this.
-  put_u8 (b, 72, r.ocvMethod);
-  put_f32(b, 76, r.ocvV0);
-  put_f32(b, 80, r.ocvV1);
-  put_f32(b, 84, r.ocvV2);
-  put_f32(b, 88, r.ocvExtrapolated);
-  put_u8 (b, 92, r.resting);
-  put_u32(b, 96, r.restedS);
-  // The park accumulators, 0.21.0 onward. See the SIZE_RAW_STATE note.
-  put_f32(b, 104, r.parkAs);
-  put_u32(b, 108, r.parkSeconds);
-  put_f32(b, 112, r.parkRestAs);
-  put_u32(b, 116, r.parkRestSeconds);
-  put_u8 (b, 120, r.parkOpen);
-  put_u16(b, SIZE_RAW_STATE - 2, crc16_ccitt(b, SIZE_RAW_STATE - 2));
+  uint8_t b[SIZE_RAW_STATE];
+  packRawState(live::raw(), b);
   g_raw_state->setValue(b, SIZE_RAW_STATE);
 }
 
@@ -774,6 +559,25 @@ static void publishRawState() {
 class RawStateCallbacks : public BLECharacteristicCallbacks {
   void onRead(BLECharacteristic *) override { publishRawState(); }
 };
+
+/**
+ * Status: version, no WiFi, the reset reason, uptime and free heap.
+ *
+ * WARNING: THE RESET REASON IS THE ONLY THING THAT NAMES THE CAUSE of a
+ * reboot, and it costs no wire bytes - bytes 28-29 were a u16 the firmware had
+ * always written as 0 (BleWire.h packStatus). It was captured at boot (main.cpp)
+ * and thrown away to a serial console nobody is sitting in front of, in a car.
+ */
+static void publishStatus() {
+  if (!g_status) return;
+  StatusInputs in = {};
+  in.resetReason = (uint16_t)esp_reset_reason();
+  in.uptimeMs    = millis();
+  in.freeHeap    = (uint32_t)esp_get_free_heap_size();
+  uint8_t b[SIZE_STATUS];
+  packStatus(in, b);
+  g_status->setValue(b, SIZE_STATUS);
+}
 
 uint16_t Ble::ratedCca()  const { return g_comm.rated_cca; }
 uint16_t Ble::ratedAh()   const { return g_comm.rated_ah; }
@@ -914,25 +718,19 @@ void Ble::begin() {
 
   // ---- DeviceInfo, static for the life of a boot (codec.ts offsets) --------
   {
-    uint8_t b[SIZE_DEVICE_INFO] = {0};
-    put_u8 (b, 0, CONTRACT_VERSION);
-    put_u8 (b, 1, 1);                      // hardware "V1"
+    DeviceInfoInputs in = {};
     // ⚠️ FROM Version.h, NOT LITERALS. These were three hardcoded bytes that
     // nobody ever incremented, so every build since the first reported 0.3.0
     // and the app dutifully showed it - asserting that two different binaries
     // were the same one.
-    put_u8 (b, 2, fwver::kMajor); put_u8(b, 3, fwver::kMinor); put_u8(b, 4, fwver::kPatch);
-    memcpy(b + 6, mac, 6);                 // deviceId, 6 bytes
-    // ⚠️ BYTE 5 WAS SPARE AND THE ANSWER WAS UNREACHABLE. Whether this DevKit
-    // carries 4, 8 or 16 MB decides whether WiFi can ever be added - the image
-    // with WiFi+TLS is 1.888 MB against a 1.5 MB slot on a 4 MB part - and the
-    // only way to find out was a USB cable and esptool. It is one byte, it was
-    // already in the packet, and the module is socketed so it can change
-    // without touching the PCB.
-    put_u8 (b, 5, (uint8_t)(ESP.getFlashChipSize() / (1024u * 1024u)));
-    put_u16(b, 12, 3906);                  // sampleRateHz
-    put_u16(b, 14, kCrankCapacity);        // crankCapacity
-    seal(b, SIZE_DEVICE_INFO);             // CRC at 30..31
+    in.fwMajor = fwver::kMajor; in.fwMinor = fwver::kMinor; in.fwPatch = fwver::kPatch;
+    // Byte 5: which module is actually plugged in (4/8/16 MB) - see BleWire.h.
+    in.flashMb = (uint8_t)(ESP.getFlashChipSize() / (1024u * 1024u));
+    memcpy(in.mac, mac, 6);                // deviceId, 6 bytes
+    in.sampleRateHz  = 3906;
+    in.crankCapacity = kCrankCapacity;
+    uint8_t b[SIZE_DEVICE_INFO];
+    packDeviceInfo(in, b);
     svc->getCharacteristic(CHR_DEVICE_INFO)->setValue(b, SIZE_DEVICE_INFO);
   }
 
@@ -943,32 +741,7 @@ void Ble::begin() {
 
   // ---- Status. Declared but never populated in the first build, and an
   // empty read throws "Empty read from ..." in bleTransport.readChar(). ------
-  {
-    uint8_t b[SIZE_STATUS] = {0};
-    put_u8 (b, 0, CONTRACT_VERSION);
-    put_u8 (b, 1, 0);                      // WifiState::Disabled - no WiFi yet
-    put_u8 (b, 3, 0);                      // ssidLen
-    // WARNING: THE RESET REASON, AND IT COSTS NO WIRE BYTES. This field is a
-    // u16 the firmware has always written as 0 and the app has always decoded,
-    // so carrying esp_reset_reason() here reaches the cloud with no contract
-    // change and no app update - the app stores it as devices.last_error_code
-    // since build 36. Status is otherwise FULL: bytes 0-39 are version, wifi,
-    // rssi, ssidLen, ssid[20], ip, this, uptime, free heap and the CRC, and
-    // RawState is not an option because its CRC is sealed at SIZE-2 so growing
-    // it would strand every older app.
-    //
-    // WARNING: AND IT IS THE ONLY THING THAT NAMES THE CAUSE. Every hypothesis
-    // about why this board resets has been inference from timing. 1 = POWERON,
-    // 3 = SW, 4 = PANIC, 5 = INT_WDT, 6 = TASK_WDT, 7 = WDT, 9 = BROWNOUT -
-    // and those are different faults with different fixes. It was already being
-    // captured at boot (main.cpp) and thrown away to a serial console nobody
-    // is sitting in front of, in a car.
-    put_u16(b, 28, (uint16_t)esp_reset_reason());
-    put_u32(b, 30, millis());
-    put_u32(b, 34, (uint32_t)esp_get_free_heap_size());
-    seal(b, SIZE_STATUS);                  // CRC at 38..39
-    g_status->setValue(b, SIZE_STATUS);
-  }
+  publishStatus();
 
   svc->start();
   startAdvertising();
@@ -1009,31 +782,20 @@ void Ble::notifyTelemetry() {
   if (isfinite(est.socPct)) flags |= TF_SOC_VALID;
   if (isfinite(est.sohPct)) flags |= TF_SOH_VALID;
 
-  uint8_t b[SIZE_TELEMETRY] = {0};
-  put_u8 (b, 0, CONTRACT_VERSION);
-  put_u8 (b, 1, flags);
-  put_u32(b, 2, millis());
-  // ⚠️ A MISSING SENSOR IS NOT 0.000 V. micros_of() maps NaN to 0, which on a
-  // battery monitor reads as a flat dead battery - and with no ADC attached
-  // (a bare dev kit on a bench, which is a real workflow) that is what the app
-  // displayed. INT32_MIN is outside the +/-2147483000 the converter saturates
-  // at, so it cannot collide with a reading; the app renders it as "no data".
-  put_i32(b, 6,  isfinite(mv) ? micros_of(mv) : INT32_MIN);
-  put_i32(b, 10, isfinite(ma) ? micros_of(ma) : INT32_MIN);
-  // ⚠️ A FAILED TEMPERATURE READ IS NOT 0 DEGREES. Telemetry's flag byte is u8
-  // and all eight bits are spoken for, so there is no TEMP_VALID bit to set the
-  // way a crank record has one. Packing 0 made a dead sensor indistinguishable
-  // from a battery at freezing - on a product whose resistance readings are
-  // temperature-normalised, so a wrong temperature silently biases the health
-  // number rather than showing up as a missing one. INT16_MIN is -327.68 C,
-  // outside anything a battery can be, and the app maps it to null.
-  put_i16(b, 14, isfinite(t) ? (int16_t)lroundf(t * 100.0f) : (int16_t)INT16_MIN);
-  // Permille, matching the contract's socRaw/1000 on the app side.
-  put_u16(b, 16, isfinite(est.socPct) ? (uint16_t)lroundf(est.socPct * 10.0f) : 0);
-  put_u16(b, 18, isfinite(est.sohPct) ? (uint16_t)lroundf(est.sohPct * 10.0f) : 0);
-  put_i32(b, 20, (int32_t)lround(a.net_as / 3.6));     // netAh in milli-Ah
-  put_u16(b, 24, Sampler.crankCount());
-  seal(b, SIZE_TELEMETRY);                             // CRC at 26..27
+  // The sentinels (INT32_MIN volts/amps, INT16_MIN temperature) and the
+  // units are packTelemetry's; see BleWire.h for why a missing sensor is not 0.
+  TelemetryInputs in = {};
+  in.flags      = flags;
+  in.uptimeMs   = millis();
+  in.volts      = mv;
+  in.amps       = ma;
+  in.tempC      = t;
+  in.socPct     = est.socPct;
+  in.sohPct     = est.sohPct;
+  in.netAs      = a.net_as;
+  in.crankCount = Sampler.crankCount();
+  uint8_t b[SIZE_TELEMETRY];
+  packTelemetry(in, b);
 
   g_telemetry->setValue(b, SIZE_TELEMETRY);
   if (g_connected) g_telemetry->notify();
@@ -1044,16 +806,9 @@ void Ble::notifyTelemetry() {
 static void sendBulkFrame(uint8_t type, uint16_t chunk, uint16_t total,
                           const uint8_t *payload, uint8_t len) {
   if (!g_bulk || !g_connected) return;
-  uint8_t f[8 + kBulkPayload + 2];
-  put_u8 (f, 0, type);
-  put_u16(f, 1, g_xfer_id);
-  put_u16(f, 3, chunk);
-  put_u16(f, 5, total);
-  put_u8 (f, 7, len);
-  if (len && payload) memcpy(f + 8, payload, len);
-  const uint16_t c = crc16_ccitt(f, 8 + len);
-  memcpy(f + 8 + len, &c, 2);
-  g_bulk->setValue(f, 8 + len + 2);
+  uint8_t f[SIZE_BULK_FRAME_MAX];
+  const size_t n = packBulkFrame(type, g_xfer_id, chunk, total, payload, len, f);
+  g_bulk->setValue(f, n);
   g_bulk->notify();
   // Pace the stack. Without this the notify queue overruns and the app sees
   // gaps, which it reports as "incomplete - missing chunk N".
@@ -1073,7 +828,7 @@ static void sendBulkBuffer(const uint8_t *data, size_t n) {
   g_xfer.samples = false;
   g_xfer.data    = data;
   g_xfer.len     = n;
-  g_xfer.chunks  = (uint16_t)((n + kBulkPayload - 1) / kBulkPayload);
+  g_xfer.chunks  = chunksFor(n);
   g_xfer.chunk   = 0;
   g_xfer.phase   = BulkXfer::Phase::Header;
 }
@@ -1110,8 +865,7 @@ static bool pumpBulk() {
         // the app sizes its progress and its end-of-transfer check on it.
         LogSample probe[64];
         if (g_xfer.row >= g_xfer.rows_total) {
-          g_xfer.chunks = (uint16_t)((g_xfer.in_window * sizeof(LogSample)
-                                      + kBulkPayload - 1) / kBulkPayload);
+          g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * sizeof(LogSample));
           g_xfer.row    = 0;
           g_xfer.chunk  = 0;
           g_xfer.phase  = BulkXfer::Phase::Header;
@@ -1143,29 +897,25 @@ static bool pumpBulk() {
         }
         // Log scan. Emit only FULL frames while more rows remain; the
         // remainder is carried forward so frames never restart at a batch
-        // boundary. Once the scan is done, flush whatever is left.
+        // boundary. Once the scan is done, flush whatever is left. The three
+        // predicates are the Stager's (BulkStage.h) and partition every state.
         {
-          const size_t staged = g_xfer.stage_len - g_xfer.stage_off;
-          const bool   drained = g_xfer.row >= g_xfer.rows_total;
+          wire::Stager &st = g_xfer.st;
+          const bool drained = g_xfer.row >= g_xfer.rows_total;
 
-          if (g_xfer.chunk >= g_xfer.chunks || (drained && staged == 0)) {
+          if (g_xfer.chunk >= g_xfer.chunks || st.done(drained)) {
             g_xfer.phase = BulkXfer::Phase::End;
             break;
           }
-          if (staged >= kBulkPayload || (drained && staged > 0)) {
-            const uint8_t len = (uint8_t)(staged > kBulkPayload ? kBulkPayload : staged);
-            sendBulkFrame(FRAME_CHUNK, g_xfer.chunk, g_xfer.chunks,
-                          g_xfer.stage + g_xfer.stage_off, len);
-            g_xfer.stage_off += len;
+          if (st.canEmit(drained)) {
+            uint8_t out[kBulkPayload];
+            const uint8_t len = st.emit(out);
+            sendBulkFrame(FRAME_CHUNK, g_xfer.chunk, g_xfer.chunks, out, len);
             ++g_xfer.chunk;
             break;
           }
-          // Compact the carried remainder to the front, then append a batch.
-          if (g_xfer.stage_off) {
-            memmove(g_xfer.stage, g_xfer.stage + g_xfer.stage_off, staged);
-            g_xfer.stage_len = staged;
-            g_xfer.stage_off = 0;
-          }
+          // wantRows: compact the carried remainder to the front, then append a batch.
+          st.compact();
           LogSample rows[64];
           const uint16_t got = Store.readLog(g_xfer.row, rows, 64);
           if (!got) { g_xfer.row = g_xfer.rows_total; break; }
@@ -1174,10 +924,7 @@ static bool pumpBulk() {
             if (rows[i].epoch_s >= g_xfer.since && rows[i].epoch_s <= g_xfer.until)
               rows[kept++] = rows[i];
           g_xfer.row += got;
-          if (kept) {
-            memcpy(g_xfer.stage + g_xfer.stage_len, rows, kept * sizeof(LogSample));
-            g_xfer.stage_len += kept * sizeof(LogSample);
-          }
+          if (kept) st.append(rows, kept);   // always fits: one batch after compact()
         }
         break;
       }
@@ -1330,19 +1077,10 @@ void Ble::poll() {
   last_push_ms_ = now;
   notifyTelemetry();
 
-  if (g_status) {
-    uint8_t b[SIZE_STATUS] = {0};
-    put_u8 (b, 0, CONTRACT_VERSION);
-    put_u8 (b, 1, 0);
-    // The same reset reason as the boot-time copy above. Without it here the
-    // value would survive exactly one telemetry push and then read 0 for ever,
-    // which is indistinguishable from a clean power-on.
-    put_u16(b, 28, (uint16_t)esp_reset_reason());
-    put_u32(b, 30, millis());
-    put_u32(b, 34, (uint32_t)esp_get_free_heap_size());
-    seal(b, SIZE_STATUS);
-    g_status->setValue(b, SIZE_STATUS);
-  }
+  // The same reset reason as the boot-time copy. Without repacking here the
+  // value would survive exactly one telemetry push and then read 0 for ever,
+  // which is indistinguishable from a clean power-on.
+  publishStatus();
 }
 
 void Ble::setStreamRateMs(uint16_t ms) {
