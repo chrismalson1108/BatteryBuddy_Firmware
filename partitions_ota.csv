@@ -14,7 +14,7 @@
 # cost a build on 2026-09-25. Everything compiled and linked; only the
 # size-check step, which is the first thing to read the CSV, failed. macOS and
 # Linux default to UTF-8 and are entirely happy with it, so this cannot be
-# reproduced on the machine that wrote it. scripts/check-ascii.py fails the
+# reproduced on the machine that wrote it. scripts/check_ascii.py fails the
 # build early if it comes back.
 #
 # !! spiffs KEEPS ITS OFFSET AND SIZE (0x310000, 0xE0000). That is not a
@@ -28,8 +28,12 @@
 # image would be rewriting the map underneath itself. Every flash after this
 # one can be over the air.
 #
-# App is 1.24 MB today, so a 1.5 MB slot is 81% full and leaves ~260 KB. The
-# build fails loudly if an image outgrows it, which is the correct failure -
+# Measured 2026-10-01 on 0.27.1: firmware.bin is 1,334,000 bytes (1.33 MB), 85 %
+# of the 1.5 MiB (0x180000 = 1,572,864 byte) slot, leaving about 239 KB. That
+# figure goes stale with every feature - re-measure it (the size line at the end
+# of a `pio run`) rather than trusting it, and do not write a new percentage here
+# that nobody measured. The build fails loudly if an image outgrows it, which is
+# the correct failure -
 # silently overflowing into app1 would corrupt the fallback image that exists
 # to rescue a bad update.
 #

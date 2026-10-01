@@ -7,11 +7,22 @@ deliver - it fails in the user's hand, halfway through a BLE transfer, in a car
 park. An object with no row is invisible and costs 1.2 MB of storage. Only one
 of those two is worth avoiding.
 
-The sha256 is computed here from the exact bytes uploaded and is not
-decoration: the device checks it before swapping partitions. BLE delivers the
-image in hundreds of chunks over minutes, and a truncated transfer that still
-boots is how a board is bricked in an engine bay. The length alone does not
-catch it.
+Two integrity values are recorded, and they do different jobs - do not confuse
+them:
+
+  crc32   is the check the DEVICE performs. It is computed here from the exact
+          bytes uploaded, the app hands it to the board in OtaBegin, and the
+          board streams a CRC-32 over the image as it arrives and refuses to
+          swap partitions on a mismatch. BLE delivers the image in hundreds of
+          chunks over minutes, and a truncated transfer that still boots is how
+          a board is bricked in an engine bay; the length alone does not catch
+          it. This is the only check the board makes.
+  sha256  is PROVENANCE, not verification. It names the exact bytes a row refers
+          to (it is also in the object path) so a published release can be
+          matched to a build artifact later. The device never sees it and does
+          not check it, so a row's sha256 protects nothing in the field. Neither
+          value is a signature: both are computed by whoever holds the upload
+          key, so they catch corruption, not tampering.
 """
 
 import binascii

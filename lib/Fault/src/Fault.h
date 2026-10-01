@@ -16,7 +16,9 @@
 enum class FaultId : uint8_t {
   TempSense,   // P3T1755 not responding on I2C
   Ble,         // BLE stack failed to start
-  Adc,         // external ADC (reserved - driver TODO)
+  Adc,         // ADS131M02: set by AdcSense (begin() and every poll()) while the part
+               // is not answering, and while a polled frame is rejected or stale; it
+               // clears itself the moment good frames return. Not latched.
   Count
 };
 
