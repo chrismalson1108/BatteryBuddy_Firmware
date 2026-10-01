@@ -7,6 +7,7 @@
 #include <esp_partition.h>
 
 #include "../lib/Log/src/Log.h"
+#include "Crc32.h"   // ota::crc32Update - the one copy, which test/crc_vectors.cpp tests
 
 namespace ota {
 namespace {
@@ -53,16 +54,6 @@ BootReport report(BootEvent e, uint8_t slot, uint32_t boots) {
   r.slot  = slot;
   r.boots = (uint8_t)(boots > 255 ? 255 : boots);
   return r;
-}
-
-/** CRC-32 (IEEE), computed as the image streams so a bad transfer is caught. */
-uint32_t crc32Update(uint32_t crc, const uint8_t *d, size_t n) {
-  crc = ~crc;
-  while (n--) {
-    crc ^= *d++;
-    for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (-(int32_t)(crc & 1)));
-  }
-  return ~crc;
 }
 
 /** Put the counter back to what it was before finish() armed it. */

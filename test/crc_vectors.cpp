@@ -1,18 +1,18 @@
 // The OTA checksum. A wrong polynomial or init silently rejects every good
 // image, which looks exactly like a flaky Bluetooth link.
 //   c++ -std=c++17 -O1 -Wall -o /tmp/crcv test/crc_vectors.cpp && /tmp/crcv
+//
+// ⚠️ THIS TESTS THE CODE THAT SHIPS. It used to test its own static COPY of
+// crc32Update, pasted from Ota.cpp - so a typo in the polynomial in Ota.cpp
+// would have rejected every real update while this suite stayed green. Both
+// now include src/Crc32.h, and a one-digit mutation of the polynomial there
+// (0xEDB88320 -> 0xEDB88321) fails the canonical vector below.
+#include "../src/Crc32.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 
-static uint32_t crc32Update(uint32_t crc, const uint8_t *d, size_t n) {
-  crc = ~crc;
-  while (n--) {
-    crc ^= *d++;
-    for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (-(int32_t)(crc & 1)));
-  }
-  return ~crc;
-}
+using ota::crc32Update;
 
 int main() {
   int fails = 0;
