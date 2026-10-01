@@ -1,0 +1,83 @@
+// The gate finishCrank applies before a record is allowed to exist, asserted
+// against the REAL records that made it necessary.
+//   g++ -std=gnu++17 -O1 -Wall -Wextra -I src -I lib test/crankgate_vectors.cpp -o /tmp/cg && /tmp/cg
+//
+// WHAT THIS EXISTS TO STOP. On 2026-09-26 (device 441d644f7402) the board
+// stored ten records and three of them were cranks. #1-3 were the ADC returning
+// zero counts; #5-8 were accessory transients WHILE DRIVING, measured against
+// the alternator's 13.1-13.25 V and yielding 32-60 mOhm against a genuine 9.3.
+// They were synced, shown, and fed into the health figure. The gate in
+// CrankGate.h removed them - and until this file nothing tested it: lowering
+// kMinCrankAmps from 50 A to 5 A passed all eleven host suites, because none of
+// them could include Sampler.cpp. The rows below were read back from
+// crank_events, not made up.
+#include "../src/CrankGate.h"
+#include <cstdio>
+#include <cmath>
+
+static int fails = 0;
+static const char* name(crank::Reject r) { return crank::rejectName(r); }
+static void is(const char* what, crank::Reject got, crank::Reject want) {
+  const bool ok = got == want;
+  if (!ok) fails++;
+  std::printf("%-62s got %-18s want %-18s %s\n", what, name(got), name(want),
+              ok ? "ok" : "FAIL");
+}
+
+int main() {
+  using crank::Reject;
+  using crank::gate;
+
+  std::printf("--- the seven false records of 2026-09-26, as stored ---\n");
+  // (i_at_vmin, v_rest, v_min). #1-3: the ADC reading zeros. The draw test
+  // fires first because it is evaluated first; the v_min test would also have.
+  is("#1  ADC zeros  i -0.18  rest 12.063  min 0.002", gate(-0.183821f, 12.062902f, 0.002117f), Reject::NoStarter);
+  is("#2  ADC zeros  i -0.20  rest 12.086  min 0.017", gate(-0.2f,      12.086356f, 0.017f),    Reject::NoStarter);
+  is("#3  ADC zeros  i -0.20  rest 12.080  min 0.002", gate(-0.2f,      12.079567f, 0.002f),    Reject::NoStarter);
+  // #5-8: driving. Small draws AND an alternator rest - both tests would fire.
+  is("#5  driving    i -12.5  rest 13.253  min 12.502", gate(-12.538006f, 13.253468f, 12.501909f), Reject::NoStarter);
+  is("#6  driving    i -16.1  rest 13.085  min 12.540", gate(-16.1f,      13.084606f, 12.54f),     Reject::NoStarter);
+  is("#7  driving    i -19.2  rest 13.150  min 12.528", gate(-19.150259f, 13.150047f, 12.528123f), Reject::NoStarter);
+  is("#8  driving    i -22.8  rest 13.251  min 12.388", gate(-22.797062f, 13.250541f, 12.387556f), Reject::NoStarter);
+
+  std::printf("\n--- each test stands on its own: the rows again, with the earlier test passed ---\n");
+  // A starter-sized draw with the same rest and minimum. If the draw test were
+  // the only one, a big accessory load while driving would be a crank.
+  is("#5  rest 13.253 with a 600 A draw -> engine was running", gate(-600.0f, 13.253468f, 12.501909f), Reject::EngineRunning);
+  is("#6  rest 13.085 with a 600 A draw -> engine was running", gate(-600.0f, 13.084606f, 12.54f),     Reject::EngineRunning);
+  is("#7  rest 13.150 with a 600 A draw -> engine was running", gate(-600.0f, 13.150047f, 12.528123f), Reject::EngineRunning);
+  is("#8  rest 13.251 with a 600 A draw -> engine was running", gate(-600.0f, 13.250541f, 12.387556f), Reject::EngineRunning);
+  is("#1  min 0.002 with a 600 A draw -> impossible v_min",     gate(-600.0f, 12.062902f, 0.002117f),  Reject::ImpossibleVmin);
+  is("#2  min 0.017 with a 600 A draw -> impossible v_min",     gate(-600.0f, 12.086356f, 0.017f),     Reject::ImpossibleVmin);
+
+  std::printf("\n--- the genuine cranks are kept ---\n");
+  is("441d645096ae #1  12.330 / 6.971 / -592.6 A (firmwareRoundTrip)", gate(-592.6f, 12.329679f, 6.971f), Reject::None);
+  is("441d644f7402 #4  12.071 / 6.502 / -599.3 A",                     gate(-599.3f, 12.070623f, 6.502f), Reject::None);
+  is("441d644f7402 #9  12.026 / 6.618 / -570.4 A",                     gate(-570.4f, 12.025902f, 6.618f), Reject::None);
+  is("441d644f7402 #10 12.100 / 6.814 / -606.1 A",                     gate(-606.1f, 12.099631f, 6.814f), Reject::None);
+
+  std::printf("\n--- the boundaries, exactly where finishCrank has always put them ---\n");
+  is("draw 49.9 A  -> rejected",                 gate(-49.9f, 12.4f, 8.0f), Reject::NoStarter);
+  is("draw 50.0 A  -> kept (|i| < 50 rejects)",  gate(-50.0f, 12.4f, 8.0f), Reject::None);
+  is("draw +49.9 A -> rejected (magnitude)",     gate( 49.9f, 12.4f, 8.0f), Reject::NoStarter);
+  is("draw +50.0 A -> kept (magnitude)",         gate( 50.0f, 12.4f, 8.0f), Reject::None);
+  is("rest 13.00 V -> kept (> 13.0 rejects)",    gate(-600.0f, 13.00f, 8.0f), Reject::None);
+  is("rest 13.01 V -> engine was running",       gate(-600.0f, 13.01f, 8.0f), Reject::EngineRunning);
+  is("v_min 3.99 V -> impossible",               gate(-600.0f, 12.4f, 3.99f), Reject::ImpossibleVmin);
+  is("v_min 4.00 V -> kept (< 4.0 rejects)",     gate(-600.0f, 12.4f, 4.00f), Reject::None);
+
+  std::printf("\n--- non-finite inputs ---\n");
+  // A NaN rest is NOT a reason to reject: finishCrank falls back to the filter
+  // when the pre-window is short, and the record's own flags say how soft the
+  // rest is. Changing this would be a behaviour change, not a test.
+  is("rest NaN   -> kept (only a FINITE rest above 13 V rejects)", gate(-600.0f, NAN, 8.0f), Reject::None);
+  is("v_min NaN  -> impossible (fails closed)",                    gate(-600.0f, 12.4f, NAN), Reject::ImpossibleVmin);
+  is("v_min +inf -> impossible (fails closed)",                    gate(-600.0f, 12.4f, INFINITY), Reject::ImpossibleVmin);
+  // The sampler drops any conversion with a non-finite current before it gets
+  // here, so this is unreachable on the board; it is pinned so that a draw
+  // nobody measured can never be read as a starter.
+  is("draw NaN   -> no starter (fails closed)",                    gate(NAN, 12.4f, 8.0f), Reject::NoStarter);
+
+  std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);
+  return fails ? 1 : 0;
+}
