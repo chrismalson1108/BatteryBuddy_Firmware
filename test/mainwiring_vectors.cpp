@@ -169,6 +169,33 @@ int main() {
           has(mainCpp, "est::sohRatioPct(g_r0_smoothed, rNew)"));
   }
 
+  std::puts("\n-- fw-final: comments that would mislead the next diagnosis --");
+  {
+    // ⚠️ A CODE COMMENT IS WHERE THE NEXT SESSION STARTS ITS DIAGNOSIS. Ble.cpp
+    // named the SetTime/NVS path "the first suspect" for the ~13 s resets;
+    // docs/RESET_INVESTIGATION_2026-10-01.md refuted that from data (the
+    // resets also follow periodic syncs that send no SetTime). Three wrong
+    // diagnoses have already shipped on one fault in this project.
+    const std::string ble = readAll("lib/Ble/src/Ble.cpp");
+    const std::string est = readAll("src/Estimate.h");
+    boolv("lib/Ble/src/Ble.cpp and src/Estimate.h readable",      !ble.empty() && !est.empty());
+    boolv("Ble.cpp no longer calls SetTime/NVS 'the first suspect'", !has(ble, "first suspect"));
+    boolv("...and points at docs/RESET_INVESTIGATION_2026-10-01.md",
+          has(ble, "docs/RESET_INVESTIGATION_2026-10-01.md"));
+    boolv("...and says the block is hygiene, not the reset's cause",
+          has(ble, "hygiene") && has(ble, "periodic sync"));
+    // Estimate.h claimed sohGate was "the app's isMeasurementGrade, in the
+    // same order". It is not: the board refuses cold cranks (tempC <= 0 C)
+    // that the app admits and normalises. The gate is NOT changed here (a
+    // product decision recorded in OPEN_WORK); only the claim is.
+    boolv("Estimate.h no longer claims sohGate is the app's gate 'in the same order'",
+          !has(est, "isMeasurementGrade, in the same order"));
+    boolv("...and states the cold-crank divergence",
+          has(est, "NOT THE APP'S GATE") && has(est, "admits and") && has(est, "normalises cold cranks"));
+    boolv("the board's Cold refusal itself is unchanged (tempC <= 0.0f -> Cold)",
+          has(est, "if (tempC <= 0.0f)                           return SohGate::Cold;"));
+  }
+
   std::puts("\n-- Sampler.cpp (wave-2 hand-off): seq seed and the busy-scratch message --");
   boolv("Sampler::begin seeds g_seq from BOTH rings",
         has(functionBody(sampler, "bool SamplerClass::begin() {"), "Store.highestMetaSeq()"));

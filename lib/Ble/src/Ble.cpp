@@ -86,11 +86,16 @@ static void notifyOtaStatus();   // defined with the OTA block, below
  * Five command paths used to do exactly that inside onWrite: SetTime wrote the
  * clock floor to NVS on EVERY connect, ClearCranks deleted a LittleFS file that
  * the sampler task may have been writing, the two watermarks and the
- * commissioning wrote NVS too (W1-021, W2-015). The live 0.25.0 data has the
- * board dying 10-11 s after a sync STARTS whatever the transfer size, and the
- * one long-lived session was on a boot where NVS had failed to open - so the
- * SetTime/NVS path is the first suspect, and this block is how it is removed
- * from the callback entirely.
+ * commissioning wrote NVS too (W1-021, W2-015). This block takes all of it
+ * off the Bluedroid task: a callback only records the request. That is
+ * hygiene - no flash or NVS work, and nothing that waits, on the BT host.
+ *
+ * ⚠️ IT IS NOT THE FIX FOR THE ~13 s RESETS. This comment once named the
+ * SetTime/NVS path as the likely cause; the investigation refuted that -
+ * the resets also follow the app's periodic sync, which sends no SetTime and
+ * writes no NVS. Their cause is unproven. Read
+ * docs/RESET_INVESTIGATION_2026-10-01.md before attributing a reset to any
+ * path here.
  *
  * Protocol: the VALUE is written before the FLAG (both volatile; the reader
  * reads the flag, then the value). Two requests of the same kind before a
