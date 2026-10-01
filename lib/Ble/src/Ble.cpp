@@ -117,8 +117,14 @@ struct BulkXfer {
   const uint8_t *data = nullptr;
   size_t         len  = 0;
 
-  // Log scan.
-  uint32_t since = 0, until = 0, rows_total = 0, row = 0, in_window = 0;
+  // Log scan. `base` is the ring's oldest row LATCHED when the transfer was
+  // armed (Store::logOldestRow); every read goes through readLogFrom(base, ..)
+  // so a ring that wraps under a ~20-pass transfer is refused (FRAME_ERROR 4)
+  // rather than silently serving the next row under the old index (W1-004).
+  uint32_t since = 0, until = 0, rows_total = 0, row = 0, in_window = 0, base = 0;
+  // A waveform transfer streams straight out of Store.scratch() for ~22
+  // passes, so it HOLDS the buffer (Store.holdScratch) until it ends - any end.
+  bool holds_scratch = false;
   // The frame-boundary carry: frames must not restart at a batch boundary, or
   // the stream has more frames than the header announced and the tail is lost.
   // The arithmetic is BulkStage.h's, where the host suite drives it.
@@ -126,9 +132,21 @@ struct BulkXfer {
 
   uint16_t chunks = 0, chunk = 0;
 
-  void reset() { phase = Phase::Idle; data = nullptr; len = 0; st.reset(); }
+  void reset() { phase = Phase::Idle; data = nullptr; len = 0; st.reset(); holds_scratch = false; }
 };
 static BulkXfer g_xfer;
+
+/**
+ * Every way a transfer ends goes through here: End frame, abort, disconnect,
+ * refused read. ⚠️ THE SCRATCH HOLD IS RELEASED HERE AND NOWHERE ELSE, so the
+ * three exits cannot disagree about it. Freeing the buffer is NOT done -
+ * re-mallocing 32 KB on a heap Bluedroid is fragmenting is how the next
+ * malloc fails (W1-020); the one-time allocation stays, only the hold lifts.
+ */
+static void endTransfer() {
+  if (g_xfer.holds_scratch) Store.releaseScratchHold();
+  g_xfer.reset();
+}
 /** Set by the BLE task on BULK_ABORT; honoured by loopTask in pumpBulk. */
 static volatile bool g_bulk_cancel = false;
 /** Set by the BLE task on CMD_ZERO_CURRENT; performed by loopTask in poll(). */
@@ -833,6 +851,32 @@ static void sendBulkBuffer(const uint8_t *data, size_t n) {
   g_xfer.phase   = BulkXfer::Phase::Header;
 }
 
+/** Refuse a request: one FRAME_ERROR with a BULK_ERR_* code, on a fresh xferId. */
+static void sendBulkError(uint8_t code) {
+  ++g_xfer_id;
+  sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+}
+
+/**
+ * readLogFrom() returned 0 at `row`. Was that the end of the log, or did the
+ * ring's oldest slot move away from the latched base (W1-004)?
+ *
+ * ⚠️ REFUSE, DO NOT RE-DERIVE. A row the cursor could still name has been
+ * overwritten, so "row k" now means a different row: continuing would skip one
+ * sample per overwrite with every CRC valid. The app retries once from a fresh
+ * latch (bleTransport.ts). Sent on the CURRENT xferId so the app ties the
+ * error to the transfer it is assembling, then the transfer ends.
+ */
+static bool logStillAt(uint32_t row) {
+  if (row >= g_xfer.rows_total) return true;           // simply the end
+  LOG("BLE: bulk samples - the log ring moved under the transfer at row", row,
+      "of", g_xfer.rows_total, "- refused, the app retries from a fresh latch");
+  const uint8_t code = BULK_ERR_LOG_MOVED;
+  sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+  endTransfer();
+  return false;
+}
+
 /**
  * Move one transfer forward by at most kBulkBudgetMs, then return to loop().
  *
@@ -845,13 +889,13 @@ static bool pumpBulk() {
   if (g_bulk_cancel) {
     g_bulk_cancel = false;
     if (g_xfer.phase != BulkXfer::Phase::Idle) LOG("BLE: bulk transfer aborted by the app");
-    g_xfer.reset();
+    endTransfer();
     return false;
   }
   if (g_xfer.phase == BulkXfer::Phase::Idle) return false;
   // A disconnect mid-transfer: drop the cursor rather than notifying into a
-  // closed link for the rest of the log.
-  if (!g_connected) { g_xfer.reset(); return false; }
+  // closed link for the rest of the log - and let go of the scratch.
+  if (!g_connected) { endTransfer(); return false; }
 
   const uint32_t started = millis();
   // Unsigned subtraction, so the 49.7-day millis() wrap needs no special case.
@@ -871,12 +915,16 @@ static bool pumpBulk() {
           g_xfer.phase  = BulkXfer::Phase::Header;
           break;
         }
-        const uint16_t got = Store.readLog(g_xfer.row, probe, 64);
-        if (!got) { g_xfer.row = g_xfer.rows_total; break; }
-        for (uint16_t i = 0; i < got; ++i)
+        const size_t got = Store.readLogFrom(g_xfer.base, g_xfer.row, probe, 64);
+        if (!got) {
+          if (!logStillAt(g_xfer.row)) return false;   // the ring moved: refused, transfer over
+          g_xfer.row = g_xfer.rows_total;              // the end of the log
+          break;
+        }
+        for (size_t i = 0; i < got; ++i)
           if (probe[i].epoch_s >= g_xfer.since && probe[i].epoch_s <= g_xfer.until)
             ++g_xfer.in_window;
-        g_xfer.row += got;
+        g_xfer.row += (uint32_t)got;
         break;
       }
 
@@ -917,13 +965,17 @@ static bool pumpBulk() {
           // wantRows: compact the carried remainder to the front, then append a batch.
           st.compact();
           LogSample rows[64];
-          const uint16_t got = Store.readLog(g_xfer.row, rows, 64);
-          if (!got) { g_xfer.row = g_xfer.rows_total; break; }
+          const size_t got = Store.readLogFrom(g_xfer.base, g_xfer.row, rows, 64);
+          if (!got) {
+            if (!logStillAt(g_xfer.row)) return false;
+            g_xfer.row = g_xfer.rows_total;
+            break;
+          }
           uint16_t kept = 0;
-          for (uint16_t i = 0; i < got; ++i)
+          for (size_t i = 0; i < got; ++i)
             if (rows[i].epoch_s >= g_xfer.since && rows[i].epoch_s <= g_xfer.until)
               rows[kept++] = rows[i];
-          g_xfer.row += got;
+          g_xfer.row += (uint32_t)got;
           if (kept) st.append(rows, kept);   // always fits: one batch after compact()
         }
         break;
@@ -932,7 +984,7 @@ static bool pumpBulk() {
       case BulkXfer::Phase::End:
         sendBulkFrame(FRAME_END, g_xfer.chunks, g_xfer.chunks, nullptr, 0);
         LOG("BLE: bulk transfer done -", (uint32_t)g_xfer.chunks, "chunks");
-        g_xfer.reset();
+        endTransfer();
         return false;
 
       case BulkXfer::Phase::Idle:
@@ -991,37 +1043,49 @@ static void serviceBulk() {
   }
 
   if (op == BULK_CRANK_WAVEFORM) {
-    // The shared heap scratch: 32.9 KB fits neither this task's stack nor a
-    // third static record in dram0_0_seg.
-    CrankRecord *cp = Store.scratch();
-    if (!cp) {
-      LOG("BLE: no scratch buffer for the waveform");
-      const uint8_t code = 2;
-      ++g_xfer_id;
-      sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
-      return;
-    }
-    CrankRecord &c = *cp;
-    bool found = false;
-    // The flash ring is deeper than the RAM ring, so this bound has to be the
-    // bigger of the two or a waveform the app can SEE in the list comes back
-    // "no crank with that seq" - and the app then tells the user the event was
-    // "recorded before the app connected", a cause it never observed.
-    for (uint8_t i = 0; i < kMaxCranksOnDisk; ++i) {
-      if (Store.loadCrank(i, &c) && c.seq == g_bulk_a0) { found = true; break; }
+    // ⚠️ ONE ORDERING PASS AND ONE RECORD, NOT TWELVE OF EACH. This used to loop
+    // loadCrank(i) over the whole ring comparing seq - each call re-sorting the
+    // twelve slots and reading a 32.9 KB record - so a seq no longer on the
+    // device (the normal case once the phone's history is deeper than twelve)
+    // cost 156 file opens and 394 KB of flash reads inside one loop() pass
+    // (W1-019). findSlotBySeq reads the twelve 96-byte metas and names the
+    // slot; loadCrankBySlot reads that one record.
+    const int slot = Store.findSlotBySeq(g_bulk_a0);
+    if (slot < 0) {
       // ⚠️ NO RAM FALLBACK HERE. The ring holds CrankMeta, which has no
       // waveform at all, so serving one from it would send an empty trace and
       // the app would draw a flat line rather than reporting a failure.
-    }
-    if (!found) {
       LOG("BLE: bulk waveform - no crank with seq", g_bulk_a0);
-      const uint8_t code = 1;
-      ++g_xfer_id;
-      sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+      sendBulkError(BULK_ERR_NO_CRANK);
       return;
     }
+    // The shared heap scratch: 32.9 KB fits neither this task's stack nor a
+    // third static record in dram0_0_seg. nullptr while another transfer holds
+    // it (cannot happen here - pumpBulk returned idle) or the heap refused it.
+    CrankRecord *cp = Store.scratch();
+    if (!cp) {
+      LOG("BLE: no scratch buffer for the waveform");
+      sendBulkError(BULK_ERR_NO_SCRATCH);
+      return;
+    }
+    if (!Store.loadCrankBySlot((uint32_t)slot, cp)) {
+      // ⚠️ FOUND BUT REFUSED. The meta named the seq, the full read failed
+      // crankMetaSane() (a `points` past kWaveformPoints, a torn slot) or the
+      // file read itself. A clamped count would stream part record, part
+      // neighbouring heap, as a measurement (W1-018); the app says "the device
+      // refused a corrupt record" instead and does not retry.
+      LOG("BLE: bulk waveform - slot", slot, "holds seq", g_bulk_a0, "but the record failed validation");
+      sendBulkError(BULK_ERR_RECORD_INVALID);
+      return;
+    }
+    const CrankRecord &c = *cp;
     LOG("BLE: bulk waveform for crank #", c.seq, "-", c.points, "points");
     sendBulkBuffer((const uint8_t *)c.wave, (size_t)c.points * sizeof(WaveformPoint));
+    // ⚠️ AFTER sendBulkBuffer, WHICH reset()s THE TRANSFER FIRST. Set before
+    // it, the hold would be cleared by the very call that arms the stream it
+    // protects. Not on the error returns above either: nothing streams there.
+    Store.holdScratch();
+    g_xfer.holds_scratch = true;
     return;
   }
 
@@ -1040,6 +1104,7 @@ static void serviceBulk() {
     g_xfer.since      = g_bulk_a0;
     g_xfer.until      = g_bulk_a1 ? g_bulk_a1 : 0xFFFFFFFFu;
     g_xfer.rows_total = Store.logRows();
+    g_xfer.base       = Store.logOldestRow();   // latched once; see BulkXfer::base
     g_xfer.row        = 0;
     g_xfer.in_window  = 0;
     g_xfer.phase      = BulkXfer::Phase::Probe;

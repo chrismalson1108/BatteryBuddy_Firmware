@@ -23,6 +23,7 @@
 #include <cstring>
 #include <cstdint>
 #include <vector>
+#include <string>
 
 static int fails = 0;
 static void eq(const char* what, long got, long want) {
@@ -143,8 +144,52 @@ static void metaScenario(const char* name, const std::vector<int>& per_batch) {
   checkStream(frames, bytes, chunks);
 }
 
+// ⚠️ SOURCE-TEXT PINS ON Ble.cpp, because the bulk arms call Store and
+// Bluedroid and cannot run here. Each names a call the transfer MUST make (or
+// must not), so the next person who reintroduces the twelve-full-record scan or
+// the index-based log read gets a failing suite rather than a slow phone. Read
+// from the tree root (where the gate runs) or next to the test.
+static std::string bleSource() {
+  const char* paths[] = { "lib/Ble/src/Ble.cpp", "../lib/Ble/src/Ble.cpp" };
+  for (const char* p : paths) {
+    FILE* f = std::fopen(p, "rb");
+    if (!f) continue;
+    std::string s; char buf[4096]; size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+    std::fclose(f);
+    return s;
+  }
+  return "";
+}
+
 int main() {
-  std::printf("=== full batches: 768 B each, already frame-aligned ===\n");
+  std::printf("=== Ble.cpp's bulk arms, pinned as source text ===\n");
+  {
+    const std::string s = bleSource();
+    yes("Ble.cpp was found and read", !s.empty());
+    // FW-03: one ordering pass, one record (W1-019).
+    yes("waveform: Store.findSlotBySeq() names the slot", s.find("Store.findSlotBySeq(") != std::string::npos);
+    yes("waveform: ONE Store.loadCrankBySlot(), never a loadCrank(i) scan",
+        s.find("Store.loadCrankBySlot(") != std::string::npos && s.find("Store.loadCrank(") == std::string::npos);
+    yes("a refused record answers FRAME_ERROR BULK_ERR_RECORD_INVALID", s.find("BULK_ERR_RECORD_INVALID") != std::string::npos);
+    // FW-03: the scratch is HELD for the transfer (W1-017), set AFTER arming
+    // and released at every end.
+    yes("Store.holdScratch() after sendBulkBuffer()",
+        s.find("Store.holdScratch()") != std::string::npos
+        && s.find("Store.holdScratch()") > s.find("sendBulkBuffer((const uint8_t *)"));
+    yes("Store.releaseScratchHold() is called", s.find("Store.releaseScratchHold()") != std::string::npos);
+    yes("Store.scratch() returning nullptr answers BULK_ERR_NO_SCRATCH", s.find("BULK_ERR_NO_SCRATCH") != std::string::npos);
+    // W1-004: the samples scan reads under a latched base, and a moved ring is
+    // FRAME_ERROR 4 rather than a silently skipped row.
+    yes("samples: Store.logOldestRow() latched at arm", s.find("Store.logOldestRow()") != std::string::npos);
+    yes("samples: Store.readLogFrom(), never Store.readLog() by bare index",
+        s.find("Store.readLogFrom(") != std::string::npos && s.find("Store.readLog(") == std::string::npos);
+    yes("a moved ring answers FRAME_ERROR BULK_ERR_LOG_MOVED", s.find("BULK_ERR_LOG_MOVED") != std::string::npos);
+    yes("no bare error-code literals: every FRAME_ERROR uses a BULK_ERR_* name",
+        s.find("const uint8_t code = 1;") == std::string::npos && s.find("const uint8_t code = 2;") == std::string::npos);
+  }
+
+  std::printf("\n=== full batches: 768 B each, already frame-aligned ===\n");
   scenario("four full batches", {64, 64, 64, 64});
 
   std::printf("\n=== the case that truncated: filtered batches of varying size ===\n");
