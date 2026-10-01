@@ -624,6 +624,12 @@ static void pollEstimators() {
     rs.ratedCca     = g_battery_cca > 0.0f ? g_battery_cca : NAN;
     rs.capacityAh   = capacityAhForWire();   // bytes 73-74: the Ah the counter divides by
     rs.anchored     = g_soc.anchored() ? 1 : 0;
+    // Bytes 100-103: the heap's low-water mark since boot. The free heap in
+    // DeviceInfo is the figure at the instant of the read, which a 32.9 KB
+    // scratch allocation or a Bluedroid burst can move by tens of KB between
+    // two reads; the minimum is the number that says how close the board came
+    // to a failed malloc (W1-016..020). 0 = not reported, as older boards send.
+    rs.minFreeHeap  = esp_get_minimum_free_heap_size();
     // Byte 3 on the wire: the classifier's state, so the app sees the SAME
     // state the telemetry flags were derived from (cross:X-05) - before this
     // the phone inferred "running" and "at rest" from a voltage threshold and
