@@ -72,6 +72,14 @@ class TempSenseClass {
   // status block when TempC moves or the link state changes. Quiet otherwise.
   void poll();
 
+  // Whether poll() prints its status block on a change. The READ must happen
+  // whatever `mon` says - the estimators' temperature is cachedCelsius(), and
+  // gating poll() on the monitor froze it at the bench value for a whole
+  // `mon off` drive - so main.cpp calls poll() every pass and hands the
+  // monitor flag to this instead. Default on, the behaviour before it existed.
+  // Faults are raised either way; only the printing is gated.
+  void setVerbose(bool on) { verbose_ = on; }
+
   void printStatus();        // the ---- separated debug block, unconditional
   void printConfig();        // decode the Conf register
 
@@ -82,6 +90,7 @@ class TempSenseClass {
   float    lastLogC_ = NAN;   // last temperature printStatus() reported
   float    lastC_    = NAN;   // last value poll() fetched - see cachedCelsius()
   uint32_t lastPollMs_ = 0;   // poll() rate-limit clock
+  bool     verbose_ = true;   // print on change - see setVerbose()
 
   bool ok();                  // dev_ != null && ping(); updates online_
   uint16_t convDelayMs();     // wait for one conversion, from the R1:R0 bits

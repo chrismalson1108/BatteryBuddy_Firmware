@@ -321,7 +321,11 @@ void ConsoleClass::dispatch(char *line) {
     if (arg && is(arg, "off")) monitor_ = false;
     else if (arg && is(arg, "on")) monitor_ = true;
     else { LOG("usage: mon on | mon off"); return; }
-    LOG("Background 1 Hz logging:", monitor_ ? "on" : "off");
+    // The PRINTING pauses, nothing else may: `mon off` once froze the
+    // temperature every estimator used, because the sensor read lived inside
+    // the same gate as the logging. main.cpp keeps the reads running.
+    LOG("Background 1 Hz printing:", monitor_ ? "on" : "off",
+        "- measurement carries on either way");
     return;
   }
 
@@ -452,7 +456,8 @@ void ConsoleClass::help() const {
   LOG("  standby/wake refuse until `sampler stop`.");
   LOG("led r|g|b|off  one channel hard, or 'off' to hold it DARK for meter work");
   LOG("led auto       give the LED back to StatusLed (faults light up again)");
-  LOG("mon on|off     pause/resume the 1 Hz background logging");
+  LOG("mon on|off     pauses the background PRINTING (1 Hz status lines);");
+  LOG("               measurement, temperature and logging to flash carry on");
   LOG("sampler | agg  live aggregates: Vmin/Vmax/Imin/Imax, charge, sample rate");
   LOG("crank          list stored cranks");
   LOG("crank csv      every stored crank as one CSV table (the report export)");

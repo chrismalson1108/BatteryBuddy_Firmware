@@ -225,7 +225,9 @@ void TempSenseClass::poll() {
 
   if (up != online_) {          // report either transition once
     online_ = up;
-    printStatus();              // re-probes; leaves online_ authoritative
+    // printStatus() re-probes and leaves online_ authoritative; quiet, the
+    // ping above is the answer.
+    if (verbose_) printStatus();
   }
   Fault.set(FaultId::TempSense, !online_);   // red status LED matches what we logged
 
@@ -251,7 +253,7 @@ void TempSenseClass::poll() {
   // blocks whichever task asks next - which can be the sampler, inside
   // finishCrank, under the watchdog.
   lastC_ = c;
-  if (isnan(lastLogC_) || fabsf(c - lastLogC_) >= kLogDeadbandC)
+  if (verbose_ && (isnan(lastLogC_) || fabsf(c - lastLogC_) >= kLogDeadbandC))
     printStatus();
 }
 

@@ -10,7 +10,8 @@
 //   zero            re-zero the current channel (NO current must be flowing)
 //   standby / wake  ADC low-power state
 //   led r|g|b|off   drive one RGB channel hard, to compare brightness
-//   mon on|off      pause the 1 Hz background logging so output stays readable
+//   mon on|off      pause the 1 Hz background PRINTING so output stays readable
+//                   (measurement carries on - only the printing is gated)
 //   scan            I2C bus scan
 //
 //   void setup() { Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B); }
