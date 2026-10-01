@@ -7,6 +7,7 @@
 #include "../../../src/Live.h"
 #include "../../../src/Version.h"
 #include "../../../src/Ota.h"
+#include "../../../src/CrashReport.h"   // crash::BleScope on every callback and notify; the DeviceInfo report
 
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -224,6 +225,7 @@ static BulkXfer g_xfer;
 static void endTransfer() {
   if (g_xfer.holds_scratch) Store.releaseScratchHold();
   g_xfer.reset();
+  crash::bulkReq(0);   // nothing in flight; the request's time stamp is kept (CrashReport.h)
 }
 /** Set by the BLE task on BULK_ABORT; honoured by loopTask in pumpBulk. */
 static volatile bool g_bulk_cancel = false;
@@ -309,8 +311,18 @@ static void publishConfig() {
   chr->setValue(b, SIZE_CONFIG);
 }
 
+/* -------------------------------------------------------------------------- *
+ * ⚠️ EVERY CALLBACK BELOW OPENS WITH A crash::BleScope, AND SO DOES EVERY
+ * notify(). These run on the Bluedroid host task (core 0); a watchdog death
+ * while one of them is busy is reported with the phase it set, and the scope
+ * guard restores the previous phase on every return path - a callback that
+ * returned from six places with a bare store at the top would leave a stale
+ * phase behind and the report would name the wrong callback for the next
+ * death. test/wire_vectors.cpp pins the guard as the first statement of each.
+ * -------------------------------------------------------------------------- */
 class ConfigCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
+    crash::BleScope scope(crash::BP_ConfigWrite);
     std::string v = chr->getValue();
     if (v.size() < SIZE_CONFIG) { publishConfig(); return; }
     const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
@@ -345,7 +357,11 @@ static volatile bool     g_notify_fail_logged = false;
 
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override {
+    crash::BleScope scope(crash::BP_OnConnect);
     g_connected = true;
+    // The crumbs' clock for "how long after the connect did it die": every
+    // sync starts within a second of this, and the deaths come ~11 s later.
+    crash::connected(true);
     // ⚠️ A REQUEST PARKED BY THE LAST SESSION MUST NOT BE SERVICED AGAINST THIS
     // ONE. The phone writes BULK_CTRL (a WRITE_NR, accepted at once) and the
     // link drops before loopTask's next serviceBulk(); on reconnect the stale
@@ -362,7 +378,9 @@ class ServerCallbacks : public BLEServerCallbacks {
     LOG("BLE: app connected");
   }
   void onDisconnect(BLEServer *) override {
+    crash::BleScope scope(crash::BP_OnDisconnect);
     g_connected = false;
+    crash::connected(false);
     g_need_adv  = true;
     // The parked request dies with the session. ⚠️ NOT g_bulk_cancel = true:
     // it is consumed by pumpBulk, which does not run while disconnected, so it
@@ -384,6 +402,7 @@ class NotifyStatusCallbacks : public BLECharacteristicCallbacks {
  public:
   explicit NotifyStatusCallbacks(const char *what) : what_(what) {}
   void onStatus(BLECharacteristic *, Status s, uint32_t code) override {
+    crash::BleScope scope(crash::BP_OnStatus);
     if (s == SUCCESS_NOTIFY || s == SUCCESS_INDICATE) return;
     ++g_notify_fail_count;
     if (g_notify_fail_logged) return;
@@ -397,6 +416,7 @@ class NotifyStatusCallbacks : public BLECharacteristicCallbacks {
 
 class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
+    crash::BleScope scope(crash::BP_BulkCtrlWrite);
     std::string v = chr->getValue();
     const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
     uint8_t op = 0; uint32_t a0 = 0, a1 = 0;
@@ -420,11 +440,15 @@ class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
     g_bulk_a0 = a0;
     g_bulk_a1 = a1;
     g_bulk_op = op;                      // poll() picks it up
+    // The moment a sync's work is ARMED - the clock the deaths are measured
+    // against in the crash report (every sync starts with a bulk request).
+    crash::bulkReq(op);
   }
 };
 
 class CommandCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
+    crash::BleScope scope(crash::BP_CommandWrite);
     std::string v = chr->getValue();
     // ⚠️ THE ARGUMENT STARTS AT BYTE 2, NOT BYTE 1, AND READING IT AT BYTE 1
     // SILENTLY POISONED EVERY TIMESTAMP ON THE BOARD. encodeCommand (codec.ts)
@@ -509,6 +533,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         if (arglen >= 2) { uint16_t ms; memcpy(&ms, arg, 2); BLE.setStreamRateMs(ms); }
         break;
       case CMD_OTA_BEGIN: {
+        crash::BleScope otaScope(crash::BP_CmdOtaBegin);   // Update.begin erases on the host task
         // total(4) + crc32(4). Both come from the release row, so the image
         // is validated against what was PUBLISHED rather than against
         // whatever arrived.
@@ -524,7 +549,8 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         notifyOtaStatus();
         break;
       }
-      case CMD_OTA_FINISH:
+      case CMD_OTA_FINISH: {
+        crash::BleScope otaScope(crash::BP_CmdOtaFinish);  // verify + arm + restart, on the host task
         // ⚠️ ota::finish() VERIFIES AND ARMS; IT DOES NOT REBOOT (W1-037). It
         // used to - so the notify below was unreachable and the app only ever
         // saw the link drop, indistinguishable from a failure at the last
@@ -545,6 +571,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
           notifyOtaStatus();
         }
         break;
+      }
       case CMD_SET_ACKED_SEQ:
         if (arglen >= 4) {
           uint32_t seq; memcpy(&seq, arg, 4);
@@ -649,11 +676,15 @@ static void notifyOtaStatus() {
   uint8_t b[SIZE_OTA_STATUS];
   packOtaStatus(in, b);
   g_ota_status->setValue(b, SIZE_OTA_STATUS);
-  if (g_connected) g_ota_status->notify();
+  if (g_connected) {
+    crash::BleScope scope(crash::BP_NotifyOta);   // nests inside the command/data callback's scope
+    g_ota_status->notify();
+  }
 }
 
 class OtaDataCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *c) override {
+    crash::BleScope scope(crash::BP_OtaDataWrite);
     std::string v = c->getValue();
     if (v.size() < 4) return;                     // offset(4) + payload
     const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
@@ -727,7 +758,10 @@ static void publishRawState() {
  * cost is ~80 bytes of packing on a characteristic read once per sync.
  */
 class RawStateCallbacks : public BLECharacteristicCallbacks {
-  void onRead(BLECharacteristic *) override { publishRawState(); }
+  void onRead(BLECharacteristic *) override {
+    crash::BleScope scope(crash::BP_RawStateRead);
+    publishRawState();
+  }
 };
 
 /**
@@ -902,6 +936,11 @@ void Ble::begin() {
     memcpy(in.mac, mac, 6);                // deviceId, 6 bytes
     in.sampleRateHz  = 3906;
     in.crankCapacity = kCrankCapacity;
+    // Bytes 16-29: why the board last reset - the task the watchdog found
+    // starved, the phases, the core-dump PC, the time since the connect and
+    // the bulk request. Taken by crash::bootReport() in setup() BEFORE this
+    // runs; static for the boot, like the rest of the packet (CrashReport.h).
+    crash::packDeathReport(in.death, crash::report());
     uint8_t b[SIZE_DEVICE_INFO];
     packDeviceInfo(in, b);
     svc->getCharacteristic(CHR_DEVICE_INFO)->setValue(b, SIZE_DEVICE_INFO);
@@ -973,7 +1012,13 @@ void Ble::notifyTelemetry() {
   packTelemetry(in, b);
 
   g_telemetry->setValue(b, SIZE_TELEMETRY);
-  if (g_connected) g_telemetry->notify();
+  if (g_connected) {
+    // ⚠️ loopTask INSIDE notify(). esp_ble_gatts_send_indicate posts to the BTC
+    // queue with an infinite timeout; if the host task is stalled the post
+    // blocks loopTask and the watchdog fires on it. The crumb names this site.
+    crash::BleScope scope(crash::BP_NotifyTelemetry);
+    g_telemetry->notify();
+  }
 }
 
 // One bulk frame out. Layout from codec.ts encodeBulkFrame:
@@ -984,7 +1029,10 @@ static void sendBulkFrame(uint8_t type, uint16_t chunk, uint16_t total,
   uint8_t f[SIZE_BULK_FRAME_MAX];
   const size_t n = packBulkFrame(type, g_xfer_id, chunk, total, payload, len, f);
   g_bulk->setValue(f, n);
-  g_bulk->notify();
+  {
+    crash::BleScope scope(crash::BP_NotifyBulk);   // the notify, not the pacing delay below
+    g_bulk->notify();
+  }
   // Pace the stack. Without this the notify queue overruns and the app sees
   // gaps, which it reports as "incomplete - missing chunk N".
   delay(12);
@@ -1012,6 +1060,7 @@ static void sendBulkBuffer(const uint8_t *data, size_t n) {
 static void sendBulkError(uint8_t code) {
   ++g_xfer_id;
   sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+  crash::bulkReq(0);   // the request is answered; nothing is in flight
 }
 
 /**
@@ -1365,6 +1414,7 @@ static void serviceBulk() {
   }
 
   LOG("BLE: unhandled bulk op", op);
+  crash::bulkReq(0);
 }
 
 /**
@@ -1418,20 +1468,26 @@ static void servicePending() {
 }
 
 void Ble::poll() {
+  // loop() sets LP_BlePoll before calling this; the sub-steps are named here
+  // so a death inside the bulk pump reads BleBulk, not "somewhere in BLE".
   if (g_need_adv) {
     g_need_adv = false;
+    crash::loopPhase(crash::LP_BleAdvertise);
     startAdvertising();
     LOG("BLE: advertising again");
   }
+  crash::loopPhase(crash::LP_BlePending);
   servicePending();                  // BEFORE the connected check - see the pending block
   if (!g_connected) return;
 
+  crash::loopPhase(crash::LP_BleBulk);
   serviceBulk();
   if (stream_ms_ == 0) return;
 
   const uint32_t now = millis();
   if (now - last_push_ms_ < stream_ms_) return;
   last_push_ms_ = now;
+  crash::loopPhase(crash::LP_BleTelemetry);
   notifyTelemetry();
 
   // The same reset reason as the boot-time copy. Without repacking here the
@@ -1440,7 +1496,10 @@ void Ble::poll() {
   // (cross:X-06): the app subscribes to STATUS and a value it has to poll for
   // is a value it reads once at connect and never again.
   publishStatus();
-  if (g_status) g_status->notify();
+  if (g_status) {
+    crash::BleScope scope(crash::BP_NotifyStatus);
+    g_status->notify();
+  }
   // Config carries the ADC's CRC counters and reinit count in bytes 30-37
   // (FW-08); they change while the board runs, and a 40-byte repack at this
   // cadence is what keeps the app's diagnostics reading the same numbers as

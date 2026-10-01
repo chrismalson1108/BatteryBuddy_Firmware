@@ -60,6 +60,8 @@ static const char* kCrank2 =   // firmware_vectors.json crankRecord2
   "0200000040e20100efb7b56aa85ebc0008b86c00e0fd7ddb7a0500001a220000630292095f154600087a5858db00e01bfa04f06d57dc45ff35ff2b0389038448";
 static const char* kDeviceInfo =
   "0201001c0004441d645096ae420f080000000000000000000000000000000a2a";
+static const char* kDeviceInfoDeath =   // crashreport_vectors.cpp generates it; see the 16-29 section
+  "0201001c0004441d645096ae420f0800068f040d020330210d406e0067005026";
 static const char* kRawState =
   "0101010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100418e";
 static const char* kConfig =
@@ -552,6 +554,128 @@ int main() {
     // W1-024: a dropped notify is counted and the first one per connection logged.
     yes("an onStatus override exists", s.find("onStatus(BLECharacteristic") != std::string::npos);
     yes("...installed on telemetry, bulk data and OTA status", countOf(s, "new NotifyStatusCallbacks(") == 3);
+  }
+
+  std::printf("\n-- fw-diag: every Bluedroid callback and every notify() leaves a BLE-phase crumb --\n");
+  {
+    // ⚠️ A CALLBACK WITHOUT ITS SCOPE GUARD IS A LIE IN THE CRASH REPORT: a
+    // death inside it would be reported with whatever phase the previous
+    // callback left. The guard is RAII (crash::BleScope) so every early return
+    // restores the previous phase; the pins below require the guard to be the
+    // first statement of each callback body. loopTask blocked in notify() is
+    // hypothesis 2 of the root-cause report, so each notify site is named too.
+    const std::string full = bleSource();
+    const std::string s    = codeOnly(full);
+    // In `full`, not `s`: codeOnly() blanks string literals, and an #include path is one.
+    yes("Ble.cpp includes CrashReport.h", full.find("#include \"../../../src/CrashReport.h\"") != std::string::npos);
+    const std::string cmd  = classBody(full, "CommandCallbacks");
+    const std::string cfg  = classBody(full, "ConfigCallbacks");
+    const std::string bulk = classBody(full, "BulkCtrlCallbacks");
+    const std::string srv  = classBody(full, "ServerCallbacks");
+    const std::string raw  = classBody(full, "RawStateCallbacks");
+    const std::string otad = classBody(full, "OtaDataCallbacks");
+    const std::string stat = classBody(full, "NotifyStatusCallbacks");
+    yes("all seven callback classes found", !cmd.empty() && !cfg.empty() && !bulk.empty() && !srv.empty()
+        && !raw.empty() && !otad.empty() && !stat.empty());
+    yes("CommandCallbacks::onWrite opens with BleScope(BP_CommandWrite)",
+        cmd.find("override {\n    crash::BleScope scope(crash::BP_CommandWrite);") != std::string::npos);
+    yes("...and its OTA_BEGIN / OTA_FINISH branches have their own",
+        cmd.find("crash::BleScope otaScope(crash::BP_CmdOtaBegin);") != std::string::npos
+        && cmd.find("crash::BleScope otaScope(crash::BP_CmdOtaFinish);") != std::string::npos
+        && cmd.find("case CMD_OTA_BEGIN:") < cmd.find("BP_CmdOtaBegin") && cmd.find("BP_CmdOtaBegin") < cmd.find("ota::begin(")
+        && cmd.find("case CMD_OTA_FINISH:") < cmd.find("BP_CmdOtaFinish") && cmd.find("BP_CmdOtaFinish") < cmd.find("ota::finish()"));
+    yes("ConfigCallbacks::onWrite opens with BleScope(BP_ConfigWrite)",
+        cfg.find("override {\n    crash::BleScope scope(crash::BP_ConfigWrite);") != std::string::npos);
+    yes("BulkCtrlCallbacks::onWrite opens with BleScope(BP_BulkCtrlWrite)",
+        bulk.find("override {\n    crash::BleScope scope(crash::BP_BulkCtrlWrite);") != std::string::npos);
+    yes("...and stamps crash::bulkReq(op) where the request is armed (g_bulk_op = op)",
+        bulk.find("crash::bulkReq(op);") != std::string::npos
+        && bulk.find("crash::bulkReq(op);") > bulk.find("if (op == BULK_ABORT)")
+        && bulk.find("g_bulk_op = op;") != std::string::npos);
+    yes("OtaDataCallbacks::onWrite opens with BleScope(BP_OtaDataWrite)",
+        otad.find("override {\n    crash::BleScope scope(crash::BP_OtaDataWrite);") != std::string::npos);
+    yes("RawStateCallbacks::onRead opens with BleScope(BP_RawStateRead)",
+        raw.find("override {\n    crash::BleScope scope(crash::BP_RawStateRead);") != std::string::npos
+        || raw.find("override { crash::BleScope scope(crash::BP_RawStateRead);") != std::string::npos);
+    yes("NotifyStatusCallbacks::onStatus opens with BleScope(BP_OnStatus)",
+        stat.find("override {\n    crash::BleScope scope(crash::BP_OnStatus);") != std::string::npos);
+    yes("ServerCallbacks: onConnect opens with BleScope(BP_OnConnect) and stamps crash::connected(true)",
+        srv.find("onConnect(BLEServer *) override {\n    crash::BleScope scope(crash::BP_OnConnect);") != std::string::npos
+        && srv.find("crash::connected(true);") != std::string::npos);
+    yes("ServerCallbacks: onDisconnect opens with BleScope(BP_OnDisconnect) and stamps crash::connected(false)",
+        srv.find("onDisconnect(BLEServer *) override {\n    crash::BleScope scope(crash::BP_OnDisconnect);") != std::string::npos
+        && srv.find("crash::connected(false);") != std::string::npos);
+    yes("one BleScope per callback entry point: 7 callbacks + 2 OTA branches = 9 in the classes",
+        countOf(cmd, "crash::BleScope") == 3 && countOf(cfg, "crash::BleScope") == 1 && countOf(bulk, "crash::BleScope") == 1
+        && countOf(srv, "crash::BleScope") == 2 && countOf(raw, "crash::BleScope") == 1 && countOf(otad, "crash::BleScope") == 1
+        && countOf(stat, "crash::BleScope") == 1);
+
+    // The notify sites on loopTask (and notifyOtaStatus, which runs inside a callback).
+    const std::string tel  = functionBody(full, "void Ble::notifyTelemetry()");
+    const std::string poll = functionBody(full, "void Ble::poll()");
+    const std::string sbf  = functionBody(full, "static void sendBulkFrame(");
+    const std::string nos  = functionBody(full, "static void notifyOtaStatus() {");
+    yes("notifyTelemetry: BleScope(BP_NotifyTelemetry) immediately before g_telemetry->notify()",
+        tel.find("crash::BleScope scope(crash::BP_NotifyTelemetry);") != std::string::npos
+        && tel.find("crash::BleScope scope(crash::BP_NotifyTelemetry);") < tel.find("g_telemetry->notify()"));
+    yes("poll: BleScope(BP_NotifyStatus) immediately before g_status->notify()",
+        poll.find("crash::BleScope scope(crash::BP_NotifyStatus);") != std::string::npos
+        && poll.find("crash::BleScope scope(crash::BP_NotifyStatus);") < poll.find("g_status->notify()"));
+    yes("sendBulkFrame: BleScope(BP_NotifyBulk) before g_bulk->notify(), released before the delay(12)",
+        sbf.find("crash::BleScope scope(crash::BP_NotifyBulk);") != std::string::npos
+        && sbf.find("crash::BleScope scope(crash::BP_NotifyBulk);") < sbf.find("g_bulk->notify()")
+        && sbf.find("g_bulk->notify()") < sbf.find("delay(12)")
+        && sbf.find("{\n    crash::BleScope scope(crash::BP_NotifyBulk);") != std::string::npos);
+    yes("notifyOtaStatus: BleScope(BP_NotifyOta) before g_ota_status->notify()",
+        nos.find("crash::BleScope scope(crash::BP_NotifyOta);") != std::string::npos
+        && nos.find("crash::BleScope scope(crash::BP_NotifyOta);") < nos.find("g_ota_status->notify()"));
+    yes("every ->notify() in Ble.cpp has a BleScope: 4 notify sites, 4 notify scopes",
+        countOf(s, "->notify()") == 4 && countOf(s, "BP_Notify") == 4);
+
+    // loopTask's phase inside Ble::poll, and the bulk marker's lifetime.
+    yes("Ble::poll names its steps: LP_BleAdvertise < startAdvertising, LP_BlePending < servicePending, LP_BleBulk < serviceBulk, LP_BleTelemetry < notifyTelemetry",
+        poll.find("crash::loopPhase(crash::LP_BleAdvertise);") < poll.find("startAdvertising();")
+        && poll.find("crash::loopPhase(crash::LP_BlePending);") < poll.find("servicePending();")
+        && poll.find("crash::loopPhase(crash::LP_BleBulk);") < poll.find("serviceBulk();")
+        && poll.find("crash::loopPhase(crash::LP_BleTelemetry);") < poll.find("notifyTelemetry();")
+        && poll.find("crash::loopPhase(crash::LP_BleAdvertise);") != std::string::npos
+        && poll.find("crash::loopPhase(crash::LP_BleTelemetry);") != std::string::npos);
+    const std::string endx = functionBody(full, "static void endTransfer() {");
+    const std::string berr = functionBody(full, "static void sendBulkError(");
+    yes("endTransfer() clears the in-flight marker: crash::bulkReq(0)", endx.find("crash::bulkReq(0);") != std::string::npos);
+    yes("sendBulkError() (a refused request) clears it too", berr.find("crash::bulkReq(0);") != std::string::npos);
+    yes("the unhandled-op path clears it", functionBody(full, "static void serviceBulk() {").find("crash::bulkReq(0);") != std::string::npos);
+
+    // DeviceInfo carries the report.
+    const std::string beg = functionBody(full, "void Ble::begin()");
+    yes("Ble::begin packs the report into DeviceInfo: crash::packDeathReport(in.death, crash::report())",
+        beg.find("crash::packDeathReport(in.death, crash::report());") != std::string::npos
+        && beg.find("crash::packDeathReport(in.death, crash::report());") < beg.find("packDeviceInfo(in, b);"));
+  }
+
+  std::printf("\n-- DeviceInfo with the crash report populated (bytes 16-29) ---------------------\n");
+  {
+    // The same board as deviceInfoFlash, after the death the crash-report suite
+    // describes (TASK_WDT, loopTask starved in the bulk pump inside a bulk
+    // notify, 11.0 s after connect, 10.3 s after a Samples request). The hex is
+    // generated by crashreport_vectors.cpp and pinned here as well so that a
+    // moved byte in EITHER packer fails both suites.
+    uint8_t death[14];
+    const uint8_t want[14] = { 0x06, 0x8f, 0x04, 0x0d, 0x02, 0x03, 0x30, 0x21, 0x0d, 0x40, 0x6e, 0x00, 0x67, 0x00 };
+    std::memcpy(death, want, 14);
+    DeviceInfoInputs in = {};
+    in.fwMajor = 0; in.fwMinor = 28; in.fwPatch = 0; in.flashMb = 4;
+    const uint8_t mac[6] = { 0x44, 0x1d, 0x64, 0x50, 0x96, 0xae };
+    std::memcpy(in.mac, mac, 6);
+    in.sampleRateHz = 3906; in.crankCapacity = 8;
+    std::memcpy(in.death, death, 14);
+    uint8_t b[SIZE_DEVICE_INFO];
+    packDeviceInfo(in, b);
+    hexeq("deviceInfoDeath", hex(b, sizeof b), kDeviceInfoDeath);
+    yes("bytes 0-15 identical to deviceInfoFlash", hex(b, 16) == std::string(kDeviceInfo).substr(0, 32));
+    yes("bytes 16-29 are the report, verbatim", std::memcmp(b + 16, want, 14) == 0);
+    eq("byte 17 bit0 (REPORT_PRESENT) set", b[17] & 0x01, 1);
+    emit("deviceInfoDeath", hex(b, sizeof b));
   }
 
   std::printf("\n-- JSON (for diffing against __tests__/fixtures/firmware_vectors.json) --\n{\n");

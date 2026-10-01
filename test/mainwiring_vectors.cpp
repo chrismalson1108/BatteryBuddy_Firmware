@@ -160,6 +160,75 @@ int main() {
   boolv("printCrank says why scratch was refused during a transfer",
         has(sampler, "scratch busy with a BLE transfer"));
 
+  /* ---- fw-diag: the crash report's crumbs ---------------------------------- *
+   * The watchdog ISR can only name the starved task and its phase if every
+   * step of loop() and of the sampler pass leaves a crumb BEFORE it runs, and
+   * the feed stamp is the first thing in the pass. A step added to loop()
+   * without a phase before it inherits the previous step's name in every
+   * report from then on, so the order is pinned, not just the presence.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- fw-diag: crash::loopFed() first, a phase before every step of loop(), Idle last --");
+  boolv("main.cpp includes CrashReport.h",                       has(mainCpp, "#include \"CrashReport.h\""));
+  boolv("crash::loopFed() is the FIRST statement of loop()",
+        has(loopB, "crash::loopFed();") && before(loopB, "crash::loopFed();", "BLE.poll();")
+        && loopB.find("crash::loopFed();") < loopB.find("crash::loopPhase("));
+  boolv("LP_BlePoll before BLE.poll()",                          before(loopB, "crash::loopPhase(crash::LP_BlePoll);", "BLE.poll();"));
+  boolv("LP_Estimators before pollEstimators()",                 before(loopB, "crash::loopPhase(crash::LP_Estimators);", "pollEstimators();"));
+  boolv("LP_Console before Console.poll()",                      before(loopB, "crash::loopPhase(crash::LP_Console);", "Console.poll();"));
+  boolv("LP_TempSense before TempSense.poll()",                  before(loopB, "crash::loopPhase(crash::LP_TempSense);", "TempSense.poll();"));
+  boolv("LP_Monitor before the monitorEnabled block",            before(loopB, "crash::loopPhase(crash::LP_Monitor);", "if (Console.monitorEnabled())"));
+  boolv("LP_FlashHold before applyFlashHold()",                  before(loopB, "crash::loopPhase(crash::LP_FlashHold);", "applyFlashHold();"));
+  boolv("LP_StorePoll before Store.poll()",                      before(loopB, "crash::loopPhase(crash::LP_StorePoll);", "Store.poll();"));
+  boolv("LP_StatusLed before StatusLed.update()",                before(loopB, "crash::loopPhase(crash::LP_StatusLed);", "StatusLed.update();"));
+  boolv("LP_OtaHealth before ota::pollHealth()",                 before(loopB, "crash::loopPhase(crash::LP_OtaHealth);", "ota::pollHealth("));
+  boolv("LP_Yield before delay(20)",                             before(loopB, "crash::loopPhase(crash::LP_Yield);", "delay(20);"));
+  boolv("LP_Idle AFTER delay(20), the last statement",
+        before(loopB, "delay(20);", "crash::loopPhase(crash::LP_Idle);")
+        && loopB.rfind("crash::loopPhase(") == loopB.find("crash::loopPhase(crash::LP_Idle);"));
+  boolv("the steps are in call order: BlePoll < Estimators < Console < TempSense < Monitor < FlashHold < StorePoll < StatusLed < OtaHealth < Yield",
+        before(loopB, "LP_BlePoll", "LP_Estimators") && before(loopB, "LP_Estimators", "LP_Console")
+        && before(loopB, "LP_Console", "LP_TempSense") && before(loopB, "LP_TempSense", "LP_Monitor")
+        && before(loopB, "LP_Monitor", "LP_FlashHold") && before(loopB, "LP_FlashHold", "LP_StorePoll")
+        && before(loopB, "LP_StorePoll", "LP_StatusLed") && before(loopB, "LP_StatusLed", "LP_OtaHealth")
+        && before(loopB, "LP_OtaHealth", "LP_Yield"));
+  boolv("pollEstimators brackets BOTH socstore writes with LP_SocStore and restores LP_Estimators",
+        count(pollB, "crash::loopPhase(crash::LP_SocStore);") == 2
+        && count(pollB, "crash::loopPhase(crash::LP_Estimators);") == 2
+        && before(pollB, "crash::loopPhase(crash::LP_SocStore);", "socstore::saveNow(")
+        && before(pollB, "socstore::saveNow(", "crash::loopPhase(crash::LP_Estimators);")
+        && pollB.rfind("crash::loopPhase(crash::LP_SocStore);") < pollB.find("socstore::poll(")
+        && pollB.find("socstore::poll(") < pollB.rfind("crash::loopPhase(crash::LP_Estimators);"));
+
+  std::puts("\n-- fw-diag: setup() takes the boot report after LOG.begin and BEFORE BLE.begin() --");
+  boolv("crash::bootReport() in setup()",                        has(setupB, "crash::bootReport();"));
+  boolv("...after LOG(ota::bootReport())",                       before(setupB, "LOG(ota::bootReport());", "crash::bootReport();"));
+  boolv("...before BLE.begin(), which packs DeviceInfo once",    before(setupB, "crash::bootReport();", "BLE.begin();"));
+
+  std::puts("\n-- fw-diag: the sampler feeds the crumb beside the watchdog and names its steps --");
+  const std::string task = functionBody(sampler, "static void samplerTask(void *) {");
+  const std::string fin  = functionBody(sampler, "void finishCrank() {");
+  boolv("Sampler.cpp includes CrashReport.h",                    has(sampler, "#include \"CrashReport.h\""));
+  boolv("samplerTask found",                                     !task.empty() && !fin.empty());
+  boolv("crash::samplerFed() right after esp_task_wdt_reset() at the top of the pass",
+        has(task, "esp_task_wdt_reset();\n    crash::samplerFed();"));
+  boolv("SP_Parked before vTaskDelay",                           before(task, "crash::samplerPhase(crash::SP_Parked);", "vTaskDelay("));
+  boolv("SP_WaitDrdy before ulTaskNotifyTake",                   before(task, "crash::samplerPhase(crash::SP_WaitDrdy);", "ulTaskNotifyTake("));
+  boolv("SP_Sample before AdcSense.sampleNoWait()",              before(task, "crash::samplerPhase(crash::SP_Sample);", "AdcSense.sampleNoWait()"));
+  boolv("SP_Accumulate after it, before the arithmetic",         before(task, "AdcSense.sampleNoWait()", "crash::samplerPhase(crash::SP_Accumulate);")
+        && before(task, "crash::samplerPhase(crash::SP_Accumulate);", "portENTER_CRITICAL(&g_mux);"));
+  boolv("SP_Top at the head of the pass",                        before(task, "crash::samplerPhase(crash::SP_Top);", "if (!g_want_run)"));
+  boolv("finishCrank: SP_FinishCrank first, SP_CrankTemp before readCelsius, SP_SaveCrank before Store.saveCrank",
+        fin.find("crash::samplerPhase(crash::SP_FinishCrank);") < fin.find("closeBucket();")
+        && before(fin, "crash::samplerPhase(crash::SP_CrankTemp);", "TempSense.readCelsius()")
+        && before(fin, "crash::samplerPhase(crash::SP_SaveCrank);", "Store.saveCrank("));
+  boolv("the subscribed flag follows every esp_task_wdt_add / _delete of the sampler task",
+        count(sampler, "esp_task_wdt_add(g_task);\n  crash::samplerSubscribed(true);") == count(sampler, "esp_task_wdt_add(g_task);")
+        && count(sampler, "esp_task_wdt_add(g_task);") == 2
+        && count(sampler, "esp_task_wdt_delete(g_task);\n  crash::samplerSubscribed(false);") == count(sampler, "esp_task_wdt_delete(g_task);")
+        && count(sampler, "esp_task_wdt_delete(g_task);") == 1);
+  boolv("no crumb inside the per-conversion critical section",
+        !has(task.substr(task.find("portENTER_CRITICAL(&g_mux);"), task.find("portEXIT_CRITICAL(&g_mux);") - task.find("portENTER_CRITICAL(&g_mux);")), "crash::"));
+
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }
