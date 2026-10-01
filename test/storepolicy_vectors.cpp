@@ -230,6 +230,26 @@ int main() {
     boolv("saveCrank feeds the task watchdog", save.find("esp_task_wdt_reset()") != std::string::npos, true);
     boolv("saveCrank reports 'saved in' with the erase estimate",
           save.find("saved in") != std::string::npos && save.find("estimatedEraseBlocks(") != std::string::npos, true);
+    // ⚠️ writeRow WROTE THE 12-BYTE ROW UNCHECKED AND ADVANCED THE HEADER
+    // REGARDLESS (W2-100). A failed write - a full filesystem, a bad block -
+    // still moved head/used, so the ring claimed a row whose bytes were stale
+    // (the row that slot held a lap ago) or zero padding, and a later transfer
+    // served it with a valid CRC. The saveCrank pattern: check the length,
+    // and on failure leave head/used and the header untouched, logged once.
+    const std::string wr = functionBody("src/Store.cpp", "void StoreClass::writeRow(");
+    boolv("writeRow exists", !wr.empty(), true);
+    const size_t wrCheck = wr.find("f.write((const uint8_t *)&s, sizeof(s)) == sizeof(s)");
+    const size_t wrBail  = wr.find("if (!ok)");
+    const size_t wrHead  = wr.find("l.head = (l.head + 1)");
+    const size_t wrHdr   = wr.find("writeHeader(kLogFs, l)");
+    boolv("writeRow checks the row write's length (== sizeof(s))", wrCheck != std::string::npos, true);
+    boolv("...and bails on failure BEFORE advancing head/used",
+          wrBail != std::string::npos && wrHead != std::string::npos && wrBail < wrHead
+          && wr.find("return;", wrBail) < wrHead, true);
+    boolv("...so the header is written only after a good row",
+          wrHdr != std::string::npos && wrBail < wrHdr, true);
+    boolv("...and says so on the console, once per boot (not every row)",
+          wr.find("LOG(") != std::string::npos && wr.find("log_row_fails_") != std::string::npos, true);
     // clearCranks deletes the file the sampler may be writing (lead decision):
     // it waits, bounded, for Sampler.inCrank() to clear.
     const std::string clr = functionBody("src/Store.cpp", "void StoreClass::clearCranks(");

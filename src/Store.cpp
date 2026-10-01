@@ -880,8 +880,20 @@ void StoreClass::writeRow(const LogSample &s) {
   const size_t off = sizeof(RingHeader) + (size_t)l.head * sizeof(LogSample);
   if (f.size() < off && !padTo(f, off)) { f.close(); return; }
   f.seek(off);
-  f.write((const uint8_t *)&s, sizeof(s));
+  // ⚠️ CHECKED, AND A FAILED ROW DOES NOT MOVE THE RING (W2-100). The write
+  // used to be unchecked with head/used advanced regardless, so a full
+  // filesystem or a bad block left the ring claiming a row whose bytes were
+  // the slot's previous lap (or zero padding) - served later with a valid
+  // CRC. The saveCrank pattern: on a short write, leave head/used and the
+  // header alone; the next row retries the same slot. Logged once per boot,
+  // since poll() would otherwise repeat it every interval; `store` counts.
+  const bool ok = f.write((const uint8_t *)&s, sizeof(s)) == sizeof(s);
   f.close();
+  if (!ok) {
+    if (log_row_fails_++ == 0)
+      LOG("Store: log row write FAILED - the ring did not advance; further failures are counted in `store`");
+    return;
+  }
 
   l.head = (l.head + 1) % kMaxLogRows;
   if (l.used < kMaxLogRows) ++l.used;
@@ -1055,6 +1067,7 @@ void StoreClass::printStatus() const {
       "of", kMaxCrankMetas);
   if (seq_floor_) LOG("  crank numbering floor #", seq_floor_, "(left by a clear)");
   LOG("  log rows", logRows(), "of", kMaxLogRows, " every", log_interval_s_, "s");
+  if (log_row_fails_) LOG("  !! log row writes FAILED this boot:", log_row_fails_, "(those rows were not kept)");
   if (flash_hold_ || held_.count)
     LOG("  flash", flash_hold_ ? "HELD (crank plausible)" : "released,",
         (uint32_t)held_.count, "rows waiting in RAM");

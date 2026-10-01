@@ -351,6 +351,7 @@ class StoreClass {
   uint32_t acked_seq_   = 0;     // diagnostics only - see ackedSeq()
   uint32_t durable_seq_ = 0;
   uint32_t seq_floor_   = 0;     // highest seq a clearCranks() deleted - see highestMetaSeq()
+  uint32_t log_row_fails_ = 0;   // writeRow short writes this boot; the first is LOGged (W2-100)
   /**
    * Which slot the next waveform should take. See the note on its definition.
    *
