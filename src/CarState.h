@@ -121,7 +121,14 @@ inline Duty dutyFor(State s) {
   return { 0, 0 };   // continuous in every state - see the note above
 }
 
-/** What the duty policy WOULD be. Kept so the intent survives and can be tested. */
+/**
+ * What the duty policy WOULD be. Kept so the intent survives, and pinned in
+ * test/carstate_vectors.cpp (table and the 750 ms blind window) since
+ * 2026-10-01 - before that nothing tested it, and the suite's duty assertions
+ * ran against dutyFor(), which returns {0,0} and so could not fail (W2-094).
+ * dutyFor() == {0,0} for EVERY state is pinned there too: re-enabling is a
+ * hardware demonstration, not an edit.
+ */
 inline Duty dutyForWhenProven(State s) {
   switch (s) {
     case State::Resting:      return { 250, 1000 };  // 25% - OCV needs only a trickle
