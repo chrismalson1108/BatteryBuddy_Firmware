@@ -36,17 +36,17 @@ volatile double g_net_as = 0.0;          // amp-seconds
 volatile uint32_t g_samples = 0, g_dropped = 0;
 
 // ---- crank capture ---------------------------------------------------------
-// ⚠️ NO FULL-RATE RING BUFFER, AND THAT IS DELIBERATE. Two seconds of both
-// channels at 3906 SPS is 62 KB of RAM, and the app's contract only ever
-// transports 256 points per crank. So the decimation happens ON THE WAY IN:
-// each bucket keeps the LOWEST voltage it saw and the current from that same
-// conversion. A mean would average the trough away, and the trough is the
-// entire point of the record.
-// ⚠️ NO LONGER A CONSTANT. The bucket starts at kBucketUsInit and DOUBLES each
-// time the waveform fills, so the stored resolution is the finest the event's
-// own length allows instead of one width chosen for the longest crank anybody
-// might ever take. A 300 ms crank keeps 4 ms buckets; a 1.6 s crank ends up at
-// 8 ms, which is what every crank used to get regardless.
+// ⚠️ THE RECORD IS DECIMATED ON THE WAY IN, NOT AFTER. There is one live
+// record and no second full-rate buffer behind it: each bucket keeps the
+// LOWEST voltage it saw and the current from that same conversion. A mean
+// would average the trough away, and the trough is the entire point of the
+// record. At kBucketSampInit a bucket is ONE conversion, so for the first
+// 2.097 s (8192 x 256 us) nothing is decimated at all.
+// ⚠️ THE WIDTH IS NOT A CONSTANT. It starts at kBucketSampInit and DOUBLES each
+// time the 8192 points fill (compressWave), so the stored resolution is the
+// finest the event's own length allows instead of one width chosen for the
+// longest crank anybody might ever take: a 4 s crank ends at 2 conversions
+// (512 us) per point.
 // Mean current over the quiet pre-trigger window, set at trigger and read by
 // finishCrank's load gate. NAN when there was not enough history to judge.
 float g_pre_rest_amps = NAN;
@@ -55,7 +55,7 @@ uint16_t g_bucket_samp = kBucketSampInit;   // conversions per stored point
 uint16_t g_bucket_fill = 0;                 // conversions into the current one
 inline uint32_t bucketUs() { return (uint32_t)g_bucket_samp * kAdcPeriodUs; }
 
-// The continuously-running pre-trigger history. See kPreBuckets in Sampler.h
+// The continuously-running pre-trigger history. See kPreBuckets in CrankRecord.h
 // for why a record that begins when the detector fires begins too late.
 WaveformPoint g_pre[kPreBuckets];
 uint16_t g_pre_head = 0, g_pre_used = 0;
@@ -496,7 +496,7 @@ static void samplerTask(void *) {
         // The pre-trigger history is the record's own evidence of what the
         // terminal was doing, and it is already sitting in g_live.wave. Prefer
         // it to the filter; fall back only when there is not enough of it.
-        // See restFromPreWindow in Sampler.h for why this changed.
+        // See restFromPreWindow in RestWindow.h for why this changed.
         g_pre_rest_amps = NAN;
         {
           const float pre = restFromPreWindow(g_live.wave, g_pre_points, &g_pre_rest_amps);
@@ -570,7 +570,7 @@ static void samplerTask(void *) {
       }
     } else {
       // Each extreme stamps the time it was set. Taken here, at 3906 SPS, not
-      // read back off the 8 ms waveform buckets - see CrankRecord.
+      // read back off the stored waveform buckets - see CrankMeta.
       const uint32_t since_ms = (now_us - g_crank_start_us) / 1000u;
       g_crank_len_ms = since_ms;
 
@@ -898,10 +898,10 @@ void SamplerClass::printStatus() const {
 
 namespace {
 // The phase summary. ⚠️ EVERY NUMBER HERE IS FROM THE FULL-RATE PASS, NOT FROM
-// wave[] - the stored waveform is decimated to 8 ms buckets that preserve the
-// voltage MINIMUM, so re-deriving Vmax or a transition time from it would
-// quantise a 16 ms inrush to the nearest 8 ms and report a bucket's extreme as
-// a sample's. A record migrated from an older layout has no such measurements
+// wave[] - once a long crank has compressed, the stored waveform is buckets of
+// several conversions that preserve the voltage MINIMUM (8 ms on old records),
+// so re-deriving Vmax or a transition time from it would quantise a 16 ms
+// inrush to the bucket and report a bucket's extreme as a sample's. A record migrated from an older layout has no such measurements
 // and says so rather than showing a derived number in the same column.
 void printCrankPhases(const CrankMeta *c) {
   char b[104];

@@ -28,18 +28,23 @@
 // nowhere outside the simulator, so nothing on the wire cared. It was this
 // constant and the RAM behind it.
 //
-// At 1024 the buffer spans 1.02 s before the width has to double, so a 1.6 s
-// crank is stored at 2 ms per point instead of 8. Costs 4192 B per record:
-// 32.8 KB for the RAM ring of 8 (of 266 KB free) and 131 KB on a 896 KB
-// LittleFS partition holding 16 KB. 2048 would give 1 ms and is affordable
-// too, at 65 KB of RAM - a fifth of the chip - which is more than this is
-// worth next to a BLE stack that allocates from the same heap.
+// At 8192 points of one conversion each (kBucketSampInit) the buffer spans
+// 8192 x 256 us = 2.097 s before the width has to double, so every crank
+// shorter than that is stored with every conversion the ADC produced.
+// ⚠️ WHAT IT COSTS, RECOMPUTED FOR 8192 - this paragraph was written at 1024
+// points and kept quoting 4192 B and a 32.8 KB RAM ring long after both were
+// false. A record is 96 + 8192 x 4 = 32,864 B (the static_assert below holds
+// it to that). RAM: ONE live record, g_live in Sampler.cpp, plus Store's one
+// heap scratch copy for reads - the ring of kCrankCapacity holds 96-byte
+// summaries, never waveforms. Flash: kMaxCranksOnDisk (12) x 32,864 B =
+// 394,368 B of the 917,504 B LittleFS partition (0xE0000 in
+// partitions_ota.csv), beside the sample log.
 constexpr uint16_t kWaveformPoints = 8192;
 
 // How many crank events are held in RAM. The contract reports this to the app
 // as DeviceInfo.crankCapacity.
-// The RAM ring holds CrankMeta (96 B), not CrankRecord (32.9 KB), so 8 of them
-// cost 768 bytes. See CrankMeta for why the waveform is not in here.
+// The RAM ring holds CrankMeta (96 B), not CrankRecord (32,864 B), so 8 of
+// them cost 768 bytes. See CrankMeta for why the waveform is not in here.
 constexpr uint8_t kCrankCapacity = 8;
 
 // ⚠️ THE DETECTOR IS ~80 ms LATE BY CONSTRUCTION, SO THE RECORD MUST START
@@ -51,8 +56,8 @@ constexpr uint8_t kCrankCapacity = 8;
 // record. These buckets run CONTINUOUSLY, whether or not a crank is happening,
 // and are copied into the front of the waveform when one triggers.
 //
-// 64 x 4 ms = 256 ms of history: comfortably past the detector's own latency,
-// with real quiet in front of it. Costs 256 bytes of RAM.
+// It began as 64 x 4 ms buckets (256 ms for 256 bytes of RAM); it is now 977
+// single-conversion buckets, for the reasons below.
 // ⚠️ 977 BUCKETS, AND THE WIRE FIELD IS SCALED TO SUIT - DO NOT READ THIS AS A
 // COUNT THAT FITS A BYTE. An earlier version of this comment said the opposite:
 // it capped the ring at 250 because pre_points is a u8 in byte 41. The ring was
@@ -79,11 +84,13 @@ constexpr uint32_t kAdcPeriodUs    = 256;
 // and going wider only buys duration, which compression already handles.
 constexpr uint16_t kBucketSampInit = 1;    // 1 x 256 us, unfiltered
 
-// One decimated waveform point. 4 bytes, matching SIZE.WAVEFORM_SAMPLE.
-// Matches the CrankEvent the app decodes (SIZE.CRANK_RECORD = 44 bytes on the
-// wire). Held here in native units; BleLink does the byte packing.
+// One decimated waveform point (WaveformPoint, RestWindow.h) is 4 bytes,
+// matching SIZE.WAVEFORM_SAMPLE. CrankMeta is the source of the CrankEvent the
+// app decodes - SIZE.CRANK_RECORD, 64 bytes on the wire since it grew from 44 -
+// held here in native units; packCrank in lib/Ble/src/Ble.cpp does the byte
+// packing, and not every field here is on the wire.
 // ⚠️ THE SCALARS AND THE WAVEFORM ARE SEPARATE TYPES BECAUSE THE RAM RING DOES
-// NOT NEED THE WAVEFORM. At 8192 points a full record is 32.9 KB, so a ring of
+// NOT NEED THE WAVEFORM. At 8192 points a full record is 32,864 B, so a ring of
 // 8 would be 263 KB and the linker refuses it - dram0_0_seg holds far less
 // static data than the chip's 320 KB of RAM suggests. It does not need to:
 // finishCrank writes to flash FIRST, and every reader tries Store.loadCrank()
@@ -122,10 +129,11 @@ struct CrankMeta {
   float    i_at_vmin;
   uint32_t duration_ms;
   // ⚠️ THE FOUR TIMES BELOW ARE TAKEN AT FULL RATE AND CANNOT BE RECOVERED FROM
-  // wave[]. The stored waveform is decimated to 8 ms buckets, so reading "when
-  // did the voltage bottom out" off it quantises a 16 ms inrush to the nearest
-  // 8 ms and reads the bucket's minimum rather than the sample's. These are
-  // stamped from the 256 us sample that actually set each extreme.
+  // wave[]. Once a long crank has compressed, a stored point is a bucket of
+  // several conversions (8 ms on the old fixed layout), so reading "when did
+  // the voltage bottom out" off it quantises a 16 ms inrush to the bucket and
+  // reads the bucket's minimum rather than the sample's. These are stamped
+  // from the 256 us sample that actually set each extreme.
   // ⚠️ SIGNED, BECAUSE THE DIP CAN START BEFORE THE TRIGGER DOES. The detector
   // needs ~80 ms of fall to fire, and the pre-trigger ring now holds 250 ms of
   // history, so the voltage minimum genuinely can sit at a negative time. As
