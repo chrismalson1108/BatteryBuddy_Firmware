@@ -78,6 +78,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 |---|---|---|
 | 0.19.0 | 1,321,717 B | 84.0 % |
 | 0.28.0 (CI-published bin, `firmware_releases.size_bytes`) | 1,356,144 B | 86.2 % |
+| 0.29.0 (local build, espressif32 6.9.0; CI's 7.1.3 bin differs by a few hundred bytes) | 1,367,488 B | 86.9 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -144,7 +145,7 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
   (`esp_task_wdt_init(10, true)`). It watches loopTask, the sampler, and IDLE0
   (`CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y`). Which one starves is unknown.
   Read `docs/RESET_INVESTIGATION_2026-10-01.md` before touching this. From
-  0.28.0 every reset describes itself: `crash` on the console, and DeviceInfo
+  0.29.0 every reset describes itself: `crash` on the console, and DeviceInfo
   bytes 16-29 to the app (src/CrashReport.h).
 - **Every panic leaves an ELF core dump** in the `coredump` partition (0x3F0000,
   64 KB; `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y`). Read it over USB without
@@ -187,6 +188,7 @@ partitions_ota.csv   platformio.ini
 - Say plainly what you did not get to, and what only Chris can verify on the
   board.
 
-Current version: **0.28.0**, published to `stable` on 2026-10-01 at 20:22 UTC
-(release run 23, git 5f6b6f4). Verify against `src/Version.h` and
+Current version: **0.29.0** (the crash report, PR #13). 0.28.0 was published to
+`stable` on 2026-10-01 at 20:22 UTC (release run 23, git 5f6b6f4); 0.29.0 is
+published by the squash merge of PR #13. Verify against `src/Version.h` and
 `firmware_releases` rather than trusting this line.
