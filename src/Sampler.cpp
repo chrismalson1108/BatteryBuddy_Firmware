@@ -138,6 +138,12 @@ uint32_t g_crank_len_ms = 0;   // running length of the crank in progress
 // makes a tired battery look healthy, the one direction that matters.
 constexpr int32_t kAdcClipCounts = 8380000;
 bool g_clipped_this_crank = false;
+// Conversions this crank never saw - see CrankMeta::lost_samples. Counted from
+// the gap between consecutive conversions that did arrive, so it sees every
+// way of losing one: a DRDY the task was too late for (the notification
+// count is cleared, not queued), a frame the ADC refused, a non-finite
+// reading. Reset at the trigger with the clip flag.
+uint32_t g_lost_this_crank = 0;
 // Set once the draw has been real, so the catch test cannot fire on the
 // current ringing either side of zero as the starter disengages.
 bool g_catch_armed = false;
@@ -280,6 +286,14 @@ void finishCrank() {
     g_live.flags |= kCflagRestUncertain;
 
   if (g_clipped_this_crank) g_live.flags |= kCflagCurrentClipped;
+
+  // ⚠️ A RECORD WITH A HOLE IN IT SAYS SO. The waveform closes over missing
+  // conversions as though they were never there, so without this a crank that
+  // lost its inrush edge reads exactly like a complete one - and its v_min and
+  // dV/dI are whatever survived either side of the gap.
+  g_live.lost_samples = (uint16_t)(g_lost_this_crank > 65535u ? 65535u : g_lost_this_crank);
+  if (g_lost_this_crank > 0) g_live.flags |= kCflagSamplesLost;
+  g_live.r_plateau = NAN;   // not computed yet - see CrankMeta
 
   // Internal resistance from SIMULTANEOUS samples - this is the measurement the
   // board's whole architecture exists for. dV/dI is only meaningful because V
@@ -484,6 +498,7 @@ static void samplerTask(void *) {
         g_live.temp_c = NAN;
         g_live.r_int  = NAN;
         g_clipped_this_crank = false;
+        g_lost_this_crank = 0;
         g_catch_armed = false;
         g_crank_len_ms = 0;
         LOG("CRANK: triggered at", v, "V (rest", g_live.v_rest, "V)");
@@ -509,6 +524,12 @@ static void samplerTask(void *) {
       // read back off the 8 ms waveform buckets - see CrankRecord.
       const uint32_t since_ms = (now_us - g_crank_start_us) / 1000u;
       g_crank_len_ms = since_ms;
+
+      // Conversions that never arrived since the last one that did. Saturates
+      // far above the u16 the record stores, so the sum cannot wrap.
+      const uint32_t lost = lostConversions(dt_us);
+      if (lost) g_lost_this_crank = (g_lost_this_crank + lost > 0x00FFFFFFu)
+                                        ? 0x00FFFFFFu : g_lost_this_crank + lost;
       if (v < g_live.v_min) {
         g_live.v_min      = v;
         g_live.i_at_vmin  = a;              // SAME conversion - see finishCrank
@@ -935,6 +956,9 @@ void SamplerClass::printCrank(uint8_t i) const {
   if (c->flags & kCflagNoStart)        LOG("  ! NO START - the engine did not catch");
   if (c->flags & kCflagRestUncertain)  LOG("  ! rest voltage had not settled - Rint is soft");
   if (c->flags & kCflagCurrentClipped) LOG("  ! current CLIPPED - Ipeak is a lower bound");
+  if (c->flags & kCflagSamplesLost)
+    LOG("  ! LOST", c->lost_samples, "conversions while recording - the trace has a"
+        " hole it does not show, and Vmin / Rint may miss the dip");
   LOG("  raw samples", c->sample_count, "  waveform points",
       have_wave ? c->points : 0);
   printCrankPhases(c);
@@ -996,7 +1020,7 @@ void SamplerClass::printCrankCsv() const {
   LOG("seq,epoch_s,uptime_ms,v_rest,v_min,v_max,dip_v,i_peak_a,i_max_a,"
       "t_vmin_ms,t_ipeak_ms,t_recover_ms,t_catch_ms,duration_ms,"
       "r_int_mohm,endpoint_a,temp_c,samples,no_start,rest_uncertain,clipped,"
-      "pre_sign_fix");
+      "pre_sign_fix,samples_lost,lost_samples");
   CrankMeta fb;                    // scalars only - see Store::loadCrankMeta
   for (uint8_t i = 0; i < n; ++i) {
     const CrankMeta *c = Store.loadCrankMeta(i, &fb) ? &fb : crank(i);
@@ -1037,7 +1061,7 @@ void SamplerClass::printCrankCsv() const {
 
     char line[320];
     snprintf(line, sizeof(line),
-             "%lu,%lu,%lu,%.3f,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%s,%lu,%s,%s,%s,%u,%d,%d,%d,%d",
+             "%lu,%lu,%lu,%.3f,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%s,%lu,%s,%s,%s,%u,%d,%d,%d,%d,%d,%u",
              (unsigned long)c->seq, (unsigned long)c->epoch_s,
              (unsigned long)c->uptime_ms, c->v_rest, c->v_min, vmax,
              c->v_rest - c->v_min, ipk, imax,
@@ -1047,7 +1071,13 @@ void SamplerClass::printCrankCsv() const {
              (c->flags & kCflagNoStart)        ? 1 : 0,
              (c->flags & kCflagRestUncertain)  ? 1 : 0,
              (c->flags & kCflagCurrentClipped) ? 1 : 0,
-             (c->flags & kCflagPreSignFix)     ? 1 : 0);
+             (c->flags & kCflagPreSignFix)     ? 1 : 0,
+             // ⚠️ APPENDED, so every earlier column keeps its position in a
+             // spreadsheet built on the old header. lost_samples is 0 both for
+             // "none lost" and for a record older than the count; samples_lost
+             // is only ever 1 when the count was taken and was not zero.
+             (c->flags & kCflagSamplesLost)    ? 1 : 0,
+             (unsigned)c->lost_samples);
     LOG(line);
   }
   LOG("---8<--- END CSV ---8<---");

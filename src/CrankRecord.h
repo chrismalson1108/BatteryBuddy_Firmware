@@ -164,7 +164,22 @@ struct CrankMeta {
   // period and there is nothing left to round.
   uint32_t bucket_us;
   uint16_t pre_points;    // how many leading points precede the trigger
-  uint8_t  reserved[14];   // i_at_vmin and bucket_us came out of here
+  // ⚠️ CONVERSIONS THE CRANK NEVER SAW, AND THE RECORD USED TO BE SILENT ABOUT
+  // THEM. The sampler task can be starved - by a flash write, by the BLE stack,
+  // by anything at a higher priority on its core - and a conversion it does not
+  // read in time is simply gone. The waveform closes over the gap as though it
+  // were not there, so a record missing the inrush edge looked exactly like a
+  // complete one, and its v_min and dV/dI were whatever survived. Counted by
+  // samplerTask from the gap between consecutive conversions (lostConversions
+  // below), saturating at 65535, and announced by kCflagSamplesLost.
+  // 0 on a record written before the field existed, which reads as "not
+  // counted", never as "none lost" - the flag is what says it was counted.
+  uint16_t lost_samples;
+  // Reserved for a second, labelled resistance taken from the starter's
+  // plateau rather than the inrush dip. Written NAN until finishCrank computes
+  // it; 0.0 on a record written before the field existed = "not recorded".
+  float    r_plateau;
+  uint8_t  reserved[8];   // i_at_vmin, bucket_us, lost_samples and r_plateau came out of here
 };
 
 struct CrankRecord : CrankMeta {
@@ -195,6 +210,29 @@ constexpr uint16_t kCflagNoStart        = 1 << 4;
 // negating them does not repair them. The app's CFlag does not define this bit
 // and will ignore it, which is the right behaviour for an old client.
 constexpr uint16_t kCflagPreSignFix     = 1 << 5;
+// ⚠️ THE CRANK LOST CONVERSIONS WHILE IT WAS BEING RECORDED (lost_samples > 0).
+// Its waveform has a hole the trace does not show, and its v_min, i_at_vmin and
+// therefore r_int may be from either side of it rather than from the dip. On
+// the wire as CFlag.SAMPLES_LOST; the app refuses a record carrying it as a
+// health measurement. Bit 6 is the first free one - bit 5 is kCflagPreSignFix.
+constexpr uint16_t kCflagSamplesLost    = 1 << 6;
+
+/**
+ * How many conversions went missing in a gap of `dt_us` between two that
+ * arrived.
+ *
+ * The ADC converts every kAdcPeriodUs exactly, so a gap of N periods means N-1
+ * conversions were never read. ⚠️ UP TO TWO PERIODS IS CALLED JITTER, NOT A
+ * LOSS: the task is woken by a notification, and a conversion read late makes
+ * one gap long and the next short with nothing missed. That ceiling is the
+ * shared contract's (dt <= 2 x period -> 0), and its cost is stated rather than
+ * hidden: a SINGLE missed conversion lands at about 512 us and is counted only
+ * when it lands past it. Anything longer is counted in whole periods.
+ */
+inline uint32_t lostConversions(uint32_t dt_us) {
+  if (dt_us <= 2u * kAdcPeriodUs) return 0;
+  return dt_us / kAdcPeriodUs - 1u;
+}
 
 /**
  * Whether a CrankMeta read back off flash can describe a real record.

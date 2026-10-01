@@ -15,6 +15,7 @@
 #include "../src/CrankRecord.h"
 #include <cstdio>
 #include <cmath>
+#include <cstddef>
 
 static int fails = 0;
 static const char* name(crank::Reject r) { return crank::rejectName(r); }
@@ -23,6 +24,11 @@ static void yes(const char* what, bool got, bool want) {
   if (!ok) fails++;
   std::printf("%-62s got %-18s want %-18s %s\n", what, got ? "true" : "false",
               want ? "true" : "false", ok ? "ok" : "FAIL");
+}
+static void eq(const char* what, unsigned long got, unsigned long want) {
+  const bool ok = got == want;
+  if (!ok) fails++;
+  std::printf("%-62s got %-18lu want %-18lu %s\n", what, got, want, ok ? "ok" : "FAIL");
 }
 static void is(const char* what, crank::Reject got, crank::Reject want) {
   const bool ok = got == want;
@@ -100,6 +106,30 @@ int main() {
   yes("seq 1, points 0xFFFF (erased flash)           -> refused", crankMetaSane(m), false);
   m.points = 100; m.seq = 0;
   yes("seq 0 (a never-written slot)                  -> refused", crankMetaSane(m), false);
+
+  std::printf("\n--- conversions a crank lost, from the gap between the ones it got ---\n");
+  // samplerTask feeds lostConversions() the microseconds between consecutive
+  // good conversions while a crank is recording. The rule is the shared
+  // contract's: a gap of up to two ADC periods is jitter, beyond that every
+  // whole period past the first is a conversion that never reached the record.
+  eq("dt 0 (first conversion of the boot)             -> 0", lostConversions(0), 0);
+  eq("dt 256 us (exactly one period)                  -> 0", lostConversions(256), 0);
+  eq("dt 300 us (late, but nothing missed)            -> 0", lostConversions(300), 0);
+  eq("dt 512 us (the contract's jitter ceiling)       -> 0", lostConversions(512), 0);
+  eq("dt 513 us                                       -> 1", lostConversions(513), 1);
+  eq("dt 768 us (two periods missing)                 -> 2", lostConversions(768), 2);
+  // A 46 ms stall: 179 periods elapsed, one of them is the conversion we got.
+  eq("dt 46000 us (a 46 ms stall)                     -> 178", lostConversions(46000), 178);
+
+  std::printf("\n--- where the new fields sit in the 96-byte record ---\n");
+  // Carved out of reserved[14], so every earlier offset is unchanged and a
+  // record written before them reads 0 / 0.0 = not recorded.
+  eq("offsetof(CrankMeta, pre_points)", offsetof(CrankMeta, pre_points), 80);
+  eq("offsetof(CrankMeta, lost_samples)", offsetof(CrankMeta, lost_samples), 82);
+  eq("offsetof(CrankMeta, r_plateau)", offsetof(CrankMeta, r_plateau), 84);
+  eq("offsetof(CrankMeta, reserved)", offsetof(CrankMeta, reserved), 88);
+  eq("sizeof(CrankMeta)", sizeof(CrankMeta), 96);
+  eq("kCflagSamplesLost is bit 6 (0x40)", kCflagSamplesLost, 0x40);
 
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);
   return fails ? 1 : 0;
