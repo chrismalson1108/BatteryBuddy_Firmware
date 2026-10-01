@@ -141,13 +141,6 @@ inline float ocvFromSoc(float pct, uint8_t chem, float tempC) {
 }
 
 /**
- * LEGACY: the one-argument form main.cpp calls until fw-main-wiring switches
- * it to socFromOcv(volts, BLE.chemistry(), tempC). Flooded, 25 C, i.e. the
- * BCI table uncorrected. The lead deletes this at integration (B08).
- */
-inline float socFromOcv(float ocv) { return socFromOcv(ocv, 0 /*Flooded*/, 25.0f); }
-
-/**
  * SUPERSEDED, COMPARISON ONLY. The CDR's straight line: "Rested Voc to SOC% -
  * very linear relation", 11.82 V at 0% to 12.80 V at 100% (Qays et al. 2020,
  * reproduced in the CDR). This was the board's curve through 0.27; the app

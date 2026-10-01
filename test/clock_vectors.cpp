@@ -232,10 +232,12 @@ int main() {
     const std::string sc = functionBody("src/Store.cpp", "void StoreClass::syncClock(uint32_t nowEpoch)");
     boolv("syncClock passes the phone's epoch UNCHANGED to clk::syncFromPhone",
           sc.find("clk::syncFromPhone(nowEpoch)") != std::string::npos, true);
-    // The compile bridge for Ble.cpp until fw-ble switches the call: a one-line
-    // forwarder, nothing else. The lead deletes it at integration.
-    boolv("Store.h setEpochAtBoot is a one-line forwarder to syncClock",
-          storeH.find("void setEpochAtBoot(uint32_t e) { syncClock(e); }") != std::string::npos, true);
+    // RE-PINNED at integration: this used to pin the one-line setEpochAtBoot ->
+    // syncClock compile bridge that kept Ble.cpp building until it switched to
+    // syncClock. Ble.cpp has switched, so the bridge is gone, and a method
+    // under the old name would invite the old uptime-subtracting caller back.
+    boolv("Store.h declares no setEpochAtBoot (the old name invited epoch - uptime)",
+          storeH.find("void setEpochAtBoot") == std::string::npos, true);
     const std::string poll = functionBody("src/Store.cpp", "void StoreClass::poll()");
     boolv("Store::poll saves the floor once on the first synced poll, then every 600 s",
           poll.find("floor_saved_this_boot_") != std::string::npos && poll.find("600000u") != std::string::npos, true);

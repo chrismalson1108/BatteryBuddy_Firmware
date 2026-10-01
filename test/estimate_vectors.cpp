@@ -48,12 +48,12 @@ int main() {
   // line through socFromOcv(); that line now lives in socFromOcvCdrLine()
   // below, where the same three assertions survive verbatim. The full BCI
   // table is pinned to the app's shared rows in test/ocvsoc_vectors.cpp.
-  near("11.89 V is empty (BCI)",   socFromOcv(11.89f), 0.0f, 0.2f);
-  near("12.65 V is full (BCI)",    socFromOcv(12.65f), 100.0f, 0.2f);
-  near("12.24 V mid-scale (BCI)",  socFromOcv(12.24f), 50.0f, 1.0f);
-  // The one-argument form is the Flooded table at 25 C, nothing more.
-  near("socFromOcv(v) == socFromOcv(v, Flooded, 25 C)",
-       socFromOcv(12.31f), socFromOcv(12.31f, 0, 25.0f), 1e-6f);
+  // RE-PINNED at integration: the one-argument socFromOcv(v) (Flooded, 25 C)
+  // was deleted once main.cpp passed the commissioned chemistry and the OCV
+  // temperature (B08). Same values, now through the only form that exists.
+  near("11.89 V is empty (BCI)",   socFromOcv(11.89f, 0, 25.0f), 0.0f, 0.2f);
+  near("12.65 V is full (BCI)",    socFromOcv(12.65f, 0, 25.0f), 100.0f, 0.2f);
+  near("12.24 V mid-scale (BCI)",  socFromOcv(12.24f, 0, 25.0f), 50.0f, 1.0f);
 
   std::puts("\n-- OCV -> SOC, the CDR line: SUPERSEDED, comparison only --");
   near("CDR line: 11.82 V is empty", socFromOcvCdrLine(11.82f), 0.0f, 0.2f);
@@ -61,7 +61,7 @@ int main() {
   near("CDR line: 12.31 V mid-scale", socFromOcvCdrLine(12.31f), 50.0f, 1.0f);
   // Where the two curves disagree most: mid-scale the BCI table reads 12.31 V
   // as 58 %, the line as 50 %. The line was never sourced to a 12 V table.
-  near("12.31 V on the BCI table is 58 %, not 50", socFromOcv(12.31f), 58.33f, 0.1f);
+  near("12.31 V on the BCI table is 58 %, not 50", socFromOcv(12.31f, 0, 25.0f), 58.33f, 0.1f);
 
   std::puts("\n-- R0 temperature normalisation (CDR gains) --");
   near("-20 C gain", tempFactor(-20.0f), 1.55f, 1e-4f);

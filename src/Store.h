@@ -304,10 +304,6 @@ class StoreClass {
   // uptime (W2-020). The rename is the fix's load-bearing part: the old
   // arithmetic no longer reads as correct against a parameter named nowEpoch.
   void syncClock(uint32_t nowEpoch);
-  // COMPILE BRIDGE ONLY, deleted at integration: Ble.cpp still calls
-  // setEpochAtBoot until the fw-ble lane switches it to syncClock. While this
-  // line exists the Ble.cpp subtraction still reaches the clock.
-  void setEpochAtBoot(uint32_t e) { syncClock(e); }
   uint32_t epochNow() const;
 
  private:
