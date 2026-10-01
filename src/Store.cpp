@@ -242,6 +242,7 @@ bool StoreClass::begin() {
     l = {kLogMagic, 0, 0};
     writeHeader(kLogFs, l);
   }
+  held_.reset();
 
   // ⚠️ RESTORE THE CLOCK AS A FLOOR. epoch_at_boot_ was a plain RAM member, so
   // every reboot put the device back to epoch 0 - and the app's samples table
@@ -650,6 +651,25 @@ void StoreClass::poll() {
   // 100-second hole containing nothing, which reads as "the board was dead"
   // rather than "the board booted six times". Twelve bytes per boot buys the
   // difference, and a boot loop becomes a burst of near-identical timestamps.
+  //
+  // ⚠️ THE HOLD, AND ITS RELEASE, COME BEFORE THE CADENCE. While main.cpp says
+  // a crank is plausible (store::flashHold, StorePolicy.h) a due row goes into
+  // RAM and LittleFS is never opened. Once released, ONE held row is written
+  // per pass - a row write can be a 46-erase file rewrite, and draining 32 of
+  // them in one pass would stall loop() for a minute - and sampling resumes on
+  // the next pass. The first-row-of-boot rule above still fires on the first
+  // pass; if that pass is held, the row is the first one flushed.
+  if (!flash_hold_ && held_.count) {
+    LogSample held{};
+    if (held_.pop(&held)) writeRow(held);
+    if (!held_.count && held_.dropped) {
+      LOG("Store: !!", held_.dropped, "log rows were DROPPED while the flash was held -"
+          " the hold outlived the", (uint32_t)store::kHeldRows, "rows RAM keeps");
+      held_.dropped = 0;
+    }
+    return;
+  }
+
   if (!first_row_written_) {
     first_row_written_ = true;
   } else if (now - last_log_ms_ < (uint32_t)log_interval_s_ * 1000u) {
@@ -657,11 +677,25 @@ void StoreClass::poll() {
   }
   last_log_ms_ = now;
 
+  LogSample s{};
+  if (!buildRow(&s)) return;               // nothing worth writing yet
+  if (flash_hold_) { held_.push(s); return; }
+  writeRow(s);
+}
+
+void StoreClass::setFlashHold(bool held) {
+  if (held == flash_hold_) return;
+  flash_hold_ = held;
+  if (!held && held_.count)
+    LOG("Store: flash hold lifted -", (uint32_t)held_.count, "held log rows to flush, one per pass");
+}
+
+bool StoreClass::buildRow(LogSample *out) const {
   const Aggregates a = Sampler.snapshot();
-  if (!isfinite(a.volts)) return;          // nothing worth writing yet
+  if (!isfinite(a.volts)) return false;
   const float t = TempSense.readCelsius();
 
-  LogSample s{};
+  LogSample &s = *out;
   s.epoch_s = epochNow();
   s.v_mv = (uint16_t)fmaxf(0.0f, fminf(65535.0f, a.volts * 1000.0f));
   s.i_da = (int16_t)fmaxf(-32768.0f, fminf(32767.0f, a.amps * 10.0f));
@@ -671,7 +705,10 @@ void StoreClass::poll() {
   s.soc  = (soc_anchored_ && isfinite(soc_pct_))
              ? (uint16_t)lroundf(fmaxf(0.0f, fminf(100.0f, soc_pct_)) * 10.0f)
              : 0xFFFF;
+  return true;
+}
 
+void StoreClass::writeRow(const LogSample &s) {
   RingHeader l{};
   if (!readHeader(kLogFs, &l, kLogMagic)) return;
   File f = LittleFS.open(kLogFs, "r+");
@@ -814,6 +851,9 @@ void StoreClass::printStatus() const {
       (uint32_t)(LittleFS.totalBytes() / 1024), "KB");
   LOG("  cranks on flash", crankCount(), "of", kMaxCranksOnDisk);
   LOG("  log rows", logRows(), "of", kMaxLogRows, " every", log_interval_s_, "s");
+  if (flash_hold_ || held_.count)
+    LOG("  flash", flash_hold_ ? "HELD (crank plausible)" : "released,",
+        (uint32_t)held_.count, "rows waiting in RAM");
   const uint32_t e = epochNow();
   if (e) LOG("  clock synced, epoch now", e);
   else   LOG("  clock NOT synced - log rows carry epoch 0 until the app sets it");

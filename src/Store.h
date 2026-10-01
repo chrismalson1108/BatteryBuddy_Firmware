@@ -25,25 +25,8 @@
 #pragma once
 #include <Arduino.h>
 #include "Sampler.h"
-
-// One row of the slow log. 12 bytes, matching SIZE.LOG_SAMPLE in the app's
-// contract so a bulk transfer can ship the file's bytes verbatim.
-struct LogSample {
-  uint32_t epoch_s;   // 0 when the device has never been time-synced
-  // ⚠️ MILLIVOLTS, NOT CENTIVOLTS. The contract's comment calls this field
-  // "v_cv" and the app's decodeLogSamples divides it by 1000, not 100 - and the
-  // canonical vector settles it: 12.61 V encodes as 0x3142 = 12610. Writing
-  // centivolts here put every logged voltage on the phone at a tenth of its
-  // real value, which on a 12 V battery reads as 1.26 V and looks like a dead
-  // cell rather than like a unit error.
-  uint16_t v_mv;      // millivolts
-  int16_t  i_da;      // deci-amps, signed
-  int16_t  t_cc;      // centi-degrees C
-  // 0xFFFF means "not computed". ZERO IS A VALID READING and the app renders it
-  // as a flat 0% state of charge rather than as unknown.
-  uint16_t soc;
-};
-static_assert(sizeof(LogSample) == 12, "LogSample must match the app's 12-byte LOG_SAMPLE");
+#include "LogSample.h"    // the 12-byte row, pure so the host suites can build one
+#include "StorePolicy.h"  // when the log may write flash, and what it holds meanwhile
 
 // How many crank records the flash ring holds. ⚠️ THIS IS PUBLIC BECAUSE THE
 // BLE LAYER HAS TO AGREE WITH IT. It lived in Store.cpp's anonymous namespace
@@ -188,6 +171,21 @@ class StoreClass {
   // ---- slow log ------------------------------------------------------------
   // Call from loop(); writes a row every intervalSeconds.
   void poll();
+
+  /**
+   * Keep poll() off the flash while a crank is plausible.
+   *
+   * ⚠️ main.cpp DECIDES, EVERY PASS, FROM store::flashHold() - see StorePolicy.h
+   * for the policy and for what it costs. While held, poll() still samples on
+   * its cadence but appends the row to a RAM ring (store::kHeldRows) instead of
+   * opening LittleFS; when released it writes ONE held row per pass, oldest
+   * first, so no single loop() pass grows long, then resumes. saveCrank() is
+   * never held: the crank is the measurement, the row is the chart.
+   */
+  void setFlashHold(bool held);
+  bool flashHeld() const { return flash_hold_; }
+  /** Rows waiting in RAM for the hold to lift - for the console's `store`. */
+  uint8_t heldRows() const { return held_.count; }
   void setLogInterval(uint16_t seconds);
   uint16_t logInterval() const { return log_interval_s_; }
 
@@ -272,6 +270,12 @@ class StoreClass {
   bool  soc_anchored_ = false;
   uint32_t last_log_ms_    = 0;
   bool     first_row_written_ = false;   // see the note in Store::poll
+  bool     flash_hold_ = false;          // see setFlashHold
+  store::HeldRows held_{};               // rows sampled while held; reset in begin()
+  /** Sample one row now. False when there is nothing worth writing. */
+  bool buildRow(LogSample *out) const;
+  /** The LittleFS write of one row - the part the hold keeps off the flash. */
+  void writeRow(const LogSample &s);
   uint32_t epoch_at_boot_  = 0;
   uint32_t last_clock_save_ms_ = 0;
   CrankRecord *scratch_ = nullptr;
