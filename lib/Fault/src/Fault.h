@@ -16,7 +16,12 @@
 enum class FaultId : uint8_t {
   TempSense,   // P3T1755 not responding on I2C
   Ble,         // BLE stack failed to start
-  Adc,         // external ADC (reserved - driver TODO)
+  Adc,         // ADS131M02: written from `online_` by AdcSense::configure() (boot, and
+               // the sampler-task zero-frame reinit). poll() also raises it for a
+               // rejected or stale frame and clears it once good frames return, but
+               // poll() runs only while the Sampler is stopped (main.cpp). The sampler
+               // path (sampleNoWait) never raises it for CRC-rejected or all-zero
+               // frames, and if a reinit leaves the part offline nothing clears it.
   Count
 };
 

@@ -59,13 +59,95 @@ inline float ocvExtrapolate(float v0, float v1, float v2) {
   return ocv;
 }
 
-/**
- * Rested OCV -> state of charge, percent.
+/* ------------------------------------------------------------------ *
+ * Rested OCV -> state of charge (cross:X-01, D1, 2026-10-01)
  *
- * CDR: "Rested Voc to SOC% - very linear relation", 11.82 V at 0% to 12.80 V
- * at 100% (Qays et al. 2020, reproduced in the CDR).
+ * ⚠️ ONE CURVE, WRITTEN TWICE, PINNED TO ONE SET OF GOLDEN ROWS. This table
+ * is byte-for-byte the app's OCV_TABLE in src/domain/chemistry.ts, and
+ * test/ocvsoc_vectors.cpp asserts the same rows as the app's
+ * __tests__/fixtures/ocvSocVectors.json. Before this the board used the CDR's
+ * straight line and the app an unsourced table with a tempco of the wrong
+ * sign, so the two SOC figures the user sees disagreed by 10-20 points from
+ * the SAME anchor and nobody could tell method drift from coulomb drift.
+ *
+ * Source: docs/research/soc-soh-science.md Appendix A/C (app repo).
+ *   Flooded  BCI table, verified          (doc:422/455)
+ *   EFB      Flooded + 0.03 V             [ROT] "weakest number in section 1" (doc:442)
+ *   AGM      11.80..12.85 V linear        [ROT] 12.85 = midpoint of 12.8-12.9, 10.5 mV/%
+ *   Gel      11.77..12.85 V linear        [ROT] 12.85 anchor, 10.8 mV/% (D1 option a)
+ * Piecewise-linear through SOC 0/25/50/75/100 % at 25 C.
+ *
+ * ⚠️ WIRE ORDER, NOT THE RESEARCH DOC'S. The wire Chemistry enum is
+ * {Flooded=0, AGM=1, EFB=2, Gel=3}; the doc's chem_t is {FLOODED, EFB, AGM,
+ * GEL}. Rows here are indexed by the WIRE byte. Copying the doc's arrays by
+ * position hands an AGM battery the EFB curve.
+ * ------------------------------------------------------------------ */
+constexpr float kOcvTable[4][5] = {
+  { 11.89f, 12.06f,   12.24f,  12.45f,   12.65f },   // 0 Flooded (BCI)
+  { 11.80f, 12.0625f, 12.325f, 12.5875f, 12.85f },   // 1 AGM     [ROT]
+  { 11.92f, 12.09f,   12.27f,  12.48f,   12.68f },   // 2 EFB     [ROT]
+  { 11.77f, 12.04f,   12.31f,  12.58f,   12.85f },   // 3 Gel     [ROT]
+};
+
+/**
+ * OCV temperature coefficient, volts per degree C, for a 12 V pack.
+ *
+ * ⚠️ POSITIVE. A warm battery reads a few millivolts HIGHER at the same
+ * charge, so a reading at T is brought to 25 C with v25 = v - K*(T-25). The
+ * app shipped -0.0022 V/C for weeks: that is the charging-voltage coefficient
+ * (-3..-5 mV/C per cell) with the sign carried over, and it biased every warm
+ * reading optimistic. The 45 C and -10 C rows in ocvsoc_vectors pin the sign.
+ * (doc:322,424)
  */
-inline float socFromOcv(float ocv) {
+constexpr float kOcvTempcoVPerC = 0.0013f;
+
+/** Is this wire chemistry byte one the tables know? Callers LOG when not. */
+inline bool isChemistry(uint8_t chem) { return chem <= 3; }
+
+/**
+ * Rested OCV -> state of charge, percent, clamped 0..100.
+ *
+ * `tempC` is the temperature the voltage was read at; non-finite means
+ * unknown and is treated as 25 C (no correction), never as 0 C.
+ *
+ * ⚠️ AN UNKNOWN CHEMISTRY FALLS BACK TO FLOODED AND THE CALLER MUST LOG IT.
+ * The app refuses outright (RangeError) and its callers guard with
+ * isChemistry(); a board whose byte is out of range still has to count
+ * coulombs between anchors, so this returns the Flooded figure - but it is a
+ * defence, not a path. The byte is written by the app and is always 0-3. Check
+ * isChemistry() at the call site and say so on the console when it fails.
+ */
+inline float socFromOcv(float ocv, uint8_t chem, float tempC) {
+  if (!isfinite(ocv)) return NAN;
+  const float* t = kOcvTable[isChemistry(chem) ? chem : 0];
+  const float v25 = ocv - kOcvTempcoVPerC * ((isfinite(tempC) ? tempC : 25.0f) - 25.0f);
+  if (v25 <= t[0]) return 0.0f;
+  if (v25 >= t[4]) return 100.0f;
+  for (int i = 0; i < 4; i++) {
+    if (v25 <= t[i + 1]) return 25.0f * (i + (v25 - t[i]) / (t[i + 1] - t[i]));
+  }
+  return 100.0f;   // unreachable: v25 < t[4] was handled by the loop
+}
+
+/** The exact inverse: percent (clamped 0..100) -> terminal volts at tempC. */
+inline float ocvFromSoc(float pct, uint8_t chem, float tempC) {
+  if (!isfinite(pct)) return NAN;
+  const float* t = kOcvTable[isChemistry(chem) ? chem : 0];
+  const float p = pct < 0.0f ? 0.0f : (pct > 100.0f ? 100.0f : pct);
+  int i = (int)(p / 25.0f);
+  if (i > 3) i = 3;
+  const float v25 = t[i] + (p - 25.0f * i) / 25.0f * (t[i + 1] - t[i]);
+  return v25 + kOcvTempcoVPerC * ((isfinite(tempC) ? tempC : 25.0f) - 25.0f);
+}
+
+/**
+ * SUPERSEDED, COMPARISON ONLY. The CDR's straight line: "Rested Voc to SOC% -
+ * very linear relation", 11.82 V at 0% to 12.80 V at 100% (Qays et al. 2020,
+ * reproduced in the CDR). This was the board's curve through 0.27; the app
+ * shows it as an explicitly labelled 'superseded' row so the method change is
+ * visible rather than hidden. Not used for any published number.
+ */
+inline float socFromOcvCdrLine(float ocv) {
   const float pct = (ocv - 11.82f) / (12.80f - 11.82f) * 100.0f;
   return pct < 0.0f ? 0.0f : (pct > 100.0f ? 100.0f : pct);
 }
@@ -98,8 +180,102 @@ inline float normaliseR0(float rMeasured, float tempC) {
   return (f > 0.0f) ? rMeasured / f : rMeasured;
 }
 
+/* ------------------------------------------------------------------ *
+ * State of health (cross:X-02, D3, 2026-10-01)
+ *
+ * ⚠️ ONE FORMULA, ONE R_new, ON BOTH SIDES. The board published the CDR's
+ * linear SOH against a 5.4/CCA endpoint; the phone published a resistance
+ * ratio against 2.268/CCA. Lukesmobile read 100 % on one and 72.8 % on the
+ * other from the same cranks. D3 keeps the phone's definition, because it is
+ * the unit the 65 % replace threshold is stated in and the one the
+ * baseline-ratio design cancels the constant out of:
+ *
+ *     R_new = (12.6 - 7.2) * CCA_DERATE / CCA = 2.268 / CCA  ohm
+ *     SOH   = clamp(R_new / R25, 0, 1)
+ *
+ * CCA_DERATE = 0.42 is a rule of thumb (+/-30 %) and is presented as such in
+ * the app. test/soh_vectors.cpp pins the same golden rows as the app's
+ * __tests__/fixtures/sohVectors.json.
+ * ------------------------------------------------------------------ */
+constexpr float kCcaDerate      = 0.42f;
+constexpr float kSohReplaceBelow = 0.65f;   // and watch below 0.80
+
+/** R_new in ohms for a healthy battery of this rating; NaN without a rating. */
+inline float rNewRuleOfThumb(float cca) {
+  return (cca > 0.0f) ? ((12.6f - 7.2f) * kCcaDerate / cca) : NAN;
+}
+
+/** SOH in percent: 100 * clamp(rNew / r25, 0, 1). NaN when either is unusable. */
+inline float sohRatioPct(float r25, float rNew) {
+  if (!isfinite(r25) || !isfinite(rNew) || r25 <= 0.0f || rNew <= 0.0f) return NAN;
+  const float ratio = rNew / r25;
+  return 100.0f * (ratio > 1.0f ? 1.0f : ratio);
+}
+
+/* ---- the admission gate, fail CLOSED ------------------------------------- *
+ * ⚠️ THE OLD GATE SUBSTITUTED 25 C FOR A MISSING TEMPERATURE, took the SOC
+ * from a tracker that might not be anchored (and passed when it was NaN), used
+ * the loop's temperature rather than the crank's own, and replayed the stored
+ * crank after every reboot. Each of those admits a resistance that is a
+ * measurement of the conditions, not of the battery. This is the app's
+ * isMeasurementGrade, in the same order, so a console line names the first
+ * thing that disqualified the crank.
+ *
+ * Normalise with the RECORD's temp_c afterwards, never the live one.
+ * -------------------------------------------------------------------------- */
+enum class SohGate : uint8_t {
+  Ok = 0,
+  NoRint,     // r_int not finite or <= 0
+  BadFlags,   // a kSohRejectCflags bit is set
+  NoTemp,     // the record has no temperature - never substitute 25 C
+  Cold,       // tempC <= 0 C: the CDR refuses cold cranks outright
+  LowRest,    // v_rest < 11.0 V: not a battery at rest
+  LowSoc,     // socFromOcv(v_rest, chem, tempC) <= 70 %
+  NoCca,      // uncommissioned: no R_new to compare against
+};
+
 /**
- * The resistance a HEALTHY battery of this rating should show, in ohms.
+ * The crank flags that disqualify a crank from SOH, as CrankRecord.h numbers
+ * them: CurrentClipped (1<<0) | RestUncertain (1<<3) | NoStart (1<<4) |
+ * SamplesLost (1<<6). Copied, not included - this header must stay free of
+ * Sampler.h and CrankRecord.h so it runs on a host - and main.cpp
+ * static_asserts the copy against the originals (B07).
+ */
+constexpr uint16_t kSohRejectCflags = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 6);
+
+constexpr float kSohMinRestV   = 11.0f;
+constexpr float kSohMinSocPct  = 70.0f;
+
+inline SohGate sohGate(float rInt, uint16_t flags, bool tempValid, float tempC,
+                       float vRest, uint8_t chem, float cca) {
+  if (!isfinite(rInt) || rInt <= 0.0f)         return SohGate::NoRint;
+  if (flags & kSohRejectCflags)                return SohGate::BadFlags;
+  if (!tempValid || !isfinite(tempC))          return SohGate::NoTemp;
+  if (tempC <= 0.0f)                           return SohGate::Cold;
+  if (!isfinite(vRest) || vRest < kSohMinRestV) return SohGate::LowRest;
+  if (!(socFromOcv(vRest, chem, tempC) > kSohMinSocPct)) return SohGate::LowSoc;
+  if (!(cca > 0.0f))                           return SohGate::NoCca;
+  return SohGate::Ok;
+}
+
+inline const char* sohGateName(SohGate g) {
+  switch (g) {
+    case SohGate::Ok:       return "ok";
+    case SohGate::NoRint:   return "no-rint";
+    case SohGate::BadFlags: return "bad-flags";
+    case SohGate::NoTemp:   return "no-temp";
+    case SohGate::Cold:     return "cold";
+    case SohGate::LowRest:  return "low-rest";
+    case SohGate::LowSoc:   return "low-soc";
+    case SohGate::NoCca:    return "no-cca";
+  }
+  return "?";
+}
+
+/* ---- CDR formula, comparison only ---------------------------------------- *
+ * Everything from here to smoothR0 is the CDR's own SOH arithmetic, kept so it
+ * can be compared against the ratio form on real data. NOT the published SOH
+ * since 0.28.
  *
  * ⚠️ THE CDR SLIDE SAYS "R_new ~= 2160 / CCA" AND THAT NUMBER IS ALMOST
  * CERTAINLY THE COULOMB CONSTANT PASTED BY MISTAKE - 2160 is K_25 for the 600
@@ -109,25 +285,28 @@ inline float normaliseR0(float rMeasured, float tempC) {
  *
  *     R_new = (V_rest - 7.2) / CCA = 5.4 / CCA ohms   (V_rest 12.6)
  *
- * 600 CCA -> 9.0 mOhm. The slide's 2160/CCA gives 3.6 - which is 2.5x lower,
- * and since SOH = 100 - (R0 - R_new)/R_new * 100, a too-small R_new makes every
- * healthy battery look catastrophically degraded. Sampler.cpp's own cca_est
- * already uses the 5.4 V endpoint, so this keeps the firmware self-consistent:
- * feed cca_est back in and SOH of a new battery is 100.
- *
- * FLAGGED FOR THE TEAM rather than silently chosen - see the report.
- */
+ * 600 CCA -> 9.0 mOhm, which is the UNDERATED endpoint; the rule of thumb
+ * above derates it by 0.42 to 3.78 mOhm. Under the CDR's linear SOH a 9.0 mOhm
+ * R_new saturated: every real battery on the fleet (5-6 mOhm) came out above
+ * 100 % and clamped. Sampler.cpp's cca_est still uses the 5.4 V endpoint and
+ * its round trip with rNewCcaEndpoint is kept as a self-consistency check.
+ * -------------------------------------------------------------------------- */
 enum class RNewMethod : uint8_t {
-  CcaEndpoint = 0,  // (V_rest - 7.2) / CCA  -- derived, default
-  CdrSlide    = 1,  // 2160 / CCA            -- as literally printed
+  CcaEndpoint = 0,  // (V_rest - 7.2) / CCA  -- derived, underated
+  CdrSlide    = 1,  // 2.160 / CCA           -- the slide, units fixed
 };
 
-/** The CDR slide as printed, kept so the two can be compared on real data. */
+/**
+ * The CDR slide's constant. ⚠️ UNIT BUG FIXED 2026-10-01: this was `2160.0f /
+ * cca`, i.e. 3.6 OHM for 600 CCA, which no reading of the slide intends; the
+ * slide's figure is in milliohms, so 2.160/CCA ohm = 3.6 mOhm. Kept so the two
+ * can be compared on real data; never the published R_new.
+ */
 inline float rNewCdrSlide(float cca) {
-  return (cca > 1.0f) ? (2160.0f / cca) : NAN;
+  return (cca > 1.0f) ? (2.160f / cca) : NAN;
 }
 
-/** Derived from the CCA definition. See the note above. */
+/** Derived from the CCA definition, underated. See the note above. */
 inline float rNewCcaEndpoint(float cca) {
   return (cca > 1.0f) ? (5.4f / cca) : NAN;
 }
@@ -140,6 +319,7 @@ inline float rNewFromCca(float cca, RNewMethod m = RNewMethod::CcaEndpoint) {
  * CDR: SOH = 100 - ((R0 - R_new) / R_new) * 100, and "SOH = 0% when R0 is
  * twice the R_new resistance" - which the same expression already gives, so
  * the two statements agree and the clamp is only for beyond-dead batteries.
+ * Comparison only: it saturates at 100 for any R0 below R_new.
  */
 inline float sohFromR0(float r0, float rNew) {
   if (!isfinite(r0) || !isfinite(rNew) || rNew <= 0.0f) return NAN;

@@ -69,3 +69,15 @@ inline float restFromPreWindow(const WaveformPoint *w, uint16_t n, float *outAmp
  */
 constexpr float kMaxRestAmps = 5.0f;
 
+
+/**
+ * Whether the pre-trigger window was carrying load - finishCrank's second
+ * REST_UNCERTAIN test, given the mean current restFromPreWindow reported.
+ *
+ * Either sign: a charge into the battery is no more a rest than a draw out of
+ * it. NAN (too little history) is NOT loaded - there is no evidence either
+ * way, and the settle-timer test still covers that crank.
+ */
+inline bool restWindowLoaded(float meanAmps) {
+  return isfinite(meanAmps) && fabsf(meanAmps) > kMaxRestAmps;
+}

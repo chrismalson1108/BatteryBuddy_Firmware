@@ -59,12 +59,26 @@ constexpr uint32_t kMinSamplesPerWindow = 60;
 
 // See Windows::looksLikeRelaxation.
 constexpr float kMinFirstStepV  = 0.004f;   // 4 mV across the first 20 minutes
-constexpr float kMaxDecayRatio  = 0.90f;    // step 2 must be meaningfully smaller
+// ⚠️ 0.70, DOWN FROM 0.90 ON 2026-10-01 (cross:X-10, W2-006; Chris's call, a
+// tightening). The remaining travel past V2 is d2*k/(1-k): at 0.90 the fit may
+// sit NINE times the last step beyond the data, at 0.70 at most 2.33 times.
+// Every real rest measured so far had k between 0.29 and 0.51.
+constexpr float kMaxDecayRatio  = 0.70f;    // step 2 must be meaningfully smaller
+// The settled branch's non-accelerating allowance: |d2| <= |d1| + this.
+constexpr float kSettledGrowthV = 0.0005f;  // half a millivolt
 
 enum class Method : uint8_t {
   None        = 0,   // not rested long enough to say anything
   Extrapolated = 1,  // the three-window fit, 65 min and up
   TrueRested   = 2,  // 12 h and up, measured directly
+  /**
+   * Both window steps inside kMinFirstStepV: V2 reported as the OCV because
+   * the limit of a flat sequence is the sequence - NOT a fit, and
+   * looksLikeRelaxation was never consulted. A MEASURED terminal voltage at
+   * 65 minutes, which the app qualifies below a fit, never above. Published
+   * only when the steps are non-accelerating (see evaluate).
+   */
+  SettledTerminal = 3,
 };
 
 struct Result {
@@ -86,14 +100,29 @@ class Windows {
  public:
   void reset() { *this = Windows{}; }
 
+  /**
+   * ⚠️ LATCHED ONCE THE THIRD WINDOW CLOSES (W2-009, 2026-10-01). millis()
+   * wraps at 49.7 days and restedMs wraps with it, so on a bench or a
+   * float-maintained battery the windows started a second lap and the mixed
+   * means (one lap falling after a charge, one flat at the true rest) made a
+   * fit that passed the guard and replaced a MEASURED 12-hour reading. After
+   * kW2EndMs nothing is added to the windows and the rest clock never goes
+   * back, so a TrueRested result cannot regress within one rest. last_ still
+   * tracks the terminal.
+   */
   void add(uint32_t restedMs, float volts) {
     if (!isfinite(volts) || volts <= 0.0f) return;
+    if (closed_) {
+      if (restedMs > rested_ms_) rested_ms_ = restedMs;   // saturate, never regress
+      last_ = volts;
+      return;
+    }
     rested_ms_ = restedMs;
     if (restedMs < kSettleMs) return;
     if (restedMs < kW0EndMs)      { s0_ += volts; ++n0_; }
     else if (restedMs < kW1EndMs) { s1_ += volts; ++n1_; }
     else if (restedMs < kW2EndMs) { s2_ += volts; ++n2_; }
-    else                          { last_ = volts; }   // past the windows
+    else                          { closed_ = true; last_ = volts; }   // past the windows
   }
 
   /**
@@ -148,6 +177,7 @@ class Windows {
 
   Result evaluate(float liveVolts) const {
     Result r;
+    bool settled = false;           // which branch filled r.extrapolated
     r.restedMs = rested_ms_;
     r.v0 = n0_ ? (float)(s0_ / n0_) : NAN;
     r.v1 = n1_ ? (float)(s1_ / n1_) : NAN;
@@ -173,13 +203,31 @@ class Windows {
       // difference. So ask the shape, not just the magnitude.
       const float d1 = r.v1 - r.v0, d2 = r.v2 - r.v1;
       if (fabsf(d1) < kMinFirstStepV && fabsf(d2) < kMinFirstStepV) {
-        // ⚠️ SETTLED IS NOT INVALID. When all three windows sit inside the
-        // noise floor the battery has stopped moving, and the limit of a flat
-        // sequence is the sequence - so V2 IS the open-circuit voltage. The
-        // ordering of sub-millivolt steps carries no information, which is
-        // exactly why the formula must not be handed them: on the 22:45 rest
-        // it read -1.6 then -2.6 mV and returned a value ABOVE all three.
-        r.extrapolated = r.v2;
+        // ⚠️ SETTLED IS NOT INVALID - BUT IT HAS TO BE SETTLED. When all three
+        // windows sit inside the noise floor the battery has stopped moving,
+        // and the limit of a flat sequence is the sequence - so V2 IS the
+        // open-circuit voltage. The formula must not be handed sub-millivolt
+        // steps: on the 22:45 rest it read -1.6 then -2.6 mV and returned a
+        // value ABOVE all three.
+        //
+        // ⚠️ AND THE SAME 22:45 REST SHOWS WHY "UNDER THE FLOOR" IS NOT ENOUGH
+        // (cross:X-10, 2026-10-01). -1.6 then -2.6 mV is a fall that is
+        // SPEEDING UP: a battery being drained by the parasitic load, not one
+        // that has settled. The V2 this branch published for it sat 43.6 mV
+        // above the same battery's 12-hour reading the next day. The live
+        // board's only anchor (12.6335/12.6325/12.6295: -1.0 then -3.0 mV) is
+        // the same shape. So the branch asks the same question the fit does -
+        // is this sequence converging? - in the only form sub-floor steps can
+        // answer: same direction (or a zero step), and the second step no
+        // larger than the first plus half a millivolt of noise. Anything else
+        // is None. A board may go longer without an anchor; that is the
+        // honest outcome.
+        const bool sameSign = (d1 == 0.0f) || (d2 == 0.0f) || ((d1 > 0.0f) == (d2 > 0.0f));
+        const bool nonAccelerating = fabsf(d2) <= fabsf(d1) + kSettledGrowthV;
+        if (sameSign && nonAccelerating) {
+          r.extrapolated = r.v2;
+          settled = true;
+        }
       } else if (isfinite(e) && e > 10.0f && e < 14.0f
                  && looksLikeRelaxation(r.v0, r.v1, r.v2, e)) {
         r.extrapolated = e;
@@ -192,7 +240,7 @@ class Windows {
       return r;                     // extrapolated stays set if it was computed
     }
     if (isfinite(r.extrapolated)) {
-      r.method = Method::Extrapolated;
+      r.method = settled ? Method::SettledTerminal : Method::Extrapolated;
       r.volts  = r.extrapolated;
     }
     return r;
@@ -207,6 +255,7 @@ class Windows {
   uint32_t n0_ = 0, n1_ = 0, n2_ = 0;
   uint32_t rested_ms_ = 0;
   float    last_ = NAN;
+  bool     closed_ = false;        // the third window has ended; see add()
 };
 
 }  // namespace ocvw

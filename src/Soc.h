@@ -37,13 +37,18 @@ inline float capacityFactor(float tempC) {
 }
 
 /**
- * Amp-seconds for a FULL charge at this temperature.
+ * Amp-seconds for a FULL charge of `ah` amp-hours at this temperature.
  *
  * CDR worked example lives one derivative away: 600 CCA -> 60 Ah, and 1% of
  * that is 2160 As, so a full charge is 216000 As at 25 C.
  */
+inline float fullChargeAsFromAh(float ah, float tempC) {
+  return 3600.0f * ah * capacityFactor(tempC);
+}
+
+/** The CCA/10 form of the same thing, for callers that only have a CCA. */
 inline float fullChargeAs(float cca, float tempC) {
-  return 3600.0f * est::ahFromCca(cca) * capacityFactor(tempC);
+  return fullChargeAsFromAh(est::ahFromCca(cca), tempC);
 }
 
 /* ------------------------------------------------------------------ *
@@ -83,25 +88,48 @@ struct Window {
   double tempSum = 0.0;
   double currSum = 0.0;
   uint32_t n = 0;
+  // ⚠️ ITS OWN COUNT. A NaN temperature (a dropped I2C ping) is left out of
+  // tempSum, so it must be left out of the divisor too - dividing by n read
+  // 20 C plus one missed ping as 10 C, and this average picks the gain band.
+  uint32_t tempN = 0;
   float seconds = 0.0f;
 
   void add(float amps, float tempC, float dt) {
     if (!(dt > 0.0f) || !isfinite(amps)) return;
     if (amps >= 0.0f) asChg += (double)amps * dt;
     else              asDsg += (double)amps * dt;
-    if (isfinite(tempC)) tempSum += tempC;
+    if (isfinite(tempC)) { tempSum += tempC; tempN++; }
     currSum += amps;
     n++;
     seconds += dt;
   }
-  float tempAvg() const { return n ? (float)(tempSum / n) : NAN; }
+  float tempAvg() const { return tempN ? (float)(tempSum / tempN) : NAN; }
   float currAvg() const { return n ? (float)(currSum / n) : NAN; }
   void reset() { *this = Window{}; }
 };
 
 class Tracker {
  public:
-  void setCapacity(float cca) { cca_ = cca; }
+  /**
+   * The capacity the counter divides by, in amp-hours.
+   *
+   * ⚠️ THE RATED Ah WINS; CCA/10 IS ONLY THE FALLBACK (cross:X-03, W2-002).
+   * The app has sent rated_ah in the commissioning write since the start and
+   * this tracker ignored it, scaling to CCA/10 instead - 62.5 Ah for
+   * Lukesmobile's 625 CCA / 50 Ah battery, +25 %; +42 % on the 640 CCA / 45 Ah
+   * Toyota. The phone divided by the real Ah, so the two SOC figures diverged
+   * from the same anchor before either re-anchored. Both sides now apply
+   * `ratedAh > 0 ? ratedAh : cca / 10`, and the Ah in use goes out in RawState
+   * bytes 73-74 so a disagreement is visible rather than inferred.
+   */
+  void setCapacity(float cca, float ratedAh) {
+    const float ah = (ratedAh > 0.0f) ? ratedAh : est::ahFromCca(cca);
+    capacityAh_ = (isfinite(ah) && ah > 0.0f) ? ah : 0.0f;
+  }
+  /** The CCA-only form every pre-0.28 caller used: the CCA/10 fallback. */
+  void setCapacity(float cca) { setCapacity(cca, 0.0f); }
+  /** Amp-hours in use; 0 until something has been commissioned. */
+  float capacityAh() const    { return capacityAh_; }
   void setSoc(float pct)      { soc_ = clamp(pct); anchored_ = true; }
   bool anchored() const       { return anchored_; }
   float soc() const           { return soc_; }
@@ -125,19 +153,29 @@ class Tracker {
      * still at full precision.
      *
      * ⚠️ TWO ACCUMULATORS, NOT ONE, AND THE SECOND IS THE ONE THAT ANSWERS
-     * THE QUESTION. parkAs_ is everything taken out since the engine stopped,
-     * which is what state of charge needs. parkRestAs_ counts only the passes
-     * where the car was genuinely quiescent - so somebody sitting with the
-     * radio on does not read as a parasitic fault, and a real fault is not
-     * hidden inside a large legitimate draw. A single number cannot tell those
-     * apart, and telling them apart is the whole feature.
+     * THE QUESTION. parkAs_ is everything that flowed since the engine
+     * stopped, which is what state of charge needs. parkRestAs_ counts only
+     * the passes where the car was genuinely quiescent - so somebody sitting
+     * with the radio on does not read as a parasitic fault, and a real fault
+     * is not hidden inside a large legitimate draw. A single number cannot
+     * tell those apart, and telling them apart is the whole feature.
+     *
+     * ⚠️ BOTH SIGNS, A SIGNED NET INTEGRAL (cross:X-09, L-002, 2026-10-01).
+     * This used to add only passes with amps < 0. The current channel sits
+     * in about +/-81 mA of noise at rest, so with NOTHING drawn half the
+     * passes were summed and half dropped, and the "mean quiescent draw" was
+     * ~40 mA of rectified noise before any real load - the board said ~97 mA
+     * for a car whose signed mean is ~45. A rectified statistic is an upper
+     * bound, not a measurement. Net, the noise cancels and a trickle charger
+     * shows up as the negative draw it is. RawState byte 2 bit 1
+     * (kRawParkRestIsNet) tells the app which semantics it is looking at.
      */
     if (parkOpen_) {
       parkSeconds_ += dt;
-      if (amps < 0.0f) parkAs_ += (double)amps * dt;
+      parkAs_ += (double)amps * dt;
       if (quiescent_) {
         parkRestSeconds_ += dt;
-        if (amps < 0.0f) parkRestAs_ += (double)amps * dt;
+        parkRestAs_ += (double)amps * dt;
       }
     }
   }
@@ -161,14 +199,15 @@ class Tracker {
   void setQuiescent(bool q) { quiescent_ = q; }
 
   bool   parkOpen() const         { return parkOpen_; }
-  double parkAs() const           { return parkAs_; }          // negative
+  double parkAs() const           { return parkAs_; }          // signed net; negative = out
   double parkSeconds() const      { return parkSeconds_; }
-  double parkRestAs() const       { return parkRestAs_; }      // negative
+  double parkRestAs() const       { return parkRestAs_; }      // signed net; negative = out
   double parkRestSeconds() const  { return parkRestSeconds_; }
 
   /**
-   * Mean quiescent draw in amps, positive, or NaN before there is enough to
-   * say. This is the number a parasitic fault shows up in.
+   * Mean quiescent draw in amps - SIGNED, positive = net draw, negative = net
+   * charge (a maintainer) - or NaN before there is enough to say. This is the
+   * number a parasitic fault shows up in.
    *
    * ⚠️ NaN UNTIL kMinParkRestSeconds, DELIBERATELY. Over the first seconds of
    * a park the modules have not gone to sleep - a car draws amps for several
@@ -191,9 +230,9 @@ class Tracker {
    * discharge term subtracts on its own.
    */
   float closeWindow() {
-    if (w_.n == 0 || !anchored_ || !(cca_ > 0.0f)) { w_.reset(); return 0.0f; }
+    if (w_.n == 0 || !anchored_ || !(capacityAh_ > 0.0f)) { w_.reset(); return 0.0f; }
     const float t = w_.tempAvg();
-    const float full = fullChargeAs(cca_, isfinite(t) ? t : 25.0f);
+    const float full = fullChargeAsFromAh(capacityAh_, isfinite(t) ? t : 25.0f);
     if (!(full > 0.0f)) { w_.reset(); return 0.0f; }
     const int b = tempBand(isfinite(t) ? t : 25.0f);
     const float d = (float)((w_.asChg * g_.chg[b] + w_.asDsg * g_.dsg[b]) / full) * 100.0f;
@@ -215,7 +254,7 @@ class Tracker {
    * Applied as 0.9*old + 0.1*new, per the CDR.
    */
   void learn(float socTrue, float tempAvg) {
-    if (!anchored_ || !(cca_ > 0.0f) || !isfinite(socTrue)) { resetTrip(); return; }
+    if (!anchored_ || !(capacityAh_ > 0.0f) || !isfinite(socTrue)) { resetTrip(); return; }
     const double total = tripChg_ - tripDsg_;          // tripDsg_ is negative
     if (!(total > 1.0)) { resetTrip(); return; }
     // ⚠️ A TRIP TOO SMALL TO MEASURE CLOSES WITHOUT TEACHING. See
@@ -225,7 +264,7 @@ class Tracker {
     // would merge this drive into the next one and mis-attribute both.
     if (!tripIsInformative()) { resetTrip(); return; }
     const float pChg = (float)(tripChg_ / total);
-    const float full = fullChargeAs(cca_, tempAvg);
+    const float full = fullChargeAsFromAh(capacityAh_, tempAvg);
     const float dTrue = socTrue - socAtTripStart_;
     const int b = tempBand(tempAvg);
 
@@ -291,7 +330,10 @@ class Tracker {
    *
    * The floor is therefore expressed against the SAME constant the CDR uses
    * for SOC itself - K25 amp-seconds per 1 % - rather than as a bare number,
-   * so it scales with the battery instead of being right for one size.
+   * so it scales with the battery instead of being right for one size. And
+   * against the SAME capacity the counter divides by: this used to take
+   * k25AmpSeconds(cca) while closeWindow used the Ah, so on a 625 CCA / 50 Ah
+   * battery the floor was 2250 As per percent against a counter at 1800.
    *
    * ⚠️ AND A TIME FLOOR, because charge alone can be delivered in seconds. A
    * 300 A crank for 4 s is 1200 As and is not a drive; without this a
@@ -302,13 +344,15 @@ class Tracker {
    * where they are until a longer drive is recorded.
    */
   bool tripIsInformative() const {
-    if (!(cca_ > 0.0f)) return false;
-    const double perPct = (double)k25AmpSeconds(cca_);
+    if (!(capacityAh_ > 0.0f)) return false;
+    const double perPct = (double)k25FromAh(capacityAh_);
     return tripThroughputAs() >= kMinTripPctSoc * perPct
         && tripSeconds_ >= kMinTripSeconds;
   }
 
-  /** Amp-seconds for a 1 % SOC change - the CDR's K25. 600 CCA -> 2160 As. */
+  /** Amp-seconds for a 1 % SOC change at 25 C. 60 Ah -> 2160 As, 50 Ah -> 1800. */
+  static float k25FromAh(float ah) { return 36.0f * ah; }
+  /** The CDR's K25 from a CCA alone - the CCA/10 fallback. 600 CCA -> 2160 As. */
   static float k25AmpSeconds(float cca) { return cca * 3.6f; }
 
   /** Below this the outcome is inside the OCV method's own error. */
@@ -322,7 +366,7 @@ class Tracker {
 
   Window w_;
   Gains  g_;
-  float  cca_ = 0.0f;
+  float  capacityAh_ = 0.0f;   // 0 = not commissioned: the tracker stays inert
   float  soc_ = 50.0f;
   bool   anchored_ = false;
   double tripChg_ = 0.0, tripDsg_ = 0.0;

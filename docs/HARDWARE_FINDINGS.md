@@ -4,13 +4,14 @@ Reviewed 2026-09-23 against the board JLCPCB actually manufactured
 (`V1 PCB.kicad_pcb`, 2026-09-13, 68 footprints), read straight out of the copper.
 
 ⚠️ **The full electrical review lives with the PCB, not here:**
-`~/Documents/Senior Design PCB/v2.0-working/V2-CHANGES.md`. This file is only
-the part that changes firmware behaviour.
+`BatteryBuddy-Hardware/docs/V2-CHANGES.md` (repo `chrismalson1108/BatteryBuddy-Hardware`).
+This file is only the part that changes firmware behaviour.
 
 ⚠️ **Do not review this board against the schematics in `~/Documents/Senior
 Design/`.** The newest one there is dated 2026-08-20 and has 57 components; the
 manufactured board has 68. No schematic on this Mac matches it — it is on Luke's
-Windows machine. See `SCHEMATIC-MISSING.md` in the folder above.
+Windows machine. See `docs/RESOLVED_schematic-was-missing.md` in the hardware
+repo for how that was resolved.
 
 ## 1. The 5 V rail is stuck at 12 V, and it is a PCB defect
 
@@ -43,18 +44,24 @@ develop and test `AdcSense` on the present hardware.
 holds AIN1N at AGND through an impedance matching the divider's 14k‖1k = 933 Ω;
 it is an impedance match, not part of the division.
 
-The ESP-IDF firmware in the app repo uses `DIVIDER_RATIO 0.061125`, derived from
-R4 and R6. That reads **9 % low** — 1.1 V on a 12.6 V battery. `AdcSense.cpp`
-uses 15.0.
+The abandoned ESP-IDF prototype (removed from the app repo in `24488c9`,
+2026-09-28) used `DIVIDER_RATIO 0.061125`, derived from R4 and R6. That reads
+**9 % low** — 1.1 V on a 12.6 V battery. `AdcSense.cpp` uses 15.0.
 
 **MAX40056 gain = 10 V/V.** Confirmed from the datasheet's Electrical
 Characteristics table: nominal gain by suffix is GU = 10, GT = 20, GF = 50, and
-IC1 is a `MAX40056UAUA+`. The ESP-IDF firmware uses 20 with a comment claiming
-that is the U gain — it is the T, so that firmware reads every current 2× high.
+IC1 is a `MAX40056UAUA+`. The abandoned ESP-IDF prototype used 20 with a comment
+claiming that is the U gain — it is the T, so that firmware read every current 2×
+high.
 
-**Shunt resistance is still unknown.** It is external (H1/H2 terminals), so it
-is in neither the BOM nor the schematic. Set `kShuntOhms` in `AdcSense.cpp` to
-whatever is bolted on, then check against a clamp meter.
+**Shunt resistance is ASSUMED, not measured: 100 µΩ, unverified.** It is
+external (H1/H2 terminals), so it is in neither the BOM nor the schematic. The
+firmware's default is `kDefaultShuntOhms = 0.000100f` in `src/Calib.h`, chosen
+2026-09-24; it can be changed in the field with `cal shunt` without a rebuild.
+Check it against a clamp meter with a known steady load before believing any
+current. Every amp and amp-hour figure carries this uncertainty, **and** the
+uncertainty of the amplifier offset, until `zero` has been run with the vehicle
+cable off the busbar (the current channel has never been zeroed on hardware).
 
 ## 3. The analog front end is sound
 
@@ -65,6 +72,15 @@ correctly bypassed with C15 10 nF + C16 1 µF as the datasheet specifies, and
 driving AIN0N as the datasheet recommends. Input common-mode range is −0.1 V to
 +65 V, so the shunt may sit anywhere on a 12 V system.
 
+⚠️ **That is the amplifier's tolerance, not an installation rule.** Where the
+shunt sits and where the sense leads and the board's own GND lead (H4) land
+decide whether the ground-cable drop of a crank (about 0.1-0.25 V) leaks into
+the voltage channel and into the amplifier's common-mode range. The topology
+is written down once, in the **Installation topology** section of the
+`BatteryBuddy-Hardware` README: shunt on the battery negative post, sense leads
+**and** the GND lead to the shunt's battery-side lug, never a body or engine
+ground. A crank's `R = dV/dI` is only the battery's if that is how it was wired.
+
 CH0 is current, CH1 is voltage.
 
 ## 4. Things the firmware assumes that are true
@@ -74,7 +90,11 @@ CH0 is current, CH1 is voltage.
 - ADC_CS pull-up R17 10 kΩ ✓ — GPIO5 is a boot strap that must be high at reset
 - CLKIN and all three SPI lines through 33 Ω ✓
 - RGB LED1 common cathode, 270 Ω ballast, anodes on **GPIO26 / GPIO13 / GPIO16**
-  ✓ matching `PIN_LED_R/G/B`
+  as nets R / G / B — **but `main.cpp` drives R = 16, G = 26, B = 13**, rotated by
+  one, because driving them as named produced the wrong colours (see the comment
+  above `PIN_LED_R` in `src/main.cpp`, about lines 77-89). `PIN_LED_R/G/B` do
+  **not** match the schematic's net names; that is deliberate, not a bug to fix
+  without the board in hand ⚠️
 - SYNC/RESET pulled high through R12 10 kΩ, so reset is the SPI command ✓
 - ADS131M02 CAP pin 220 nF ✓, AVDD/DVDD 1 µF each ✓
 
@@ -105,7 +125,40 @@ self-heating that varies with load. Either state plainly that the figure is
 board temperature, or V2 brings out a header for an external sensor on a lead.
 See §6 of `V2-CHANGES.md`.
 
-## 6. A cheap power win available today
+### What the firmware does with it (known limitation, not a defect to patch)
+
+⚠️ **The temperature is the BOARD's. The electrolyte temperature is unknown.**
+`g_temp_c` is the P3T1755's PCB temperature, cached at about 1 Hz, and it is the
+input to every temperature compensation in the firmware: the coulomb counter's
+capacity factor (`soc::capacityFactor`), the crank resistance normalisation
+(`est::normaliseR0` via `est::tempFactor`) and the OCV temperature correction.
+Nothing in the firmware measures the battery's own temperature, so those
+compensations are **unvalidated**, not "known to be wrong by N degrees": on the
+one board with data the sensor read 30-67 °C in the engine bay, and what the
+electrolyte did is not recorded anywhere.
+
+What that does today: the resistance normalisation divides a crank's measured
+resistance by a factor that is about 0.95 at the hottest recorded crank (63 °C
+board temperature), i.e. it raises R by roughly 5 % and so lowers SOH. If the
+electrolyte was cooler than the board that is an over-correction; if it was not,
+it is right. No SOH error caused by this has been demonstrated, and none can be
+until the battery's own temperature is measured. The wire field is board
+temperature, and the app has to label it that way. Do not fix this with an
+offset; the fix is V2's external sensor, or carrying board and battery
+temperature as separate fields and dropping the qualifier a tier while only the
+former exists.
+
+## 6. A power saving that was tried and switched OFF
+
+⚠️ **STANDBY duty-cycling is disabled in the firmware.** Putting the ADC into
+STANDBY while parked made it come back converting zeros: the board then read
+0.0000 V and 0 A, intermittently, with frames and CRC still passing, until a
+reboot. Three wrong diagnoses (dead ADC, bad resistor, heat damage) were shipped
+before that was found (commit `20df30b`, 2026-09-25). `car::dutyFor()` in
+`src/CarState.h` now returns "continuous" for every state; the intended policy is
+kept as `dutyForWhenProven()` and must be proven on hardware across many park
+cycles before it is switched back. The numbers below are the datasheet's, which
+is exactly why they were not enough.
 
 The ADS131M02 draws 1.8 mA AVDD + 0.27 mA DVDD in high-resolution mode and
 **0.3 µA + 1 µA in standby**. The `STANDBY` (0x0022) and `WAKEUP` (0x0033)
@@ -125,3 +178,38 @@ no shutdown pin; V2 addresses that with a switchable LDO.
 - **MAX40056 COP (pin 2) is unconnected**, so the overcurrent comparator can
   never be read. Its threshold divider is correct; only the output is missing.
   Nothing to write in firmware until V2 routes it to a GPIO.
+
+## 8. Current sign is compensated in firmware (V1 install)
+
+⚠️ **`kCurrentSign = -1.0f` (`src/AdcSense.cpp`, next to `ampsPerVolt()`) inverts
+every current reading in software.** The wire contract is "amps, signed: + =
+current INTO the battery (charging)". On the as-built V1 vehicle install the
+shunt's two Kelvin sense leads land on H1/H2 the other way round, so the raw
+channel reads discharge as positive. That was confirmed on a car on 2026-09-24:
+with the alternator running the app reported -16.5 A "discharging", and the
+crank, the largest discharge a battery sees, drew an upward spike. The owner's
+call, made with the board already installed, was to flip it in code rather than
+swap the leads.
+
+What follows from that:
+
+- **The constant is tied to the lead order, not to the board revision.** It must
+  flip to `+1.0f` **in the same change** as any lead swap or copper change that
+  reverses H1/H2 (the V2 board is meant to fix it in copper). Change one without
+  the other and every charge reads as discharge and the coulomb counter runs
+  backwards with a plausible magnitude. Equally, do not "clean up" the `-1` on a
+  V1 board.
+- **Records taken before the fix** carry `kCflagPreSignFix` (`src/Sampler.h`,
+  set by the ring migration in `src/Store.cpp`). Their `i_peak` measured the
+  alternator, not the starter, so `r_int` and `cca_est` were withheld rather than
+  shown wrong. Negating them does not repair them.
+- **`tripChg`/`tripDsg` and everything derived from them** (the SOC learning
+  step, the trip accumulators) are only meaningful under the corrected sign.
+- **The bench gain check can read a NEGATIVE millivolt figure.** Step 3.4 of
+  `BENCH-TEST-V1.md` (hardware repo) pushes about 10 mA through 1 Ω across H1/H2
+  and reads `shunt: X mV`; `shuntMillivolts()` applies `kCurrentSign` as well, so
+  depending on which way the current is pushed the figure reads about -10 mV, not
+  +10 mV. It is the **magnitude** that settles the gain, not the sign: about 10 mV
+  confirms 10 V/V, about 20 mV would mean the fitted part is a 20 V/V (GT)
+  variant. `shuntMillivolts()` divides by the firmware's assumed gain of 10
+  (`kCsaGainVperV`), so a 20 V/V part reads double, not half.

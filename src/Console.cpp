@@ -149,9 +149,32 @@ void ConsoleClass::dispatch(char *line) {
     return;
   }
 
-  if (is(line, "adc"))     { AdcSense.printRegisters(); return; }
+  // ⚠️ `adc` MUST PARK THE SAMPLER, LIKE EVERY OTHER DIAGNOSTIC BELOW. A
+  // register read is TWO frames - RREG, then a NULL frame that carries the
+  // answer (AdcSense.cpp, transact()) - and the part answers in whichever frame
+  // comes next. With the sampler running, its own NULL frames at 3906 Hz land
+  // between the two, take the response, and the console's collection frame
+  // reads the following conversion's STATUS word instead. So ID / MODE / CLOCK
+  // printed 0x05xx-ish values and said a correctly configured part was
+  // misconfigured - on the one command reached for while chasing the zero-volts
+  // fault, which already has three wrong diagnoses on record. The SPI mutex
+  // only serialises single frames; it cannot make a two-frame exchange atomic.
+  if (is(line, "adc")) {
+    const bool was = Sampler.running(); if (was) Sampler.stop();
+    AdcSense.printRegisters();
+    if (was) Sampler.start();
+    return;
+  }
 
-  if (is(line, "raw"))  { AdcSense.printRawFrame(); return; }
+  // One frame, so with the sampler running the cost was only a stolen or
+  // duplicated conversion - but "verbatim" is the whole point of this command,
+  // and a frame racing the sampler's own is not that.
+  if (is(line, "raw")) {
+    const bool was = Sampler.running(); if (was) Sampler.stop();
+    AdcSense.printRawFrame();
+    if (was) Sampler.start();
+    return;
+  }
 
   if (is(line, "selftest")) {
     const bool was = Sampler.running(); if (was) Sampler.stop();
@@ -270,13 +293,25 @@ void ConsoleClass::dispatch(char *line) {
     return;
   }
 
-  if (is(line, "standby")) {
-    LOG(AdcSense.standby() ? "ADC -> standby (analog 1.8 mA -> 0.3 uA)"
-                           : "ADC standby failed");
-    return;
-  }
-  if (is(line, "wake")) {
-    LOG(AdcSense.wake() ? "ADC -> awake" : "ADC wake failed");
+  // ⚠️ REFUSED, NOT BRACKETED, WHILE THE SAMPLER RUNS. The stop()/start()
+  // wrapper the diagnostics above use would be wrong here: `standby` would
+  // restart the sampler against a part it had just put to sleep, and every
+  // measurement would stop with `read` showing a stale snapshot and nothing
+  // saying why. A STANDBY sent under the sampler can also lose its echo to
+  // the sampler's NULL frames, leaving the part asleep while the driver
+  // believes it awake. Power state is the operator's to change only once they
+  // own the bus.
+  if (is(line, "standby") || is(line, "wake")) {
+    if (Sampler.running()) {
+      LOG("refused: the sampler owns the ADC - `sampler stop` first (or this "
+          "would sleep a part the sampler is reading)");
+      return;
+    }
+    if (is(line, "standby"))
+      LOG(AdcSense.standby() ? "ADC -> standby (analog 1.8 mA -> 0.3 uA)"
+                             : "ADC standby failed");
+    else
+      LOG(AdcSense.wake() ? "ADC -> awake" : "ADC wake failed");
     return;
   }
 
@@ -286,19 +321,64 @@ void ConsoleClass::dispatch(char *line) {
     if (arg && is(arg, "off")) monitor_ = false;
     else if (arg && is(arg, "on")) monitor_ = true;
     else { LOG("usage: mon on | mon off"); return; }
-    LOG("Background 1 Hz logging:", monitor_ ? "on" : "off");
+    // The PRINTING pauses, nothing else may: `mon off` once froze the
+    // temperature every estimator used, because the sensor read lived inside
+    // the same gate as the logging. main.cpp keeps the reads running.
+    LOG("Background 1 Hz printing:", monitor_ ? "on" : "off",
+        "- measurement carries on either way");
     return;
   }
 
   if (is(line, "scan")) { scanI2c(); return; }
 
+  // `sampler stop` / `sampler start` hand the ADC to the operator and back -
+  // the only way to reach `standby` and `wake`, which refuse while the
+  // sampler owns the part.
+  //
+  // ⚠️ `start` ONLY UNDOES A `stop` TYPED HERE. Sampler::start() sets running()
+  // whether or not begin() ever created the task, and main.cpp does not begin
+  // the sampler on a board whose ADC did not answer at boot. A bare start on
+  // that board would make running() true with nothing sampling, and `read`
+  // would then print the sampler's empty snapshot instead of taking a frame.
+  if (is(line, "sampler") && arg && is(arg, "stop")) {
+    if (!Sampler.running()) { LOG("sampler: already stopped"); return; }
+    Sampler.stop();
+    sampler_parked_ = true;
+    LOG("Sampler STOPPED - the console owns the ADC. Nothing is measured, no");
+    LOG("  crank can be captured and the app's figures are frozen until");
+    LOG("  `sampler start`.");
+    return;
+  }
+  if (is(line, "sampler") && arg && is(arg, "start")) {
+    if (Sampler.running()) { LOG("sampler: already running"); return; }
+    if (!sampler_parked_) {
+      LOG("sampler: not stopped from this console - nothing to resume");
+      return;
+    }
+    // Refused for the same reason `standby` is refused while running: a
+    // sampler started against a sleeping part measures nothing and says so
+    // nowhere.
+    if (!AdcSense.isAwake()) {
+      LOG("refused: the ADC is in STANDBY - `wake` first, then `sampler start`");
+      return;
+    }
+    Sampler.start();
+    sampler_parked_ = false;
+    LOG("Sampler running - it owns the ADC again");
+    return;
+  }
   if (is(line, "sampler") || is(line, "agg")) { Sampler.printStatus(); return; }
 
   if (is(line, "crank")) {
     if (!arg || is(arg, "list")) {
+      // Two counts on flash, because they are two different rings: the
+      // waveforms wrap at kMaxCranksOnDisk, the 96-byte summaries keep months.
+      // Printing only the first made a board with hundreds of recorded cranks
+      // look as though it remembered twelve.
       LOG("cranks recorded since boot:", Sampler.crankCount(),
           "  held in RAM:", Sampler.cranksStored(),
-          "  on flash:", Store.crankCount());
+          "  on flash:", Store.crankCount(), "with waveform,",
+          Store.metaCount(), "summaries");
       for (uint8_t i = 0; i < 8; ++i) {
         const CrankMeta *c = Sampler.crank(i);
         if (!c) break;
@@ -373,10 +453,16 @@ void ConsoleClass::help() const {
   LOG("zero           re-zero current (no current flowing!) - saved to NVS");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
   LOG("               'cal shunt <ohms>', 'cal itc <n>', 'cal reset'");
-  LOG("standby | wake ADC low-power state");
+  LOG("standby | wake ADC low-power state - refused while the sampler runs");
+  LOG("sampler stop   hand the ADC to the console (stops ALL measurement)");
+  LOG("sampler start  give it back - only after a `sampler stop` typed here");
+  LOG("  The sampler OWNS the ADC while it runs. adc/raw/selftest/bridge/");
+  LOG("  bitbang/probe/zero/cal volts park it and resume it themselves;");
+  LOG("  standby/wake refuse until `sampler stop`.");
   LOG("led r|g|b|off  one channel hard, or 'off' to hold it DARK for meter work");
   LOG("led auto       give the LED back to StatusLed (faults light up again)");
-  LOG("mon on|off     pause/resume the 1 Hz background logging");
+  LOG("mon on|off     pauses the background PRINTING (1 Hz status lines);");
+  LOG("               measurement, temperature and logging to flash carry on");
   LOG("sampler | agg  live aggregates: Vmin/Vmax/Imin/Imax, charge, sample rate");
   LOG("crank          list stored cranks");
   LOG("crank csv      every stored crank as one CSV table (the report export)");

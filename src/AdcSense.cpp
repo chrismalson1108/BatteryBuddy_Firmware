@@ -48,9 +48,18 @@ constexpr size_t   kFrameLen = kWords * 3;  // 24-bit words
 // CLKIN. The datasheet's nominal is 8.192 MHz; LEDC cannot synthesise that
 // cleanly from the 80 MHz APB, so we run 8.000 MHz - inside the 0.3-8.4 MHz
 // high-resolution range. Everything derived from the clock scales with it:
-// the output data rate is fCLKIN / 2 / OSR = 8.0e6 / 2 / 1024 = 3906 SPS, not
-// the datasheet's 4 kSPS. That 2.3% matters if you ever integrate current into
-// amp-hours; fit a real 8.192 MHz oscillator before trusting a coulomb count.
+// the output data rate is fCLKIN / 2 / OSR = 8.0e6 / 2 / 1024 = 3906.25 SPS,
+// not the datasheet's 4 kSPS, and Sampler.h's kAdcPeriodUs = 256 us is that
+// period exactly.
+//
+// !! THE 2.3% DOES NOT ENTER THE COULOMB COUNT. This comment used to say it
+// did and to want an 8.192 MHz oscillator before trusting one. Neither
+// integral counts conversions: the Sampler integrates amps over micros()
+// between conversions, and main.cpp's estimators integrate over millis() - the
+// ESP32's own clock in both cases, whatever the ADC's rate. Where the rate
+// DOES matter is the waveform time axis (a bucket is a sample count times
+// kAdcPeriodUs), which is right only while CLKIN stays at 8.000 MHz: change
+// one and change the other.
 constexpr uint32_t kClkinHz      = 8000000UL;
 constexpr uint8_t  kClkinBits    = 2;   // 80 MHz / 8 MHz leaves ~3 bits; 2 is safe
 constexpr uint8_t  kClkinChannel = 0;   // LEDC channel
@@ -214,11 +223,16 @@ constexpr float kCsaGainVperV = 10.0f;
 //    Power in the shunt is I^2 R: 16 W at 400 A, 36 W at 600 A. Brief, but the
 //    shunt must be rated for it and its tempco shows up as a gain error while
 //    it is hot.
-constexpr float kShuntOhms = 0.000100f;   // 100 uOhm, chosen 2026-09-24
+//
+//    The VALUE is not here. It is kDefaultShuntOhms in Calib.h, defined once,
+//    and Calib.shuntOhms() at run time. A kShuntOhms constant stayed in this
+//    file after Calib took the job, read by nothing, while `crc` went on
+//    quoting it as the placeholder that mattered.
 
 // To check: pass a known, steady current (a headlamp bulb and a clamp meter is
-// plenty) and compare amps() with the meter. Any constant ratio means kShuntOhms
-// is wrong. Fix the constant, do not add a fudge factor.
+// plenty) and compare amps() with the meter. Any constant ratio means the
+// shunt value is wrong: set the measured one with `cal shunt`, do not add a
+// fudge factor.
 // ⚠️ CURRENT POLARITY. The contract is explicit - "amps, signed: + = current
 // INTO the battery (charging)" - and this board reads the opposite way round.
 // Confirmed on a vehicle 2026-09-24: with the alternator running the app
@@ -238,8 +252,8 @@ constexpr float kShuntOhms = 0.000100f;   // 100 uOhm, chosen 2026-09-24
 constexpr float kCurrentSign = -1.0f;
 
 // Runtime, not constexpr: the shunt lives in Calib so it can be set in the
-// field with `cal shunt` without a rebuild. kShuntOhms above is only the
-// default Calib falls back to.
+// field with `cal shunt` without a rebuild. kDefaultShuntOhms (Calib.h) is
+// only the default Calib falls back to.
 inline float ampsPerVolt() {
   return kCurrentSign / (kCsaGainVperV * Calib.shuntOhms());
 }
@@ -440,6 +454,16 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
 // Four candidates: CCITT or ANSI, pad bits in or out. Enforcement is armed only
 // if exactly one candidate matches every probe frame - if the answer is
 // ambiguous or nothing matches, we count mismatches but never reject a reading.
+//
+// ⚠️ A FULL PROBE THAT NOTHING FITS IS RETRIED, UP TO TWICE. One corrupted
+// frame among the eight - a marginal DOUT joint, SPI noise coincident with a
+// BLE transmit - used to leave enforcement off until the next reinit, so every
+// garbled frame after it was published as a plausible measurement. Each retry
+// is a fresh set of eight frames that must ALL fit exactly ONE candidate, the
+// same bar as the first attempt, so a retry can arm enforcement only on
+// evidence that would have armed it the first time. Not retried: an ambiguous
+// result (more frames will not separate variants that agree on these data),
+// and a short probe (DRDY stopped - a different fault that `crc` reports).
 void AdcSenseClass::probeCrc() {
   struct Cand { uint16_t poly; uint8_t cover; const char *name; };
   static const Cand kC[4] = {
@@ -449,24 +473,36 @@ void AdcSenseClass::probeCrc() {
     { kCrcAnsi,  8, "ANSI, pad bits excluded"  },
   };
   const uint8_t kProbeFrames = 8;
-  uint8_t hits[4] = {0, 0, 0, 0};
-  uint8_t got = 0;
+  const uint8_t kProbeAttempts = 3;   // the first probe plus up to 2 retries
+  uint8_t got = 0, winners = 0, which = 0;
 
-  for (uint8_t n = 0; n < kProbeFrames; ++n) {
-    if (!waitDrdy(kDrdyTimeoutUs)) break;
-    uint8_t tx[kFrameLen] = {0};
-    uint8_t rx[kFrameLen] = {0};
-    writeNull(tx);
-    frame(tx, rx);
-    ++got;
-    const uint16_t sent = frameCrc(rx);
+  for (uint8_t attempt = 1; attempt <= kProbeAttempts; ++attempt) {
+    uint8_t hits[4] = {0, 0, 0, 0};
+    got = 0;
+    for (uint8_t n = 0; n < kProbeFrames; ++n) {
+      if (!waitDrdy(kDrdyTimeoutUs)) break;
+      uint8_t tx[kFrameLen] = {0};
+      uint8_t rx[kFrameLen] = {0};
+      writeNull(tx);
+      frame(tx, rx);
+      ++got;
+      const uint16_t sent = frameCrc(rx);
+      for (uint8_t c = 0; c < 4; ++c)
+        if (frameCalc(rx, kC[c].cover, kC[c].poly) == sent) ++hits[c];
+    }
+
+    winners = 0; which = 0;
     for (uint8_t c = 0; c < 4; ++c)
-      if (frameCalc(rx, kC[c].cover, kC[c].poly) == sent) ++hits[c];
-  }
+      if (got && hits[c] == got) { ++winners; which = c; }
 
-  uint8_t winners = 0, which = 0;
-  for (uint8_t c = 0; c < 4; ++c)
-    if (got && hits[c] == got) { ++winners; which = c; }
+    if (winners != 0 || got != kProbeFrames) break;
+    if (attempt < kProbeAttempts)
+      LOG("AdcSense: frame CRC probe attempt", attempt, "of", kProbeAttempts,
+          "- no variant fit all", got, "frames; probing again");
+    else
+      LOG("AdcSense: frame CRC probe attempt", attempt, "of", kProbeAttempts,
+          "- no variant fit all", got, "frames; giving up");
+  }
 
   if (winners == 1) {
     crcPoly_ = kC[which].poly;
@@ -545,10 +581,23 @@ void AdcSenseClass::printCrc() {
                   : "- counting only (bad frames still delivered)");
   LOG("  poly", hex16(crcPoly_), " coverage", crcCover_, "bytes");
   LOG("  ok", crcOk_, " bad", crcBad_, " worst consecutive bad", crcWorst_);
+  LOG("  zero-frame reinits since boot", reinits_, "(the app's Config shows the same, capped at 255)");
   LOG("  last frame: device sent", hex16(crcLastRx_), " we computed", hex16(crcLastCalc_));
   LOG("  NOTE a passing CRC proves the twelve bytes arrived intact.");
-  LOG("       It says nothing about whether they mean the right thing -");
-  LOG("       kShuntOhms is still an unverified placeholder.");
+  LOG("       It says nothing about whether they mean the right thing:");
+  // Kept, not deleted, when the stale constant went: the caveat is the honest
+  // part. The shunt is a CHOSEN value, not a measured one, until somebody
+  // checks it against a meter, and an unzeroed current channel carries up to
+  // +/-200 mA of amplifier offset - more than the parasitic draw it measures.
+  if (Calib.shuntOhms() == kDefaultShuntOhms)
+    LOG("       shunt from Calib (default", kDefaultShuntOhms * 1e6f,
+        "uOhm, chosen not measured - unverified until `cal shunt`)");
+  else
+    LOG("       shunt from Calib,", Calib.shuntOhms() * 1e6f,
+        "uOhm set by `cal shunt` - as good as the meter it was set against");
+  if (!Calib.hasZero())
+    LOG("       current channel NEVER ZEROED - every amp figure carries up to",
+        "+/-200 mA of offset until `zero` (no current through the shunt)");
   LOG(kRule);
 }
 
@@ -560,9 +609,23 @@ void AdcSenseClass::printCrc() {
 // which is how we know the part heard it rather than assuming it did.
 bool AdcSenseClass::standby() {
   if (!online_ || !awake_) return !awake_;
-  const uint16_t r = transact(kCmdStandby);
+  uint16_t r = transact(kCmdStandby);
+  // ⚠️ AN UNEXPECTED ECHO DOES NOT MEAN THE PART STAYED AWAKE. The echo rides
+  // the NULL frame AFTER the command, and anything else that clocks a frame in
+  // between - historically the sampler, before the console refused `standby`
+  // while it runs - takes it. The part is then asleep while the driver believes
+  // it awake. So ask once more after a settle: STANDBY to a part already in
+  // standby is still answered with its echo, which turns "refused or lost?"
+  // into a definite answer instead of a guess either way.
+  if (r != kCmdStandby) {
+    delay(1);
+    r = transact(kCmdStandby);
+  }
+  // awake_ flips ONLY on the exact echo. On anything else it stays true and the
+  // caller hears "refused": claiming a sleep that was never confirmed would
+  // make sample() refuse every conversion from a part that is converting.
   awake_ = (r != kCmdStandby);
-  if (awake_) LOG("AdcSense: STANDBY refused, got", hex16(r));
+  if (awake_) LOG("AdcSense: STANDBY refused twice, last echo", hex16(r));
   return !awake_;
 }
 
@@ -671,7 +734,7 @@ bool AdcSenseClass::sampleNoWait() {
   if (raw_v_ == 0 && raw_i_ == 0) {
     if (++zeroRunFast_ >= kZeroFramesFast) {
       zeroRunFast_ = 0;
-      ++reinits_;
+      if (reinits_ < 0xFFFF) ++reinits_;   // saturate: a wrap would read as "never"
       LOG("AdcSense: both channels exactly zero on a powered board -"
           " re-initialising from the sampler (reinit #", reinits_, ")");
       reinit();
@@ -708,20 +771,34 @@ int32_t AdcSenseClass::currentZeroCounts() const { return Calib.currentZeroCount
 // temperature is wrong at another, and at 100 uOhm ten degrees is 50 mA -
 // which is the entire signal when hunting a parasitic drain.
 //
-// Called from poll(), NOT from amps(): amps() is a const accessor that callers
-// use freely, and reading the temperature costs an I2C transaction. Putting it
-// here also keeps zeroCurrent()'s 256-frame loop from doing 256 I2C reads.
+// Called from poll() and refreshZeroForTemperature(), NOT from amps(): amps()
+// is a const accessor that callers use freely, and reading the temperature
+// costs an I2C transaction. Putting it here also keeps zeroCurrent()'s
+// 256-frame loop from doing 256 I2C reads.
+bool AdcSenseClass::zeroTempCorrectionOn() const {
+  return Calib.currentTcCountsPerC() != 0.0f && !isnan(Calib.currentZeroTempC());
+}
+
 void AdcSenseClass::updateZeroForTemp() {
+  // No bus traffic unless the correction is actually on: with tempco 0 (the
+  // default) or no stamp, the answer is the stored zero whatever the sensor
+  // says.
+  if (!zeroTempCorrectionOn()) { zeroNow_ = Calib.currentZeroCounts(); return; }
+  updateZeroForTempAt(TempSense.readCelsius());
+}
+
+void AdcSenseClass::updateZeroForTempAt(float now) {
   const int32_t z  = Calib.currentZeroCounts();
   const float   tc = Calib.currentTcCountsPerC();
   const float   t0 = Calib.currentZeroTempC();
-  if (tc == 0.0f || isnan(t0)) { zeroNow_ = z; return; }   // correction disabled
+  if (!zeroTempCorrectionOn()) { zeroNow_ = z; return; }   // correction disabled
   // isnan() alone is not enough. TempSense::readCelsius() returns NAN only when
   // the address-only ping fails; a sensor that ACKs and then returns rubbish on
   // the data phase yields a finite, wrong number - which is the likelier
   // in-car failure, and would extrapolate the zero somewhere absurd. Bound it
   // to a range a car can actually be in and fall back to the uncorrected zero.
-  const float now = TempSense.readCelsius();
+  // The cached value from TempSense.poll() is the same reading, so the same
+  // bound applies to it; NAN there means no successful poll yet.
   if (!isfinite(now) || now < -45.0f || now > 130.0f) { zeroNow_ = z; return; }
   zeroNow_ = z + static_cast<int32_t>(lroundf((now - t0) * tc));
 }
@@ -903,7 +980,7 @@ void AdcSenseClass::poll() {
   if (raw_v_ == 0 && raw_i_ == 0) {
     if (++zeroRun_ >= kZeroFramesBeforeReinit) {
       zeroRun_ = 0;
-      ++reinits_;
+      if (reinits_ < 0xFFFF) ++reinits_;   // saturate: a wrap would read as "never"
       LOG("AdcSense: both channels exactly zero for", kZeroFramesBeforeReinit,
           "polls on a powered board - re-initialising (reinit #", reinits_, ")");
       reinit();

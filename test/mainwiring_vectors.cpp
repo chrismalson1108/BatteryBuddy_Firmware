@@ -1,0 +1,165 @@
+// The main.cpp wiring that no host build can execute, pinned as SOURCE TEXT.
+//
+//   c++ -std=c++17 -O1 -Wall -Wextra -o /tmp/mwv test/mainwiring_vectors.cpp && /tmp/mwv
+//   (run from the repository root: it reads src/main.cpp, src/SocStore.*, src/Sampler.cpp)
+//
+// ⚠️ main.cpp INCLUDES Arduino.h AND CANNOT BE COMPILED ON A HOST, so every
+// wiring defect it has ever shipped - a tracker fed and never anchored, a
+// virgin RawState published as a measurement, markHealthy() at the end of
+// setup() - compiled, passed every pure vector suite, and reached the board.
+// These checks are the same shape as ota_vectors.cpp's last section: they read
+// the file and assert that the call that fixes each finding is present, in the
+// function it must be in, and in the order the comments say is load-bearing.
+// They cannot prove the board behaves; they prove the wiring was not dropped.
+// Written 2026-10-01; scripts/run_host_tests.sh runs it with every other suite.
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+static int fails = 0;
+
+static std::string readAll(const char* path) {
+  std::FILE* f = std::fopen(path, "rb");
+  if (!f) return std::string();
+  std::string all;
+  char chunk[4096];
+  size_t n;
+  while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) all.append(chunk, n);
+  std::fclose(f);
+  return all;
+}
+
+/** The text of one function, from its signature to the first "\n}\n". */
+static std::string functionBody(const std::string& all, const char* signature) {
+  const size_t at = all.find(signature);
+  if (at == std::string::npos) return std::string();
+  const size_t end = all.find("\n}\n", at);
+  return end == std::string::npos ? std::string() : all.substr(at, end - at);
+}
+static size_t count(const std::string& s, const char* needle) {
+  size_t n = 0;
+  for (size_t at = s.find(needle); at != std::string::npos; at = s.find(needle, at + 1)) ++n;
+  return n;
+}
+static bool has(const std::string& s, const char* needle) { return s.find(needle) != std::string::npos; }
+/** a appears, b appears, and a appears before b. */
+static bool before(const std::string& s, const char* a, const char* b) {
+  const size_t ia = s.find(a), ib = s.find(b);
+  return ia != std::string::npos && ib != std::string::npos && ia < ib;
+}
+static void boolv(const char* what, bool got, bool want = true) {
+  if (got != want) fails++;
+  std::printf("%-78s %s\n", what, got == want ? "ok" : "FAIL");
+}
+
+int main() {
+  const std::string mainCpp  = readAll("src/main.cpp");
+  const std::string socH     = readAll("src/SocStore.h");
+  const std::string socCpp   = readAll("src/SocStore.cpp");
+  const std::string sampler  = readAll("src/Sampler.cpp");
+  boolv("src/main.cpp readable (run from the tree root)",     !mainCpp.empty());
+  boolv("src/SocStore.h / .cpp readable",                      !socH.empty() && !socCpp.empty());
+  boolv("src/Sampler.cpp readable",                            !sampler.empty());
+  if (fails) { std::puts("cannot continue"); return 1; }
+
+  const std::string setupB = functionBody(mainCpp, "void setup() {");
+  const std::string loopB  = functionBody(mainCpp, "void loop() {");
+  const std::string pollB  = functionBody(mainCpp, "static void pollEstimators() {");
+  boolv("setup(), loop() and pollEstimators() found", !setupB.empty() && !loopB.empty() && !pollB.empty());
+
+  std::puts("\n-- X-04: the publish block runs on every pass, and a virgin frame is marked --");
+  boolv("pollEstimators has no unconditional `if (!isfinite(a.volts)) return;`",
+        !has(pollB, "if (!isfinite(a.volts)) return;"));
+  boolv("pollEstimators publishes live::kRawEstimatorsRan",      has(pollB, "kRawEstimatorsRan"));
+  boolv("pollEstimators publishes socstore::lastSaveEpoch()",    has(pollB, "socstore::lastSaveEpoch()"));
+  boolv("main.cpp no longer publishes snapshot().savedAtEpoch",  !has(mainCpp, "snapshot().savedAtEpoch"));
+  boolv("setup() fills RawState (seqlocked) after socstore::applyTo",
+        before(setupB, "socstore::applyTo", "live::beginRawWrite"));
+  boolv("SocStore.h declares uint32_t lastSaveEpoch()",         has(socH, "uint32_t lastSaveEpoch();"));
+  boolv("SocStore.cpp keeps last_save_epoch_ separate from snap_",
+        has(socCpp, "last_save_epoch_") && has(functionBody(socCpp, "bool saveNow("), "last_save_epoch_ = nowEpoch"));
+  boolv("SocStore::begin seeds last_save_epoch_ from the restored stamp",
+        has(functionBody(socCpp, "void begin() {"), "last_save_epoch_ = snap_.savedAtEpoch"));
+  boolv("saveNow() does not mutate snap_ (restore/guard semantics kept)",
+        !has(functionBody(socCpp, "bool saveNow("), "snap_."));
+
+  std::puts("\n-- FW-02: every RawState write block is bracketed by the seqlock helpers --");
+  boolv("at least two beginRawWrite blocks in pollEstimators",  count(pollB, "live::beginRawWrite(") >= 2);
+  boolv("begin and end counts match across main.cpp",
+        count(mainCpp, "live::beginRawWrite(") == count(mainCpp, "live::endRawWrite(") && count(mainCpp, "live::beginRawWrite(") >= 3);
+  boolv("no bare seq++ on the shared struct",                   !has(mainCpp, ".seq++"));
+
+  std::puts("\n-- X-05 / X-03 / FW-03: the new RawState fields are written every pass --");
+  boolv("rs.carState written from the classifier state",       has(pollB, "rs.carState"));
+  boolv("rs.capacityAh written",                                has(pollB, "rs.capacityAh"));
+  boolv("rs.minFreeHeap = esp_get_minimum_free_heap_size()",
+        has(pollB, "rs.minFreeHeap") && has(pollB, "esp_get_minimum_free_heap_size()"));
+  boolv("capacity re-read from BLE.ratedCca() AND BLE.ratedAh()",
+        has(mainCpp, "BLE.ratedAh()") && has(mainCpp, "BLE.ratedCca()"));
+  boolv("two-argument setCapacity(cca, ah) in use",            has(mainCpp, "setCapacity((float)cca, (float)ah)") || has(mainCpp, "g_soc.setCapacity(cca, ah)"));
+  boolv("socPct published only when anchored AND capacityAh() > 0",
+        has(pollB, "g_soc.anchored() && g_soc.capacityAh() > 0.0f"));
+  boolv("rs.anchored is never cleared by main.cpp (no `anchored = 0` store)", !has(mainCpp, "rs.anchored     = 0;"));
+
+  std::puts("\n-- X-01 / X-10: OCV -> SOC uses the commissioned chemistry; the settled method is named --");
+  boolv("socFromOcv(ocv.volts, BLE.chemistry(), ...) in use",  has(pollB, "est::socFromOcv(ocv.volts, commissionedChemistry(), g_temp_c)") && has(mainCpp, "BLE.chemistry()"));
+  boolv("the one-argument socFromOcv(ocv.volts) is gone",      !has(mainCpp, "est::socFromOcv(ocv.volts)"));
+  boolv("unknown chemistry byte is LOGged (est::isChemistry)", has(mainCpp, "est::isChemistry("));
+  boolv("log lines name 'settled window-2 mean' for SettledTerminal",
+        has(mainCpp, "settled window-2 mean") && has(mainCpp, "Method::SettledTerminal"));
+
+  std::puts("\n-- X-02 (+B07): SOH from the finished-crank mailbox through the fail-closed gate --");
+  boolv("Sampler.takeFinishedCrank() consumed",                has(pollB, "Sampler.takeFinishedCrank("));
+  boolv("the crankCount() diff (g_last_crank_count) is gone",  !has(mainCpp, "g_last_crank_count") && !has(pollB, "Sampler.crankCount()"));
+  boolv("one boot-time loadCrankMeta(0) in setup()",           has(setupB, "Store.loadCrankMeta(0") && !has(pollB, "Store.loadCrankMeta("));
+  boolv("g_last_soh_seq set from Store.highestCrankSeq() in setup()",
+        has(setupB, "g_last_soh_seq = Store.highestCrankSeq()"));
+  boolv("est::sohGate / sohGateName / sohRatioPct / rNewRuleOfThumb in use",
+        has(mainCpp, "est::sohGate(") && has(mainCpp, "est::sohGateName(") &&
+        has(mainCpp, "est::sohRatioPct(") && has(mainCpp, "est::rNewRuleOfThumb("));
+  boolv("the CDR comparison forms are no longer the published SOH",
+        !has(mainCpp, "est::sohFromR0(") && !has(mainCpp, "est::rNewFromCca("));
+  boolv("R0 normalised with the RECORD's temp_c, never a 25 C substitute",
+        has(mainCpp, "est::normaliseR0(m.r_int, m.temp_c)") && !has(functionBody(mainCpp, "static void evaluateCrankForSoh("), "25.0f") && !has(functionBody(mainCpp, "static void evaluateCrankForSoh("), "g_temp_c"));
+  boolv("static_assert pins kSohRejectCflags against CrankRecord.h",
+        has(mainCpp, "static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart | kCflagSamplesLost)"));
+
+  std::puts("\n-- FW-04: the flash hold is decided every pass, before Store.poll() --");
+  boolv("Store.setFlashHold(store::flashHold(...)) called",     has(mainCpp, "Store.setFlashHold(store::flashHold("));
+  boolv("g_left_key_ms tracked; never-left passes UINT32_MAX",  has(mainCpp, "g_left_key_ms") && has(mainCpp, "UINT32_MAX"));
+  boolv("in loop(), the hold is set BEFORE Store.poll()",       before(loopB, "FlashHold", "Store.poll();"));
+
+  std::puts("\n-- FW-11: the image confirms itself from loop(), not from setup() --");
+  boolv("ota::markHealthy() no longer called from setup()",     !has(setupB, "ota::markHealthy();"));
+  boolv("rollback decision FIRST, then LOG.begin, then bootReport",
+        before(setupB, "ota::beginAndCheckRollback();", "LOG.begin(") && before(setupB, "LOG.begin(", "ota::bootReport()"));
+  boolv("ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline()) in loop()",
+        has(loopB, "ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline())"));
+
+  std::puts("\n-- FW-10 / FW-06: temperature is read whatever `mon` says; only the printing is gated --");
+  boolv("TempSense.poll() runs before (outside) the monitorEnabled block",
+        before(loopB, "TempSense.poll();", "if (Console.monitorEnabled())"));
+  boolv("TempSense.setVerbose(Console.monitorEnabled()) called",
+        has(loopB, "TempSense.setVerbose(Console.monitorEnabled())"));
+  boolv("zero correction refreshed from the cached temperature, outside the block",
+        before(loopB, "AdcSense.refreshZeroForTemperature(TempSense.cachedCelsius())", "if (Console.monitorEnabled())"));
+  boolv("the parameterless refreshZeroForTemperature() (I2C per pass) is not used in loop()",
+        !has(loopB, "refreshZeroForTemperature()"));
+
+  std::puts("\n-- FW-13 / FW-17 / FW-COMMENTS: dead constant and stale comments --");
+  boolv("kRestForOcvMs deleted",                                !has(mainCpp, "kRestForOcvMs"));
+  boolv("header no longer claims a Battery Service placeholder or an RX echo",
+        !has(mainCpp, "0x180F") && !has(mainCpp, "echoes it on TX"));
+  boolv("reset reason comment says it is on the wire as STATUS byte 28",   has(mainCpp, "STATUS byte 28"));
+  boolv("'placeholder' gone from main.cpp",                     !has(mainCpp, "placeholder"));
+
+  std::puts("\n-- Sampler.cpp (wave-2 hand-off): seq seed and the busy-scratch message --");
+  boolv("Sampler::begin seeds g_seq from BOTH rings",
+        has(functionBody(sampler, "bool SamplerClass::begin() {"), "Store.highestMetaSeq()"));
+  boolv("printCrank says why scratch was refused during a transfer",
+        has(sampler, "scratch busy with a BLE transfer"));
+
+  std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
+  return fails ? 1 : 0;
+}

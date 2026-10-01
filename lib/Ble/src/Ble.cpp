@@ -1,4 +1,7 @@
 #include "Ble.h"
+#include "Opcodes.h"     // CMD_* / BULK_* / FRAME_* / BULK_ERR_*, pinned by test/opcodes_vectors.cpp
+#include "BleWire.h"     // the packers and SIZE_*/TF_* - pure, pinned by test/wire_vectors.cpp
+#include "BulkStage.h"   // the frame-boundary carry of a streamed transfer, pinned by test/bulkpack_vectors.cpp
 
 #include "../../../src/CarState.h"
 #include "../../../src/Live.h"
@@ -22,6 +25,14 @@
 #include "../../../src/Calib.h"
 #include "../../../src/AdcSense.h"
 #include "../../../src/Store.h"
+#include "../../../src/Clock.h"   // clk::secondsSinceSync, for TF_TIME_SYNCED
+
+// ⚠️ THE BYTE LAYOUTS ARE NOT IN THIS FILE ANY MORE. Everything that decides
+// where a field sits on the wire is in BleWire.h, with no Arduino include, so a
+// host suite can pack the same bytes the board does and compare them with the
+// hex the app pins (W2-039). This file gathers the live values and calls the
+// packers; it must not grow a put_* of its own.
+using namespace wire;
 
 // ---------------------------------------------------------------------------
 //  The contract. Quoted from BatteryBuddy/src/device/contract.ts.
@@ -47,80 +58,9 @@ static constexpr const char *CHR_RAW_STATE    = BB_UUID("000b");   // READ
 // is already ~5000 round trips, and squeezing them through the command
 // characteristic would both slow it down and put megabytes of firmware through
 // the same path that carries SetTime.
-
-// ⚠️ 2 SINCE THE CRANK RECORD GREW FROM 44 TO 64 BYTES. The app reads this out
-// of DeviceInfo and picks the record layout from it, so an older app talking to
-// this board still parses telemetry and simply sees the shorter record it knows
-// - the version byte is the whole mechanism that makes the change safe.
-static constexpr uint8_t  CONTRACT_VERSION = 2;
-
-// ⚠️ THE 44-BYTE RECORD HAD NO ROOM LEFT AND THE FIRMWARE WAS MEASURING MORE
-// THAN IT COULD SEND. v_max, i_max, i_at_vmin and the four phase times are all
-// taken at 3906 SPS and none of them fit, so the phone could show a dip depth
-// and a duration and nothing about the shape of the event. 64 bytes carries
-// them; bytes 40-41 keep the time axis they already had.
-static constexpr size_t SIZE_CRANK_RECORD = 64;
-static constexpr uint16_t SIZE_DEVICE_INFO = 32;
-static constexpr uint16_t SIZE_TELEMETRY   = 28;
-static constexpr uint16_t SIZE_CONFIG      = 40;
-static constexpr uint16_t SIZE_STATUS      = 40;
-// The raw estimator accumulators. 80 bytes, well inside one MTU-247 read, so
-// the phone gets a consistent snapshot in a single ATT transaction rather than
-// stitching one together across several.
-// ⚠️ GREW FROM 80 TO 96 FOR THE OCV PROVENANCE. The app checks the length, so
-// an older app talking to this board gets a short-read and returns null rather
-// than decoding 96 bytes as 80 and reporting nonsense - which is why
-// decodeRawState checks rather than trusts.
-// ⚠️ 96 -> 104 AT FIRMWARE 0.17.0, for the board's own rest timer. The decoder
-// keys on LENGTH and accepts 80, 96 and 104, so an older app reading a newer
-// board takes the prefix it understands and a newer app reading an older board
-// gets nulls. Never renumber an existing offset; only append.
-// ⚠️ APPEND ONLY, AND EVERY EXISTING OFFSET STAYS PUT. 80 before firmware
-// 0.11.0, 96 before 0.17.0, 104 before 0.21.0, 124 since - the park
-// accumulators were added at the end. Moving a field instead of appending one
-// misreads everything after it, which is a CRC failure if you are lucky and
-// plausible garbage if you are not.
 //
-// ⚠️ COMPATIBILITY RUNS ONE WAY ONLY, AND IT DECIDES THE DEPLOY ORDER. A NEWER
-// APP READS AN OLDER BOARD FINE - decodeRawState accepts all four lengths. AN
-// OLDER APP CANNOT READ A NEWER BOARD: the CRC is sealed at SIZE-2, so it
-// moves every time the frame grows. A build expecting 104 bytes reads the
-// checksum at offset 102, which on a 124-byte frame is padding - it computes
-// 0x5987 against a stored 0x0000 and throws. Measured, not assumed.
-//
-// SO THE APP OTA MUST SHIP BEFORE THIS FIRMWARE IS FLASHED. Flashing first
-// leaves the phone unable to decode RawState at all: readRawState is wrapped
-// in a try/catch so nothing crashes, but the estimator series, the OCV
-// provenance and the park accumulators all silently stop being recorded, which
-// looks exactly like a board that has nothing to say.
-static constexpr uint16_t SIZE_RAW_STATE   = 124;
-
-// Telemetry flag bits (TFlag).
-static constexpr uint8_t TF_ENGINE_RUNNING    = 1 << 0;
-static constexpr uint8_t TF_AT_REST           = 1 << 1;
-static constexpr uint8_t TF_CHARGING          = 1 << 2;
-static constexpr uint8_t TF_CRANK_IN_PROGRESS = 1 << 3;
-static constexpr uint8_t TF_SOC_VALID         = 1 << 4;
-static constexpr uint8_t TF_SOH_VALID         = 1 << 5;
-static constexpr uint8_t TF_TIME_SYNCED       = 1 << 6;
-static constexpr uint8_t TF_CONFIG_VALID      = 1 << 7;
-
-// Command opcodes.
-enum : uint8_t {
-  CMD_SET_TIME = 0x01, CMD_ZERO_COULOMB = 0x02, CMD_FORCE_OCV = 0x03,
-  CMD_REBOOT = 0x04, CMD_FACTORY_RESET = 0x05, CMD_CLEAR_CRANKS = 0x08,
-  CMD_SET_STREAM_RATE = 0x09,
-  // OTA control. The IMAGE travels on CHR_OTA_DATA; only begin/finish/abort
-  // come through here, so they inherit the command frame's CRC seal - which
-  // matters most for BEGIN, whose length and checksum decide how the whole
-  // transfer is validated.
-  CMD_OTA_BEGIN = 0x0A, CMD_OTA_FINISH = 0x0B, CMD_OTA_ABORT = 0x0C,
-  // The phone telling the device how far its data has actually got. See
-  // Store::setDurableSeq - the device cannot see the cloud, so it is told.
-  CMD_SET_ACKED_SEQ = 0x0D, CMD_SET_DURABLE_SEQ = 0x0E,
-  // 0x0F is ForgetWifi on the app side and is deliberately not handled here.
-  CMD_ZERO_CURRENT = 0x10,
-};
+// CONTRACT_VERSION, the SIZE_* of every packet and the TF_* bits live in
+// BleWire.h, beside the packers that use them.
 
 static BLEServer         *g_server     = nullptr;
 static BLECharacteristic *g_telemetry  = nullptr;
@@ -131,7 +71,42 @@ static BLECharacteristic *g_bulk        = nullptr;
 static BLECharacteristic *g_ota_status  = nullptr;
 static BLECharacteristic *g_raw_state   = nullptr;
 static void notifyOtaStatus();   // defined with the OTA block, below
-static uint32_t           g_epoch_at_boot = 0;   // 0 = never synced
+
+/* -------------------------------------------------------------------------- *
+ * THE PENDING-REQUEST BLOCK. A GATT callback runs on the Bluedroid host task;
+ * everything here is PERFORMED on loopTask, in servicePending() from Ble::poll.
+ *
+ * WARNING: NO FLASH WORK ON THE BLUEDROID TASK, AND NOTHING THAT WAITS. On
+ * arduino-esp32 2.0.17 the task watchdog watches IDLE0 and the sampler task;
+ * Bluedroid runs on core 0 ABOVE IDLE0's priority, so a callback that keeps
+ * core 0 busy for 10 s panics the board, and every flash erase or write - an
+ * NVS page compaction, a LittleFS block - stalls the OTHER core's tasks for
+ * its duration (the instruction cache is off while the flash is being written).
+ * Five command paths used to do exactly that inside onWrite: SetTime wrote the
+ * clock floor to NVS on EVERY connect, ClearCranks deleted a LittleFS file that
+ * the sampler task may have been writing, the two watermarks and the
+ * commissioning wrote NVS too (W1-021, W2-015). The live 0.25.0 data has the
+ * board dying 10-11 s after a sync STARTS whatever the transfer size, and the
+ * one long-lived session was on a boot where NVS had failed to open - so the
+ * SetTime/NVS path is the first suspect, and this block is how it is removed
+ * from the callback entirely.
+ *
+ * Protocol: the VALUE is written before the FLAG (both volatile; the reader
+ * reads the flag, then the value). Two requests of the same kind before a
+ * poll collapse to the last one, which is correct for every one of them -
+ * the watermarks are monotonic, the clock wants the latest epoch, the rest are
+ * idempotent. Serviced BEFORE the connected check in poll(), so a SetTime
+ * followed by an immediate disconnect is still applied.
+ * -------------------------------------------------------------------------- */
+static volatile bool     g_time_request         = false;
+static volatile uint32_t g_time_epoch           = 0;
+static volatile bool     g_clear_cranks_request = false;
+static volatile bool     g_acked_request        = false;
+static volatile uint32_t g_acked_val            = 0;
+static volatile bool     g_durable_request      = false;
+static volatile uint32_t g_durable_val          = 0;
+static volatile bool     g_comm_dirty           = false;   // commissioning changed in RAM; save it
+static volatile bool     g_reboot_request       = false;
 
 // A bulk request is PARKED here and serviced from poll(), never run inside the
 // write callback. A transfer is dozens of notifies; doing that on the BLE
@@ -167,178 +142,96 @@ static volatile uint16_t g_xfer_id   = 0;
  * each poll spends at most kBulkBudgetMs and returns, so loop() keeps running
  * at its normal cadence for the whole transfer.
  * -------------------------------------------------------------------------- */
-/** Payload bytes per bulk frame. BulkXfer::stage is sized against it. */
-constexpr uint8_t kBulkPayload = 128;
-
 constexpr uint32_t kBulkBudgetMs = 150;
+
+/**
+ * How many crank summaries one pumpBulk() call may read. loadMeta is one file
+ * open and one 96-byte read; sixteen is well inside kBulkBudgetMs and keeps a
+ * 512-entry walk from ever being one loop() pass (W1-043). Measure on the board
+ * before raising it.
+ */
+constexpr uint8_t kMetasPerPass = 16;
 
 struct BulkXfer {
   enum class Phase : uint8_t { Idle, Probe, Header, Send, End };
+  /**
+   * Flat     a buffer that already exists (one waveform out of Store.scratch)
+   * Samples  the slow log, scanned 64 rows a pass through the Stager
+   * Metas    crank summaries, read one at a time and packed through the same
+   *          Stager - 64-byte records, two per frame, the odd one carried.
+   */
+  enum class Kind : uint8_t { Flat, Samples, Metas };
   Phase phase = Phase::Idle;
-  bool  samples = false;          // false: a flat buffer; true: the log scan
+  Kind  kind  = Kind::Flat;
 
   // Flat-buffer transfers (the crank list, one waveform).
   const uint8_t *data = nullptr;
   size_t         len  = 0;
 
-  // Log scan.
-  uint32_t since = 0, until = 0, rows_total = 0, row = 0, in_window = 0;
-  // WARNING: ONE FRAME'S WORTH OF HEADROOM ON TOP OF A BATCH, BECAUSE FRAMES
-  // MUST NOT RESTART AT A BATCH BOUNDARY. A 64-row batch is 768 B, exactly six
-  // 128-byte frames - but the window filter means `kept` varies, so a batch of
-  // 30 rows is 360 B: two full frames and a 104-byte remainder. Emitting that
-  // remainder and then starting the next batch on a fresh frame produces MORE
-  // frames than the header announced, and the `chunk < chunks` guard then
-  // silently truncated the tail of the log. Leftover bytes are carried into the
-  // next batch instead, so every frame is full except the last.
-  uint8_t  stage[64 * sizeof(LogSample) + kBulkPayload];
-  size_t   stage_len = 0, stage_off = 0;
+  // Log scan. `base` is the ring's oldest row LATCHED when the transfer was
+  // armed (Store::logOldestRow); every read goes through readLogFrom(base, ..)
+  // so a ring that wraps under a ~20-pass transfer is refused (FRAME_ERROR 4)
+  // rather than silently serving the next row under the old index (W1-004).
+  uint32_t since = 0, until = 0, rows_total = 0, row = 0, in_window = 0, base = 0;
+  // A waveform transfer streams straight out of Store.scratch() for ~22
+  // passes, so it HOLDS the buffer (Store.holdScratch) until it ends - any end.
+  bool holds_scratch = false;
+
+  /* ---- Metas (cross:FW-02) ------------------------------------------------ *
+   * ⚠️ THE 512-ENTRY SUMMARY RING WAS WRITE-ONLY. saveCrank appended to it on
+   * every crank and nothing ever read it back over BLE: ListCranks walked the
+   * twelve-slot WAVEFORM ring, so a phone that missed more than twelve starts
+   * never saw the older ones, and because it advances its watermark to the
+   * newest seq it received they became unreachable for ever (W1-043). The
+   * listing now walks the summary ring, oldest first, through the resumable
+   * pump: n_entries latched at arm, idx the cursor, `since` the watermark.
+   * No 32 KB static (512 x 64 B would not fit dram0_0_seg) and never one pass.
+   *
+   * from_summary false is the fallback for a ring that holds nothing - a board
+   * that never wrote a summary - which lists the waveform ring by slot order
+   * taken ONCE at arm (W1-019), or the RAM ring when nothing is mounted.
+   * ----------------------------------------------------------------------- */
+  bool     from_summary = false;
+  uint16_t n_entries = 0, idx = 0;
+  uint8_t  reads_this_pass = 0;
+  /** Summary mode: newest seq at arm. A different newest later = the ring moved. */
+  uint32_t newest_seq = 0;
+  /** Summary mode: which seqs still have a waveform in the twelve slots. */
+  uint32_t wave_seqs[kMaxCranksOnDisk]; uint8_t n_wave = 0;
+  /** Fallback mode: the waveform ring's slot order, newest first. */
+  uint32_t order[kMaxCranksOnDisk];     uint8_t n_order = 0;
+  // The frame-boundary carry: frames must not restart at a batch boundary, or
+  // the stream has more frames than the header announced and the tail is lost.
+  // The arithmetic is BulkStage.h's, where the host suite drives it.
+  wire::Stager st;
 
   uint16_t chunks = 0, chunk = 0;
 
-  void reset() { phase = Phase::Idle; data = nullptr; len = 0; stage_len = 0; stage_off = 0; }
+  void reset() {
+    phase = Phase::Idle; kind = Kind::Flat; data = nullptr; len = 0; st.reset(); holds_scratch = false;
+    from_summary = false; n_entries = 0; idx = 0; newest_seq = 0; n_wave = 0; n_order = 0;
+  }
 };
 static BulkXfer g_xfer;
+
+/**
+ * Every way a transfer ends goes through here: End frame, abort, disconnect,
+ * refused read. ⚠️ THE SCRATCH HOLD IS RELEASED HERE AND NOWHERE ELSE, so the
+ * three exits cannot disagree about it. Freeing the buffer is NOT done -
+ * re-mallocing 32 KB on a heap Bluedroid is fragmenting is how the next
+ * malloc fails (W1-020); the one-time allocation stays, only the hold lifts.
+ */
+static void endTransfer() {
+  if (g_xfer.holds_scratch) Store.releaseScratchHold();
+  g_xfer.reset();
+}
 /** Set by the BLE task on BULK_ABORT; honoured by loopTask in pumpBulk. */
 static volatile bool g_bulk_cancel = false;
 /** Set by the BLE task on CMD_ZERO_CURRENT; performed by loopTask in poll(). */
 static volatile bool g_zero_request = false;
 
-enum : uint8_t { BULK_LIST_CRANKS = 0x01, BULK_CRANK_WAVEFORM = 0x02,
-                 BULK_SAMPLES = 0x03, BULK_ACK = 0x10, BULK_ABORT = 0x1f };
-enum : uint8_t { FRAME_HEADER = 0x01, FRAME_CHUNK = 0x02, FRAME_END = 0x03,
-                 FRAME_ERROR = 0xff };
-
-// 128 fits inside the 182-byte ATT payload iOS negotiates at MTU 185, with the
-// 8-byte header and 2-byte CRC on top. Going wider would work on Android's 247
-// and silently truncate on an iPhone.
-
 
 Ble BLE;
-
-// ---- little-endian writers. The ESP32 is LE, so these are just stores, but
-// writing them out keeps the wire format visible at every call site. ---------
-static inline void put_u8 (uint8_t *b, size_t o, uint8_t v)  { b[o] = v; }
-static inline void put_u16(uint8_t *b, size_t o, uint16_t v) { memcpy(b + o, &v, 2); }
-static inline void put_i16(uint8_t *b, size_t o, int16_t v)  { memcpy(b + o, &v, 2); }
-static inline void put_u32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, 4); }
-static inline void put_f32(uint8_t *b, size_t o, float v)    { memcpy(b + o, &v, 4); }
-static inline void put_i32(uint8_t *b, size_t o, int32_t v)  { memcpy(b + o, &v, 4); }
-
-// ---------------------------------------------------------------------------
-//  ⚠️ EVERY FIXED-SIZE FRAME ENDS IN A CRC AND THE APP CHECKS IT.
-//
-//  codec.ts wraps every encode in seal(), which writes crc16 over
-//  bytes[0 .. len-2) into the LAST TWO BYTES, little-endian; checkFrame() on the
-//  way in recomputes it and throws on mismatch. Leaving those bytes zero is not
-//  a soft failure - the app refuses the whole characteristic. The first build
-//  of this file did exactly that, and the phone reported
-//  "DeviceInfo: CRC mismatch (computed 0xb099, frame says 0x0)" while happily
-//  seeing the board in the scan list: discovered, named correctly, and unable
-//  to complete a single read.
-//
-//  CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final XOR -
-//  the same algorithm the ADS131M02 uses on its own frames, which is a
-//  coincidence worth not being confused by.
-// ---------------------------------------------------------------------------
-static uint16_t crc16_ccitt(const uint8_t *d, size_t n) {
-  uint16_t crc = 0xFFFF;
-  for (size_t i = 0; i < n; ++i) {
-    crc ^= (uint16_t)d[i] << 8;
-    for (uint8_t b = 0; b < 8; ++b)
-      crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
-  }
-  return crc;
-}
-
-// Writes the trailing CRC. Call this on EVERY frame before it leaves.
-static void seal(uint8_t *b, size_t len) {
-  const uint16_t c = crc16_ccitt(b, len - 2);
-  memcpy(b + len - 2, &c, 2);
-}
-
-// Saturating conversion to the contract's micro-units. A NaN reading must not
-// become a large negative integer that the app renders as a real measurement.
-static int32_t micros_of(float v) {
-  if (!isfinite(v)) return 0;
-  const double u = (double)v * 1e6;
-  if (u >  2147483000.0) return  2147483000;
-  if (u < -2147483000.0) return -2147483000;
-  // ⚠️ ROUND, DO NOT TRUNCATE. A cast floors, and a float never lands exactly
-  // on a decimal: 12.330f is 12.3299999237, so `(int32_t)(v*1e6)` sent
-  // 12329999 uV and every micro-unit field on the wire was biased one LSB LOW,
-  // always in the same direction. Sub-LSB per field, but it is a free
-  // correctness win and it makes the firmware/app round-trip test exact
-  // instead of approximately right.
-  return (int32_t)llround(u);
-}
-
-// Packs a CrankRecord into the app's 44-byte wire form (codec.ts
-// decodeCrankEvent). Native floats become the contract's micro-units here and
-// nowhere else.
-// Scalars only - the waveform goes out in its own bulk transfer, so a
-// CrankMeta from the RAM ring packs exactly as well as a flash record.
-static void packCrank(const CrankMeta &c, uint8_t *b) {
-  memset(b, 0, SIZE_CRANK_RECORD);
-  put_u32(b, 0,  c.seq);
-  put_u32(b, 4,  c.uptime_ms);
-  // ⚠️ THE CRANK'S CAPTURE TIME, NOT epochNow(). This read Store.epochNow() -
-  // the clock at the moment of the DOWNLOAD - so every record in one transfer
-  // carried the same second and the app's "sort by time, take the earliest"
-  // health anchor silently became "take the newest".
-  put_u32(b, 8,  c.epoch_s);
-  put_i32(b, 12, micros_of(c.v_rest));
-  put_i32(b, 16, micros_of(c.v_min));
-  put_i32(b, 20, micros_of(c.i_peak));
-  put_u32(b, 24, c.duration_ms);
-  // Same rounding as micros_of, for the same reason - this one is the headline
-  // measurement, so a systematic downward bias is the worst place for it.
-  put_u32(b, 28, isfinite(c.r_int) ? (uint32_t)llround((double)c.r_int * 1e6) : 0);
-  put_u16(b, 32, c.cca_est);
-  put_i16(b, 34, (c.flags & kCflagTempValid) ? (int16_t)lroundf(c.temp_c * 100.0f) : 0);
-  put_u16(b, 36, c.sample_count);
-  put_u16(b, 38, c.flags);
-  // ⚠️ BYTES 40-41 WERE DEAD SPACE AND THE APP WAS GUESSING WHAT THEY MEANT BY
-  // NOT HAVING THEM. decodeWaveform spreads the points evenly across
-  // duration_ms, which was approximately right while every record used one
-  // fixed 8 ms bucket and is simply wrong now that the width adapts and the
-  // record starts before the trigger. Point i is at
-  // (i - pre_points) * bucket_ms ms from the trigger.
-  // A reader that gets 0 here is talking to firmware older than this and must
-  // fall back to the old estimate - which is exactly what 0 meant before.
-  // ⚠️ UNITS OF 64 us, NOT MILLISECONDS. Buckets are counted in ADC conversions
-  // now, so the width is a multiple of 256 us and 1.024 ms does not fit a
-  // whole-millisecond field - it would round to 1 and put a 2.4% stretch back
-  // into the chart, which is the exact defect this pair of bytes was added to
-  // remove. 64 us divides every possible width exactly; 255 caps at 16.3 ms,
-  // far past anything the 30 s record cap can produce.
-  const uint32_t bw64 = c.bucket_us / 64u;
-  put_u8(b, 40, (uint8_t)(bw64 > 255 ? 255 : bw64));
-  // ⚠️ UNITS OF FOUR POINTS, BECAUSE 977 DOES NOT FIT A BYTE. kPreBuckets was
-  // raised 250 -> 977 to cover the detector's ~80 ms latency at one conversion
-  // per point, straight past the u8 this field is - and the comment in
-  // Sampler.h that records the constraint is the one I wrote and then violated.
-  // Saturating at 255 told the app there were 255 points of history when there
-  // were 977, shifting EVERY time on the trace by (977-255) x 0.256 ms = 185 ms:
-  // the dip would draw 185 ms late and the trigger line would sit inside the
-  // crank. Four-point units cap at 1020 and cost at most 3 points of rounding,
-  // which is 0.77 ms - smaller than one stored sample was before today.
-  put_u8(b, 41, (uint8_t)((c.pre_points / 4 > 255) ? 255 : c.pre_points / 4));
-  // ---- contract v2: what the 44-byte frame had no room for ----------------
-  // NaN travels as INT32_MIN, which no real reading can reach: the micro-volt
-  // and micro-amp fields saturate at +/-2147483000 in micros_of(). A migrated
-  // record genuinely has no v_max, and 0 would read as zero volts.
-  put_i32(b, 42, isfinite(c.v_max)     ? micros_of(c.v_max)     : INT32_MIN);
-  put_i32(b, 46, isfinite(c.i_max)     ? micros_of(c.i_max)     : INT32_MIN);
-  put_i32(b, 50, isfinite(c.i_at_vmin) ? micros_of(c.i_at_vmin) : INT32_MIN);
-  // Milliseconds, signed: the voltage minimum can sit BEFORE the trigger,
-  // because the detector needs ~80 ms of fall to notice one.
-  put_i16(b, 54, (int16_t)c.t_vmin_ms);
-  put_i16(b, 56, (int16_t)c.t_ipeak_ms);
-  put_i16(b, 58, (int16_t)c.t_recover_ms);
-  put_i16(b, 60, (int16_t)c.t_catch_ms);
-  seal(b, SIZE_CRANK_RECORD);
-}
 
 // ---- commissioning ---------------------------------------------------------
 // ⚠️ CHR_CONFIG WAS CREATED WITH PROPERTY_WRITE AND NO CALLBACK. The BLE stack
@@ -389,33 +282,30 @@ static void publishConfig() {
   // nothing and the app's first read would throw "Empty read from ...".
   BLECharacteristic *chr = g_config_chr;
   if (!chr) return;
-  uint8_t b[SIZE_CONFIG] = {0};
-  put_u8 (b, 0, CONTRACT_VERSION);
-  put_u8 (b, 1, g_comm.chemistry);
-  put_u16(b, 2, g_comm.rated_cca);
-  put_u16(b, 4, g_comm.rated_ah);
-  put_u16(b, 6, g_comm.reserve_min);
-  put_u32(b, 8, g_comm.installed_at);      // 0 = uncommissioned
   // ⚠️ THE CALIBRATION FIELDS ARE REPORTED, NEVER ACCEPTED. See ConfigCallbacks.
-  put_u32(b, 12, (uint32_t)lroundf(Calib.shuntOhms() * 1e6f));
-  put_i32(b, 16, (int32_t)lroundf((Calib.voltGain() - 1.0f) * 1e6f));
-  put_i32(b, 20, (int32_t)lroundf(Calib.voltOffset() * 1e6f));
-  // ⚠️ CALIBRATION PROVENANCE, NOT JUST THE VALUES. The numbers were already
-  // reported and there was no way to tell a board that had been measured from
-  // one running the compiled-in defaults - and the defaults produce entirely
-  // plausible readings, which is the worst kind of wrong. Byte 28 is the flag
-  // set the app gates commissioning on; bytes 24-27 say when.
-  put_u32(b, 24, Calib.calibratedAt());
-  put_u8 (b, 28, (uint8_t)((Calib.voltsCalibrated() ? 0x01 : 0)
-                         | (Calib.hasZero()         ? 0x02 : 0)
-                         | (Calib.complete()        ? 0x04 : 0)));
-  // Zero temperature as a signed byte: the offset drifts 5 mA per degree C, so
-  // how far the board is from its zero temperature bounds how much a parasitic
-  // reading can be trusted.
-  put_u8 (b, 29, (uint8_t)(int8_t)lroundf(fmaxf(-128.0f, fminf(127.0f, Calib.currentZeroTempC()))));
-  put_u16(b, 30, 0);
-  put_u16(b, 32, 0);
-  seal(b, SIZE_CONFIG);
+  // The layout, the byte-29 sentinel and the ADC provenance in 30-37 are
+  // packConfig's (BleWire.h); this only gathers what the board knows right now.
+  ConfigInputs in = {};
+  in.chemistry       = g_comm.chemistry;
+  in.ratedCca        = g_comm.rated_cca;
+  in.ratedAh         = g_comm.rated_ah;
+  in.reserveMin      = g_comm.reserve_min;
+  in.installedAt     = g_comm.installed_at;      // 0 = uncommissioned
+  in.shuntOhms       = Calib.shuntOhms();
+  in.voltGain        = Calib.voltGain();
+  in.voltOffset      = Calib.voltOffset();
+  in.calibratedAt    = Calib.calibratedAt();
+  in.voltsCalibrated = Calib.voltsCalibrated();
+  in.hasZero         = Calib.hasZero();
+  in.complete        = Calib.complete();
+  in.zeroTempC       = Calib.currentZeroTempC();
+  in.adcCrcProven    = AdcSense.crcProven();
+  in.adcCrcEnforced  = AdcSense.crcEnforced();
+  in.reinits         = AdcSense.reinits();
+  in.crcBad          = AdcSense.crcBadCount();
+  in.zeroCounts      = Calib.currentZeroCounts();
+  uint8_t b[SIZE_CONFIG];
+  packConfig(in, b);
   chr->setValue(b, SIZE_CONFIG);
 }
 
@@ -435,7 +325,7 @@ class ConfigCallbacks : public BLECharacteristicCallbacks {
     memcpy(&g_comm.rated_ah,    p + 4, 2);
     memcpy(&g_comm.reserve_min, p + 6, 2);
     memcpy(&g_comm.installed_at, p + 8, 4);
-    saveCommissioning();
+    g_comm_dirty = true;             // NVS write on loopTask - see the pending block
     LOG("BLE: commissioned -", g_comm.rated_cca, "CCA,", g_comm.rated_ah,
         "Ah, chemistry", g_comm.chemistry);
     // ⚠️ shuntMicroOhm, vGain, vOffset, iGain and iOffset are DELIBERATELY NOT
@@ -449,25 +339,72 @@ class ConfigCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
+/** W1-024: how many notifies the stack refused this connection, and whether one was logged. */
+static volatile uint32_t g_notify_fail_count = 0;
+static volatile bool     g_notify_fail_logged = false;
+
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override {
     g_connected = true;
+    // ⚠️ A REQUEST PARKED BY THE LAST SESSION MUST NOT BE SERVICED AGAINST THIS
+    // ONE. The phone writes BULK_CTRL (a WRITE_NR, accepted at once) and the
+    // link drops before loopTask's next serviceBulk(); on reconnect the stale
+    // op would start streaming the OLD window to a session that never asked
+    // (W1-028). Cleared here, and the cancel latch with it - g_bulk_cancel
+    // left true from an abort that nothing consumed would kill this session's
+    // first transfer. The zero request likewise: the app re-reads Config to
+    // learn whether a zero took, and a zero nobody is waiting on is noise.
+    g_bulk_op = 0;
+    g_bulk_cancel = false;
+    g_zero_request = false;
+    g_notify_fail_count = 0;
+    g_notify_fail_logged = false;
     LOG("BLE: app connected");
   }
   void onDisconnect(BLEServer *) override {
     g_connected = false;
     g_need_adv  = true;
+    // The parked request dies with the session. ⚠️ NOT g_bulk_cancel = true:
+    // it is consumed by pumpBulk, which does not run while disconnected, so it
+    // would stay latched and abort the NEXT session's first transfer. pumpBulk
+    // already drops an in-flight cursor on !g_connected.
+    g_bulk_op = 0;
     LOG("BLE: app disconnected");
   }
+};
+
+/**
+ * W1-024: the stack can refuse a notify (no client, CCCD not enabled, GATT
+ * error) and the firmware never knew - a dropped telemetry push or bulk frame
+ * was invisible except as a gap the app reported. Observability only: count
+ * every non-success and LOG the first per connection, so a log that says
+ * "notify refused" sits beside the app's "missing chunk N". No wire change.
+ */
+class NotifyStatusCallbacks : public BLECharacteristicCallbacks {
+ public:
+  explicit NotifyStatusCallbacks(const char *what) : what_(what) {}
+  void onStatus(BLECharacteristic *, Status s, uint32_t code) override {
+    if (s == SUCCESS_NOTIFY || s == SUCCESS_INDICATE) return;
+    ++g_notify_fail_count;
+    if (g_notify_fail_logged) return;
+    g_notify_fail_logged = true;
+    LOG("BLE: !! notify refused on", what_, "- status", (int)s, "code", code,
+        "(first this connection; later ones are counted, not logged)");
+  }
+ private:
+  const char *what_;
 };
 
 class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
     std::string v = chr->getValue();
-    if (v.empty()) return;
     const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
-    const uint8_t op = p[0];
-    if (op == BULK_ACK) return;          // flow control; we pace ourselves
+    uint8_t op = 0; uint32_t a0 = 0, a1 = 0;
+    if (!parseBulkRequest(p, v.size(), &op, &a0, &a1)) return;
+    // ⚠️ RESERVED, DISCARDED. The sender paces itself (delay(12) per frame);
+    // the app stopped sending ACKs in build 38 and the End-frame gap check is
+    // the integrity net. Flow control would be a contract change on both sides.
+    if (op == BULK_ACK) return;
     // WARNING: A FLAG, NOT A reset() CALL. This runs on the BLE host task and
     // the cursor is owned by loopTask; touching it from here is exactly the
     // two-writers race the rest of this file is careful about. Abort must still
@@ -476,12 +413,10 @@ class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
     // pump, which is at most one loop() pass away.
     if (op == BULK_ABORT) { g_bulk_op = 0; g_bulk_cancel = true; return; }
     // encodeBulkRequest is [op u8][u32...][crc16] with NO length byte, so the
-    // first argument really is at p+1 here - unlike CommandCallbacks, which has
-    // one. Samples sends TWO: sinceEpoch and untilEpoch. Only the first was
-    // ever captured, and the responder then ignored that one too.
-    uint32_t a0 = 0, a1 = 0;
-    if (v.size() >= 7)  memcpy(&a0, p + 1, 4);
-    if (v.size() >= 11) memcpy(&a1, p + 5, 4);
+    // first argument really is at p+1 - unlike CommandCallbacks, which has
+    // one (parseBulkRequest, BleWire.h). Samples sends TWO: sinceEpoch and
+    // untilEpoch. Only the first was ever captured, and the responder then
+    // ignored that one too.
     g_bulk_a0 = a0;
     g_bulk_a1 = a1;
     g_bulk_op = op;                      // poll() picks it up
@@ -527,11 +462,19 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
 
     switch (op) {
       case CMD_SET_TIME:
+        // ⚠️ THE PHONE'S EPOCH GOES THROUGH UNCHANGED. This computed
+        // `epoch - millis()/1000` - the epoch at boot - and handed it to a
+        // Store method named setEpochAtBoot, which gave it to the clock as NOW.
+        // Every SetTime set the clock BACK by the board's uptime; cranks and log
+        // rows were stamped hours into the past and some were inserted as
+        // fabricated history (W2-020). Store::syncClock(nowEpoch) is the whole
+        // fix: nothing is added or subtracted. And it is a REQUEST: the clock
+        // module writes the NVS floor, which is not this task's to touch.
         if (arglen >= 4) {
           uint32_t epoch; memcpy(&epoch, arg, 4);
-          g_epoch_at_boot = epoch - (millis() / 1000u);
-          Store.setEpochAtBoot(g_epoch_at_boot);
-          LOG("BLE: time synced, epoch", epoch);
+          g_time_epoch = epoch;         // value first...
+          g_time_request = true;        // ...then the flag
+          LOG("BLE: time sync requested, epoch", epoch);
         }
         break;
       case CMD_ZERO_COULOMB: {
@@ -555,8 +498,12 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         LOG("BLE: rest voltage re-anchored to the present reading");
         break;
       case CMD_CLEAR_CRANKS:
-        Sampler.clearCranks();
-        Store.clearCranks();
+        // Two rings on two tasks: the sampler clears its own on its next pass
+        // (Sampler::clearCranks is itself a request), Store deletes the file
+        // after waiting, bounded, for a crank in progress - and that wait is
+        // a delay() loop, which is exactly what must not run here (W2-015).
+        g_clear_cranks_request = true;
+        LOG("BLE: clear cranks requested - queued for loop()");
         break;
       case CMD_SET_STREAM_RATE:
         if (arglen >= 2) { uint16_t ms; memcpy(&ms, arg, 2); BLE.setStreamRateMs(ms); }
@@ -578,10 +525,16 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         break;
       }
       case CMD_OTA_FINISH:
-        // ⚠️ THIS REBOOTS ON SUCCESS AND THE CALL DOES NOT RETURN. The status
-        // notify has to go out FIRST or the app never learns the transfer
-        // completed - it just sees the link drop, which is indistinguishable
-        // from a failure at the last chunk.
+        // ⚠️ ota::finish() VERIFIES AND ARMS; IT DOES NOT REBOOT (W1-037). It
+        // used to - so the notify below was unreachable and the app only ever
+        // saw the link drop, indistinguishable from a failure at the last
+        // chunk. Now the status notify goes out FIRST, carrying state Ready,
+        // and THIS is the restart. delay(200) lets the notification leave the
+        // radio; it holds the BLE host task, not loopTask, and the board is
+        // about to reboot anyway - the one wait this callback is allowed.
+        // finish() itself stays here by design: the image bytes arrive on
+        // this task (OtaDataCallbacks), and the final Update.end(true) is the
+        // tail of that same stream.
         LOG("BLE: ota finish requested");
         if (ota::finish()) {
           notifyOtaStatus();
@@ -595,7 +548,8 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
       case CMD_SET_ACKED_SEQ:
         if (arglen >= 4) {
           uint32_t seq; memcpy(&seq, arg, 4);
-          Store.setAckedSeq(seq);
+          g_acked_val     = seq;        // monotonic in Store, so last-write-wins is right
+          g_acked_request = true;
         }
         break;
       case CMD_SET_DURABLE_SEQ:
@@ -606,7 +560,8 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         // cannot free anything it should not.
         if (arglen >= 4) {
           uint32_t seq; memcpy(&seq, arg, 4);
-          Store.setDurableSeq(seq);
+          g_durable_val     = seq;
+          g_durable_request = true;
         }
         break;
       case CMD_OTA_ABORT:
@@ -641,10 +596,22 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         LOG("BLE: zero current requested - queued for loop()");
         break;
 
+      // ⚠️ DECLARED, LOGGED, NOT IMPLEMENTED - AND NOT "UNHANDLED". The opcode is
+      // in the contract and the simulator answers it (it reboots), so the next
+      // screen that adds the button would have worked against the simulator
+      // and been logged as an unknown byte here. A named refusal is the
+      // honest answer until the product decides what a factory reset erases
+      // (socstore::clear() also wipes the reboot counter the app keys sync
+      // on). Recorded in the app repo's OPEN_WORK.md; lead amendment A09.
+      case CMD_FACTORY_RESET:
+        LOG("BLE: factory reset is not implemented on this firmware - ignored");
+        break;
+
       case CMD_REBOOT:
-        LOG("BLE: reboot requested");
-        delay(100);
-        esp_restart();
+        // Performed by loopTask on its next pass, after the pending block has
+        // been serviced - a SetTime written in the same breath is not lost.
+        LOG("BLE: reboot requested - queued for loop()");
+        g_reboot_request = true;
         break;
       default:
         LOG("BLE: unhandled command", op);
@@ -671,16 +638,16 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
  * packet for something that changes once. The state byte carries Failed and
  * the console log carries the sentence.
  * ---------------------------------------------------------------------- */
-static constexpr uint16_t SIZE_OTA_STATUS = 12;
-
 static void notifyOtaStatus() {
   if (!g_ota_status) return;
   const ota::Status &st = ota::status();
-  uint8_t b[SIZE_OTA_STATUS] = {0};
-  put_u8 (b, 0, static_cast<uint8_t>(st.state));
-  put_u32(b, 2, st.received);
-  put_u32(b, 6, st.total);
-  put_u8 (b, 10, static_cast<uint8_t>(strnlen(st.error, sizeof(st.error))));
+  OtaStatusInputs in = {};
+  in.state    = static_cast<uint8_t>(st.state);
+  in.received = st.received;
+  in.total    = st.total;
+  in.errLen   = static_cast<uint8_t>(strnlen(st.error, sizeof(st.error)));
+  uint8_t b[SIZE_OTA_STATUS];
+  packOtaStatus(in, b);
   g_ota_status->setValue(b, SIZE_OTA_STATUS);
   if (g_connected) g_ota_status->notify();
 }
@@ -739,38 +706,17 @@ class OtaDataCallbacks : public BLECharacteristicCallbacks {
  * ---------------------------------------------------------------------- */
 static void publishRawState() {
   if (!g_raw_state) return;
-  const live::RawState &r = live::raw();
-  uint8_t b[SIZE_RAW_STATE] = {0};
-  put_u8 (b, 0, 1);                 // packet version
-  put_u8 (b, 1, r.anchored);
-  put_f32(b, 4,  r.tripChgAs);
-  put_f32(b, 8,  r.tripDsgAs);
-  for (int i = 0; i < 4; i++) {
-    put_f32(b, 12 + i * 4, r.gainsChg[i]);
-    put_f32(b, 28 + i * 4, r.gainsDsg[i]);
-  }
-  put_f32(b, 44, r.lastOcvVolts);
-  put_f32(b, 48, r.lastOcvTempC);
-  put_u32(b, 52, r.lastOcvEpoch);
-  put_u32(b, 56, r.lastOcvRestedS);
-  put_u32(b, 60, r.stateSavedAt);
-  put_u32(b, 64, r.reboots);
-  put_f32(b, 68, r.ratedCca);
-  // The OCV provenance, in the space reserved for exactly this.
-  put_u8 (b, 72, r.ocvMethod);
-  put_f32(b, 76, r.ocvV0);
-  put_f32(b, 80, r.ocvV1);
-  put_f32(b, 84, r.ocvV2);
-  put_f32(b, 88, r.ocvExtrapolated);
-  put_u8 (b, 92, r.resting);
-  put_u32(b, 96, r.restedS);
-  // The park accumulators, 0.21.0 onward. See the SIZE_RAW_STATE note.
-  put_f32(b, 104, r.parkAs);
-  put_u32(b, 108, r.parkSeconds);
-  put_f32(b, 112, r.parkRestAs);
-  put_u32(b, 116, r.parkRestSeconds);
-  put_u8 (b, 120, r.parkOpen);
-  put_u16(b, SIZE_RAW_STATE - 2, crc16_ccitt(b, SIZE_RAW_STATE - 2));
+  // ⚠️ A SNAPSHOT, NOT THE LIVE STRUCT. The loop task writes RawState in blocks
+  // whose fields are only meaningful together (parkRestAs / parkRestSeconds
+  // are divided); a read landing between two stores paired one park's
+  // amp-seconds with the next park's seconds and the app stored it as raw
+  // truth (W2-016). snapshotRaw copies only when the seqlock was even before
+  // and unchanged after; three tries, then the previous frame stands rather
+  // than a mixture of two generations - the phone re-reads next sync.
+  live::RawState snap;
+  if (!live::snapshotRaw(&snap)) return;
+  uint8_t b[SIZE_RAW_STATE];
+  packRawState(snap, b);
   g_raw_state->setValue(b, SIZE_RAW_STATE);
 }
 
@@ -783,6 +729,25 @@ static void publishRawState() {
 class RawStateCallbacks : public BLECharacteristicCallbacks {
   void onRead(BLECharacteristic *) override { publishRawState(); }
 };
+
+/**
+ * Status: version, no WiFi, the reset reason, uptime and free heap.
+ *
+ * WARNING: THE RESET REASON IS THE ONLY THING THAT NAMES THE CAUSE of a
+ * reboot, and it costs no wire bytes - bytes 28-29 were a u16 the firmware had
+ * always written as 0 (BleWire.h packStatus). It was captured at boot (main.cpp)
+ * and thrown away to a serial console nobody is sitting in front of, in a car.
+ */
+static void publishStatus() {
+  if (!g_status) return;
+  StatusInputs in = {};
+  in.resetReason = (uint16_t)esp_reset_reason();
+  in.uptimeMs    = millis();
+  in.freeHeap    = (uint32_t)esp_get_free_heap_size();
+  uint8_t b[SIZE_STATUS];
+  packStatus(in, b);
+  g_status->setValue(b, SIZE_STATUS);
+}
 
 uint16_t Ble::ratedCca()  const { return g_comm.rated_cca; }
 uint16_t Ble::ratedAh()   const { return g_comm.rated_ah; }
@@ -881,6 +846,7 @@ void Ble::begin() {
   g_telemetry = svc->createCharacteristic(
       CHR_TELEMETRY, BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ);
   g_telemetry->addDescriptor(new BLE2902());
+  g_telemetry->setCallbacks(new NotifyStatusCallbacks("telemetry"));
 
   BLECharacteristic *cfg = svc->createCharacteristic(
       CHR_CONFIG, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
@@ -896,6 +862,7 @@ void Ble::begin() {
   bctl->setCallbacks(new BulkCtrlCallbacks());
   g_bulk = svc->createCharacteristic(CHR_BULK_DATA, BLECharacteristic::PROPERTY_NOTIFY);
   g_bulk->addDescriptor(new BLE2902());
+  g_bulk->setCallbacks(new NotifyStatusCallbacks("bulk data"));
 
   g_status = svc->createCharacteristic(
       CHR_STATUS, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
@@ -915,6 +882,7 @@ void Ble::begin() {
   g_ota_status = svc->createCharacteristic(
       CHR_OTA_STATUS, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   g_ota_status->addDescriptor(new BLE2902());
+  g_ota_status->setCallbacks(new NotifyStatusCallbacks("OTA status"));
 
   g_raw_state = svc->createCharacteristic(
       CHR_RAW_STATE, BLECharacteristic::PROPERTY_READ);
@@ -923,25 +891,19 @@ void Ble::begin() {
 
   // ---- DeviceInfo, static for the life of a boot (codec.ts offsets) --------
   {
-    uint8_t b[SIZE_DEVICE_INFO] = {0};
-    put_u8 (b, 0, CONTRACT_VERSION);
-    put_u8 (b, 1, 1);                      // hardware "V1"
+    DeviceInfoInputs in = {};
     // ⚠️ FROM Version.h, NOT LITERALS. These were three hardcoded bytes that
     // nobody ever incremented, so every build since the first reported 0.3.0
     // and the app dutifully showed it - asserting that two different binaries
     // were the same one.
-    put_u8 (b, 2, fwver::kMajor); put_u8(b, 3, fwver::kMinor); put_u8(b, 4, fwver::kPatch);
-    memcpy(b + 6, mac, 6);                 // deviceId, 6 bytes
-    // ⚠️ BYTE 5 WAS SPARE AND THE ANSWER WAS UNREACHABLE. Whether this DevKit
-    // carries 4, 8 or 16 MB decides whether WiFi can ever be added - the image
-    // with WiFi+TLS is 1.888 MB against a 1.5 MB slot on a 4 MB part - and the
-    // only way to find out was a USB cable and esptool. It is one byte, it was
-    // already in the packet, and the module is socketed so it can change
-    // without touching the PCB.
-    put_u8 (b, 5, (uint8_t)(ESP.getFlashChipSize() / (1024u * 1024u)));
-    put_u16(b, 12, 3906);                  // sampleRateHz
-    put_u16(b, 14, kCrankCapacity);        // crankCapacity
-    seal(b, SIZE_DEVICE_INFO);             // CRC at 30..31
+    in.fwMajor = fwver::kMajor; in.fwMinor = fwver::kMinor; in.fwPatch = fwver::kPatch;
+    // Byte 5: which module is actually plugged in (4/8/16 MB) - see BleWire.h.
+    in.flashMb = (uint8_t)(ESP.getFlashChipSize() / (1024u * 1024u));
+    memcpy(in.mac, mac, 6);                // deviceId, 6 bytes
+    in.sampleRateHz  = 3906;
+    in.crankCapacity = kCrankCapacity;
+    uint8_t b[SIZE_DEVICE_INFO];
+    packDeviceInfo(in, b);
     svc->getCharacteristic(CHR_DEVICE_INFO)->setValue(b, SIZE_DEVICE_INFO);
   }
 
@@ -952,32 +914,7 @@ void Ble::begin() {
 
   // ---- Status. Declared but never populated in the first build, and an
   // empty read throws "Empty read from ..." in bleTransport.readChar(). ------
-  {
-    uint8_t b[SIZE_STATUS] = {0};
-    put_u8 (b, 0, CONTRACT_VERSION);
-    put_u8 (b, 1, 0);                      // WifiState::Disabled - no WiFi yet
-    put_u8 (b, 3, 0);                      // ssidLen
-    // WARNING: THE RESET REASON, AND IT COSTS NO WIRE BYTES. This field is a
-    // u16 the firmware has always written as 0 and the app has always decoded,
-    // so carrying esp_reset_reason() here reaches the cloud with no contract
-    // change and no app update - the app stores it as devices.last_error_code
-    // since build 36. Status is otherwise FULL: bytes 0-39 are version, wifi,
-    // rssi, ssidLen, ssid[20], ip, this, uptime, free heap and the CRC, and
-    // RawState is not an option because its CRC is sealed at SIZE-2 so growing
-    // it would strand every older app.
-    //
-    // WARNING: AND IT IS THE ONLY THING THAT NAMES THE CAUSE. Every hypothesis
-    // about why this board resets has been inference from timing. 1 = POWERON,
-    // 3 = SW, 4 = PANIC, 5 = INT_WDT, 6 = TASK_WDT, 7 = WDT, 9 = BROWNOUT -
-    // and those are different faults with different fixes. It was already being
-    // captured at boot (main.cpp) and thrown away to a serial console nobody
-    // is sitting in front of, in a car.
-    put_u16(b, 28, (uint16_t)esp_reset_reason());
-    put_u32(b, 30, millis());
-    put_u32(b, 34, (uint32_t)esp_get_free_heap_size());
-    seal(b, SIZE_STATUS);                  // CRC at 38..39
-    g_status->setValue(b, SIZE_STATUS);
-  }
+  publishStatus();
 
   svc->start();
   startAdvertising();
@@ -997,52 +934,43 @@ void Ble::notifyTelemetry() {
   Sampler.intervalMean(&mv, &ma, &mn);
   const float t = TempSense.readCelsius();
 
-  uint8_t flags = 0;
-  if (a.cranking)                       flags |= TF_CRANK_IN_PROGRESS;
-  if (isfinite(mv) && mv > 13.2f) flags |= TF_CHARGING | TF_ENGINE_RUNNING;
-  // ⚠️ AT_REST MEANS "ENGINE OFF", NOT "ENGINE OFF AND DRAWING NOTHING". It
-  // used to carry `&& fabsf(ma) < 0.5f`, derived from the very current it is
-  // packed alongside - which made both of the app's current-fault rules
-  // UNSATISFIABLE BY CONSTRUCTION. alerts.ts asks `atRest && t.amps > 2` for a
-  // sensor fault and `atRest && drain > threshold` for parasitic drain, and
-  // neither can ever be true if the flag itself requires |amps| < 0.5. The two
-  // alerts that exist to catch a car being drained overnight could not fire.
-  else if (isfinite(mv))                flags |= TF_AT_REST;
-  if (g_epoch_at_boot)                  flags |= TF_TIME_SYNCED;
-  // ⚠️ THESE BITS ARE THE APP'S PERMISSION TO SHOW A NUMBER AT ALL, so they
-  // follow the estimate rather than being set optimistically. The coulomb
-  // tracker refuses to report until it has been anchored to a real OCV, and no
-  // SOH exists until a crank has passed the CDR's gates - so NaN here is the
-  // normal state of a freshly powered board, not a failure.
+  // ⚠️ THE FLAGS COME FROM THE CAR CLASSIFIER, NOT FROM `volts > 13.2`. Both
+  // ENGINE_RUNNING and CHARGING used to be derived from that one threshold, so
+  // they were always set together and the wire could never say "running, not
+  // charging" - a dead alternator at 12.3 V and -35 A was flagged AT_REST and
+  // the app blamed the current sensor (W2-080). wire::telemetryFlags maps
+  // car::State (pollEstimators writes it every pass) through
+  // car::telemetryFlags, keeps the voltage fallback ONLY for Unknown (the
+  // first seconds after boot), ORs in the Sampler's live crank bit so the wire
+  // is identical to 0.27 during a crank, and never sets AT_REST while cranking.
+  // The table is pinned on the host (wire_vectors, carstate_vectors).
+  //
+  // SOC_VALID / SOH_VALID are the app's permission to show a number at all, so
+  // they follow the estimate rather than being set optimistically: NaN is the
+  // normal state of a freshly powered board. TIME_SYNCED is "a phone synced
+  // THIS boot", not clk::synced(), which is true after an NVS floor restore
+  // with no sync (B04). CONFIG_VALID: the battery has been commissioned
+  // (FW-13) - the bit existed in the contract and was never set.
   const live::Estimates& est = live::get();
-  if (isfinite(est.socPct)) flags |= TF_SOC_VALID;
-  if (isfinite(est.sohPct)) flags |= TF_SOH_VALID;
+  const uint8_t flags = telemetryFlags(est.carState, mv, a.cranking,
+                                       isfinite(est.socPct), isfinite(est.sohPct),
+                                       clk::secondsSinceSync() != UINT32_MAX,
+                                       BLE.commissioned());
 
-  uint8_t b[SIZE_TELEMETRY] = {0};
-  put_u8 (b, 0, CONTRACT_VERSION);
-  put_u8 (b, 1, flags);
-  put_u32(b, 2, millis());
-  // ⚠️ A MISSING SENSOR IS NOT 0.000 V. micros_of() maps NaN to 0, which on a
-  // battery monitor reads as a flat dead battery - and with no ADC attached
-  // (a bare dev kit on a bench, which is a real workflow) that is what the app
-  // displayed. INT32_MIN is outside the +/-2147483000 the converter saturates
-  // at, so it cannot collide with a reading; the app renders it as "no data".
-  put_i32(b, 6,  isfinite(mv) ? micros_of(mv) : INT32_MIN);
-  put_i32(b, 10, isfinite(ma) ? micros_of(ma) : INT32_MIN);
-  // ⚠️ A FAILED TEMPERATURE READ IS NOT 0 DEGREES. Telemetry's flag byte is u8
-  // and all eight bits are spoken for, so there is no TEMP_VALID bit to set the
-  // way a crank record has one. Packing 0 made a dead sensor indistinguishable
-  // from a battery at freezing - on a product whose resistance readings are
-  // temperature-normalised, so a wrong temperature silently biases the health
-  // number rather than showing up as a missing one. INT16_MIN is -327.68 C,
-  // outside anything a battery can be, and the app maps it to null.
-  put_i16(b, 14, isfinite(t) ? (int16_t)lroundf(t * 100.0f) : (int16_t)INT16_MIN);
-  // Permille, matching the contract's socRaw/1000 on the app side.
-  put_u16(b, 16, isfinite(est.socPct) ? (uint16_t)lroundf(est.socPct * 10.0f) : 0);
-  put_u16(b, 18, isfinite(est.sohPct) ? (uint16_t)lroundf(est.sohPct * 10.0f) : 0);
-  put_i32(b, 20, (int32_t)lround(a.net_as / 3.6));     // netAh in milli-Ah
-  put_u16(b, 24, Sampler.crankCount());
-  seal(b, SIZE_TELEMETRY);                             // CRC at 26..27
+  // The sentinels (INT32_MIN volts/amps, INT16_MIN temperature) and the
+  // units are packTelemetry's; see BleWire.h for why a missing sensor is not 0.
+  TelemetryInputs in = {};
+  in.flags      = flags;
+  in.uptimeMs   = millis();
+  in.volts      = mv;
+  in.amps       = ma;
+  in.tempC      = t;
+  in.socPct     = est.socPct;
+  in.sohPct     = est.sohPct;
+  in.netAs      = a.net_as;
+  in.crankCount = Sampler.crankCount();
+  uint8_t b[SIZE_TELEMETRY];
+  packTelemetry(in, b);
 
   g_telemetry->setValue(b, SIZE_TELEMETRY);
   if (g_connected) g_telemetry->notify();
@@ -1053,16 +981,9 @@ void Ble::notifyTelemetry() {
 static void sendBulkFrame(uint8_t type, uint16_t chunk, uint16_t total,
                           const uint8_t *payload, uint8_t len) {
   if (!g_bulk || !g_connected) return;
-  uint8_t f[8 + kBulkPayload + 2];
-  put_u8 (f, 0, type);
-  put_u16(f, 1, g_xfer_id);
-  put_u16(f, 3, chunk);
-  put_u16(f, 5, total);
-  put_u8 (f, 7, len);
-  if (len && payload) memcpy(f + 8, payload, len);
-  const uint16_t c = crc16_ccitt(f, 8 + len);
-  memcpy(f + 8 + len, &c, 2);
-  g_bulk->setValue(f, 8 + len + 2);
+  uint8_t f[SIZE_BULK_FRAME_MAX];
+  const size_t n = packBulkFrame(type, g_xfer_id, chunk, total, payload, len, f);
+  g_bulk->setValue(f, n);
   g_bulk->notify();
   // Pace the stack. Without this the notify queue overruns and the app sees
   // gaps, which it reports as "incomplete - missing chunk N".
@@ -1079,12 +1000,105 @@ static void sendBulkFrame(uint8_t type, uint16_t chunk, uint16_t total,
 static void sendBulkBuffer(const uint8_t *data, size_t n) {
   ++g_xfer_id;
   g_xfer.reset();
-  g_xfer.samples = false;
+  g_xfer.kind    = BulkXfer::Kind::Flat;
   g_xfer.data    = data;
   g_xfer.len     = n;
-  g_xfer.chunks  = (uint16_t)((n + kBulkPayload - 1) / kBulkPayload);
+  g_xfer.chunks  = chunksFor(n);
   g_xfer.chunk   = 0;
   g_xfer.phase   = BulkXfer::Phase::Header;
+}
+
+/** Refuse a request: one FRAME_ERROR with a BULK_ERR_* code, on a fresh xferId. */
+static void sendBulkError(uint8_t code) {
+  ++g_xfer_id;
+  sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+}
+
+/**
+ * readLogFrom() returned 0 at `row`. Was that the end of the log, or did the
+ * ring's oldest slot move away from the latched base (W1-004)?
+ *
+ * ⚠️ REFUSE, DO NOT RE-DERIVE. A row the cursor could still name has been
+ * overwritten, so "row k" now means a different row: continuing would skip one
+ * sample per overwrite with every CRC valid. The app retries once from a fresh
+ * latch (bleTransport.ts). Sent on the CURRENT xferId so the app ties the
+ * error to the transfer it is assembling, then the transfer ends.
+ */
+static bool logStillAt(uint32_t row) {
+  if (row >= g_xfer.rows_total) return true;           // simply the end
+  LOG("BLE: bulk samples - the log ring moved under the transfer at row", row,
+      "of", g_xfer.rows_total, "- refused, the app retries from a fresh latch");
+  const uint8_t code = BULK_ERR_LOG_MOVED;
+  sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+  endTransfer();
+  return false;
+}
+
+/**
+ * Entry `i` (newest first) of whichever ring the listing is walking.
+ *
+ * In summary mode a record whose waveform has since left the twelve slots has
+ * kCflagWaveformStored CLEARED on the way out: the app uses that bit to decide
+ * whether to ask for the trace, and asking for one the device no longer holds
+ * costs a round trip and a "recorded before the app connected" message about
+ * a cause it never observed. Presence is judged against the seqs latched at
+ * arm; a crank DURING the listing is caught by metaRingStillAt().
+ */
+static bool loadListEntry(uint16_t i, CrankMeta *m) {
+  BulkXfer &x = g_xfer;
+  if (x.from_summary) {
+    if (!Store.loadMeta(i, m)) return false;        // refused: torn or erased summary
+    bool present = false;
+    for (uint8_t k = 0; k < x.n_wave; ++k) if (x.wave_seqs[k] == m->seq) { present = true; break; }
+    if (!present) m->flags &= (uint16_t)~kCflagWaveformStored;
+    return true;
+  }
+  if (x.n_order) return Store.loadCrankMetaBySlot(x.order[i], m);   // the waveform ring, by slot
+  const CrankMeta *r = Sampler.crank((uint8_t)i);                    // nothing mounted: the RAM ring
+  if (!r) return false;
+  *m = *r;
+  return true;
+}
+
+/**
+ * Has a crank been appended since the listing was armed? loadMeta(i) is
+ * newest-first, so one append shifts every index by one: the walk would serve
+ * one summary twice and announce a chunk count the Send phase cannot meet.
+ * Same rule as the log ring (W1-004): refuse with FRAME_ERROR 4 and the app
+ * retries once from a fresh latch. One 96-byte read per pass.
+ */
+static bool metaRingStillAt() {
+  BulkXfer &x = g_xfer;
+  if (x.kind != BulkXfer::Kind::Metas || !x.from_summary || !x.newest_seq) return true;
+  CrankMeta m;
+  if (Store.loadMeta(0, &m) && m.seq == x.newest_seq) return true;
+  LOG("BLE: bulk ListCranks - a crank was recorded during the listing - refused, the app retries");
+  const uint8_t code = BULK_ERR_LOG_MOVED;
+  sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+  endTransfer();
+  return false;
+}
+
+/**
+ * Send phase, Metas: pack qualifying summaries into the stage until it is a
+ * frame short of full or the ring is walked. Returns false when this pass's
+ * read budget is spent - the caller yields to loop() and continues next pass.
+ */
+static bool appendMetas() {
+  BulkXfer &x = g_xfer;
+  while (x.idx < x.n_entries && x.st.room() >= SIZE_CRANK_RECORD) {
+    if (x.reads_this_pass >= kMetasPerPass) return false;
+    ++x.reads_this_pass;
+    const uint16_t i = (uint16_t)(x.n_entries - 1 - x.idx);   // oldest first
+    ++x.idx;
+    CrankMeta m;
+    if (!loadListEntry(i, &m)) continue;
+    if (m.seq <= x.since) continue;                 // the app already has this one
+    uint8_t rec[SIZE_CRANK_RECORD];
+    packCrank(m, rec);
+    x.st.appendBytes(rec, sizeof rec);              // room checked above
+  }
+  return true;
 }
 
 /**
@@ -1099,13 +1113,15 @@ static bool pumpBulk() {
   if (g_bulk_cancel) {
     g_bulk_cancel = false;
     if (g_xfer.phase != BulkXfer::Phase::Idle) LOG("BLE: bulk transfer aborted by the app");
-    g_xfer.reset();
+    endTransfer();
     return false;
   }
   if (g_xfer.phase == BulkXfer::Phase::Idle) return false;
   // A disconnect mid-transfer: drop the cursor rather than notifying into a
-  // closed link for the rest of the log.
-  if (!g_connected) { g_xfer.reset(); return false; }
+  // closed link for the rest of the log - and let go of the scratch.
+  if (!g_connected) { endTransfer(); return false; }
+  g_xfer.reads_this_pass = 0;
+  if (!metaRingStillAt()) return false;
 
   const uint32_t started = millis();
   // Unsigned subtraction, so the 49.7-day millis() wrap needs no special case.
@@ -1117,21 +1133,42 @@ static bool pumpBulk() {
       case BulkXfer::Phase::Probe: {
         // Count what falls inside the window before announcing the chunk total:
         // the app sizes its progress and its end-of-transfer check on it.
+        if (g_xfer.kind == BulkXfer::Kind::Metas) {
+          if (g_xfer.idx >= g_xfer.n_entries) {
+            g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * SIZE_CRANK_RECORD);
+            g_xfer.idx    = 0;
+            g_xfer.chunk  = 0;
+            g_xfer.phase  = BulkXfer::Phase::Header;
+            LOG("BLE: bulk ListCranks ->", g_xfer.in_window, "records (oldest first, newer than seq",
+                g_xfer.since, ", of", g_xfer.n_entries, g_xfer.from_summary ? "summaries )" : "waveform-ring records )");
+            break;
+          }
+          if (g_xfer.reads_this_pass >= kMetasPerPass) return true;   // budget: next pass
+          ++g_xfer.reads_this_pass;
+          const uint16_t i = (uint16_t)(g_xfer.n_entries - 1 - g_xfer.idx);
+          ++g_xfer.idx;
+          CrankMeta m;
+          if (loadListEntry(i, &m) && m.seq > g_xfer.since) ++g_xfer.in_window;
+          break;
+        }
         LogSample probe[64];
         if (g_xfer.row >= g_xfer.rows_total) {
-          g_xfer.chunks = (uint16_t)((g_xfer.in_window * sizeof(LogSample)
-                                      + kBulkPayload - 1) / kBulkPayload);
+          g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * sizeof(LogSample));
           g_xfer.row    = 0;
           g_xfer.chunk  = 0;
           g_xfer.phase  = BulkXfer::Phase::Header;
           break;
         }
-        const uint16_t got = Store.readLog(g_xfer.row, probe, 64);
-        if (!got) { g_xfer.row = g_xfer.rows_total; break; }
-        for (uint16_t i = 0; i < got; ++i)
+        const size_t got = Store.readLogFrom(g_xfer.base, g_xfer.row, probe, 64);
+        if (!got) {
+          if (!logStillAt(g_xfer.row)) return false;   // the ring moved: refused, transfer over
+          g_xfer.row = g_xfer.rows_total;              // the end of the log
+          break;
+        }
+        for (size_t i = 0; i < got; ++i)
           if (probe[i].epoch_s >= g_xfer.since && probe[i].epoch_s <= g_xfer.until)
             ++g_xfer.in_window;
-        g_xfer.row += got;
+        g_xfer.row += (uint32_t)got;
         break;
       }
 
@@ -1141,7 +1178,7 @@ static bool pumpBulk() {
         break;
 
       case BulkXfer::Phase::Send: {
-        if (!g_xfer.samples) {
+        if (g_xfer.kind == BulkXfer::Kind::Flat) {
           if (g_xfer.chunk >= g_xfer.chunks) { g_xfer.phase = BulkXfer::Phase::End; break; }
           const size_t off = (size_t)g_xfer.chunk * kBulkPayload;
           const uint8_t len = (uint8_t)((g_xfer.len - off > kBulkPayload)
@@ -1150,43 +1187,47 @@ static bool pumpBulk() {
           ++g_xfer.chunk;
           break;
         }
-        // Log scan. Emit only FULL frames while more rows remain; the
-        // remainder is carried forward so frames never restart at a batch
-        // boundary. Once the scan is done, flush whatever is left.
+        // Streamed (Samples or Metas). Emit only FULL frames while more input
+        // remains; the remainder is carried forward so frames never restart at
+        // a batch boundary. Once the source is drained, flush whatever is left.
+        // The three predicates are the Stager's (BulkStage.h) and partition
+        // every state.
         {
-          const size_t staged = g_xfer.stage_len - g_xfer.stage_off;
-          const bool   drained = g_xfer.row >= g_xfer.rows_total;
+          wire::Stager &st = g_xfer.st;
+          const bool metas   = g_xfer.kind == BulkXfer::Kind::Metas;
+          const bool drained = metas ? g_xfer.idx >= g_xfer.n_entries
+                                     : g_xfer.row >= g_xfer.rows_total;
 
-          if (g_xfer.chunk >= g_xfer.chunks || (drained && staged == 0)) {
+          if (g_xfer.chunk >= g_xfer.chunks || st.done(drained)) {
             g_xfer.phase = BulkXfer::Phase::End;
             break;
           }
-          if (staged >= kBulkPayload || (drained && staged > 0)) {
-            const uint8_t len = (uint8_t)(staged > kBulkPayload ? kBulkPayload : staged);
-            sendBulkFrame(FRAME_CHUNK, g_xfer.chunk, g_xfer.chunks,
-                          g_xfer.stage + g_xfer.stage_off, len);
-            g_xfer.stage_off += len;
+          if (st.canEmit(drained)) {
+            uint8_t out[kBulkPayload];
+            const uint8_t len = st.emit(out);
+            sendBulkFrame(FRAME_CHUNK, g_xfer.chunk, g_xfer.chunks, out, len);
             ++g_xfer.chunk;
             break;
           }
-          // Compact the carried remainder to the front, then append a batch.
-          if (g_xfer.stage_off) {
-            memmove(g_xfer.stage, g_xfer.stage + g_xfer.stage_off, staged);
-            g_xfer.stage_len = staged;
-            g_xfer.stage_off = 0;
+          // wantRows: compact the carried remainder to the front, then append a batch.
+          st.compact();
+          if (metas) {
+            if (!appendMetas()) return true;        // read budget spent: next pass
+            break;
           }
           LogSample rows[64];
-          const uint16_t got = Store.readLog(g_xfer.row, rows, 64);
-          if (!got) { g_xfer.row = g_xfer.rows_total; break; }
+          const size_t got = Store.readLogFrom(g_xfer.base, g_xfer.row, rows, 64);
+          if (!got) {
+            if (!logStillAt(g_xfer.row)) return false;
+            g_xfer.row = g_xfer.rows_total;
+            break;
+          }
           uint16_t kept = 0;
-          for (uint16_t i = 0; i < got; ++i)
+          for (size_t i = 0; i < got; ++i)
             if (rows[i].epoch_s >= g_xfer.since && rows[i].epoch_s <= g_xfer.until)
               rows[kept++] = rows[i];
-          g_xfer.row += got;
-          if (kept) {
-            memcpy(g_xfer.stage + g_xfer.stage_len, rows, kept * sizeof(LogSample));
-            g_xfer.stage_len += kept * sizeof(LogSample);
-          }
+          g_xfer.row += (uint32_t)got;
+          if (kept) st.append(rows, kept);   // always fits: one batch after compact()
         }
         break;
       }
@@ -1194,7 +1235,7 @@ static bool pumpBulk() {
       case BulkXfer::Phase::End:
         sendBulkFrame(FRAME_END, g_xfer.chunks, g_xfer.chunks, nullptr, 0);
         LOG("BLE: bulk transfer done -", (uint32_t)g_xfer.chunks, "chunks");
-        g_xfer.reset();
+        endTransfer();
         return false;
 
       case BulkXfer::Phase::Idle:
@@ -1217,73 +1258,86 @@ static void serviceBulk() {
   g_bulk_op = 0;
 
   if (op == BULK_LIST_CRANKS) {
-    // ⚠️ THIS SCANNED 16 SLOTS WHILE THE RING HOLDS 32, AND EMITTED THE NEWEST
-    // FIRST. The app syncs with `since = max(seq it already has)`, so emitting
-    // newest-first advanced that watermark straight past every older record it
-    // had not seen - which then became unreachable for ever, because the next
-    // request asks for seq greater than the watermark. A phone that paired
-    // after the sixteenth crank could never download the first sixteen.
-    // Oldest-first makes repeated syncs walk forward instead of skipping, and
-    // the buffer now covers the whole ring so one transfer is normally enough.
-    static uint8_t buf[SIZE_CRANK_RECORD * kMaxCranksOnDisk];
-    // Walk the ring BACKWARDS - loadCrank(0) is the newest, so the highest
-    // index is the oldest. One CrankRecord is about 1 KB because of its
-    // waveform, so they are loaded one at a time; an array of 32 would be 34 KB
-    // of stack on a task that has 4 KB.
-    const uint8_t stored = Store.crankCount() ? (uint8_t)Store.crankCount()
-                                              : Sampler.cranksStored();
-    size_t n = 0;
-    for (int16_t i = (int16_t)stored - 1; i >= 0 && n + SIZE_CRANK_RECORD <= sizeof(buf); --i) {
-      // ⚠️ CrankMeta, NOT CrankRecord. A full record is 32.9 KB and this task
-      // has a 4 KB stack; the listing needs only the scalars anyway.
-      CrankMeta c;
-      if (!Store.loadCrankMeta((uint8_t)i, &c)) {
-        const CrankMeta *r = Sampler.crank((uint8_t)i);
-        if (!r) continue;
-        c = *r;
-      }
-      if (c.seq <= g_bulk_a0) continue;      // the app already has this one
-      packCrank(c, buf + n);
-      n += SIZE_CRANK_RECORD;
+    // ⚠️ OLDEST FIRST, AND FROM THE SUMMARY RING. The app syncs with `since =
+    // max(seq it already has)`; emitting newest-first once advanced that
+    // watermark straight past every older record it had not seen. And the
+    // twelve-slot waveform ring is days of memory where the 512-entry summary
+    // ring is months (Store.h) - see BulkXfer's Metas note (W1-043). The
+    // listing is a streamed transfer: Probe counts, Header announces, Send
+    // packs through the Stager, each pass bounded by kMetasPerPass reads.
+    g_xfer.reset();
+    g_xfer.kind      = BulkXfer::Kind::Metas;
+    g_xfer.since     = g_bulk_a0;
+    g_xfer.in_window = 0;
+    g_xfer.idx       = 0;
+    const uint16_t summaries = Store.metaCount();
+    if (summaries) {
+      g_xfer.from_summary = true;
+      g_xfer.n_entries    = summaries;
+      CrankMeta m;
+      g_xfer.newest_seq = Store.loadMeta(0, &m) ? m.seq : 0;   // 0: cannot watch for a mid-listing crank
+      // Which seqs still have a waveform, latched once: twelve metas, so the
+      // listing can clear kCflagWaveformStored on the ones that have gone.
+      uint32_t slots[kMaxCranksOnDisk];
+      const uint8_t n = Store.slotOrder(slots);
+      for (uint8_t k = 0; k < n; ++k)
+        if (Store.loadCrankMetaBySlot(slots[k], &m)) g_xfer.wave_seqs[g_xfer.n_wave++] = m.seq;
+    } else {
+      // A ring that was never written: list the waveform ring by slot order
+      // taken once, or the RAM ring when LittleFS did not mount.
+      g_xfer.from_summary = false;
+      g_xfer.n_order      = Store.slotOrder(g_xfer.order);
+      g_xfer.n_entries    = g_xfer.n_order ? g_xfer.n_order : Sampler.cranksStored();
     }
-    LOG("BLE: bulk ListCranks ->", (uint32_t)(n / SIZE_CRANK_RECORD), "records (oldest first,"
-        " newer than seq", g_bulk_a0, ")");
-    sendBulkBuffer(buf, n);
+    g_xfer.phase = BulkXfer::Phase::Probe;
+    ++g_xfer_id;
     return;
   }
 
   if (op == BULK_CRANK_WAVEFORM) {
-    // The shared heap scratch: 32.9 KB fits neither this task's stack nor a
-    // third static record in dram0_0_seg.
-    CrankRecord *cp = Store.scratch();
-    if (!cp) {
-      LOG("BLE: no scratch buffer for the waveform");
-      const uint8_t code = 2;
-      ++g_xfer_id;
-      sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
-      return;
-    }
-    CrankRecord &c = *cp;
-    bool found = false;
-    // The flash ring is deeper than the RAM ring, so this bound has to be the
-    // bigger of the two or a waveform the app can SEE in the list comes back
-    // "no crank with that seq" - and the app then tells the user the event was
-    // "recorded before the app connected", a cause it never observed.
-    for (uint8_t i = 0; i < kMaxCranksOnDisk; ++i) {
-      if (Store.loadCrank(i, &c) && c.seq == g_bulk_a0) { found = true; break; }
+    // ⚠️ ONE ORDERING PASS AND ONE RECORD, NOT TWELVE OF EACH. This used to loop
+    // loadCrank(i) over the whole ring comparing seq - each call re-sorting the
+    // twelve slots and reading a 32.9 KB record - so a seq no longer on the
+    // device (the normal case once the phone's history is deeper than twelve)
+    // cost 156 file opens and 394 KB of flash reads inside one loop() pass
+    // (W1-019). findSlotBySeq reads the twelve 96-byte metas and names the
+    // slot; loadCrankBySlot reads that one record.
+    const int slot = Store.findSlotBySeq(g_bulk_a0);
+    if (slot < 0) {
       // ⚠️ NO RAM FALLBACK HERE. The ring holds CrankMeta, which has no
       // waveform at all, so serving one from it would send an empty trace and
       // the app would draw a flat line rather than reporting a failure.
-    }
-    if (!found) {
       LOG("BLE: bulk waveform - no crank with seq", g_bulk_a0);
-      const uint8_t code = 1;
-      ++g_xfer_id;
-      sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+      sendBulkError(BULK_ERR_NO_CRANK);
       return;
     }
+    // The shared heap scratch: 32.9 KB fits neither this task's stack nor a
+    // third static record in dram0_0_seg. nullptr while another transfer holds
+    // it (cannot happen here - pumpBulk returned idle) or the heap refused it.
+    CrankRecord *cp = Store.scratch();
+    if (!cp) {
+      LOG("BLE: no scratch buffer for the waveform");
+      sendBulkError(BULK_ERR_NO_SCRATCH);
+      return;
+    }
+    if (!Store.loadCrankBySlot((uint32_t)slot, cp)) {
+      // ⚠️ FOUND BUT REFUSED. The meta named the seq, the full read failed
+      // crankMetaSane() (a `points` past kWaveformPoints, a torn slot) or the
+      // file read itself. A clamped count would stream part record, part
+      // neighbouring heap, as a measurement (W1-018); the app says "the device
+      // refused a corrupt record" instead and does not retry.
+      LOG("BLE: bulk waveform - slot", slot, "holds seq", g_bulk_a0, "but the record failed validation");
+      sendBulkError(BULK_ERR_RECORD_INVALID);
+      return;
+    }
+    const CrankRecord &c = *cp;
     LOG("BLE: bulk waveform for crank #", c.seq, "-", c.points, "points");
     sendBulkBuffer((const uint8_t *)c.wave, (size_t)c.points * sizeof(WaveformPoint));
+    // ⚠️ AFTER sendBulkBuffer, WHICH reset()s THE TRANSFER FIRST. Set before
+    // it, the hold would be cleared by the very call that arms the stream it
+    // protects. Not on the error returns above either: nothing streams there.
+    Store.holdScratch();
+    g_xfer.holds_scratch = true;
     return;
   }
 
@@ -1298,10 +1352,11 @@ static void serviceBulk() {
     // one fseek and one 768-byte fread per 64 rows across the whole ring, so it
     // is bounded on the same budget rather than being assumed cheap.
     g_xfer.reset();
-    g_xfer.samples    = true;
+    g_xfer.kind       = BulkXfer::Kind::Samples;
     g_xfer.since      = g_bulk_a0;
     g_xfer.until      = g_bulk_a1 ? g_bulk_a1 : 0xFFFFFFFFu;
     g_xfer.rows_total = Store.logRows();
+    g_xfer.base       = Store.logOldestRow();   // latched once; see BulkXfer::base
     g_xfer.row        = 0;
     g_xfer.in_window  = 0;
     g_xfer.phase      = BulkXfer::Phase::Probe;
@@ -1312,14 +1367,38 @@ static void serviceBulk() {
   LOG("BLE: unhandled bulk op", op);
 }
 
-void Ble::poll() {
-  if (g_need_adv) {
-    g_need_adv = false;
-    startAdvertising();
-    LOG("BLE: advertising again");
+/**
+ * Perform what the callbacks only requested. loopTask, from Ble::poll, BEFORE
+ * the connected check: a command written just before a disconnect is still
+ * applied. Each flag is cleared before its work so a request that arrives
+ * during the work is kept for the next pass, not lost. Order: the clock first
+ * (everything else stamps with it), the reboot last (everything else must
+ * have landed).
+ */
+static void servicePending() {
+  if (g_time_request) {
+    g_time_request = false;
+    const uint32_t epoch = g_time_epoch;
+    Store.syncClock(epoch);          // the phone's NOW, unchanged - see CMD_SET_TIME
+    LOG("BLE: time synced, epoch", epoch);
   }
-  if (!g_connected) return;
-
+  if (g_acked_request) {
+    g_acked_request = false;
+    Store.setAckedSeq(g_acked_val);
+  }
+  if (g_durable_request) {
+    g_durable_request = false;
+    Store.setDurableSeq(g_durable_val);
+  }
+  if (g_comm_dirty) {
+    g_comm_dirty = false;
+    saveCommissioning();
+  }
+  if (g_clear_cranks_request) {
+    g_clear_cranks_request = false;
+    Sampler.clearCranks();           // a request: the sampler task clears its ring between cranks
+    Store.clearCranks();             // waits, bounded, for a crank in progress; refuses otherwise
+  }
   // The queued zero, done where the sampler can be stopped first. Before the
   // bulk pump, because it is short and the app is waiting on a Config re-read.
   if (g_zero_request) {
@@ -1330,6 +1409,22 @@ void Ble::poll() {
     if (was) Sampler.start();
     LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (load still on the shunt?)");
   }
+  if (g_reboot_request) {
+    g_reboot_request = false;
+    LOG("BLE: rebooting");
+    delay(100);                      // let the log line and any pending notify leave
+    esp_restart();
+  }
+}
+
+void Ble::poll() {
+  if (g_need_adv) {
+    g_need_adv = false;
+    startAdvertising();
+    LOG("BLE: advertising again");
+  }
+  servicePending();                  // BEFORE the connected check - see the pending block
+  if (!g_connected) return;
 
   serviceBulk();
   if (stream_ms_ == 0) return;
@@ -1339,19 +1434,18 @@ void Ble::poll() {
   last_push_ms_ = now;
   notifyTelemetry();
 
-  if (g_status) {
-    uint8_t b[SIZE_STATUS] = {0};
-    put_u8 (b, 0, CONTRACT_VERSION);
-    put_u8 (b, 1, 0);
-    // The same reset reason as the boot-time copy above. Without it here the
-    // value would survive exactly one telemetry push and then read 0 for ever,
-    // which is indistinguishable from a clean power-on.
-    put_u16(b, 28, (uint16_t)esp_reset_reason());
-    put_u32(b, 30, millis());
-    put_u32(b, 34, (uint32_t)esp_get_free_heap_size());
-    seal(b, SIZE_STATUS);
-    g_status->setValue(b, SIZE_STATUS);
-  }
+  // The same reset reason as the boot-time copy. Without repacking here the
+  // value would survive exactly one telemetry push and then read 0 for ever,
+  // which is indistinguishable from a clean power-on. Notified, not only set
+  // (cross:X-06): the app subscribes to STATUS and a value it has to poll for
+  // is a value it reads once at connect and never again.
+  publishStatus();
+  if (g_status) g_status->notify();
+  // Config carries the ADC's CRC counters and reinit count in bytes 30-37
+  // (FW-08); they change while the board runs, and a 40-byte repack at this
+  // cadence is what keeps the app's diagnostics reading the same numbers as
+  // `crc` on the console.
+  publishConfig();
 }
 
 void Ble::setStreamRateMs(uint16_t ms) {
@@ -1366,6 +1460,7 @@ void Ble::printStatus() const {
   LOG("BLE:", g_connected ? "connected" : "advertising", " as", name_);
   LOG("  service   b0a70001-9e1f-4b3a-8c2d-1f4e5a6b7c8d");
   LOG("  telemetry b0a70003-... notify, 28 bytes, every", stream_ms_, "ms");
+  LOG("  notifies refused by the stack this connection:", (uint32_t)g_notify_fail_count);
   LOG("  free heap", (uint32_t)esp_get_free_heap_size());
   LOG("----------------------------------------");
 }

@@ -225,12 +225,22 @@ void TempSenseClass::poll() {
 
   if (up != online_) {          // report either transition once
     online_ = up;
-    printStatus();              // re-probes; leaves online_ authoritative
+    // printStatus() re-probes and leaves online_ authoritative; quiet, the
+    // ping above is the answer.
+    if (verbose_) printStatus();
   }
   Fault.set(FaultId::TempSense, !online_);   // red status LED matches what we logged
 
-  if (!online_)                 // offline - nothing to read
+  if (!online_) {               // offline - nothing to read
+    // ⚠️ AND NOTHING TO REMEMBER. cachedCelsius() is now what the current
+    // zero's drift correction is fed from loop(), in place of readCelsius() -
+    // which returns NAN on a failed ping and so falls back to the uncorrected
+    // zero. Holding the last good reading here instead would keep correcting
+    // against a temperature from before the sensor died, for as long as it
+    // stays dead. NAN keeps the cached path's fallback identical.
+    lastC_ = NAN;
     return;
+  }
 
   const float c = dev_->temp();
   // WARNING: KEEP IT. poll() read this and threw it away, so every consumer had
@@ -243,7 +253,7 @@ void TempSenseClass::poll() {
   // blocks whichever task asks next - which can be the sampler, inside
   // finishCrank, under the watchdog.
   lastC_ = c;
-  if (isnan(lastLogC_) || fabsf(c - lastLogC_) >= kLogDeadbandC)
+  if (verbose_ && (isnan(lastLogC_) || fabsf(c - lastLogC_) >= kLogDeadbandC))
     printStatus();
 }
 

@@ -5,6 +5,10 @@
 # this runs - the app compares the board's version against the newest row in
 # public.firmware_releases, and nothing else ever writes that row.
 #
+# NOTE: a merge that touches only test/** or scripts/** (no Version.h bump) starts
+# this workflow and release_check.py refuses it, so the run shows red. That is
+# the gate working, not a broken release: nothing was published.
+#
 # !! THE VERSION GATE IS THE POINT, NOT THE BUILD. Chris: "the master has to
 # have an incremental version update for the firmware." A build published under
 # a version that already exists would be invisible to every phone - the app
@@ -18,12 +22,39 @@
 # encoding is cp1252, so a Linux runner cannot reproduce it natively. The guard
 # inspects bytes rather than relying on the decoder, so it fails here too.
 #
+# !! A MERGE TO main PUBLISHES A STABLE RELEASE. A push (as opposed to a manual
+# run) always uses the `stable` channel, and every phone running the app is then
+# offered it. That is Chris's policy decision (kept as it is; only
+# workflow_dispatch can choose `beta`), so the protection has to be in front of
+# the merge: the `test` job below builds the firmware and runs every host suite
+# before `publish` may start, and firmware-test.yml runs the same thing on each
+# pull request so a failure is seen before the merge rather than after it.
+#
+# !! WHO CAN REACH THE SECRET. The workflow has no pull_request trigger and fork
+# PRs are never given secrets, but any collaborator with WRITE access can push a
+# branch that edits this file and start it with workflow_dispatch - a run from
+# that branch executes the edited workflow with the secret in scope, and could
+# read it or insert a firmware_releases row. The mitigation is the
+# `firmware-publish` environment on the publish job: create it under
+# Settings > Environments with required reviewers and the service-role key is
+# not exposed to a run until a named reviewer approves it, and approval shows
+# the branch and commit. Until that environment exists the line is harmless and
+# protects nothing. THE SECRETS MUST MOVE ONTO THAT ENVIRONMENT TOO: a branch
+# that deletes the `environment:` line still reads any REPOSITORY secret, so the
+# gate only holds once the two secrets below are environment secrets and have
+# been removed from the repository level. Branch protection on main (PR plus one
+# review, no direct push) is the other half and is a repository setting, not
+# something this file can enforce.
+#
 # SETUP - two repository secrets are required and the workflow refuses without
 # them rather than skipping, because a release pipeline that quietly does
-# nothing is worse than one that is visibly broken:
+# nothing is worse than one that is visibly broken. Put them on the
+# `firmware-publish` environment rather than the repository so only an approved
+# run can read them:
 #   SUPABASE_URL                 https://<ref>.supabase.co
-#   SUPABASE_SERVICE_ROLE_KEY    service_role key (bypasses RLS; nothing else
-#                                may write firmware_releases)
+#   SUPABASE_SERVICE_ROLE_KEY    service_role key (bypasses RLS for the whole
+#                                BatteryBuddy project; nothing else may write
+#                                firmware_releases)
 
 name: Publish firmware
 
@@ -33,9 +64,12 @@ on:
     paths:
       - 'src/**'
       - 'lib/**'
+      - 'test/**'
+      - 'scripts/**'
       - 'platformio.ini'
       - 'partitions_ota.csv'
       - '.github/workflows/firmware-release.yml'
+      - '.github/workflows/firmware-test.yml'
   workflow_dispatch:
     inputs:
       channel:
@@ -52,8 +86,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The same build-and-host-tests job that runs on every pull request. Publishing
+  # waits for it: a change that compiles but breaks the maths must not become the
+  # stable release.
+  test:
+    uses: ./.github/workflows/firmware-test.yml
+
   publish:
+    needs: [test]
     runs-on: ubuntu-latest
+    # See the header: with required reviewers on this environment, the secrets
+    # are withheld until someone approves the run.
+    environment: firmware-publish
     steps:
       - uses: actions/checkout@v4
 
@@ -70,7 +114,7 @@ jobs:
           key: pio-${{ hashFiles('platformio.ini') }}
 
       - name: Install PlatformIO
-        run: pip install --upgrade platformio
+        run: pip install platformio==6.2.0
 
       - name: Require the Supabase secrets
         env:
@@ -110,9 +154,20 @@ jobs:
           NOTES: ${{ github.event.head_commit.message }}
         run: python3 scripts/release_publish.py
 
-      - name: Keep the binary on the run as well
+      # ⚠️ THE ELF IS KEPT TOO, AND IT IS THE ONE THAT MATTERS FOR A CRASH. The
+      # board writes an ELF core dump of every panic to its coredump partition,
+      # and decoding its backtraces needs the exact ELF of the image that
+      # crashed. A rebuild never matches byte for byte (kBuildDate is __DATE__
+      # __TIME__, and the app descriptor carries the ELF's own SHA-256), so a
+      # release whose ELF was not kept can never have its crashes symbolised.
+      # 0.25.0's was not, so a dump its connect-time resets left on the board
+      # gives task names and raw addresses but no function names. Artifacts expire with
+      # the repository's retention setting; download any you need to keep.
+      - name: Keep the binary and its ELF on the run as well
         uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ steps.ver.outputs.version }}
-          path: .pio/build/batterybuddy/firmware.bin
+          path: |
+            .pio/build/batterybuddy/firmware.bin
+            .pio/build/batterybuddy/firmware.elf
           if-no-files-found: error

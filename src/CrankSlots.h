@@ -88,4 +88,62 @@ inline uint32_t orderByAge(const Entry *e, uint32_t n, uint32_t *order) {
   return m;
 }
 
+/**
+ * The slot holding `seq`, or -1.
+ *
+ * ⚠️ THE WAVEFORM TRANSFER USED TO FIND A SEQ BY LOADING EVERY RECORD. Twelve
+ * 32.9 KB reads, each preceded by its own twelve-meta sort, to answer a
+ * question the metas alone answer - and when the seq was no longer in the ring
+ * (the normal case once the phone's history is deeper than twelve) every one of
+ * the 156 opens ran to completion inside a single loop() pass. The caller reads
+ * the twelve 96-byte metas once, asks this, and loads the ONE record it names.
+ * seq 0 never matches: it is the "never written" value and an invalid slot's.
+ */
+inline int findSeq(const Entry *e, uint32_t n, uint32_t seq) {
+  if (!e || seq == 0) return -1;
+  for (uint32_t i = 0; i < n; i++)
+    if (e[i].valid && e[i].seq == seq) return (int)i;
+  return -1;
+}
+
+/** The highest seq in any written slot, or 0. Reads every slot, not `used`. */
+inline uint32_t highestSeq(const Entry *e, uint32_t n) {
+  uint32_t best = 0;
+  if (!e) return 0;
+  for (uint32_t i = 0; i < n; i++)
+    if (e[i].valid && e[i].seq > best) best = e[i].seq;
+  return best;
+}
+
+/** How many slots hold a record - what the ring header's `used` must say. */
+inline uint32_t countValid(const Entry *e, uint32_t n) {
+  uint32_t c = 0;
+  if (!e) return 0;
+  for (uint32_t i = 0; i < n; i++) if (e[i].valid) ++c;
+  return c;
+}
+
+/**
+ * Which slots of an OLD ring a migration carries forward, oldest first.
+ *
+ * ⚠️ THE NEWEST `keep`, NOT THE FIRST `keep` IT MEETS. The old rings were 32
+ * deep and the new one holds twelve; a walk from the oldest record that stops
+ * at twelve keeps the twelve OLDEST and throws the newest away - and the
+ * migration did not even stop, so a 30-record ring came through as 24 in a
+ * 12-slot file whose reader only visits slots 0-11 (W2-026). `head` is the old
+ * ring's next-write slot, `used` how many it held, `cap` its depth. Returns how
+ * many slot indices were written to `out`, which needs `keep` entries.
+ */
+inline uint32_t migrationOrder(uint32_t head, uint32_t used, uint32_t cap,
+                               uint32_t keep, uint32_t *out) {
+  if (!out || cap == 0) return 0;
+  if (used > cap) used = cap;                 // a corrupt header cannot over-read
+  const uint32_t n = used < keep ? used : keep;
+  head %= cap;
+  // The newest record is at head - 1; the oldest kept is n before head.
+  const uint32_t first = (head + cap - n) % cap;
+  for (uint32_t k = 0; k < n; k++) out[k] = (first + k) % cap;
+  return n;
+}
+
 }  // namespace slots

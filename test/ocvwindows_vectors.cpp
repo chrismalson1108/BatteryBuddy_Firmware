@@ -45,6 +45,23 @@ static void feed(ocvw::Windows& w, float upToMinutes, float vinf, float A, float
   }
 }
 
+/**
+ * Three constant windows, `perWindow` samples each, then one sample past the
+ * windows at `endMinutes`. The window MEANS are then exactly v0/v1/v2, which is
+ * what lets a vector be stated in the same terms as the recorded ones.
+ */
+static void feedWindows(ocvw::Windows& w, float v0, float v1, float v2,
+                        uint32_t perWindow, float endMinutes) {
+  const uint32_t span = ocvw::kW0EndMs - ocvw::kSettleMs;      // 20 min each
+  for (uint32_t i = 0; i < perWindow; i++) {
+    const uint32_t off = (uint32_t)((uint64_t)span * i / perWindow);
+    w.add(ocvw::kSettleMs + off, v0);
+    w.add(ocvw::kW0EndMs  + off, v1);
+    w.add(ocvw::kW1EndMs  + off, v2);
+  }
+  w.add((uint32_t)(endMinutes * 60000.0f), v2);
+}
+
 int main() {
   const float VINF = 12.3514f;     // the slide's true rested OCV
 
@@ -139,6 +156,103 @@ int main() {
     eq("reset clears it for the next rest", (int)w.evaluate(12.3f).method, (int)ocvw::Method::None);
   }
 
+  std::printf("\n-- the guards nobody had pinned (W2-036) ----------------------------\n");
+  // ⚠️ EACH OF THESE COULD BE DELETED OR LOOSENED WITHOUT A FAILURE before
+  // 2026-10-01. The mutation each one catches is named.
+  near("kMaxDecayRatio is 0.70 (was 0.90; a tightening, Chris's call)",
+       ocvw::kMaxDecayRatio, 0.70f, 1e-6f);
+  {
+    // Mutation: delete the ratio check, or raise the cap. k = 0.95: the mutant
+    // publishes 11.897 V, 360 mV below V2, extrapolated from an 18 mV step.
+    ok("k = 0.95 is refused", !ocvw::Windows::looksLikeRelaxation(12.300f, 12.280f, 12.261f, 11.897f));
+    // k = 0.8 was ACCEPTED under the 0.90 cap and published 12.197 V. The
+    // remaining travel at k = 0.8 is 4x the last step; at 0.70 it is 2.33x.
+    ok("k = 0.80 is refused under the 0.70 cap", !ocvw::Windows::looksLikeRelaxation(12.300f, 12.280f, 12.264f, 12.197f));
+    // And the branch stays reachable: real measured k is 0.29-0.51.
+    ok("k = 0.50 is accepted", ocvw::Windows::looksLikeRelaxation(12.300f, 12.280f, 12.270f, 12.260f));
+    // The two synthetic cases from W2-006 ("reachable in principle, never
+    // observed"): deep-discharge recovery at k 0.85 fitting 12.700 V -> 89.8 %
+    // from windows that say 30.8 %, and k 0.89 fitting 13.109 V -> 100 %.
+    ok("k = 0.85 (11.900/12.020/12.122 -> 12.700) is refused",
+       !ocvw::Windows::looksLikeRelaxation(11.900f, 12.020f, 12.122f, 12.700f));
+    ok("k = 0.89 (12.200/12.300/12.389 -> 13.109) is refused",
+       !ocvw::Windows::looksLikeRelaxation(12.200f, 12.300f, 12.389f, 13.109f));
+  }
+  {
+    // Mutation F10: `&&` -> `||` in the settled branch. d1 = +1 mV (under the
+    // floor), d2 = +49 mV: not settled, and not a relaxation either (the first
+    // step is noise), so nothing may be published.
+    ocvw::Windows w;
+    feedWindows(w, 12.300f, 12.301f, 12.350f, 120, 66.0f);
+    eq("d1 under the floor with a 49 mV d2 is None (F10)", (int)w.evaluate(12.35f).method, (int)ocvw::Method::None);
+  }
+  {
+    // Mutation F16: lower or delete kMinSamplesPerWindow. 59 samples in every
+    // window at 66 minutes is one short of the minimum and must be None; 60 is
+    // the boundary and is not.
+    ocvw::Windows w59, w60;
+    feedWindows(w59, 12.3151f, 12.2712f, 12.2550f, ocvw::kMinSamplesPerWindow - 1, 66.0f);
+    feedWindows(w60, 12.3151f, 12.2712f, 12.2550f, ocvw::kMinSamplesPerWindow, 66.0f);
+    eq("59 samples per window at 66 min is None (F16)", (int)w59.evaluate(12.255f).method, (int)ocvw::Method::None);
+    eq("60 samples per window is the boundary and is accepted", (int)w60.evaluate(12.255f).method, (int)ocvw::Method::Extrapolated);
+    // ⚠️ The two cases above are stated RELATIVE to the constant, so they catch
+    // the check being deleted but not the constant being LOWERED - 60 -> 30 and
+    // 60 -> 1 both pass them. One absolute pin closes that: 60 is one sample
+    // every 20 s across a 20-minute window that should have seen thousands
+    // (OcvWindows.h), the figure W2-036 named. Lowering it is a loosening and
+    // needs a reason written here.
+    eq("kMinSamplesPerWindow is 60 (absolute pin, W2-036)", (int)ocvw::kMinSamplesPerWindow, 60);
+  }
+  {
+    // Mutation: delete the 10..14 V band. A textbook relaxation at 9 V is a
+    // dead battery or a broken divider, never an OCV.
+    ocvw::Windows w;
+    feedWindows(w, 9.000f, 9.050f, 9.075f, 120, 66.0f);
+    eq("a sub-10 V relaxation is None (band)", (int)w.evaluate(9.075f).method, (int)ocvw::Method::None);
+  }
+
+  std::printf("\n-- the windows latch after they close (W2-009) ---------------------\n");
+  {
+    // ⚠️ millis() WRAPS AT 49.7 DAYS and restedMs wraps with it, so on a bench
+    // or float-maintained battery the windows re-accumulated a second lap and
+    // the mixed means (12.525/12.50/12.49: k 0.4, fit 12.483) replaced a
+    // MEASURED 12-hour reading of 12.45 V. Once the third window has closed,
+    // nothing may be added to the windows and the rest clock may not go back.
+    ocvw::Windows w;
+    feedWindows(w, 12.60f, 12.55f, 12.53f, 120, 70.0f);          // lap 1, falling after a charge
+    const ocvw::Result lap1 = w.evaluate(12.53f);
+    eq("lap 1 at 70 min is Extrapolated", (int)lap1.method, (int)ocvw::Method::Extrapolated);
+    w.add(13u * 3600u * 1000u, 12.45f);                          // 13 h: rested
+    const ocvw::Result rested = w.evaluate(12.45f);
+    eq("at 13 h the method is TrueRested", (int)rested.method, (int)ocvw::Method::TrueRested);
+    near("...at the measured 12.45 V", rested.volts, 12.45f, 1e-4f);
+    // Lap 2: the clock has wrapped; restedMs is small again and the terminal
+    // sits flat at the true 12.45 V for another 66 minutes.
+    feedWindows(w, 12.45f, 12.45f, 12.45f, 120, 66.0f);
+    const ocvw::Result lap2 = w.evaluate(12.45f);
+    eq("after the wrap the method is STILL TrueRested", (int)lap2.method, (int)ocvw::Method::TrueRested);
+    near("...and the voltage is still the measured one", lap2.volts, 12.45f, 1e-4f);
+    near("...the windows were not polluted: V0 is lap 1's", lap2.v0, 12.60f, 1e-4f);
+    near("...V1 is lap 1's", lap2.v1, 12.55f, 1e-4f);
+    near("...V2 is lap 1's", lap2.v2, 12.53f, 1e-4f);
+    near("...and the lap-1 fit is still attached", lap2.extrapolated, lap1.volts, 1e-5f);
+    ok("the rest clock did not go backwards", lap2.restedMs >= 13u * 3600u * 1000u);
+  }
+  {
+    // The latch must not fire early: at 64 minutes the third window is still
+    // open and samples must still land in it.
+    ocvw::Windows w;
+    feedWindows(w, 12.60f, 12.55f, 12.53f, 120, 64.0f);
+    eq("at 64 min nothing is latched and nothing is claimed", (int)w.evaluate(12.53f).method, (int)ocvw::Method::None);
+    eq("...window 2 holds its 120 plus the one at 64 min", (int)w.samples2(), 121);
+    w.add(64u * 60u * 1000u + 30000u, 12.53f);
+    eq("...a sample at 64.5 min still counts toward window 2", (int)w.samples2(), 122);
+    w.add(65u * 60u * 1000u, 12.53f);                            // closes the windows
+    w.add(65u * 60u * 1000u + 1000u, 12.53f);
+    eq("...and one at 65 min does not", (int)w.samples2(), 122);
+    eq("65 min: Extrapolated", (int)w.evaluate(12.53f).method, (int)ocvw::Method::Extrapolated);
+  }
+
   std::printf("\n-- the shape test, from two REAL rests on 2026-09-25/26 ------------\n");
   // Both of these came off the same battery a few hours apart. The formula
   // accepted both; only the first is a relaxation.
@@ -157,10 +271,14 @@ int main() {
         12.1797f, 12.1781f, 12.1755f, 12.1871f);
     ok("the accelerating near-flat rest is REFUSED", !bad);
 
-    // And what evaluate() does with it instead: both steps are inside the
-    // noise floor, so the battery is SETTLED and V2 is the answer. 12.1755,
-    // not the impossible 12.1871 - and much closer to the 12.147 the terminal
-    // actually read a few hours later.
+    // And what evaluate() does with it instead. RE-PINNED 2026-10-01: settled
+    // branch refuses accelerating steps (X-10, 2026-10-01; was published as
+    // Extrapolated 12.1755 vs 12-h truth 12.1319). Both steps are inside the
+    // 4 mV floor, but -1.6 mV then -2.6 mV is a FALL THAT IS SPEEDING UP - a
+    // battery still being drained, not one that has settled - and the value
+    // the old settled branch published sat 43.6 mV above the same battery's
+    // 12-hour reading the next day. The limit of a flat sequence is the
+    // sequence; this sequence was not flat. So: None, and no voltage offered.
     ocvw::Windows w;
     for (int ms = 0; ms <= 66*60*1000; ms += 10*1000) {
       const float m = ms / 60000.0f;
@@ -170,7 +288,66 @@ int main() {
       w.add((uint32_t)ms, v);
     }
     const ocvw::Result rr = w.evaluate(12.1755f);
-    near("a settled rest reports V2, not an impossible fit", rr.volts, 12.1755f, 1e-3f);
+    eq("the accelerating near-flat rest publishes NOTHING (was Extrapolated 12.1755)",
+       (int)rr.method, (int)ocvw::Method::None);
+    isnan_("...and no voltage is offered", rr.volts);
+    near("...though the windows themselves are still reported (V2)", rr.v2, 12.1755f, 1e-4f);
+  }
+  {
+    // A GENUINELY flat rest: -0.7 mV then -0.4 mV, same sign, decelerating.
+    // This is what the settled branch exists for, and it says so by name:
+    // SettledTerminal, a MEASURED terminal voltage at 65 minutes, not a solved
+    // asymptote - the app qualifies it below a fit, never above.
+    ocvw::Windows w;
+    feedWindows(w, 12.1797f, 12.1790f, 12.1786f, 120, 66.0f);
+    const ocvw::Result rr = w.evaluate(12.1786f);
+    eq("a flat rest is labelled SettledTerminal", (int)rr.method, (int)ocvw::Method::SettledTerminal);
+    ok("settled branch is labelled SettledTerminal, not Extrapolated",
+       rr.method != ocvw::Method::Extrapolated);
+    near("...and reports V2", rr.volts, 12.1786f, 1e-4f);
+    eq("SettledTerminal is 3 on the wire", (int)ocvw::Method::SettledTerminal, 3);
+  }
+  {
+    // The 20:14 rest fed through the windows end to end: a real decaying curve
+    // must still come out as a FIT, with the fit's own value.
+    ocvw::Windows w;
+    feedWindows(w, 12.3151f, 12.2712f, 12.2550f, 120, 66.0f);
+    const ocvw::Result rr = w.evaluate(12.2550f);
+    eq("a genuine decaying rest is Extrapolated", (int)rr.method, (int)ocvw::Method::Extrapolated);
+    near("...with the fit's value", rr.volts, est::ocvExtrapolate(12.3151f, 12.2712f, 12.2550f), 1e-3f);
+    near("...which is below V2 on a falling curve", rr.volts, 12.2455f, 1e-3f);
+  }
+  {
+    // ⚠️ THE LIVE BOARD'S ONLY ANCHOR, AND IT IS NOW REFUSED. 441d644f733a
+    // anchored on 12.6335/12.6325/12.6295: -1.0 mV then -3.0 mV, under the
+    // 4 mV floor so the old settled branch published 12.6295. The step
+    // TRIPLED - the curve is accelerating away, which no relaxation does. A
+    // board may now go longer without an anchor; that is the honest outcome.
+    ocvw::Windows w;
+    feedWindows(w, 12.6335f, 12.6325f, 12.6295f, 120, 66.0f);
+    eq("the live board's accelerating 'settled' anchor is refused",
+       (int)w.evaluate(12.6295f).method, (int)ocvw::Method::None);
+  }
+  {
+    // The non-accelerating rule is |d2| <= |d1| + 0.5 mV, both under the floor.
+    // Equal steps pass (a linear drift is at least not speeding up); a step
+    // that grows by more than the half-millivolt allowance does not.
+    ocvw::Windows a, b, c, d;
+    feedWindows(a, 12.2000f, 12.1990f, 12.1980f, 120, 66.0f);     // -1.0, -1.0
+    eq("equal sub-floor steps: SettledTerminal", (int)a.evaluate(12.198f).method, (int)ocvw::Method::SettledTerminal);
+    feedWindows(b, 12.2000f, 12.1990f, 12.1976f, 120, 66.0f);     // -1.0, -1.4 (inside +0.5)
+    eq("step grows by 0.4 mV: SettledTerminal", (int)b.evaluate(12.1976f).method, (int)ocvw::Method::SettledTerminal);
+    feedWindows(c, 12.2000f, 12.1990f, 12.1970f, 120, 66.0f);     // -1.0, -2.0 (over +0.5)
+    eq("step grows by 1.0 mV: None", (int)c.evaluate(12.197f).method, (int)ocvw::Method::None);
+    feedWindows(d, 12.2000f, 12.1990f, 12.2000f, 120, 66.0f);     // -1.0, +1.0: a reversal
+    eq("sub-floor steps of opposite sign: None", (int)d.evaluate(12.2f).method, (int)ocvw::Method::None);
+    // A zero step is either sign - but the growth allowance still applies to
+    // it: 0 then -0.3 mV is inside the half-millivolt, 0 then -1.0 mV is not.
+    ocvw::Windows e, f;
+    feedWindows(e, 12.2000f, 12.2000f, 12.1997f, 120, 66.0f);     // 0, -0.3
+    eq("a zero first step counts as either sign: SettledTerminal", (int)e.evaluate(12.1997f).method, (int)ocvw::Method::SettledTerminal);
+    feedWindows(f, 12.2000f, 12.2000f, 12.1990f, 120, 66.0f);     // 0, -1.0: grew by more than 0.5
+    eq("...but a step growing from 0 to 1 mV is accelerating: None", (int)f.evaluate(12.199f).method, (int)ocvw::Method::None);
   }
   {
     // Direction must not matter: the CDR's own worked example RISES, because
