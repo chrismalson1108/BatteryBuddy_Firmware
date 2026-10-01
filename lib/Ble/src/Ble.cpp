@@ -1,4 +1,5 @@
 #include "Ble.h"
+#include "Opcodes.h"   // CMD_* / BULK_* / FRAME_* / BULK_ERR_*, pinned by test/opcodes_vectors.cpp
 
 #include "../../../src/CarState.h"
 #include "../../../src/Live.h"
@@ -105,23 +106,6 @@ static constexpr uint8_t TF_SOH_VALID         = 1 << 5;
 static constexpr uint8_t TF_TIME_SYNCED       = 1 << 6;
 static constexpr uint8_t TF_CONFIG_VALID      = 1 << 7;
 
-// Command opcodes.
-enum : uint8_t {
-  CMD_SET_TIME = 0x01, CMD_ZERO_COULOMB = 0x02, CMD_FORCE_OCV = 0x03,
-  CMD_REBOOT = 0x04, CMD_FACTORY_RESET = 0x05, CMD_CLEAR_CRANKS = 0x08,
-  CMD_SET_STREAM_RATE = 0x09,
-  // OTA control. The IMAGE travels on CHR_OTA_DATA; only begin/finish/abort
-  // come through here, so they inherit the command frame's CRC seal - which
-  // matters most for BEGIN, whose length and checksum decide how the whole
-  // transfer is validated.
-  CMD_OTA_BEGIN = 0x0A, CMD_OTA_FINISH = 0x0B, CMD_OTA_ABORT = 0x0C,
-  // The phone telling the device how far its data has actually got. See
-  // Store::setDurableSeq - the device cannot see the cloud, so it is told.
-  CMD_SET_ACKED_SEQ = 0x0D, CMD_SET_DURABLE_SEQ = 0x0E,
-  // 0x0F is ForgetWifi on the app side and is deliberately not handled here.
-  CMD_ZERO_CURRENT = 0x10,
-};
-
 static BLEServer         *g_server     = nullptr;
 static BLECharacteristic *g_telemetry  = nullptr;
 static BLECharacteristic *g_status     = nullptr;
@@ -204,10 +188,6 @@ static volatile bool g_bulk_cancel = false;
 /** Set by the BLE task on CMD_ZERO_CURRENT; performed by loopTask in poll(). */
 static volatile bool g_zero_request = false;
 
-enum : uint8_t { BULK_LIST_CRANKS = 0x01, BULK_CRANK_WAVEFORM = 0x02,
-                 BULK_SAMPLES = 0x03, BULK_ACK = 0x10, BULK_ABORT = 0x1f };
-enum : uint8_t { FRAME_HEADER = 0x01, FRAME_CHUNK = 0x02, FRAME_END = 0x03,
-                 FRAME_ERROR = 0xff };
 
 // 128 fits inside the 182-byte ATT payload iOS negotiates at MTU 185, with the
 // 8-byte header and 2-byte CRC on top. Going wider would work on Android's 247
@@ -639,6 +619,17 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
       case CMD_ZERO_CURRENT:
         g_zero_request = true;
         LOG("BLE: zero current requested - queued for loop()");
+        break;
+
+      // ⚠️ DECLARED, LOGGED, NOT IMPLEMENTED - AND NOT "UNHANDLED". The opcode is
+      // in the contract and the simulator answers it (it reboots), so the next
+      // screen that adds the button would have worked against the simulator
+      // and been logged as an unknown byte here. A named refusal is the
+      // honest answer until the product decides what a factory reset erases
+      // (socstore::clear() also wipes the reboot counter the app keys sync
+      // on). Recorded in the app repo's OPEN_WORK.md; lead amendment A09.
+      case CMD_FACTORY_RESET:
+        LOG("BLE: factory reset is not implemented on this firmware - ignored");
         break;
 
       case CMD_REBOOT:
