@@ -250,6 +250,25 @@ int main() {
           wrHdr != std::string::npos && wrBail < wrHdr, true);
     boolv("...and says so on the console, once per boot (not every row)",
           wr.find("LOG(") != std::string::npos && wr.find("log_row_fails_") != std::string::npos, true);
+    // ⚠️ THE FLASH HOLD COVERED STORE'S WRITERS AND NOT SOCSTORE'S. Store::poll
+    // rows and the clock floor stand down while a crank is plausible
+    // (KeyOn/Cranking, W2-011), but socstore::poll's ten-minute saveNow() did
+    // not: an NVS write - a page erase when the page fills - could land with
+    // the starter about to engage. The periodic save now skips while held and
+    // leaves its cadence armed, so the first pass after release saves.
+    const std::string sp = functionBody("src/SocStore.cpp", "void poll(");
+    boolv("socstore::poll exists", !sp.empty(), true);
+    const size_t spHeld = sp.find("Store.flashHeld()");
+    boolv("socstore::poll consults Store.flashHeld()", spHeld != std::string::npos, true);
+    boolv("...and returns before saveNow() while held",
+          spHeld != std::string::npos && sp.find("return;", spHeld) < sp.find("saveNow(t, nowEpoch)"), true);
+    boolv("...without re-arming the cadence (no last_save_ms_ write on that path)",
+          spHeld != std::string::npos
+          && sp.substr(spHeld, sp.find("return;", spHeld) - spHeld).find("last_save_ms_") == std::string::npos, true);
+    // The explicit save after learn() is not the periodic path and stays.
+    const std::string sn = functionBody("src/SocStore.cpp", "bool saveNow(");
+    boolv("saveNow itself is NOT gated (the explicit post-learn save stays)",
+          !sn.empty() && sn.find("flashHeld") == std::string::npos, true);
     // clearCranks deletes the file the sampler may be writing (lead decision):
     // it waits, bounded, for Sampler.inCrank() to clear.
     const std::string clr = functionBody("src/Store.cpp", "void StoreClass::clearCranks(");
