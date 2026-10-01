@@ -371,9 +371,14 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "crank")) {
     if (!arg || is(arg, "list")) {
+      // Two counts on flash, because they are two different rings: the
+      // waveforms wrap at kMaxCranksOnDisk, the 96-byte summaries keep months.
+      // Printing only the first made a board with hundreds of recorded cranks
+      // look as though it remembered twelve.
       LOG("cranks recorded since boot:", Sampler.crankCount(),
           "  held in RAM:", Sampler.cranksStored(),
-          "  on flash:", Store.crankCount());
+          "  on flash:", Store.crankCount(), "with waveform,",
+          Store.metaCount(), "summaries");
       for (uint8_t i = 0; i < 8; ++i) {
         const CrankMeta *c = Sampler.crank(i);
         if (!c) break;
