@@ -1460,6 +1460,7 @@ void Ble::printStatus() const {
   LOG("BLE:", g_connected ? "connected" : "advertising", " as", name_);
   LOG("  service   b0a70001-9e1f-4b3a-8c2d-1f4e5a6b7c8d");
   LOG("  telemetry b0a70003-... notify, 28 bytes, every", stream_ms_, "ms");
+  LOG("  notifies refused by the stack this connection:", (uint32_t)g_notify_fail_count);
   LOG("  free heap", (uint32_t)esp_get_free_heap_size());
   LOG("----------------------------------------");
 }
