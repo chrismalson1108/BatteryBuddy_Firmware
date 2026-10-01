@@ -150,3 +150,28 @@ inline float migratedVoltTrim(uint32_t fromMagic, float storedTrim, bool fitted)
   if (!fitted && storedTrim == 1.0f) return 1.0f;     // never fitted: adopt the scale
   return storedTrim * (was / kVoltageScale);          // fitted: total unchanged
 }
+
+// Undo the migration above where it ALREADY ran the old way.
+//
+// !! migratedVoltTrim() ONLY HELPS A BOARD STILL ON AN OLD MAGIC. The v3 magic
+// shipped in 0.14.0, so a board zeroed under 0.13 or older and updated since
+// has already been through the old rule: its store holds 1.0 * old/new -
+// 1.020005 from v2, 1.014403 from v1 - under the CURRENT magic, where nothing
+// looks at it again, and it reads 2.00% / 1.44% high for ever.
+//
+// That value is a signature, not a guess. A trim fitted under v3 firmware is
+// inside +/-1% (calibrateVolts() has refused anything larger since
+// 2026-09-24, before v3 existed); a fitted v2 trim (~0.980) migrates to ~1.0.
+// So nothing a person fitted can sit within 10 ppm of either ratio - only the
+// migrated 1.0 default can. `fitted` (voltsCalibrated, set by setVoltGain()
+// from 0.28) wins whenever it is set. The 10 ppm band absorbs any last-bit
+// difference between the toolchain that ran the migration and this one.
+inline float repairedVoltTrim(float storedTrim, bool fitted) {
+  if (fitted) return storedTrim;
+  const float r1 = 1.0f * (kVoltageScaleV1 / kVoltageScale);
+  const float r2 = 1.0f * (kVoltageScaleV2 / kVoltageScale);
+  const float tol = 1e-5f;
+  const float d1 = storedTrim > r1 ? storedTrim - r1 : r1 - storedTrim;
+  const float d2 = storedTrim > r2 ? storedTrim - r2 : r2 - storedTrim;
+  return (d1 <= tol || d2 <= tol) ? 1.0f : storedTrim;
+}

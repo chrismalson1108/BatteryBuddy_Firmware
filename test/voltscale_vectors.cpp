@@ -165,6 +165,40 @@ int main() {
   near("magic values are the ones in NVS (v2)", (float)(kCalibMagicV2 - 0x42420000u), 2.0f, 0.0f);
   near("magic values are the ones in NVS (v3)", (float)(kCalibMagicV3 - 0x42420000u), 3.0f, 0.0f);
 
+  std::printf("\n-- repairedVoltTrim(): undo the bad migration already in NVS -------\n");
+  // The v3 magic shipped in 0.14.0, so every board zeroed under 0.13 or older
+  // and updated since ALREADY ran the old migration: its store holds
+  // 1.0 * old/new under the CURRENT magic, where migratedVoltTrim() never
+  // looks again. These are the exact values that migration wrote.
+  const float bad_v2 = 1.0f * (kVoltageScaleV2 / kVoltageScale);   // 1.020005
+  const float bad_v1 = 1.0f * (kVoltageScaleV1 / kVoltageScale);   // 1.014403
+  near("migrated v2 default, flag clear -> 1.0",  repairedVoltTrim(bad_v2, false), 1.0f, 0.0f);
+  near("migrated v1 default, flag clear -> 1.0",  repairedVoltTrim(bad_v1, false), 1.0f, 0.0f);
+  near("...and that board reads the true voltage",
+       readsAt(c, kVoltageScale, repairedVoltTrim(bad_v2, false)), kTrueV, 1e-3f);
+  // Anything a human actually fitted is left alone: the flag, when set, wins.
+  near("same value, FITTED -> untouched",          repairedVoltTrim(bad_v2, true), bad_v2, 0.0f);
+  // A trim fitted under v3 is inside +/-1% (calibrateVolts refuses more since
+  // 2026-09-24); a fitted v2 trim migrated lands near 1.0. Neither is near
+  // 1.0144 or 1.0200, so the signature cannot catch a real calibration.
+  near("fitted-looking 1.0055, flag clear -> untouched", repairedVoltTrim(1.0055f, false), 1.0055f, 0.0f);
+  near("migrated FITTED v2 trim, flag clear -> untouched",
+       repairedVoltTrim(migratedVoltTrim(kCalibMagicV2, v2_gain, false), false),
+       migratedVoltTrim(kCalibMagicV2, v2_gain, false), 0.0f);
+  near("1% high trim, flag clear -> untouched",    repairedVoltTrim(1.0100f, false), 1.0100f, 0.0f);
+  near("1.0, flag clear -> untouched",             repairedVoltTrim(1.0f, false), 1.0f, 0.0f);
+  // The chain: a v1 default that ran 8b9b1e8's v1 -> v2 migration (divide by
+  // the 14.3k-era loading trim, a frozen literal here) sits under the v2 magic
+  // as 0.994509 - not 1.0, so migratedVoltTrim re-expresses it - and only the
+  // repair that Calib applies after migrating brings it back to 1.0.
+  const float v1_to_v2_default = 1.0f / ((337900.0f + (934.6f + 931.0f)) / 337900.0f);
+  near("v1 default chained through v2, then migrated + repaired -> 1.0",
+       repairedVoltTrim(migratedVoltTrim(kCalibMagicV2, v1_to_v2_default, false), false),
+       1.0f, 0.0f);
+  // Idempotent: a repaired store does not match the signature again.
+  near("repairing twice is still 1.0",
+       repairedVoltTrim(repairedVoltTrim(bad_v2, false), false), 1.0f, 0.0f);
+
   std::printf("\n-- why migrateStoredTrim() must persist immediately -----------------\n");
   // If the save fails and the migration re-runs, it scales an already-scaled
   // trim. The error compounds in the opposite direction.

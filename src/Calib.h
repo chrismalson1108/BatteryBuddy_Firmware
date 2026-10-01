@@ -147,6 +147,8 @@ class CalibClass {
   void load();
   // v1 -> v2 NVS migration; see the long note on the definition.
   void migrateStoredTrim(uint32_t from);
+  // Current-magic boards the old migration already damaged; see the definition.
+  void repairMigratedDefault();
   uint32_t cal_at_ = 0;
   bool     v_calibrated_ = false;
 

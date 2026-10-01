@@ -94,6 +94,30 @@ void CalibClass::load() {
   zeroed_   = prefs.getUChar(kKeyZeroed, 0) != 0;
 
   if (migrating) migrateStoredTrim(magic);
+  else           repairMigratedDefault();
+}
+
+/**
+ * Undo the old migration on a board that has ALREADY been through it.
+ *
+ * migrateStoredTrim() only sees a board still on a v1/v2 magic. The v3 magic
+ * shipped in 0.14.0, so a board zeroed under 0.13 or older and updated since
+ * carries 1.020005 (from v2) or 1.014403 (from v1) under the CURRENT magic and
+ * reads that much high for ever - including, quite possibly, the board in the
+ * car today. repairedVoltTrim() (VoltScale.h, host-tested) recognises exactly
+ * those values on a trim nobody flagged as fitted, and nothing a person could
+ * have fitted lands on them. Idempotent: a repaired store no longer matches.
+ * A failed save only means the repair re-runs next boot; it cannot compound.
+ */
+void CalibClass::repairMigratedDefault() {
+  const float before = v_gain_;
+  v_gain_ = repairedVoltTrim(before, v_calibrated_);
+  if (v_gain_ == before) return;
+  LOG("Calib: stored trim", before, "is what pre-0.28 firmware made of an UNFITTED");
+  LOG("       default when it changed the voltage scale - the board read",
+      (before - 1.0f) * 100.0f, "% high. Trim reset to 1.0 (compiled scale).");
+  if (!save())
+    LOG("Calib:    NOT SAVED - correct in RAM this boot, repaired again next boot");
 }
 
 /**
@@ -150,13 +174,17 @@ void CalibClass::load() {
 void CalibClass::migrateStoredTrim(uint32_t from) {
   const float was = voltScaleForMagic(from);
   const float before = v_gain_;
-  v_gain_ = migratedVoltTrim(from, before, v_calibrated_);
+  // Repair as well as migrate: a v1 default that went through 0.13's v1 -> v2
+  // migration is stored under the v2 magic as 0.994509, not 1.0, and only
+  // reaches the recognisable 1.014405 once re-expressed.
+  v_gain_ = repairedVoltTrim(migratedVoltTrim(from, before, v_calibrated_),
+                             v_calibrated_);
   // Say which branch ran. Both change what the board reads relative to the
   // last firmware on SOME board, and a reading that moves on an update has to
   // be explainable from the console.
-  if (!v_calibrated_ && before == 1.0f)
+  if (!v_calibrated_ && v_gain_ == 1.0f)
     LOG("Calib: migrating", from, "->", kMagic, "- unfitted trim, scale adopted:",
-        "trim stays 1.0, scale", was, "->", kVoltageScale,
+        "trim", before, "-> 1.0, scale", was, "->", kVoltageScale,
         "(an uncalibrated board's reading moves by the scale correction)");
   else
     LOG("Calib: migrating", from, "->", kMagic, "- fitted trim re-expressed:",
