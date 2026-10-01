@@ -7,6 +7,7 @@
 #include "../../../src/Live.h"
 #include "../../../src/Version.h"
 #include "../../../src/Ota.h"
+#include "../../../src/CrashReport.h"   // crash::BleScope on every callback (but onStatus) and notify; the DeviceInfo report
 
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -85,11 +86,16 @@ static void notifyOtaStatus();   // defined with the OTA block, below
  * Five command paths used to do exactly that inside onWrite: SetTime wrote the
  * clock floor to NVS on EVERY connect, ClearCranks deleted a LittleFS file that
  * the sampler task may have been writing, the two watermarks and the
- * commissioning wrote NVS too (W1-021, W2-015). The live 0.25.0 data has the
- * board dying 10-11 s after a sync STARTS whatever the transfer size, and the
- * one long-lived session was on a boot where NVS had failed to open - so the
- * SetTime/NVS path is the first suspect, and this block is how it is removed
- * from the callback entirely.
+ * commissioning wrote NVS too (W1-021, W2-015). This block takes all of it
+ * off the Bluedroid task: a callback only records the request. That is
+ * hygiene - no flash or NVS work, and nothing that waits, on the BT host.
+ *
+ * ⚠️ IT IS NOT THE FIX FOR THE ~13 s RESETS. This comment once named the
+ * SetTime/NVS path as the likely cause; the investigation refuted that -
+ * the resets also follow the app's periodic sync, which sends no SetTime and
+ * writes no NVS. Their cause is unproven. Read
+ * docs/RESET_INVESTIGATION_2026-10-01.md before attributing a reset to any
+ * path here.
  *
  * Protocol: the VALUE is written before the FLAG (both volatile; the reader
  * reads the flag, then the value). Two requests of the same kind before a
@@ -170,9 +176,18 @@ struct BulkXfer {
 
   // Log scan. `base` is the ring's oldest row LATCHED when the transfer was
   // armed (Store::logOldestRow); every read goes through readLogFrom(base, ..)
-  // so a ring that wraps under a ~20-pass transfer is refused (FRAME_ERROR 4)
-  // rather than silently serving the next row under the old index (W1-004).
+  // so a row overwritten under a ~20-pass transfer before the cursor reached
+  // it is refused (FRAME_ERROR 4) rather than silently served as a different
+  // row under the old index (W1-004).
+  // ⚠️ first_in_window: the Probe's first row inside [since, until]. The Send
+  // pass starts THERE, not at row 0. On a full ring every append overwrites
+  // the oldest rows, which a "last hour" sync never wanted; starting at row 0
+  // made the Send pass read them and refuse the whole transfer because rows
+  // nobody asked for had changed. readLogFrom refuses only when appends since
+  // the latch exceed the row being read, so from first_in_window onward an
+  // overwrite of an old out-of-window row can never fail a transfer.
   uint32_t since = 0, until = 0, rows_total = 0, row = 0, in_window = 0, base = 0;
+  uint32_t first_in_window = 0;
   // A waveform transfer streams straight out of Store.scratch() for ~22
   // passes, so it HOLDS the buffer (Store.holdScratch) until it ends - any end.
   bool holds_scratch = false;
@@ -224,6 +239,7 @@ static BulkXfer g_xfer;
 static void endTransfer() {
   if (g_xfer.holds_scratch) Store.releaseScratchHold();
   g_xfer.reset();
+  crash::bulkReq(0);   // nothing in flight; the request's time stamp is kept (CrashReport.h)
 }
 /** Set by the BLE task on BULK_ABORT; honoured by loopTask in pumpBulk. */
 static volatile bool g_bulk_cancel = false;
@@ -309,8 +325,28 @@ static void publishConfig() {
   chr->setValue(b, SIZE_CONFIG);
 }
 
+/* -------------------------------------------------------------------------- *
+ * ⚠️ EVERY CALLBACK BELOW OPENS WITH A crash::BleScope, AND EVERY notify() ON
+ * loopTask WITH A crash::LoopNotifyScope. The callbacks run on the Bluedroid
+ * host task (core 0), the telemetry/status/bulk notifies on loopTask (core 1),
+ * concurrently - so the two kinds of scope write two different crumb bytes.
+ * One byte saved and restored by both tasks was left stale by the first
+ * overlap (loop-enter, callback-enter, loop-exit, callback-exit) and every
+ * later death then read "loopTask in notify()". A watchdog death while a
+ * callback is busy is reported with the phase it set, and the guard restores
+ * the previous phase on every return path - a callback that returned from six
+ * places with a bare store at the top would leave a stale phase behind and the
+ * report would name the wrong callback for the next death. notifyOtaStatus is
+ * only ever called from inside a callback, so it nests on the host task's
+ * byte. The one exception is NotifyStatusCallbacks::onStatus, which notify()
+ * invokes on the CALLER's task - loopTask for telemetry and bulk - so it holds
+ * no scope at all (see the class). test/wire_vectors.cpp pins the guard as the
+ * first statement of each callback, the scope kind at every notify site, and
+ * the absence of any scope in onStatus.
+ * -------------------------------------------------------------------------- */
 class ConfigCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
+    crash::BleScope scope(crash::BP_ConfigWrite);
     std::string v = chr->getValue();
     if (v.size() < SIZE_CONFIG) { publishConfig(); return; }
     const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
@@ -345,7 +381,11 @@ static volatile bool     g_notify_fail_logged = false;
 
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override {
+    crash::BleScope scope(crash::BP_OnConnect);
     g_connected = true;
+    // The crumbs' clock for "how long after the connect did it die": every
+    // sync starts within a second of this, and the deaths come ~11 s later.
+    crash::connected(true);
     // ⚠️ A REQUEST PARKED BY THE LAST SESSION MUST NOT BE SERVICED AGAINST THIS
     // ONE. The phone writes BULK_CTRL (a WRITE_NR, accepted at once) and the
     // link drops before loopTask's next serviceBulk(); on reconnect the stale
@@ -362,7 +402,9 @@ class ServerCallbacks : public BLEServerCallbacks {
     LOG("BLE: app connected");
   }
   void onDisconnect(BLEServer *) override {
+    crash::BleScope scope(crash::BP_OnDisconnect);
     g_connected = false;
+    crash::connected(false);
     g_need_adv  = true;
     // The parked request dies with the session. ⚠️ NOT g_bulk_cancel = true:
     // it is consumed by pumpBulk, which does not run while disconnected, so it
@@ -383,6 +425,16 @@ class ServerCallbacks : public BLEServerCallbacks {
 class NotifyStatusCallbacks : public BLECharacteristicCallbacks {
  public:
   explicit NotifyStatusCallbacks(const char *what) : what_(what) {}
+  // ⚠️ NO crash SCOPE HERE, ON PURPOSE. BLECharacteristic::notify() calls this
+  // synchronously on the task that called notify - loopTask for telemetry and
+  // bulk, the host task for OTA status - so a BleScope here made loopTask a
+  // second writer of the host task's crumb byte and the cross-core overlap the
+  // two-byte split removed came back in a smaller window (host callback enter,
+  // this enter on loopTask, host exit, this exit: blePhase stale until the next
+  // reboot, and a later death names a callback that was not running). The
+  // enclosing LoopNotifyScope or BleScope(BP_NotifyOta) already names the site,
+  // and a counter increment cannot stall. BP_OnStatus (10) stays in the enum
+  // and the name table so the wire and the app's copied tables are unchanged.
   void onStatus(BLECharacteristic *, Status s, uint32_t code) override {
     if (s == SUCCESS_NOTIFY || s == SUCCESS_INDICATE) return;
     ++g_notify_fail_count;
@@ -397,6 +449,7 @@ class NotifyStatusCallbacks : public BLECharacteristicCallbacks {
 
 class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
+    crash::BleScope scope(crash::BP_BulkCtrlWrite);
     std::string v = chr->getValue();
     const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
     uint8_t op = 0; uint32_t a0 = 0, a1 = 0;
@@ -420,11 +473,15 @@ class BulkCtrlCallbacks : public BLECharacteristicCallbacks {
     g_bulk_a0 = a0;
     g_bulk_a1 = a1;
     g_bulk_op = op;                      // poll() picks it up
+    // The moment a sync's work is ARMED - the clock the deaths are measured
+    // against in the crash report (every sync starts with a bulk request).
+    crash::bulkReq(op);
   }
 };
 
 class CommandCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
+    crash::BleScope scope(crash::BP_CommandWrite);
     std::string v = chr->getValue();
     // ⚠️ THE ARGUMENT STARTS AT BYTE 2, NOT BYTE 1, AND READING IT AT BYTE 1
     // SILENTLY POISONED EVERY TIMESTAMP ON THE BOARD. encodeCommand (codec.ts)
@@ -499,7 +556,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         break;
       case CMD_CLEAR_CRANKS:
         // Two rings on two tasks: the sampler clears its own on its next pass
-        // (Sampler::clearCranks is itself a request), Store deletes the file
+        // (Sampler::clearCranks is itself a request), Store deletes both files
         // after waiting, bounded, for a crank in progress - and that wait is
         // a delay() loop, which is exactly what must not run here (W2-015).
         g_clear_cranks_request = true;
@@ -509,6 +566,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         if (arglen >= 2) { uint16_t ms; memcpy(&ms, arg, 2); BLE.setStreamRateMs(ms); }
         break;
       case CMD_OTA_BEGIN: {
+        crash::BleScope otaScope(crash::BP_CmdOtaBegin);   // Update.begin erases on the host task
         // total(4) + crc32(4). Both come from the release row, so the image
         // is validated against what was PUBLISHED rather than against
         // whatever arrived.
@@ -524,7 +582,8 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         notifyOtaStatus();
         break;
       }
-      case CMD_OTA_FINISH:
+      case CMD_OTA_FINISH: {
+        crash::BleScope otaScope(crash::BP_CmdOtaFinish);  // verify + arm + restart, on the host task
         // ⚠️ ota::finish() VERIFIES AND ARMS; IT DOES NOT REBOOT (W1-037). It
         // used to - so the notify below was unreachable and the app only ever
         // saw the link drop, indistinguishable from a failure at the last
@@ -545,6 +604,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
           notifyOtaStatus();
         }
         break;
+      }
       case CMD_SET_ACKED_SEQ:
         if (arglen >= 4) {
           uint32_t seq; memcpy(&seq, arg, 4);
@@ -649,11 +709,15 @@ static void notifyOtaStatus() {
   uint8_t b[SIZE_OTA_STATUS];
   packOtaStatus(in, b);
   g_ota_status->setValue(b, SIZE_OTA_STATUS);
-  if (g_connected) g_ota_status->notify();
+  if (g_connected) {
+    crash::BleScope scope(crash::BP_NotifyOta);   // nests inside the command/data callback's scope
+    g_ota_status->notify();
+  }
 }
 
 class OtaDataCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *c) override {
+    crash::BleScope scope(crash::BP_OtaDataWrite);
     std::string v = c->getValue();
     if (v.size() < 4) return;                     // offset(4) + payload
     const uint8_t *p = reinterpret_cast<const uint8_t *>(v.data());
@@ -727,7 +791,10 @@ static void publishRawState() {
  * cost is ~80 bytes of packing on a characteristic read once per sync.
  */
 class RawStateCallbacks : public BLECharacteristicCallbacks {
-  void onRead(BLECharacteristic *) override { publishRawState(); }
+  void onRead(BLECharacteristic *) override {
+    crash::BleScope scope(crash::BP_RawStateRead);
+    publishRawState();
+  }
 };
 
 /**
@@ -902,6 +969,11 @@ void Ble::begin() {
     memcpy(in.mac, mac, 6);                // deviceId, 6 bytes
     in.sampleRateHz  = 3906;
     in.crankCapacity = kCrankCapacity;
+    // Bytes 16-29: why the board last reset - the task the watchdog found
+    // starved, the phases, the core-dump PC, the time since the connect and
+    // the bulk request. Taken by crash::bootReport() in setup() BEFORE this
+    // runs; static for the boot, like the rest of the packet (CrashReport.h).
+    crash::packDeathReport(in.death, crash::report());
     uint8_t b[SIZE_DEVICE_INFO];
     packDeviceInfo(in, b);
     svc->getCharacteristic(CHR_DEVICE_INFO)->setValue(b, SIZE_DEVICE_INFO);
@@ -973,7 +1045,13 @@ void Ble::notifyTelemetry() {
   packTelemetry(in, b);
 
   g_telemetry->setValue(b, SIZE_TELEMETRY);
-  if (g_connected) g_telemetry->notify();
+  if (g_connected) {
+    // ⚠️ loopTask INSIDE notify(). esp_ble_gatts_send_indicate posts to the BTC
+    // queue with an infinite timeout; if the host task is stalled the post
+    // blocks loopTask and the watchdog fires on it. The crumb names this site.
+    crash::LoopNotifyScope scope(crash::BP_NotifyTelemetry);
+    g_telemetry->notify();
+  }
 }
 
 // One bulk frame out. Layout from codec.ts encodeBulkFrame:
@@ -984,7 +1062,10 @@ static void sendBulkFrame(uint8_t type, uint16_t chunk, uint16_t total,
   uint8_t f[SIZE_BULK_FRAME_MAX];
   const size_t n = packBulkFrame(type, g_xfer_id, chunk, total, payload, len, f);
   g_bulk->setValue(f, n);
-  g_bulk->notify();
+  {
+    crash::LoopNotifyScope scope(crash::BP_NotifyBulk);   // the notify, not the pacing delay below
+    g_bulk->notify();
+  }
   // Pace the stack. Without this the notify queue overruns and the app sees
   // gaps, which it reports as "incomplete - missing chunk N".
   delay(12);
@@ -1012,15 +1093,17 @@ static void sendBulkBuffer(const uint8_t *data, size_t n) {
 static void sendBulkError(uint8_t code) {
   ++g_xfer_id;
   sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+  crash::bulkReq(0);   // the request is answered; nothing is in flight
 }
 
 /**
- * readLogFrom() returned 0 at `row`. Was that the end of the log, or did the
- * ring's oldest slot move away from the latched base (W1-004)?
+ * readLogFrom() returned 0 at `row`. Was that the end of the log, or has a
+ * row at or past `row` been overwritten since the latch (W1-004)?
  *
- * ⚠️ REFUSE, DO NOT RE-DERIVE. A row the cursor could still name has been
- * overwritten, so "row k" now means a different row: continuing would skip one
- * sample per overwrite with every CRC valid. The app retries once from a fresh
+ * ⚠️ REFUSE, DO NOT RE-DERIVE. A row the cursor has not yet consumed has been
+ * overwritten, so "row k" now means a different row: continuing would serve a
+ * newer row under an old index with every CRC valid. Overwrites BEHIND the
+ * cursor no longer reach here (store::logRowsIntactFrom). The app retries once from a fresh
  * latch (bleTransport.ts). Sent on the CURRENT xferId so the app ties the
  * error to the transfer it is assembling, then the transfer ends.
  */
@@ -1154,7 +1237,10 @@ static bool pumpBulk() {
         LogSample probe[64];
         if (g_xfer.row >= g_xfer.rows_total) {
           g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * sizeof(LogSample));
-          g_xfer.row    = 0;
+          // From the first in-window row, not 0: see BulkXfer::first_in_window.
+          // Every row the Probe counted is at or past it, so the Send pass
+          // reads exactly the rows the header was sized from.
+          g_xfer.row    = g_xfer.first_in_window;
           g_xfer.chunk  = 0;
           g_xfer.phase  = BulkXfer::Phase::Header;
           break;
@@ -1166,8 +1252,10 @@ static bool pumpBulk() {
           break;
         }
         for (size_t i = 0; i < got; ++i)
-          if (probe[i].epoch_s >= g_xfer.since && probe[i].epoch_s <= g_xfer.until)
+          if (probe[i].epoch_s >= g_xfer.since && probe[i].epoch_s <= g_xfer.until) {
+            if (!g_xfer.in_window) g_xfer.first_in_window = g_xfer.row + (uint32_t)i;
             ++g_xfer.in_window;
+          }
         g_xfer.row += (uint32_t)got;
         break;
       }
@@ -1359,12 +1447,15 @@ static void serviceBulk() {
     g_xfer.base       = Store.logOldestRow();   // latched once; see BulkXfer::base
     g_xfer.row        = 0;
     g_xfer.in_window  = 0;
+    // Nothing in the window leaves the Send pass already drained.
+    g_xfer.first_in_window = g_xfer.rows_total;
     g_xfer.phase      = BulkXfer::Phase::Probe;
     ++g_xfer_id;
     return;
   }
 
   LOG("BLE: unhandled bulk op", op);
+  crash::bulkReq(0);
 }
 
 /**
@@ -1418,20 +1509,26 @@ static void servicePending() {
 }
 
 void Ble::poll() {
+  // loop() sets LP_BlePoll before calling this; the sub-steps are named here
+  // so a death inside the bulk pump reads BleBulk, not "somewhere in BLE".
   if (g_need_adv) {
     g_need_adv = false;
+    crash::loopPhase(crash::LP_BleAdvertise);
     startAdvertising();
     LOG("BLE: advertising again");
   }
+  crash::loopPhase(crash::LP_BlePending);
   servicePending();                  // BEFORE the connected check - see the pending block
   if (!g_connected) return;
 
+  crash::loopPhase(crash::LP_BleBulk);
   serviceBulk();
   if (stream_ms_ == 0) return;
 
   const uint32_t now = millis();
   if (now - last_push_ms_ < stream_ms_) return;
   last_push_ms_ = now;
+  crash::loopPhase(crash::LP_BleTelemetry);
   notifyTelemetry();
 
   // The same reset reason as the boot-time copy. Without repacking here the
@@ -1440,7 +1537,10 @@ void Ble::poll() {
   // (cross:X-06): the app subscribes to STATUS and a value it has to poll for
   // is a value it reads once at connect and never again.
   publishStatus();
-  if (g_status) g_status->notify();
+  if (g_status) {
+    crash::LoopNotifyScope scope(crash::BP_NotifyStatus);
+    g_status->notify();
+  }
   // Config carries the ADC's CRC counters and reinit count in bytes 30-37
   // (FW-08); they change while the board runs, and a 40-byte repack at this
   // cadence is what keeps the app's diagnostics reading the same numbers as

@@ -803,7 +803,7 @@ void AdcSenseClass::updateZeroForTempAt(float now) {
   zeroNow_ = z + static_cast<int32_t>(lroundf((now - t0) * tc));
 }
 
-bool AdcSenseClass::zeroCurrent(uint16_t n) {
+bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
   if (!online_ || n == 0) return false;
   int64_t sum = 0;
   uint16_t got = 0;
@@ -825,7 +825,7 @@ bool AdcSenseClass::zeroCurrent(uint16_t n) {
       zero * kVoltsPerCount * 1000.0f, "mV at the ADC,",
       zero * kVoltsPerCount * ampsPerVolt(), "A apparent )");
 
-  if (!Calib.setCurrentZero(zero, t)) {
+  if (!Calib.setCurrentZero(zero, t, force)) {
     LOG("  zero NOT stored - the previous one is still in use.");
     return false;
   }

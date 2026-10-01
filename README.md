@@ -37,7 +37,7 @@ docs/                 HARDWARE_FINDINGS, STORAGE_POLICY, PLAN_ESTIMATORS_AND_POW
 ```
 
 The pin map and the config constants live in [`src/main.cpp`](src/main.cpp)
-(the pin constants from about line 87), not in the module headers - edit those
+(the `PIN_*` constants - search for `PIN_LED_R`), not in the module headers - edit those
 first. `StatusLed`, `TempSense` and `AdcSense` are handed their pins by `setup()`.
 
 ## Build, flash, monitor

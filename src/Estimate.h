@@ -217,9 +217,21 @@ inline float sohRatioPct(float r25, float rNew) {
  * from a tracker that might not be anchored (and passed when it was NaN), used
  * the loop's temperature rather than the crank's own, and replayed the stored
  * crank after every reboot. Each of those admits a resistance that is a
- * measurement of the conditions, not of the battery. This is the app's
- * isMeasurementGrade, in the same order, so a console line names the first
- * thing that disqualified the crank.
+ * measurement of the conditions, not of the battery. It returns the FIRST
+ * failing reason in its own order, so a console line names the first thing
+ * that disqualified the crank.
+ *
+ * ⚠️ MODELLED ON THE APP'S isMeasurementGrade, BUT NOT THE APP'S GATE. The
+ * board refuses every crank at tempC <= 0 C (Cold, the CDR's condition); the
+ * app's measurementRefusal (src/domain/estimation.ts) deliberately admits and
+ * normalises cold cranks through the same tempFactor curve. So on a winter
+ * start the app grades a crank the board will not: the board publishes no SOH
+ * (TF_SOH_VALID clear) while the app shows one. The two disagree by PRESENCE,
+ * never by value - each side refuses or normalises honestly. The individual
+ * checks and their order also differ in detail (the app has no r_int or CCA
+ * check there and tests chemistry first). Which cold-crank rule is right is a
+ * product decision recorded in the app repo's OPEN_WORK.md; do not align
+ * either side without it.
  *
  * Normalise with the RECORD's temp_c afterwards, never the live one.
  * -------------------------------------------------------------------------- */

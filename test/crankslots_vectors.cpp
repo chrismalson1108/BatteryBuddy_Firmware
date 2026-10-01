@@ -9,6 +9,7 @@
 // gone from the device, the phone and the mirror at once.
 
 #include "../src/CrankSlots.h"
+#include "../src/StorePolicy.h"   // store::seqSeed - the seed rule the clear must honour
 #include <cstdio>
 
 static int fails = 0;
@@ -134,6 +135,25 @@ int main() {
     eq("no entries is 0", slots::highestSeq(nullptr, 0), 0);
     eq("count of written slots (what h.used must equal)", slots::countValid(e, 4), 1);
     eq("count of written slots, full", slots::countValid(f, 4), 4);
+  }
+
+  std::printf("\n-- the seq the next crank continues from, across a clear ---------\n");
+  {
+    // ⚠️ A CLEAR THAT EMPTIES BOTH RINGS RESEEDS THE SEQUENCE AT 0. The app
+    // keys cranks by (device, seq) and inserts with INSERT OR IGNORE, so after
+    // `crank clear` and a reboot every new crank would be silently dropped as
+    // a duplicate of one the phone already holds - the 2026-09 seq-reset bug
+    // through a new door. clearCranks therefore persists the highest seq it is
+    // about to delete as a FLOOR, written before either file is removed, and
+    // the seed is the max of every source: both rings and the floor.
+    eq("both rings empty, floor 17 (after a clear): seed 17",  store::seqSeed(0, 0, 17), 17);
+    eq("waveform ring ahead of the floor: the ring wins",       store::seqSeed(21, 20, 17), 21);
+    eq("summary ring ahead (torn save, W2-019): it wins",       store::seqSeed(20, 21, 17), 21);
+    eq("floor ahead of both (the clear was recent): floor",     store::seqSeed(3, 4, 40), 40);
+    eq("nothing anywhere: 0, the seed of a virgin board",       store::seqSeed(0, 0, 0), 0);
+    eq("the floor to persist at a clear is the same max",       store::seqSeed(12, 12, 9), 12);
+    // Monotonic: a second clear with nothing recorded since must not lower it.
+    eq("second clear, rings empty, floor 12: still 12",         store::seqSeed(0, 0, 12), 12);
   }
 
   std::printf("\n-- which old-ring slots a migration carries forward (W2-026) -----\n");

@@ -318,13 +318,25 @@ bool CalibClass::setShuntOhms(float r) {
 // The one setter that had no validation at all, guarding the one number this
 // whole module exists to protect. A zero far outside the amplifier's possible
 // offset is not an offset - it is current flowing while somebody typed `zero`.
-bool CalibClass::setCurrentZero(int32_t counts, float tempC) {
-  if (counts > kMaxPlausibleZeroCounts || counts < -kMaxPlausibleZeroCounts) {
-    LOG("Calib: refusing a current zero of", counts, "counts - the amplifier's");
-    LOG("       worst-case offset is about 1400 counts, so this is real current");
-    LOG("       flowing through the shunt. Disconnect the load and zero again.");
+bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force) {
+  const zeroguard::Verdict v = zeroguard::judge(counts, force);
+  if (v == zeroguard::Verdict::RefuseCeiling) {
+    LOG("Calib: refusing a current zero of", counts, "counts - past even the forced");
+    LOG("       ceiling of", zeroguard::kForceCeilingCounts, "counts (2 A). No offset is");
+    LOG("       that large. Something is drawing current through the shunt.");
     return false;
   }
+  if (v == zeroguard::Verdict::Refuse) {
+    LOG("Calib: refusing a current zero of", counts, "counts - the most an offset");
+    LOG("       can be is", zeroguard::kMaxPlausibleZeroCounts, "counts (amplifier plus ADC,");
+    LOG("       measured), so this looks like real current through the shunt.");
+    LOG("       Disconnect the load and zero again. On a bench where you can SEE");
+    LOG("       nothing is connected, `zero force` stores it anyway.");
+    return false;
+  }
+  if (v == zeroguard::Verdict::AcceptForced)
+    LOG("Calib: FORCED zero of", counts, "counts - outside the offset band. Every"
+        " current reading now assumes this was taken with nothing connected.");
   i_zero_   = counts;
   // Only a REAL temperature is stored as the stamp. A garbage reading from a
   // half-dead sensor would poison every later drift correction, so anything

@@ -154,11 +154,179 @@ int main() {
   boolv("reset reason comment says it is on the wire as STATUS byte 28",   has(mainCpp, "STATUS byte 28"));
   boolv("'placeholder' gone from main.cpp",                     !has(mainCpp, "placeholder"));
 
+  std::puts("\n-- W2-094: live::Estimates.r0Ohm was written and read nowhere - deleted --");
+  {
+    // ⚠️ A WRITE-ONLY FIELD IN A STRUCT NAMED "Estimates" READS AS PUBLISHED.
+    // r0Ohm was set in pollEstimators() and read by nothing - not the wire,
+    // not the console - so a reader of Live.h believed the board published
+    // its smoothed R25. The SOH path keeps g_r0_smoothed; only the dead copy
+    // goes. If a reader is ever wanted, add the field back WITH the reader.
+    const std::string liveH = readAll("src/Live.h");
+    boolv("src/Live.h readable",                                   !liveH.empty());
+    boolv("Live.h no longer declares r0Ohm",                       !has(liveH, "r0Ohm"));
+    boolv("main.cpp no longer writes est.r0Ohm",                   !has(mainCpp, "r0Ohm"));
+    boolv("...and SOH still comes from the smoothed R25 (g_r0_smoothed)",
+          has(mainCpp, "est::sohRatioPct(g_r0_smoothed, rNew)"));
+  }
+
+  std::puts("\n-- fw-final: comments that would mislead the next diagnosis --");
+  {
+    // ⚠️ A CODE COMMENT IS WHERE THE NEXT SESSION STARTS ITS DIAGNOSIS. Ble.cpp
+    // named the SetTime/NVS path "the first suspect" for the ~13 s resets;
+    // docs/RESET_INVESTIGATION_2026-10-01.md refuted that from data (the
+    // resets also follow periodic syncs that send no SetTime). Three wrong
+    // diagnoses have already shipped on one fault in this project.
+    const std::string ble = readAll("lib/Ble/src/Ble.cpp");
+    const std::string est = readAll("src/Estimate.h");
+    boolv("lib/Ble/src/Ble.cpp and src/Estimate.h readable",      !ble.empty() && !est.empty());
+    boolv("Ble.cpp no longer calls SetTime/NVS 'the first suspect'", !has(ble, "first suspect"));
+    boolv("...and points at docs/RESET_INVESTIGATION_2026-10-01.md",
+          has(ble, "docs/RESET_INVESTIGATION_2026-10-01.md"));
+    boolv("...and says the block is hygiene, not the reset's cause",
+          has(ble, "hygiene") && has(ble, "periodic sync"));
+    // Estimate.h claimed sohGate was "the app's isMeasurementGrade, in the
+    // same order". It is not: the board refuses cold cranks (tempC <= 0 C)
+    // that the app admits and normalises. The gate is NOT changed here (a
+    // product decision recorded in OPEN_WORK); only the claim is.
+    boolv("Estimate.h no longer claims sohGate is the app's gate 'in the same order'",
+          !has(est, "isMeasurementGrade, in the same order"));
+    boolv("...and states the cold-crank divergence",
+          has(est, "NOT THE APP'S GATE") && has(est, "admits and") && has(est, "normalises cold cranks"));
+    boolv("the board's Cold refusal itself is unchanged (tempC <= 0.0f -> Cold)",
+          has(est, "if (tempC <= 0.0f)                           return SohGate::Cold;"));
+  }
+
   std::puts("\n-- Sampler.cpp (wave-2 hand-off): seq seed and the busy-scratch message --");
   boolv("Sampler::begin seeds g_seq from BOTH rings",
         has(functionBody(sampler, "bool SamplerClass::begin() {"), "Store.highestMetaSeq()"));
   boolv("printCrank says why scratch was refused during a transfer",
         has(sampler, "scratch busy with a BLE transfer"));
+
+  /* ---- fw-diag: the crash report's crumbs ---------------------------------- *
+   * The watchdog ISR can only name the starved task and its phase if every
+   * step of loop() and of the sampler pass leaves a crumb BEFORE it runs, and
+   * the feed stamp is the first thing in the pass. A step added to loop()
+   * without a phase before it inherits the previous step's name in every
+   * report from then on, so the order is pinned, not just the presence.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- fw-diag: crash::loopFed() first, a phase before every step of loop(), Idle last --");
+  boolv("main.cpp includes CrashReport.h",                       has(mainCpp, "#include \"CrashReport.h\""));
+  boolv("crash::loopFed() is the FIRST statement of loop()",
+        has(loopB, "crash::loopFed();") && before(loopB, "crash::loopFed();", "BLE.poll();")
+        && loopB.find("crash::loopFed();") < loopB.find("crash::loopPhase("));
+  boolv("LP_BlePoll before BLE.poll()",                          before(loopB, "crash::loopPhase(crash::LP_BlePoll);", "BLE.poll();"));
+  boolv("LP_Estimators before pollEstimators()",                 before(loopB, "crash::loopPhase(crash::LP_Estimators);", "pollEstimators();"));
+  boolv("LP_Console before Console.poll()",                      before(loopB, "crash::loopPhase(crash::LP_Console);", "Console.poll();"));
+  boolv("LP_TempSense before TempSense.poll()",                  before(loopB, "crash::loopPhase(crash::LP_TempSense);", "TempSense.poll();"));
+  boolv("LP_Monitor before the monitorEnabled block",            before(loopB, "crash::loopPhase(crash::LP_Monitor);", "if (Console.monitorEnabled())"));
+  boolv("LP_FlashHold before applyFlashHold()",                  before(loopB, "crash::loopPhase(crash::LP_FlashHold);", "applyFlashHold();"));
+  boolv("LP_StorePoll before Store.poll()",                      before(loopB, "crash::loopPhase(crash::LP_StorePoll);", "Store.poll();"));
+  boolv("LP_StatusLed before StatusLed.update()",                before(loopB, "crash::loopPhase(crash::LP_StatusLed);", "StatusLed.update();"));
+  boolv("LP_OtaHealth before ota::pollHealth()",                 before(loopB, "crash::loopPhase(crash::LP_OtaHealth);", "ota::pollHealth("));
+  boolv("LP_Yield before delay(20)",                             before(loopB, "crash::loopPhase(crash::LP_Yield);", "delay(20);"));
+  boolv("LP_Idle AFTER delay(20), the last statement",
+        before(loopB, "delay(20);", "crash::loopPhase(crash::LP_Idle);")
+        && loopB.rfind("crash::loopPhase(") == loopB.find("crash::loopPhase(crash::LP_Idle);"));
+  boolv("the steps are in call order: BlePoll < Estimators < Console < TempSense < Monitor < FlashHold < StorePoll < StatusLed < OtaHealth < Yield",
+        before(loopB, "LP_BlePoll", "LP_Estimators") && before(loopB, "LP_Estimators", "LP_Console")
+        && before(loopB, "LP_Console", "LP_TempSense") && before(loopB, "LP_TempSense", "LP_Monitor")
+        && before(loopB, "LP_Monitor", "LP_FlashHold") && before(loopB, "LP_FlashHold", "LP_StorePoll")
+        && before(loopB, "LP_StorePoll", "LP_StatusLed") && before(loopB, "LP_StatusLed", "LP_OtaHealth")
+        && before(loopB, "LP_OtaHealth", "LP_Yield"));
+  boolv("pollEstimators brackets BOTH socstore writes with LP_SocStore and restores LP_Estimators",
+        count(pollB, "crash::loopPhase(crash::LP_SocStore);") == 2
+        && count(pollB, "crash::loopPhase(crash::LP_Estimators);") == 2
+        && before(pollB, "crash::loopPhase(crash::LP_SocStore);", "socstore::saveNow(")
+        && before(pollB, "socstore::saveNow(", "crash::loopPhase(crash::LP_Estimators);")
+        && pollB.rfind("crash::loopPhase(crash::LP_SocStore);") < pollB.find("socstore::poll(")
+        && pollB.find("socstore::poll(") < pollB.rfind("crash::loopPhase(crash::LP_Estimators);"));
+
+  std::puts("\n-- fw-diag: setup() takes the boot report after LOG.begin and BEFORE BLE.begin() --");
+  boolv("crash::bootReport() in setup()",                        has(setupB, "crash::bootReport();"));
+  boolv("...after LOG(ota::bootReport())",                       before(setupB, "LOG(ota::bootReport());", "crash::bootReport();"));
+  boolv("...before BLE.begin(), which packs DeviceInfo once",    before(setupB, "crash::bootReport();", "BLE.begin();"));
+
+  std::puts("\n-- fw-diag: the sampler feeds the crumb beside the watchdog and names its steps --");
+  const std::string task = functionBody(sampler, "static void samplerTask(void *) {");
+  const std::string fin  = functionBody(sampler, "void finishCrank() {");
+  boolv("Sampler.cpp includes CrashReport.h",                    has(sampler, "#include \"CrashReport.h\""));
+  boolv("samplerTask found",                                     !task.empty() && !fin.empty());
+  boolv("crash::samplerFed() right after esp_task_wdt_reset() at the top of the pass",
+        has(task, "esp_task_wdt_reset();\n    crash::samplerFed();"));
+  boolv("SP_Parked before vTaskDelay",                           before(task, "crash::samplerPhase(crash::SP_Parked);", "vTaskDelay("));
+  boolv("SP_WaitDrdy before ulTaskNotifyTake",                   before(task, "crash::samplerPhase(crash::SP_WaitDrdy);", "ulTaskNotifyTake("));
+  boolv("SP_Sample before AdcSense.sampleNoWait()",              before(task, "crash::samplerPhase(crash::SP_Sample);", "AdcSense.sampleNoWait()"));
+  boolv("SP_Accumulate after it, before the arithmetic",         before(task, "AdcSense.sampleNoWait()", "crash::samplerPhase(crash::SP_Accumulate);")
+        && before(task, "crash::samplerPhase(crash::SP_Accumulate);", "portENTER_CRITICAL(&g_mux);"));
+  boolv("SP_Top at the head of the pass",                        before(task, "crash::samplerPhase(crash::SP_Top);", "if (!g_want_run)"));
+  boolv("finishCrank: SP_FinishCrank first, SP_CrankTemp before readCelsius, SP_SaveCrank before Store.saveCrank",
+        fin.find("crash::samplerPhase(crash::SP_FinishCrank);") < fin.find("closeBucket();")
+        && before(fin, "crash::samplerPhase(crash::SP_CrankTemp);", "TempSense.readCelsius()")
+        && before(fin, "crash::samplerPhase(crash::SP_SaveCrank);", "Store.saveCrank("));
+  // finishCrank ends on SP_FinishCrank (restored after SaveCrank) and returns
+  // early from the gate, so the caller restores SP_Accumulate for the rest of
+  // the conversion - otherwise the arithmetic after it reported FinishCrank.
+  boolv("the caller restores SP_Accumulate right after finishCrank() returns",
+        has(task, "finishCrank();\n        crash::samplerPhase(crash::SP_Accumulate);"));
+  boolv("the subscribed flag follows every esp_task_wdt_add / _delete of the sampler task",
+        count(sampler, "esp_task_wdt_add(g_task);\n  crash::samplerSubscribed(true);") == count(sampler, "esp_task_wdt_add(g_task);")
+        && count(sampler, "esp_task_wdt_add(g_task);") == 2
+        && count(sampler, "esp_task_wdt_delete(g_task);\n  crash::samplerSubscribed(false);") == count(sampler, "esp_task_wdt_delete(g_task);")
+        && count(sampler, "esp_task_wdt_delete(g_task);") == 1);
+  boolv("no crumb inside the per-conversion critical section",
+        !has(task.substr(task.find("portENTER_CRITICAL(&g_mux);"), task.find("portEXIT_CRITICAL(&g_mux);") - task.find("portENTER_CRITICAL(&g_mux);")), "crash::"));
+
+  /* ---- fw-diag: the watchdog ISR hook makes no call into flash ---------------- *
+   * esp_task_wdt_isr_user_handler is IRAM_ATTR, but an IRAM function that CALLS
+   * a flash-resident helper is only as IRAM as its callee. The first build of
+   * the hook did exactly that: its ms helper was a plain `inline` that -Os kept
+   * out of line (five call sites), so the hook's one call went to
+   * .flash.text (0x400da214, found with nm/objdump on the ELF). A host cannot
+   * see the linker's placement, so this pins the source: the helper must be
+   * always_inline, which leaves no out-of-line body for the linker to place
+   * anywhere, and the ISR must call nothing else of ours. The objdump of each
+   * build is the real check; the commit that fixed it quotes one.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- fw-diag: the TWDT ISR hook calls nothing in flash --");
+  const std::string crashCpp = readAll("src/CrashReport.cpp");
+  const std::string hook     = functionBody(crashCpp, "extern \"C\" void IRAM_ATTR esp_task_wdt_isr_user_handler(void) {");
+  boolv("src/CrashReport.cpp readable; the hook found",             !crashCpp.empty() && !hook.empty());
+  boolv("the ms helper is always_inline (no out-of-line copy for the linker to put in flash)",
+        has(crashCpp, "inline __attribute__((always_inline)) uint32_t nowMs()"));
+  boolv("the hook calls only nowMs() and crash::starvedBits() (both always_inline)",
+        count(hook, "(") == count(hook, "nowMs()") + count(hook, "crash::starvedBits(") + 1 /* its own signature */
+        && has(hook, "nowMs()") && has(hook, "crash::starvedBits("));
+  boolv("the hook's comment names its real callees (esp_timer_get_time, the ROM __divdi3), not 'one ROM divide'",
+        !has(crashCpp, "Four stores and one ROM divide") && has(crashCpp, "esp_timer_get_time") && has(crashCpp, "__divdi3")
+        && !has(crashCpp, "__udivdi3"));
+
+  /* ---- fw-diag: the console's `crash` and `crash erase` ---------------------- *
+   * The boot report is printed once, at boot, before anything else; on a bench
+   * that scrolls away. `crash` reprints it on demand; `crash erase` is the ONLY
+   * eraser of the core-dump image and lives on the serial console alone -
+   * never behind a BLE opcode (test/wire_vectors.cpp pins Ble.cpp free of it),
+   * because the GATT server is unauthenticated and the dump is the evidence.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- fw-diag: Console `crash` prints the report, `crash erase` is the only eraser --");
+  const std::string console = readAll("src/Console.cpp");
+  const std::string disp    = functionBody(console, "void ConsoleClass::dispatch(char *line) {");
+  const std::string helpB   = functionBody(console, "void ConsoleClass::help() const {");
+  boolv("src/Console.cpp readable; dispatch() and help() found",   !console.empty() && !disp.empty() && !helpB.empty());
+  boolv("Console.cpp includes CrashReport.h",                       has(console, "#include \"CrashReport.h\""));
+  boolv("dispatch handles `crash`",                                 has(disp, "is(line, \"crash\")"));
+  boolv("`crash` prints the boot report: crash::printReport()",     has(disp, "crash::printReport();"));
+  boolv("`crash erase` erases the image: crash::eraseCoredump()",   has(disp, "is(arg, \"erase\")") && has(disp, "crash::eraseCoredump();"));
+  boolv("...and the erase is gated on the argument, not the bare command",
+        before(disp, "is(arg, \"erase\")", "crash::eraseCoredump();")
+        && disp.find("is(line, \"crash\")") < disp.find("is(arg, \"erase\")"));
+  boolv("a `crash` argument that is not `erase` prints a usage line", has(disp, "usage: crash | crash erase"));
+  boolv("help lists `crash`",                                        has(helpB, "LOG(\"crash "));
+  boolv("help lists `crash erase`",                                  has(helpB, "LOG(\"crash erase"));
+  boolv("eraseCoredump is called from Console.cpp and nowhere else in src/",
+        count(console, "crash::eraseCoredump(") == 1 && !has(mainCpp, "eraseCoredump") && !has(sampler, "eraseCoredump"));
+  boolv("the console never touches the crumbs or the ISR's verdict (read-only diagnostics)",
+        !has(console, "crash::loopPhase") && !has(console, "crash::loopFed") && !has(console, "crash::connected")
+        && !has(console, "crash::bulkReq") && !has(console, "crash::blePhaseSwap"));
 
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
   return fails ? 1 : 0;

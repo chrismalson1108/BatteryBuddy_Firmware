@@ -10,6 +10,7 @@
 
 #include "AdcSense.h"
 #include "Calib.h"
+#include "CrashReport.h"   // `crash` reprints the boot report; `crash erase` is the only core-dump eraser
 #include "Sampler.h"
 #include "Store.h"
 #include "TempSense.h"
@@ -285,10 +286,16 @@ void ConsoleClass::dispatch(char *line) {
   }
 
   if (is(line, "zero")) {
+    // `zero force` is console-only on purpose: an operator at a serial cable
+    // can see the bench; a phone in a car park cannot. The BLE ZeroCurrent
+    // command keeps the strict band (ZeroGuard.h).
+    const bool force = arg && is(arg, "force");
+    if (arg && *arg && !force) { LOG("usage: zero  |  zero force"); return; }
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
     LOG("This is saved to NVS with the board temperature and survives a reflash.");
+    if (force) LOG("FORCE: an offset outside the normal band will be stored (2 A ceiling).");
     const bool was = Sampler.running(); if (was) Sampler.stop();
-    AdcSense.zeroCurrent();
+    AdcSense.zeroCurrent(256, force);
     if (was) Sampler.start();
     return;
   }
@@ -426,6 +433,30 @@ void ConsoleClass::dispatch(char *line) {
     return;
   }
 
+  // crash | crash erase
+  if (is(line, "crash")) {
+    if (!arg) {
+      // The report setup() printed at boot - reset reason by name, every flag
+      // decoded, each phase by name, the ms stamps, the core-dump summary and
+      // whether it is stale, then the esptool/esp-coredump procedure. It
+      // scrolls off a bench terminal before anyone reads it; this brings it
+      // back without a reboot (CrashReport.h).
+      crash::printReport();
+      return;
+    }
+    if (is(arg, "erase")) {
+      // ⚠️ CONSOLE ONLY, NEVER BEHIND A BLE OPCODE. The dump is the evidence
+      // of the last death and the GATT server is unauthenticated; the only
+      // way to erase it is a cable and this word. Pull it first (`crash`
+      // prints how). Idempotent: with no image on the partition the IDF
+      // call fails and says so.
+      crash::eraseCoredump();
+      return;
+    }
+    LOG("usage: crash | crash erase");
+    return;
+  }
+
   if (is(line, "faults")) {
     LOG("Fault mask:", Hex(Fault.mask()),
         " TempSense:", Fault.raised(FaultId::TempSense),
@@ -451,6 +482,7 @@ void ConsoleClass::help() const {
   LOG("probe          hold each SPI net high/low so you can meter it (48 s)");
   LOG("temp           P3T1755 status block");
   LOG("zero           re-zero current (no current flowing!) - saved to NVS");
+  LOG("zero force     same, but stores an offset outside the normal band (bench only)");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
   LOG("               'cal shunt <ohms>', 'cal itc <n>', 'cal reset'");
   LOG("standby | wake ADC low-power state - refused while the sampler runs");
@@ -473,6 +505,10 @@ void ConsoleClass::help() const {
   LOG("log every <s>  set the slow-log interval (0 = off)");
   LOG("scan           I2C bus scan");
   LOG("faults         current fault flags");
+  LOG("crash          why the board last reset: reason, which task the watchdog");
+  LOG("               found starved, the phase each task was in, the core dump's");
+  LOG("               task/pc/cause, and how to decode the full dump over USB");
+  LOG("crash erase    erase the core-dump image once it has been pulled (console only)");
   LOG(kRule);
 }
 

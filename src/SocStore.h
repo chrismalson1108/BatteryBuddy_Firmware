@@ -25,7 +25,9 @@
 // the most that can be lost is ten minutes of coulomb counting - which is
 // noise against a battery that takes hours to move a percent.
 //
-//   - periodic: every kSaveIntervalMs, and only when SOC has actually moved
+//   - periodic: every kSaveIntervalMs, and only when SOC has actually moved -
+//     and never while Store.flashHeld() (a crank is plausible); the first
+//     pass after the hold releases makes the save it skipped
 //   - immediate: after learn(), because a learned gain is expensive to
 //     re-acquire and rare enough that the write costs nothing
 

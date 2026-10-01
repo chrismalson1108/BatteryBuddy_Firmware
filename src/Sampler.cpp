@@ -10,6 +10,7 @@
 #include "AdcSense.h"
 #include "CrankAnalysis.h"
 #include "CrankGate.h"
+#include "CrashReport.h"   // the sampler's feed stamp and phase crumbs for the watchdog ISR
 #include "TempSense.h"
 #include "Store.h"
 
@@ -236,6 +237,9 @@ void seedFromPreRing() {
 // test/crankgate_vectors.cpp can reach them.
 
 void finishCrank() {
+  // The one place this task does seconds of work: the crumbs name it, and the
+  // I2C read and the LittleFS write inside it separately (CrashReport.h).
+  crash::samplerPhase(crash::SP_FinishCrank);
   closeBucket();
 
   // ⚠️ IS THIS A CRANK AT ALL? Measured 2026-09-25 on a real drive: of eight
@@ -361,6 +365,7 @@ void finishCrank() {
                      ? (uint16_t)fminf(65535.0f, endpoint / g_live.r_int)
                      : 0;
 
+  crash::samplerPhase(crash::SP_CrankTemp);
   const float t = TempSense.readCelsius();
   if (isfinite(t) && t > -45.0f && t < 130.0f) {
     g_live.temp_c = t;
@@ -370,7 +375,9 @@ void finishCrank() {
   // Flash FIRST, RAM second. A deep crank can brown the board out moments
   // after the event, and the record of it is exactly what must not be lost to
   // the thing it recorded.
+  crash::samplerPhase(crash::SP_SaveCrank);
   Store.saveCrank(g_live);
+  crash::samplerPhase(crash::SP_FinishCrank);
 
   // Posted whether or not the flash write succeeded: the crank happened, and
   // its summary is complete in g_live either way. A second crank finishing
@@ -400,6 +407,8 @@ static void samplerTask(void *) {
     // scheduler a chance. A reset placed after a blocking call would be a
     // watchdog that only proves the blocking call returned.
     esp_task_wdt_reset();
+    crash::samplerFed();   // the same feed, in RTC memory, for the watchdog ISR's verdict (CrashReport.h)
+    crash::samplerPhase(crash::SP_Top);
     // Honoured here, before the parked check, so a stopped sampler still
     // clears - and never mid-crank, so a record cannot be half in the ring.
     if (g_clear_request && !g_in_crank) {
@@ -412,6 +421,7 @@ static void samplerTask(void *) {
     }
     if (!g_want_run) {
       g_parked = true;
+      crash::samplerPhase(crash::SP_Parked);
       vTaskDelay(pdMS_TO_TICKS(5));
       continue;
     }
@@ -419,10 +429,15 @@ static void samplerTask(void *) {
 
     // Wait for DRDY. The timeout is generous - if the ADC stops converting we
     // want to notice, not spin.
+    // The phase crumbs below are set at step boundaries - one store each, four
+    // per conversion at most - never inside the arithmetic.
+    crash::samplerPhase(crash::SP_WaitDrdy);
     if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)) == 0) continue;
     if (!g_want_run) continue;
 
+    crash::samplerPhase(crash::SP_Sample);
     if (!AdcSense.sampleNoWait()) { ++g_dropped; continue; }
+    crash::samplerPhase(crash::SP_Accumulate);
 
     const float v = AdcSense.volts();
     const float a = AdcSense.amps();
@@ -663,6 +678,7 @@ static void samplerTask(void *) {
         // so every crank lost its final point and the next record opened with a
         // stray sample from the previous event in its history.
         finishCrank();
+        crash::samplerPhase(crash::SP_Accumulate);   // finishCrank leaves its own phase; the rest of this conversion is accumulate
         g_in_crank = false;
         // Back to the finest width for the next event, and drop the history
         // that belongs to this one - it is already in the record, and carrying
@@ -723,6 +739,7 @@ bool SamplerClass::begin() {
   // loop(), while Bluedroid keeps advertising from core 0. That is a board
   // which looks alive over BLE and answers nothing.
   esp_task_wdt_add(g_task);
+  crash::samplerSubscribed(true);   // the ISR blames a stale sampler stamp only while it is watched
 
   // ⚠️ Take the pin FROM THE DRIVER, never a literal. A hardcoded 4 here would
   // keep compiling after somebody moved DRDY in main.cpp, and the interrupt
@@ -756,6 +773,7 @@ void SamplerClass::stop() {
   // task in a tight park makes the watchdog's account of who is alive harder to
   // read rather than easier.
   esp_task_wdt_delete(g_task);
+  crash::samplerSubscribed(false);
   // Wait for the task to actually park before handing the bus over. Returning
   // early would let a diagnostic drive SPI while the sampler is mid-frame.
   for (uint8_t i = 0; i < 50 && !g_parked; ++i) delay(2);
@@ -772,6 +790,7 @@ void SamplerClass::start() {
   // A second add on an already-subscribed task returns ESP_ERR_INVALID_ARG and
   // changes nothing, so this is safe to call unconditionally.
   if (g_task) esp_task_wdt_add(g_task);
+  crash::samplerSubscribed(true);
   g_want_run = true;
   running_   = true;
 }

@@ -21,15 +21,15 @@
 # A green check means "the maths and the wire codec still hold and it compiles",
 # not "the board still works" - only flashing it proves that.
 #
-# !! TOOLCHAIN: PlatformIO IS PINNED, THE PLATFORM IS NOT YET. The install below
-# is `pip install platformio==6.2.0` and platformio.ini pins its three
-# libraries exactly. `platform = espressif32` is still unpinned, so a cache miss
-# resolves whatever is current. What CI resolved for the last published image
-# (0.27.1): run 36780578220, job 110109516426 - Espressif 32 (7.1.3),
-# arduino-esp32 2.0.17, toolchain-xtensa-esp32 8.4.0+2021r2-patch5. The pin
-# `platform = espressif32@7.1.3` waits on the local gate harness, which only
-# carries 6.9.0. The "Record the resolved toolchain" step prints what each run
-# resolved into the job summary so a drift is visible.
+# !! TOOLCHAIN: PlatformIO AND THE PLATFORM ARE PINNED. The install below is
+# `pip install platformio==6.2.0`, and platformio.ini pins
+# `platform = espressif32@7.1.3` and its three libraries exactly. That is what
+# CI resolved for the published 0.27.1 and 0.28.0 images (release run 23):
+# Espressif 32 7.1.3, arduino-esp32 2.0.17 (framework 4.20017.260907),
+# toolchain-xtensa-esp32 8.4.0+2021r2-patch5. The cache key hashes
+# platformio.ini, so a pin bump misses the cache by design. The "Record the
+# resolved toolchain" step prints what each run resolved into the job summary,
+# so a drift is still visible.
 
 name: Firmware tests
 

@@ -22,6 +22,7 @@
 
 #pragma once
 #include <Arduino.h>
+#include "ZeroGuard.h"
 
 // The shunt's default, defined ONCE. It used to exist twice - as kShuntOhms in
 // AdcSense.cpp and again as a literal in Calib - and the AdcSense copy was
@@ -74,13 +75,13 @@ class CalibClass {
   // was written to prevent, reintroduced by an overloaded sentinel.
   bool    hasZero()           const { return zeroed_; }
   float   currentZeroTempC()  const { return i_zero_c_; }
-  bool    setCurrentZero(int32_t counts, float tempC);
+  // force: `zero force` on the console only - see src/ZeroGuard.h.
+  bool    setCurrentZero(int32_t counts, float tempC, bool force = false);
 
-  // Worst-case MAX40056U offset is +/-20 uV, which through gain 10 is
-  // +/-1398 counts. A real zero cannot be far outside that, so anything past
-  // this band is current flowing through the shunt while somebody typed
-  // `zero` - not an offset.
-  static constexpr int32_t kMaxPlausibleZeroCounts = 2000;
+  // The band is in ZeroGuard.h, with the bench measurement that set it. It
+  // used to be 2000 here, derived from the amplifier alone, and it refused
+  // every real zero on the one board measured.
+  static constexpr int32_t kMaxPlausibleZeroCounts = zeroguard::kMaxPlausibleZeroCounts;
 
   // Offset drift, in ADC COUNTS per degree C. Counts rather than amps on
   // purpose: the MAX40056's 500 nV/degC is referred to its input, so it scales
