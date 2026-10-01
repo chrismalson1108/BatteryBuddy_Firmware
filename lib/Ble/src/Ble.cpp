@@ -108,10 +108,25 @@ static volatile uint16_t g_xfer_id   = 0;
  * -------------------------------------------------------------------------- */
 constexpr uint32_t kBulkBudgetMs = 150;
 
+/**
+ * How many crank summaries one pumpBulk() call may read. loadMeta is one file
+ * open and one 96-byte read; sixteen is well inside kBulkBudgetMs and keeps a
+ * 512-entry walk from ever being one loop() pass (W1-043). Measure on the board
+ * before raising it.
+ */
+constexpr uint8_t kMetasPerPass = 16;
+
 struct BulkXfer {
   enum class Phase : uint8_t { Idle, Probe, Header, Send, End };
+  /**
+   * Flat     a buffer that already exists (one waveform out of Store.scratch)
+   * Samples  the slow log, scanned 64 rows a pass through the Stager
+   * Metas    crank summaries, read one at a time and packed through the same
+   *          Stager - 64-byte records, two per frame, the odd one carried.
+   */
+  enum class Kind : uint8_t { Flat, Samples, Metas };
   Phase phase = Phase::Idle;
-  bool  samples = false;          // false: a flat buffer; true: the log scan
+  Kind  kind  = Kind::Flat;
 
   // Flat-buffer transfers (the crank list, one waveform).
   const uint8_t *data = nullptr;
@@ -125,6 +140,30 @@ struct BulkXfer {
   // A waveform transfer streams straight out of Store.scratch() for ~22
   // passes, so it HOLDS the buffer (Store.holdScratch) until it ends - any end.
   bool holds_scratch = false;
+
+  /* ---- Metas (cross:FW-02) ------------------------------------------------ *
+   * ⚠️ THE 512-ENTRY SUMMARY RING WAS WRITE-ONLY. saveCrank appended to it on
+   * every crank and nothing ever read it back over BLE: ListCranks walked the
+   * twelve-slot WAVEFORM ring, so a phone that missed more than twelve starts
+   * never saw the older ones, and because it advances its watermark to the
+   * newest seq it received they became unreachable for ever (W1-043). The
+   * listing now walks the summary ring, oldest first, through the resumable
+   * pump: n_entries latched at arm, idx the cursor, `since` the watermark.
+   * No 32 KB static (512 x 64 B would not fit dram0_0_seg) and never one pass.
+   *
+   * from_summary false is the fallback for a ring that holds nothing - a board
+   * that never wrote a summary - which lists the waveform ring by slot order
+   * taken ONCE at arm (W1-019), or the RAM ring when nothing is mounted.
+   * ----------------------------------------------------------------------- */
+  bool     from_summary = false;
+  uint16_t n_entries = 0, idx = 0;
+  uint8_t  reads_this_pass = 0;
+  /** Summary mode: newest seq at arm. A different newest later = the ring moved. */
+  uint32_t newest_seq = 0;
+  /** Summary mode: which seqs still have a waveform in the twelve slots. */
+  uint32_t wave_seqs[kMaxCranksOnDisk]; uint8_t n_wave = 0;
+  /** Fallback mode: the waveform ring's slot order, newest first. */
+  uint32_t order[kMaxCranksOnDisk];     uint8_t n_order = 0;
   // The frame-boundary carry: frames must not restart at a batch boundary, or
   // the stream has more frames than the header announced and the tail is lost.
   // The arithmetic is BulkStage.h's, where the host suite drives it.
@@ -132,7 +171,10 @@ struct BulkXfer {
 
   uint16_t chunks = 0, chunk = 0;
 
-  void reset() { phase = Phase::Idle; data = nullptr; len = 0; st.reset(); holds_scratch = false; }
+  void reset() {
+    phase = Phase::Idle; kind = Kind::Flat; data = nullptr; len = 0; st.reset(); holds_scratch = false;
+    from_summary = false; n_entries = 0; idx = 0; newest_seq = 0; n_wave = 0; n_order = 0;
+  }
 };
 static BulkXfer g_xfer;
 
@@ -843,7 +885,7 @@ static void sendBulkFrame(uint8_t type, uint16_t chunk, uint16_t total,
 static void sendBulkBuffer(const uint8_t *data, size_t n) {
   ++g_xfer_id;
   g_xfer.reset();
-  g_xfer.samples = false;
+  g_xfer.kind    = BulkXfer::Kind::Flat;
   g_xfer.data    = data;
   g_xfer.len     = n;
   g_xfer.chunks  = chunksFor(n);
@@ -878,6 +920,73 @@ static bool logStillAt(uint32_t row) {
 }
 
 /**
+ * Entry `i` (newest first) of whichever ring the listing is walking.
+ *
+ * In summary mode a record whose waveform has since left the twelve slots has
+ * kCflagWaveformStored CLEARED on the way out: the app uses that bit to decide
+ * whether to ask for the trace, and asking for one the device no longer holds
+ * costs a round trip and a "recorded before the app connected" message about
+ * a cause it never observed. Presence is judged against the seqs latched at
+ * arm; a crank DURING the listing is caught by metaRingStillAt().
+ */
+static bool loadListEntry(uint16_t i, CrankMeta *m) {
+  BulkXfer &x = g_xfer;
+  if (x.from_summary) {
+    if (!Store.loadMeta(i, m)) return false;        // refused: torn or erased summary
+    bool present = false;
+    for (uint8_t k = 0; k < x.n_wave; ++k) if (x.wave_seqs[k] == m->seq) { present = true; break; }
+    if (!present) m->flags &= (uint16_t)~kCflagWaveformStored;
+    return true;
+  }
+  if (x.n_order) return Store.loadCrankMetaBySlot(x.order[i], m);   // the waveform ring, by slot
+  const CrankMeta *r = Sampler.crank((uint8_t)i);                    // nothing mounted: the RAM ring
+  if (!r) return false;
+  *m = *r;
+  return true;
+}
+
+/**
+ * Has a crank been appended since the listing was armed? loadMeta(i) is
+ * newest-first, so one append shifts every index by one: the walk would serve
+ * one summary twice and announce a chunk count the Send phase cannot meet.
+ * Same rule as the log ring (W1-004): refuse with FRAME_ERROR 4 and the app
+ * retries once from a fresh latch. One 96-byte read per pass.
+ */
+static bool metaRingStillAt() {
+  BulkXfer &x = g_xfer;
+  if (x.kind != BulkXfer::Kind::Metas || !x.from_summary || !x.newest_seq) return true;
+  CrankMeta m;
+  if (Store.loadMeta(0, &m) && m.seq == x.newest_seq) return true;
+  LOG("BLE: bulk ListCranks - a crank was recorded during the listing - refused, the app retries");
+  const uint8_t code = BULK_ERR_LOG_MOVED;
+  sendBulkFrame(FRAME_ERROR, 0, 0, &code, 1);
+  endTransfer();
+  return false;
+}
+
+/**
+ * Send phase, Metas: pack qualifying summaries into the stage until it is a
+ * frame short of full or the ring is walked. Returns false when this pass's
+ * read budget is spent - the caller yields to loop() and continues next pass.
+ */
+static bool appendMetas() {
+  BulkXfer &x = g_xfer;
+  while (x.idx < x.n_entries && x.st.room() >= SIZE_CRANK_RECORD) {
+    if (x.reads_this_pass >= kMetasPerPass) return false;
+    ++x.reads_this_pass;
+    const uint16_t i = (uint16_t)(x.n_entries - 1 - x.idx);   // oldest first
+    ++x.idx;
+    CrankMeta m;
+    if (!loadListEntry(i, &m)) continue;
+    if (m.seq <= x.since) continue;                 // the app already has this one
+    uint8_t rec[SIZE_CRANK_RECORD];
+    packCrank(m, rec);
+    x.st.appendBytes(rec, sizeof rec);              // room checked above
+  }
+  return true;
+}
+
+/**
  * Move one transfer forward by at most kBulkBudgetMs, then return to loop().
  *
  * Returns true while a transfer is still in flight. Every exit from this
@@ -896,6 +1005,8 @@ static bool pumpBulk() {
   // A disconnect mid-transfer: drop the cursor rather than notifying into a
   // closed link for the rest of the log - and let go of the scratch.
   if (!g_connected) { endTransfer(); return false; }
+  g_xfer.reads_this_pass = 0;
+  if (!metaRingStillAt()) return false;
 
   const uint32_t started = millis();
   // Unsigned subtraction, so the 49.7-day millis() wrap needs no special case.
@@ -907,6 +1018,24 @@ static bool pumpBulk() {
       case BulkXfer::Phase::Probe: {
         // Count what falls inside the window before announcing the chunk total:
         // the app sizes its progress and its end-of-transfer check on it.
+        if (g_xfer.kind == BulkXfer::Kind::Metas) {
+          if (g_xfer.idx >= g_xfer.n_entries) {
+            g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * SIZE_CRANK_RECORD);
+            g_xfer.idx    = 0;
+            g_xfer.chunk  = 0;
+            g_xfer.phase  = BulkXfer::Phase::Header;
+            LOG("BLE: bulk ListCranks ->", g_xfer.in_window, "records (oldest first, newer than seq",
+                g_xfer.since, ", of", g_xfer.n_entries, g_xfer.from_summary ? "summaries )" : "waveform-ring records )");
+            break;
+          }
+          if (g_xfer.reads_this_pass >= kMetasPerPass) return true;   // budget: next pass
+          ++g_xfer.reads_this_pass;
+          const uint16_t i = (uint16_t)(g_xfer.n_entries - 1 - g_xfer.idx);
+          ++g_xfer.idx;
+          CrankMeta m;
+          if (loadListEntry(i, &m) && m.seq > g_xfer.since) ++g_xfer.in_window;
+          break;
+        }
         LogSample probe[64];
         if (g_xfer.row >= g_xfer.rows_total) {
           g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * sizeof(LogSample));
@@ -934,7 +1063,7 @@ static bool pumpBulk() {
         break;
 
       case BulkXfer::Phase::Send: {
-        if (!g_xfer.samples) {
+        if (g_xfer.kind == BulkXfer::Kind::Flat) {
           if (g_xfer.chunk >= g_xfer.chunks) { g_xfer.phase = BulkXfer::Phase::End; break; }
           const size_t off = (size_t)g_xfer.chunk * kBulkPayload;
           const uint8_t len = (uint8_t)((g_xfer.len - off > kBulkPayload)
@@ -943,13 +1072,16 @@ static bool pumpBulk() {
           ++g_xfer.chunk;
           break;
         }
-        // Log scan. Emit only FULL frames while more rows remain; the
-        // remainder is carried forward so frames never restart at a batch
-        // boundary. Once the scan is done, flush whatever is left. The three
-        // predicates are the Stager's (BulkStage.h) and partition every state.
+        // Streamed (Samples or Metas). Emit only FULL frames while more input
+        // remains; the remainder is carried forward so frames never restart at
+        // a batch boundary. Once the source is drained, flush whatever is left.
+        // The three predicates are the Stager's (BulkStage.h) and partition
+        // every state.
         {
           wire::Stager &st = g_xfer.st;
-          const bool drained = g_xfer.row >= g_xfer.rows_total;
+          const bool metas   = g_xfer.kind == BulkXfer::Kind::Metas;
+          const bool drained = metas ? g_xfer.idx >= g_xfer.n_entries
+                                     : g_xfer.row >= g_xfer.rows_total;
 
           if (g_xfer.chunk >= g_xfer.chunks || st.done(drained)) {
             g_xfer.phase = BulkXfer::Phase::End;
@@ -964,6 +1096,10 @@ static bool pumpBulk() {
           }
           // wantRows: compact the carried remainder to the front, then append a batch.
           st.compact();
+          if (metas) {
+            if (!appendMetas()) return true;        // read budget spent: next pass
+            break;
+          }
           LogSample rows[64];
           const size_t got = Store.readLogFrom(g_xfer.base, g_xfer.row, rows, 64);
           if (!got) {
@@ -1007,38 +1143,39 @@ static void serviceBulk() {
   g_bulk_op = 0;
 
   if (op == BULK_LIST_CRANKS) {
-    // ⚠️ THIS SCANNED 16 SLOTS WHILE THE RING HOLDS 32, AND EMITTED THE NEWEST
-    // FIRST. The app syncs with `since = max(seq it already has)`, so emitting
-    // newest-first advanced that watermark straight past every older record it
-    // had not seen - which then became unreachable for ever, because the next
-    // request asks for seq greater than the watermark. A phone that paired
-    // after the sixteenth crank could never download the first sixteen.
-    // Oldest-first makes repeated syncs walk forward instead of skipping, and
-    // the buffer now covers the whole ring so one transfer is normally enough.
-    static uint8_t buf[SIZE_CRANK_RECORD * kMaxCranksOnDisk];
-    // Walk the ring BACKWARDS - loadCrank(0) is the newest, so the highest
-    // index is the oldest. One CrankRecord is about 1 KB because of its
-    // waveform, so they are loaded one at a time; an array of 32 would be 34 KB
-    // of stack on a task that has 4 KB.
-    const uint8_t stored = Store.crankCount() ? (uint8_t)Store.crankCount()
-                                              : Sampler.cranksStored();
-    size_t n = 0;
-    for (int16_t i = (int16_t)stored - 1; i >= 0 && n + SIZE_CRANK_RECORD <= sizeof(buf); --i) {
-      // ⚠️ CrankMeta, NOT CrankRecord. A full record is 32.9 KB and this task
-      // has a 4 KB stack; the listing needs only the scalars anyway.
-      CrankMeta c;
-      if (!Store.loadCrankMeta((uint8_t)i, &c)) {
-        const CrankMeta *r = Sampler.crank((uint8_t)i);
-        if (!r) continue;
-        c = *r;
-      }
-      if (c.seq <= g_bulk_a0) continue;      // the app already has this one
-      packCrank(c, buf + n);
-      n += SIZE_CRANK_RECORD;
+    // ⚠️ OLDEST FIRST, AND FROM THE SUMMARY RING. The app syncs with `since =
+    // max(seq it already has)`; emitting newest-first once advanced that
+    // watermark straight past every older record it had not seen. And the
+    // twelve-slot waveform ring is days of memory where the 512-entry summary
+    // ring is months (Store.h) - see BulkXfer's Metas note (W1-043). The
+    // listing is a streamed transfer: Probe counts, Header announces, Send
+    // packs through the Stager, each pass bounded by kMetasPerPass reads.
+    g_xfer.reset();
+    g_xfer.kind      = BulkXfer::Kind::Metas;
+    g_xfer.since     = g_bulk_a0;
+    g_xfer.in_window = 0;
+    g_xfer.idx       = 0;
+    const uint16_t summaries = Store.metaCount();
+    if (summaries) {
+      g_xfer.from_summary = true;
+      g_xfer.n_entries    = summaries;
+      CrankMeta m;
+      g_xfer.newest_seq = Store.loadMeta(0, &m) ? m.seq : 0;   // 0: cannot watch for a mid-listing crank
+      // Which seqs still have a waveform, latched once: twelve metas, so the
+      // listing can clear kCflagWaveformStored on the ones that have gone.
+      uint32_t slots[kMaxCranksOnDisk];
+      const uint8_t n = Store.slotOrder(slots);
+      for (uint8_t k = 0; k < n; ++k)
+        if (Store.loadCrankMetaBySlot(slots[k], &m)) g_xfer.wave_seqs[g_xfer.n_wave++] = m.seq;
+    } else {
+      // A ring that was never written: list the waveform ring by slot order
+      // taken once, or the RAM ring when LittleFS did not mount.
+      g_xfer.from_summary = false;
+      g_xfer.n_order      = Store.slotOrder(g_xfer.order);
+      g_xfer.n_entries    = g_xfer.n_order ? g_xfer.n_order : Sampler.cranksStored();
     }
-    LOG("BLE: bulk ListCranks ->", (uint32_t)(n / SIZE_CRANK_RECORD), "records (oldest first,"
-        " newer than seq", g_bulk_a0, ")");
-    sendBulkBuffer(buf, n);
+    g_xfer.phase = BulkXfer::Phase::Probe;
+    ++g_xfer_id;
     return;
   }
 
@@ -1100,7 +1237,7 @@ static void serviceBulk() {
     // one fseek and one 768-byte fread per 64 rows across the whole ring, so it
     // is bounded on the same budget rather than being assumed cheap.
     g_xfer.reset();
-    g_xfer.samples    = true;
+    g_xfer.kind       = BulkXfer::Kind::Samples;
     g_xfer.since      = g_bulk_a0;
     g_xfer.until      = g_bulk_a1 ? g_bulk_a1 : 0xFFFFFFFFu;
     g_xfer.rows_total = Store.logRows();

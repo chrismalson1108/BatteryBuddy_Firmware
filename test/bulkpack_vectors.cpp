@@ -187,6 +187,18 @@ int main() {
     yes("a moved ring answers FRAME_ERROR BULK_ERR_LOG_MOVED", s.find("BULK_ERR_LOG_MOVED") != std::string::npos);
     yes("no bare error-code literals: every FRAME_ERROR uses a BULK_ERR_* name",
         s.find("const uint8_t code = 1;") == std::string::npos && s.find("const uint8_t code = 2;") == std::string::npos);
+    // cross:FW-02 (W1-043): the 512-entry summary ring is served, through the
+    // pump, with no 32 KB static and no single-pass walk.
+    yes("ListCranks: Store.metaCount() decides the source", s.find("Store.metaCount()") != std::string::npos);
+    yes("ListCranks: Store.loadMeta() reads the summary ring", s.find("Store.loadMeta(") != std::string::npos);
+    yes("ListCranks: no static record buffer sized off the waveform ring",
+        s.find("static uint8_t buf[SIZE_CRANK_RECORD") == std::string::npos
+        && s.find("kMaxCrankMetas]") == std::string::npos);
+    yes("ListCranks: the fallback walks the waveform ring by slotOrder() once, not loadCrankMeta(i)",
+        s.find("Store.slotOrder(") != std::string::npos && s.find("Store.loadCrankMeta(") == std::string::npos);
+    yes("ListCranks: metas per pass are budgeted by count", s.find("kMetasPerPass") != std::string::npos);
+    yes("a summary whose waveform has left the ring loses kCflagWaveformStored",
+        s.find("~kCflagWaveformStored") != std::string::npos);
   }
 
   std::printf("\n=== full batches: 768 B each, already frame-aligned ===\n");
