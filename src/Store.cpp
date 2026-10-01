@@ -4,6 +4,7 @@
 #include "Ota.h"
 #include "CrankSlots.h"
 #include "CrankLayouts.h"
+#include "LogCodec.h"
 #include "Clock.h"
 
 #include <LittleFS.h>
@@ -778,7 +779,7 @@ bool StoreClass::buildRow(LogSample *out) const {
   s.epoch_s = epochNow();
   s.v_mv = (uint16_t)fmaxf(0.0f, fminf(65535.0f, a.volts * 1000.0f));
   s.i_da = (int16_t)fmaxf(-32768.0f, fminf(32767.0f, a.amps * 10.0f));
-  s.t_cc = isfinite(t) ? (int16_t)lroundf(t * 100.0f) : 0;
+  s.t_cc = logcodec::encodeCentiC(t);   // INT16_MIN when the sensor is not answering
   // Tenths of a percent, matching the app's decode. 0xFFFF stays "not
   // computed" whenever the estimator has no rest behind its number.
   s.soc  = (soc_anchored_ && isfinite(soc_pct_))
@@ -908,10 +909,14 @@ void StoreClass::printCsv(uint32_t max_rows) const {
     if (!n) break;
     for (uint16_t i = 0; i < n; ++i) {
       char line[64];
-      snprintf(line, sizeof(line), "%lu,%lu,%.2f,%.1f,%.2f",
+      // An empty cell, not -327.68, when the row carries the "no sensor"
+      // sentinel - a spreadsheet would otherwise plot it as a real reading.
+      char tcell[12] = "";
+      if (buf[i].t_cc != kLogTempNone) snprintf(tcell, sizeof(tcell), "%.2f", buf[i].t_cc / 100.0f);
+      snprintf(line, sizeof(line), "%lu,%lu,%.2f,%.1f,%s",
                (unsigned long)buf[i].epoch_s,
                (unsigned long)((row + i) * log_interval_s_),
-               buf[i].v_mv / 1000.0f, buf[i].i_da / 10.0f, buf[i].t_cc / 100.0f);
+               buf[i].v_mv / 1000.0f, buf[i].i_da / 10.0f, tcell);
       LOG(line);
     }
     row += n;

@@ -20,9 +20,16 @@ struct LogSample {
   // cell rather than like a unit error.
   uint16_t v_mv;      // millivolts
   int16_t  i_da;      // deci-amps, signed; + = into the battery
-  int16_t  t_cc;      // centi-degrees C
+  // ⚠️ kLogTempNone (INT16_MIN, -32768) MEANS "NO SENSOR", THE SAME SENTINEL
+  // TELEMETRY USES. Firmware 0.22-0.27 wrote 0 for a missing temperature,
+  // indistinguishable from 0.00 C; the app decodes the sentinel as null
+  // (cross:X-07). Every other value is centi-degrees C, via LogCodec.h.
+  int16_t  t_cc;
   // 0xFFFF means "not computed". ZERO IS A VALID READING and the app renders it
   // as a flat 0% state of charge rather than as unknown.
   uint16_t soc;
 };
 static_assert(sizeof(LogSample) == 12, "LogSample must match the app's 12-byte LOG_SAMPLE");
+
+// The "no sensor" temperature. Telemetry bytes 8-9 already use this value.
+constexpr int16_t kLogTempNone = -32768;
