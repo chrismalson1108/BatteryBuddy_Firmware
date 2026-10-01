@@ -286,10 +286,16 @@ void ConsoleClass::dispatch(char *line) {
   }
 
   if (is(line, "zero")) {
+    // `zero force` is console-only on purpose: an operator at a serial cable
+    // can see the bench; a phone in a car park cannot. The BLE ZeroCurrent
+    // command keeps the strict band (ZeroGuard.h).
+    const bool force = arg && is(arg, "force");
+    if (arg && *arg && !force) { LOG("usage: zero  |  zero force"); return; }
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
     LOG("This is saved to NVS with the board temperature and survives a reflash.");
+    if (force) LOG("FORCE: an offset outside the normal band will be stored (2 A ceiling).");
     const bool was = Sampler.running(); if (was) Sampler.stop();
-    AdcSense.zeroCurrent();
+    AdcSense.zeroCurrent(256, force);
     if (was) Sampler.start();
     return;
   }
@@ -476,6 +482,7 @@ void ConsoleClass::help() const {
   LOG("probe          hold each SPI net high/low so you can meter it (48 s)");
   LOG("temp           P3T1755 status block");
   LOG("zero           re-zero current (no current flowing!) - saved to NVS");
+  LOG("zero force     same, but stores an offset outside the normal band (bench only)");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
   LOG("               'cal shunt <ohms>', 'cal itc <n>', 'cal reset'");
   LOG("standby | wake ADC low-power state - refused while the sampler runs");
