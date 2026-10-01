@@ -260,12 +260,116 @@ restoration, A6).
    firmware fault worse.
 3. Firmware F3 (+S4) and A8 - confirmed bugs with small fixes.
 4. S7 counters - so every later step is measured.
-5. S1/S2 flash owner - the structural fix for F1, F2, F6, F7.
-6. F4, S3, A4, A5/S5, A6 - throughput and resilience.
-7. S8 soak test before any merge to main that touches Store, Ble or the Sampler.
+5. App event log (B3) - app-only, over the air; the app starts keeping its own
+   history immediately.
+6. S1/S2 flash owner - the structural fix for F1, F2, F6, F7 - then the board's
+   event journal on top of it (B1, B2, B4).
+7. F4, S3, A4, A5/S5, A6 - throughput and resilience.
+8. S8 soak test before any merge to main that touches Store, Ble or the Sampler.
+
+Status 2026-10-01: NONE of S1-S8 or B1-B4 is implemented yet. What exists is
+listed in Part 5, "What is recorded today".
 
 Coordination: a cloud session is building 0.29.0 in Ble.cpp/main.cpp (firmware)
 and store.ts (app). Do not edit those files in parallel without telling it.
+
+## Part 5 - The black box: every failure leaves a record we can read in the car
+
+Requirement (Chris, 2026-10-01): anything that goes wrong - a BLE drop, a board
+reset, a safeguard firing, an app error - must be recorded with enough detail to
+know exactly what happened, readable WITHOUT USB serial, because on the car the
+board talks to the phone and nothing else. Board-side events are stored on the
+board and read through the app; app-side events are stored in the app. Both reach
+the cloud so they can be read without the phone in hand.
+
+### What is recorded today (verified 2026-10-01)
+
+| Where | What | Limit |
+|---|---|---|
+| Board, 0.28.0 | Reset reason of the LAST boot, in Status bytes 28-29 | One value. Overwritten by the next boot; says the mechanism (e.g. TASK_WDT), not the task. |
+| Board | Reboot counter and min free heap, in RawState | Counts, no detail. |
+| Board | ELF core dump in the 64 KB `coredump` partition (0x3F0000) | Only the latest; readable only over USB (esptool). |
+| Board | Fault registry (TempSense / Ble / Adc) | Live flags for the LED only; no history. |
+| Board | Serial log | Not stored anywhere. Gone unless a USB cable was attached. |
+| Board, 0.29.0 (in progress) | Crash crumbs in RTC memory: starved task, loop/BLE/sampler phase, core-dump PC, time since connect/sync -> 14 bytes in DeviceInfo | Only the LAST crash, held in RAM after boot; lost if the board resets again before the phone reads it, and RTC memory does not survive a full power-off. |
+| App, build 38 | `link_events`: connect/disconnect with the radio's reason text and the board's reset reason; pushed to the cloud | Phone's view only. |
+| App | `estimator_state.reboots`, `min_free_heap` per sync | Counts. |
+| App | Its own errors (sync failures, GATT timeouts, transfer refusals, JS exceptions) | NOT RECORDED. `autoSyncError` is in memory only; no error boundary or global handler exists. |
+
+So today: if the board resets in the car, we learn THAT it reset and the broad
+reason; not which task, not what it was doing, and not the history if it happened
+more than once between phone connections.
+
+### B1. A persistent event journal on the board
+
+- A fixed-size ring of event records on flash (e.g. 512 x 32 bytes = 16 KB,
+  inside the existing LittleFS partition), written through the S1 flash owner and
+  obeying the S2 hold (events raised during a crank wait in a RAM queue).
+- Each record: sequence number, epoch (or uptime if unsynced), event type, and
+  type-specific fields. Never cleared by reading; overwritten oldest-first; the
+  phone acknowledges a sequence number the same way it does for cranks.
+- Survives resets AND power-off. This is the part RTC crumbs cannot do.
+- Events to record (each with its numbers, not just a name):
+  - BOOT: reset reason, firmware version, the 0.29.0 crash crumbs (starved task,
+    phases, core-dump PC/cause), reboot count. Written at the first boot after a
+    crash, so a crash survives any number of later resets and a power cut.
+  - BLE: connect (phone address hash, MTU, interval), disconnect (HCI reason code,
+    connection duration, bytes sent), parameter updates.
+  - BULK: start/end/abort per transfer (op, rows, frames, duration), every refusal
+    code, every refused notify (S3), a transfer killed by a disconnect (S4).
+  - BUDGET (S7): a loop pass, flash op, or watchdog-feed gap over its budget, with
+    the measured time and the phase - the near-miss before a reset.
+  - FLASH (S2): queue drops (which row type, how many), hold entered/left.
+  - FAULT: every Fault registry edge (raised/cleared, which module).
+  - OTA: begin, finish, confirm, rollback, refusal (with reason).
+  - POWER: brownout reset, supply dips seen by the voltage channel during a crank.
+  - CAL: zero stored/refused/forced (counts, temperature), config changes.
+- Read over BLE with a new bulk op `ListEvents(sinceSeq)` modelled on ListCranks,
+  and on the console (`events`) when a cable is attached.
+
+### B2. Keep the core dump reachable without USB
+
+- At boot, write the core dump's summary (cause, PC, task, backtrace PCs) into a
+  BOOT event (0.29.0 already extracts the summary).
+- Optional: a bulk op to pull the whole 64 KB dump over BLE on demand from
+  Diagnostics, so `esp-coredump` can decode it on a PC with the release ELF
+  (release builds now keep the ELF - 0.28.0).
+
+### B3. An app event log
+
+- A local `app_events` table, pushed to the cloud like `link_events`: every
+  connect attempt and result, GATT timeouts (which call), transfer refusals and
+  their codes, each sync (start, duration, rows per type, outcome), OTA steps,
+  circuit-breaker trips (S6), stale-telemetry detections (S5), iOS
+  background/foreground/terminate, Bluetooth state changes, and every JS
+  exception (a global handler plus an error boundary), each with app build, board
+  firmware version and board id.
+- Bounded locally (e.g. 30 days or 10,000 rows), never blocking the UI.
+
+### B4. One timeline
+
+- Diagnostics gets an "Event history" view merging the board journal (B1) and the
+  app log (B3) by time, filterable by board, so a drop reads as one story:
+  "17:42:05 board: bulk Samples started; 17:42:16 board: watchdog, IDLE0 starved
+  in LP_StorePoll; 17:42:17 app: link lost; 17:42:19 board: boot, reset TASK_WDT".
+- The existing export includes both logs, so a trip can be sent to Luke.
+- Both logs in Supabase, so they can be read with the phone in the car.
+
+### What the black box cannot capture
+
+- A full power-off during a crash before the BOOT event is written: the RTC crumbs
+  are lost; only the reset reason (POWERON) remains. Mitigation: the core dump is in
+  flash and survives power-off.
+- Anything while the phone app is killed by iOS: the board journal still records
+  it, and the app catches up on the next connect.
+- Journal space: 512 events is days of normal running and hours of a fault storm;
+  the ring keeps the newest. Size it from S7 data.
+
+### Order
+
+B1 needs S1 (flash owner) to write safely, so it lands with or after S1. B3 is
+app-only and can ship first, over the air. 0.29.0's crash crumbs (S9) feed B1's
+BOOT event; keep them.
 
 ## Closed
 
