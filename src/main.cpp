@@ -320,12 +320,6 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
       "C, Vrest", m.v_rest, "V; CCA", cca, ")");
 }
 
-// How long the car must sit before its terminal voltage is a true OCV. The CDR
-// uses the settled value; surface charge on a lead-acid battery decays over
-// tens of minutes, and 30 is the usual compromise between waiting for the
-// asymptote and never getting a reading at all on a car that is driven daily.
-constexpr uint32_t kRestForOcvMs = 30u * 60u * 1000u;
-
 void setup() {
   // ⚠️ FIRST, BEFORE ANYTHING THAT CAN CRASH. This is the rollback decision:
   // an image that has booted three times without confirming itself is reverted
