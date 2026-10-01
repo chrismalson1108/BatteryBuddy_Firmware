@@ -1,0 +1,290 @@
+PS C:\BatteryBuddy> python -m platformio device monitor
+--- Terminal on COM4 | 115200 8-N-1
+--- Available filters and text transformations: debug, default, direct, esp32_exception_decoder, hexlify, log2file, nocontrol, printable, send_on_enter, time
+--- More details at https://bit.ly/pio-monitor-filters
+--- Quit: Ctrl+C | Menu: Ctrl+T | Help: Ctrl+T followed by Ctrl+H
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x17 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:1184
+load:0x40078000,len:13232
+load:0x40080400,len:3028
+entry 0x400805e4
+[       31] OTA: no update pending - image confirmed, or flashed over USB (which has no rollback)
+
+[       32] Battery Buddy - boot
+[       33] ----------------------------------------
+[       33] Calibration (D[    40][E][Preferences.cpp:503] getBytesLength(): nvs_get_blob len fail: ppm NOT_FOUND
+EFAULTS - nothing stored yet)
+[       33]   voltage gain   1.00    offset 0.00 V
+[       34]   voltage trim NOT fitted (compiled scale) - 'cal volts' is a check
+[       34]   shunt          100.00 uOhm
+[       34]   current zero    0 counts   - NEVER ZEROED, run 'zero'
+[       34]   current tempco  off - offset drift is NOT corrected. See 'cal itc'.
+[       39] ----------------------------------------
+[       94] Clock: restored floor 1790552290 - unsynced, treat stamps as approximate
+[      710] Store: durable up to crank # 10 , acked to # 10
+[      779] Store: LittleFS mounted, 896 KB total, 432 KB used
+[      780]   cranks on disk 10  log rows 7434  logging every 60 s
+[      790] SocStore: restored SOC 50.00 % anchored false saved at 1790552288 (boot 19 )
+[     1500] BLE: commissioned battery - 640 CCA, 50 Ah, installed 1635786000
+[     1509] BLE: advertising as BBUD-7402 service b0a70001-...
+[     1510]      the app scans for that exact UUID and for the BBUD- name prefix
+[     1510] SOC/SOH: capacity set from commissioning - 640.00 CCA, 50.00 Ah (rated)
+[     1513] ----------------------------------------
+[     1516] Temp sense: online   TempC: 29.37   TempF: 84.87
+[     1516]   addr: 0x48   raw: 470 counts   conv: 55 ms
+[     1517] ----------------------------------------
+[     1519] AdcSense: CLKIN 8000000 Hz requested 8000000 on GPIO 25 - a DMM on that pin should read about half of 3V3
+[     1532] AdcSense: frame CRC verified - CCITT, pad bits included - enforcing
+[     1532] ----------------------------------------
+[     1533] ADC: online   Volts: 0.00   Amps: -0.18
+[     1533]   counts  V: 1393   I: 1224   I-zero: 0   shunt: -0.02 mV
+[     1552] ----------------------------------------
+[     1553] ----------------------------------------
+[     1553] ADC registers
+[     1553]   ID     0x2205  channels: 2
+[     1563]   STATUS 0x0500
+[     1573]   MODE   0x0510  (reset default 0x0510)
+[     1573]   CLOCK  0x030E  CH0_EN: true  CH1_EN: true  OSR code: 3
+[     1574]   GAIN1  0x0000  (0x0000 = gain 1 on both channels)
+[     1574] ----------------------------------------
+[     1583] AdcSense: current channel has NEVER been zeroed - run 'zero' with no current flowing before trusting an amp reading
+[     1701] BLE: app connected
+[     2236] Sampler: continuing crank numbering from # 10 (waveform ring 10 , summary ring 10 )
+[     2238] Sampler: running at ~3906 SPS on core 1, DRDY interrupt on GPIO 4
+[     2238] Console: ready - type 'help' and press Enter
+[     2238]   (what you type is echoed back; if you see nothing, the link is one-way)
+[     3034] BLE: time sync requested, epoch 1790886771
+[     3319] SOH: crank # 10 refused - low-soc (Rint 8.72 mOhm, Vrest 12.10 V, temp 39.13 C, flags 6 , CCA 640.00 )
+[     4304] Boot: reset reason 1
+[     4311] Clock: synced to 1790886771
+[     4312] BLE: time synced, epoch 1790886771
+[     6426] ----------------------------------------
+[     6427] ADC: online   Volts: 0.00   Amps: -0.13   (not zeroed: +/-0.2 A)
+[     6429]   car    unknown
+[     6429]   SOC    -- (not anchored)   SOH --
+[     6430]   app    connected
+[     6430] ----------------------------------------
+[     8643] Store: rest capture - logging every 10 s for the OCV windows
+[     8663] Car: unknown -> resting at 0.00 V -0.18 A; ADC duty 100 %
+[     8671] ----------------------------------------
+[     8674] Temp sense: online   TempC: 29.50   TempF: 85.10
+[     8676]   addr: 0x48   raw: 472 counts   conv: 55 ms
+[     8677] ----------------------------------------
+[     8678] ----------------------------------------
+[     8679] ADC: online   Volts: 0.00   Amps: -0.17   (not zeroed: +/-0.2 A)
+[     8681]   car    resting 0 s - OCV windows end at 65 min
+[     8682]   SOC    -- (not anchored)   SOH --
+[     8683]   app    connected
+[     8683] ----------------------------------------
+[     8804] BLE: bulk ListCranks -> 0 records (oldest first, newer than seq 10 , of 10 summaries )
+[     8836] BLE: bulk transfer done - 0 chunks
+[    25938] ----------------------------------------
+[    25942] Temp sense: online   TempC: 29.62   TempF: 85.32
+[    25944]   addr: 0x48   raw: 474 counts   conv: 55 ms
+[    25945] ----------------------------------------
+[    26232] BLE: bulk transfer done - 236 chunks
+[    46587] ----------------------------------------
+[    46590] Temp sense: online   TempC: 29.75   TempF: 85.55
+[    46592]   addr: 0x48   raw: 476 counts   conv: 55 ms
+[    46593] ----------------------------------------
+[    50820] BLE: zero current requested - queued for loop()
+[    50854] AdcSense: measured 1011 counts  ( 0.14 mV at the ADC, -0.14 A apparent )
+[    50869]   saved at 29.81 degC. Re-zero if the board moves far from that.
+[    50870] BLE: zero current -> stored
+[    58410] ----------------------------------------
+[    58413] Temp sense: online   TempC: 29.87   TempF: 85.78
+[    58416]   addr: 0x48   raw: 478 counts   conv: 55 ms
+[    58417] ----------------------------------------
+[    69440] ----------------------------------------
+[    69441] ADC: online   Volts: 0.00   Amps: 0.08
+[    69443]   car    resting 1 min - OCV windows end at 65 min
+[    69444]   SOC    -- (not anchored)   SOH --
+[    69444]   app    connected
+[    69444] ----------------------------------------
+[    70458] ----------------------------------------
+[    70460] Temp sense: online   TempC: 30.00   TempF: 86.00
+[    70463]   addr: 0x48   raw: 480 counts   conv: 55 ms
+[    70464] ----------------------------------------
+[    82581] ----------------------------------------
+[    82584] Temp sense: online   TempC: 30.12   TempF: 86.22
+[    82587]   addr: 0x48   raw: 482 counts   conv: 55 ms
+[    82588] ----------------------------------------
+[   101450] ----------------------------------------
+[   101454] Temp sense: online   TempC: 30.25   TempF: 86.45
+[   101456]   addr: 0x48   raw: 484 counts   conv: 55 ms
+[   101458] ----------------------------------------
+[   113560] ----------------------------------------
+[   113563] Temp sense: online   TempC: 30.37   TempF: 86.68
+[   113565]   addr: 0x48   raw: 486 counts   conv: 55 ms
+[   113566] ----------------------------------------
+[   124591] ----------------------------------------
+[   124594] Temp sense: online   TempC: 30.50   TempF: 86.90
+[   124597]   addr: 0x48   raw: 488 counts   conv: 55 ms
+[   124598] ----------------------------------------
+[   126198] BLE: bulk ListCranks -> 0 records (oldest first, newer than seq 10 , of 10 summaries )
+[   126230] BLE: bulk transfer done - 0 chunks
+[   129802] ----------------------------------------
+[   129803] ADC: online   Volts: 0.00   Amps: 0.04
+[   129805]   car    resting 2 min - OCV windows end at 65 min
+[   129805]   SOC    -- (not anchored)   SOH --
+[   129806]   app    connected
+[   129806] ----------------------------------------
+[   143646] ----------------------------------------
+[   143650] Temp sense: online   TempC: 30.56   TempF: 87.01
+[   143652]   addr: 0x48   raw: 489 counts   conv: 55 ms
+[   143653] ----------------------------------------
+[   149117] ----------------------------------------
+[   149121] Temp sense: online   TempC: 30.69   TempF: 87.24
+[   149123]   addr: 0x48   raw: 491 counts   conv: 55 ms
+[   149124] ----------------------------------------
+[   153741] BLE: bulk transfer done - 2 chunks
+[   161125] ----------------------------------------
+[   161128] Temp sense: online   TempC: 30.81   TempF: 87.46
+[   161130]   addr: 0x48   raw: 493 counts   conv: 55 ms
+[   161131] ----------------------------------------
+[   176483] ----------------------------------------
+[   176486] Temp sense: online   TempC: 30.94   TempF: 87.69
+[   176489]   addr: 0x48   raw: 495 counts   conv: 55 ms
+[   176490] ----------------------------------------
+[   190016] ----------------------------------------
+[   190017] ADC: online   Volts: 0.00   Amps: -0.03
+[   190019]   car    resting 3 min - OCV windows end at 65 min
+[   190020]   SOC    -- (not anchored)   SOH --
+[   190020]   app    connected
+[   190021] ----------------------------------------
+[   191036] ----------------------------------------
+[   191039] Temp sense: online   TempC: 31.06   TempF: 87.91
+[   191041]   addr: 0x48   raw: 497 counts   conv: 55 ms
+[   191042] ----------------------------------------
+[   211123] ----------------------------------------
+[   211126] Temp sense: online   TempC: 31.19   TempF: 88.14
+[   211128]   addr: 0x48   raw: 499 counts   conv: 55 ms
+[   211130] ----------------------------------------
+[   231162] ----------------------------------------
+[   231165] Temp sense: online   TempC: 31.31   TempF: 88.36
+[   231167]   addr: 0x48   raw: 501 counts   conv: 55 ms
+[   231168] ----------------------------------------
+[   249773] BLE: bulk ListCranks -> 0 records (oldest first, newer than seq 10 , of 10 summaries )
+[   249805] BLE: bulk transfer done - 0 chunks
+[   250855] ----------------------------------------
+[   250856] ADC: online   Volts: 0.00   Amps: -0.05
+[   250858]   car    resting 4 min - OCV windows end at 65 min
+[   250859]   SOC    -- (not anchored)   SOH --
+[   250859]   app    connected
+[   250860] ----------------------------------------
+[   253041] ----------------------------------------
+[   253044] Temp sense: online   TempC: 31.44   TempF: 88.59
+[   253047]   addr: 0x48   raw: 503 counts   conv: 55 ms
+[   253048] ----------------------------------------
+[   260589] BLE: bulk transfer done - 1 chunks
+[   273495] ----------------------------------------
+[   273498] Temp sense: online   TempC: 31.56   TempF: 88.81
+[   273500]   addr: 0x48   raw: 505 counts   conv: 55 ms
+[   273502] ----------------------------------------
+[   274516] ----------------------------------------
+[   274519] Temp sense: online   TempC: 31.44   TempF: 88.59
+[   274521]   addr: 0x48   raw: 503 counts   conv: 55 ms
+[   274522] ----------------------------------------
+[   281483] ----------------------------------------
+[   281487] Temp sense: online   TempC: 31.56   TempF: 88.81
+[   281489]   addr: 0x48   raw: 505 counts   conv: 55 ms
+[   281491] ----------------------------------------
+[   309514] ----------------------------------------
+[   309517] Temp sense: online   TempC: 31.69   TempF: 89.04
+[   309520]   addr: 0x48   raw: 507 counts   conv: 55 ms
+[   309521] ----------------------------------------
+[   311568] ----------------------------------------
+[   311569] ADC: online   Volts: 0.00   Amps: -0.06
+[   311571]   car    resting 5 min - OCV windows end at 65 min
+[   311571]   SOC    -- (not anchored)   SOH --
+[   311571]   app    connected
+[   311572] ----------------------------------------
+[   330780] ----------------------------------------
+[   330783] Temp sense: online   TempC: 31.81   TempF: 89.26
+[   330785]   addr: 0x48   raw: 509 counts   conv: 55 ms
+[   330787] ----------------------------------------
+[   366294] BLE: bulk ListCranks -> 0 records (oldest first, newer than seq 10 , of 10 summaries )
+[   366326] BLE: bulk transfer done - 0 chunks
+[   369598] ----------------------------------------
+[   369601] Temp sense: online   TempC: 31.94   TempF: 89.49
+[   369604]   addr: 0x48   raw: 511 counts   conv: 55 ms
+[   369605] ----------------------------------------
+[   371734] ----------------------------------------
+[   371736] ADC: online   Volts: 0.00   Amps: 0.10
+[   371739]   car    resting 6 min - OCV windows end at 65 min
+[   371740]   SOC    -- (not anchored)   SOH --
+[   371740]   app    connected
+[   371741] ----------------------------------------
+[   372781] ----------------------------------------
+[   372784] Temp sense: online   TempC: 31.81   TempF: 89.26
+[   372786]   addr: 0x48   raw: 509 counts   conv: 55 ms
+[   372787] ----------------------------------------
+[   383246] ----------------------------------------
+[   383249] Temp sense: online   TempC: 31.94   TempF: 89.49
+[   383251]   addr: 0x48   raw: 511 counts   conv: 55 ms
+[   383252] ----------------------------------------
+[   386801] ----------------------------------------
+[   386804] Temp sense: online   TempC: 31.81   TempF: 89.26
+[   386806]   addr: 0x48   raw: 509 counts   conv: 55 ms
+[   386808] ----------------------------------------
+[   390972] ----------------------------------------
+[   390975] Temp sense: online   TempC: 31.94   TempF: 89.49
+[   390977]   addr: 0x48   raw: 511 counts   conv: 55 ms
+[   390979] ----------------------------------------
+[   393439] BLE: bulk transfer done - 2 chunks
+[   419706] ----------------------------------------
+[   419709] Temp sense: online   TempC: 32.00   TempF: 89.60
+[   419712]   addr: 0x48   raw: 512 counts   conv: 55 ms
+[   419713] ----------------------------------------
+[   431825] ----------------------------------------
+[   431827] ADC: online   Volts: 0.00   Amps: 0.00
+[   431831]   car    resting 7 min - OCV windows end at 65 min
+[   431831]   SOC    -- (not anchored)   SOH --
+[   431832]   app    connected
+[   431832] ----------------------------------------
+[   440131] BLE: zero current requested - queued for loop()
+[   440152] AdcSense: measured 3276 counts  ( 0.47 mV at the ADC, -0.47 A apparent )
+[   440153] Calib: refusing a current zero of 3276 counts - the amplifier's
+[   440154]        worst-case offset is about 1400 counts, so this is real current
+[   440154]        flowing through the shunt. Disconnect the load and zero again.
+[   440154]   zero NOT stored - the previous one is still in use.
+[   440155] BLE: zero current -> REFUSED (load still on the shunt?)
+[   441819] ----------------------------------------
+[   441822] Temp sense: online   TempC: 32.13   TempF: 89.82
+[   441824]   addr: 0x48   raw: 514 counts   conv: 55 ms
+[   441825] ----------------------------------------
+[   452458] Store: rest capture ended - logging every 60 s
+[   452460] Car: resting -> parked at 0.00 V -0.50 A; ADC duty 100 %
+[   452524] Store: rest capture - logging every 10 s for the OCV windows
+[   452526] Car: parked -> resting at 0.00 V -0.31 A; ADC duty 100 %
+[   460412] BLE: zero current requested - queued for loop()
+[   460439] AdcSense: measured 3472 counts  ( 0.50 mV at the ADC, -0.50 A apparent )
+[   460440] Calib: refusing a current zero of 3472 counts - the amplifier's
+[   460441]        worst-case offset is about 1400 counts, so this is real current
+[   460441]        flowing through the shunt. Disconnect the load and zero again.
+[   460441]   zero NOT stored - the previous one is still in use.
+[   460442] BLE: zero current -> REFUSED (load still on the shunt?)
+zero
+[   469848] Zeroing the current channel - NO current must be flowing through the shunt.
+[   469849] This is saved to NVS with the board temperature and survives a reflash.
+[   469917] AdcSense: measured 3226 counts  ( 0.46 mV at the ADC, -0.46 A apparent )
+[   469918] Calib: refusing a current zero of 3226 counts - the amplifier's
+[   469919]        worst-case offset is about 1400 counts, so this is real current
+[   469919]        flowing through the shunt. Disconnect the load and zero again.
+[   469919]   zero NOT stor
+
+
+
+
+
+
+
+
+
+
+
