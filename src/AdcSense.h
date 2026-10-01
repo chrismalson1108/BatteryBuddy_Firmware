@@ -140,6 +140,10 @@ class AdcSenseClass {
   bool     crcEnforced() const { return crcEnforce_; }
   void     setCrcEnforce(bool on) { crcEnforce_ = on; }
   bool     lastFailWasCrc() const { return lastFailCrc_; }
+  // How many times the zero-frame watchdog has re-initialised the part since
+  // boot (poll() and the sampler path together), saturating at 255 - the
+  // Config packet carries it in one spare byte so the app can record it.
+  uint8_t  reinits() const { return reinits_ > 255 ? 255 : static_cast<uint8_t>(reinits_); }
   void     printCrc();
   void     setClkin(bool on);   // stop/start CLKIN, to prove it with a DMM
   void     printRawFrame();     // dump the 12 received bytes verbatim

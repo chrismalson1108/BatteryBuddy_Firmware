@@ -440,6 +440,16 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
 // Four candidates: CCITT or ANSI, pad bits in or out. Enforcement is armed only
 // if exactly one candidate matches every probe frame - if the answer is
 // ambiguous or nothing matches, we count mismatches but never reject a reading.
+//
+// ⚠️ A FULL PROBE THAT NOTHING FITS IS RETRIED, UP TO TWICE. One corrupted
+// frame among the eight - a marginal DOUT joint, SPI noise coincident with a
+// BLE transmit - used to leave enforcement off until the next reinit, so every
+// garbled frame after it was published as a plausible measurement. Each retry
+// is a fresh set of eight frames that must ALL fit exactly ONE candidate, the
+// same bar as the first attempt, so a retry can arm enforcement only on
+// evidence that would have armed it the first time. Not retried: an ambiguous
+// result (more frames will not separate variants that agree on these data),
+// and a short probe (DRDY stopped - a different fault that `crc` reports).
 void AdcSenseClass::probeCrc() {
   struct Cand { uint16_t poly; uint8_t cover; const char *name; };
   static const Cand kC[4] = {
@@ -449,24 +459,36 @@ void AdcSenseClass::probeCrc() {
     { kCrcAnsi,  8, "ANSI, pad bits excluded"  },
   };
   const uint8_t kProbeFrames = 8;
-  uint8_t hits[4] = {0, 0, 0, 0};
-  uint8_t got = 0;
+  const uint8_t kProbeAttempts = 3;   // the first probe plus up to 2 retries
+  uint8_t got = 0, winners = 0, which = 0;
 
-  for (uint8_t n = 0; n < kProbeFrames; ++n) {
-    if (!waitDrdy(kDrdyTimeoutUs)) break;
-    uint8_t tx[kFrameLen] = {0};
-    uint8_t rx[kFrameLen] = {0};
-    writeNull(tx);
-    frame(tx, rx);
-    ++got;
-    const uint16_t sent = frameCrc(rx);
+  for (uint8_t attempt = 1; attempt <= kProbeAttempts; ++attempt) {
+    uint8_t hits[4] = {0, 0, 0, 0};
+    got = 0;
+    for (uint8_t n = 0; n < kProbeFrames; ++n) {
+      if (!waitDrdy(kDrdyTimeoutUs)) break;
+      uint8_t tx[kFrameLen] = {0};
+      uint8_t rx[kFrameLen] = {0};
+      writeNull(tx);
+      frame(tx, rx);
+      ++got;
+      const uint16_t sent = frameCrc(rx);
+      for (uint8_t c = 0; c < 4; ++c)
+        if (frameCalc(rx, kC[c].cover, kC[c].poly) == sent) ++hits[c];
+    }
+
+    winners = 0; which = 0;
     for (uint8_t c = 0; c < 4; ++c)
-      if (frameCalc(rx, kC[c].cover, kC[c].poly) == sent) ++hits[c];
-  }
+      if (got && hits[c] == got) { ++winners; which = c; }
 
-  uint8_t winners = 0, which = 0;
-  for (uint8_t c = 0; c < 4; ++c)
-    if (got && hits[c] == got) { ++winners; which = c; }
+    if (winners != 0 || got != kProbeFrames) break;
+    if (attempt < kProbeAttempts)
+      LOG("AdcSense: frame CRC probe attempt", attempt, "of", kProbeAttempts,
+          "- no variant fit all", got, "frames; probing again");
+    else
+      LOG("AdcSense: frame CRC probe attempt", attempt, "of", kProbeAttempts,
+          "- no variant fit all", got, "frames; giving up");
+  }
 
   if (winners == 1) {
     crcPoly_ = kC[which].poly;
@@ -545,6 +567,7 @@ void AdcSenseClass::printCrc() {
                   : "- counting only (bad frames still delivered)");
   LOG("  poly", hex16(crcPoly_), " coverage", crcCover_, "bytes");
   LOG("  ok", crcOk_, " bad", crcBad_, " worst consecutive bad", crcWorst_);
+  LOG("  zero-frame reinits since boot", reinits_, "(the app's Config shows the same, capped at 255)");
   LOG("  last frame: device sent", hex16(crcLastRx_), " we computed", hex16(crcLastCalc_));
   LOG("  NOTE a passing CRC proves the twelve bytes arrived intact.");
   LOG("       It says nothing about whether they mean the right thing -");
@@ -685,7 +708,7 @@ bool AdcSenseClass::sampleNoWait() {
   if (raw_v_ == 0 && raw_i_ == 0) {
     if (++zeroRunFast_ >= kZeroFramesFast) {
       zeroRunFast_ = 0;
-      ++reinits_;
+      if (reinits_ < 0xFFFF) ++reinits_;   // saturate: a wrap would read as "never"
       LOG("AdcSense: both channels exactly zero on a powered board -"
           " re-initialising from the sampler (reinit #", reinits_, ")");
       reinit();
@@ -931,7 +954,7 @@ void AdcSenseClass::poll() {
   if (raw_v_ == 0 && raw_i_ == 0) {
     if (++zeroRun_ >= kZeroFramesBeforeReinit) {
       zeroRun_ = 0;
-      ++reinits_;
+      if (reinits_ < 0xFFFF) ++reinits_;   // saturate: a wrap would read as "never"
       LOG("AdcSense: both channels exactly zero for", kZeroFramesBeforeReinit,
           "polls on a powered board - re-initialising (reinit #", reinits_, ")");
       reinit();
