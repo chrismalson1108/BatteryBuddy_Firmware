@@ -2,7 +2,7 @@
 
 #include "Calib.h"
 
-#include "VoltScale.h"   // kPgaLoadingTrim, for the v1 -> v2 migration
+#include "VoltScale.h"   // the historical scales and migratedVoltTrim()
 
 #include <Preferences.h>
 #include <math.h>
@@ -32,16 +32,23 @@ constexpr const char *kKeyVCal   = "vcal";    // has voltage ever been calibrate
 // magic is reset to defaults rather than reinterpreted, because silently
 // reading an old number under a new meaning is how a calibrated board starts
 // lying.
-constexpr uint32_t kMagic = 0x42420003;
+//
+// The values live in VoltScale.h, beside the scales they name, so the host
+// vectors test the migration against the same numbers NVS holds.
+constexpr uint32_t kMagic = kCalibMagicV3;
 
 // v1 stored a voltage trim measured against a kVoltageScale that did NOT
-// include the ADC's PGA loading correction, so every v1 board carries
-// v_gain_ ~= 1.0055 that is now compiled in. See migrateV1ToV2().
-constexpr uint32_t kMagicV1 = 0x42420001;
+// include the ADC's PGA loading correction, so every calibrated v1 board
+// carries v_gain_ ~= 1.0055 that is now compiled in. See migrateStoredTrim().
+constexpr uint32_t kMagicV1 = kCalibMagicV1;
 // v2 stored a trim fitted against kVoltageScale = 15.3845, i.e. the divider
 // read as 14.3k/1k. R4 is 14.0k (VoltScale.h has the BOM evidence), so the
-// scale is now 15.0828 and a v2 trim is 2.00% out against it. See migrate().
-constexpr uint32_t kMagicV2 = 0x42420002;
+// scale is now 15.0828 and a fitted v2 trim is 2.00% out against it.
+constexpr uint32_t kMagicV2 = kCalibMagicV2;
+// The literals NVS actually holds on boards in the field. Moving the constants
+// must never move these.
+static_assert(kMagic == 0x42420003 && kMagicV1 == 0x42420001 &&
+              kMagicV2 == 0x42420002, "Calib NVS magics are on-flash values");
 
 const char *const kRule = "----------------------------------------";
 
@@ -103,9 +110,19 @@ void CalibClass::load() {
  *   v3  kVoltageScale = 15.0828   divider corrected to 14.0k (the BOM part)
  *
  * Multiplying by old/new leaves the TOTAL correction bit-identical, so nothing
- * needs recalibrating and the update is invisible in the readings. That is the
- * point: an uncalibrated board gains 2.00% accuracy, and a calibrated one does
- * not move at all, because it was already right.
+ * needs recalibrating and the update is invisible in the readings of a
+ * calibrated board, because it was already right.
+ *
+ * !! BUT ONLY A FITTED TRIM IS MULTIPLIED. Until 0.28 this ran on every stored
+ * board, including the ones that were only ever ZEROED - save() writes every
+ * key together, so their store holds the 1.0 default under the old magic - and
+ * "preserved" a correction nobody made: v_gain_ became 1.020005 and the board
+ * read 2.00% HIGH, while this comment claimed an uncalibrated board "gains
+ * 2.00% accuracy". It gained it only if it had never stored anything at all.
+ * migratedVoltTrim() (VoltScale.h, host-tested) now leaves an unfitted 1.0 at
+ * 1.0, so such a board adopts the corrected scale. It cannot use
+ * v_calibrated_ alone: setVoltGain() never set it before 0.28, so it is false
+ * on calibrated boards too, and gating on it would leave them 2% low.
  *
  * !! THIS REPLACED migrateV1ToV2(), WHICH DIVIDED BY kPgaLoadingTrim - a LIVE
  * constant. That worked only while the constant still held the value the v1
@@ -131,11 +148,21 @@ void CalibClass::load() {
  * either way because v_gain_ in RAM is already migrated.
  */
 void CalibClass::migrateStoredTrim(uint32_t from) {
-  const float was = (from == kMagicV1) ? kVoltageScaleV1 : kVoltageScaleV2;
+  const float was = voltScaleForMagic(from);
   const float before = v_gain_;
-  v_gain_ = before * (was / kVoltageScale);
-  LOG("Calib: migrating", from, "->", kMagic, "voltage trim", before, "->",
-      v_gain_, "(scale", was, "->", kVoltageScale, "total correction unchanged)");
+  v_gain_ = migratedVoltTrim(from, before, v_calibrated_);
+  // Say which branch ran. Both change what the board reads relative to the
+  // last firmware on SOME board, and a reading that moves on an update has to
+  // be explainable from the console.
+  if (!v_calibrated_ && before == 1.0f)
+    LOG("Calib: migrating", from, "->", kMagic, "- unfitted trim, scale adopted:",
+        "trim stays 1.0, scale", was, "->", kVoltageScale,
+        "(an uncalibrated board's reading moves by the scale correction)");
+  else
+    LOG("Calib: migrating", from, "->", kMagic, "- fitted trim re-expressed:",
+        before, "->", v_gain_, "(scale", was, "->", kVoltageScale,
+        "total correction unchanged)");
+  // The magic is bumped in BOTH cases, so this runs once per board.
   if (save()) return;
 
   // Put the old value back so the store cannot be left half-migrated. If this
@@ -193,6 +220,12 @@ bool CalibClass::reset() {
   i_zero_c_ = NAN;
   i_tc_     = 0.0f;
   zeroed_   = false;
+  // Defaults are not a calibration. Left in RAM, these would be written
+  // straight back by save() below, and a reset board would go on reporting a
+  // fitted trim (now that setVoltGain() sets the flag) and a calibration date
+  // it no longer has.
+  v_calibrated_ = false;
+  cal_at_       = 0;
   // A failed clear followed by a successful magic is the worst of both, so
   // both halves are checked.
   const bool cleared = prefs.clear();
@@ -220,6 +253,12 @@ bool CalibClass::setVoltGain(float g) {
     return false;
   }
   v_gain_ = g;
+  // ⚠️ THE FLAG IS THE RECORD THAT A TRIM WAS FITTED, AND NOTHING SET IT.
+  // load() read it, save() wrote it, complete() and Config byte 28 bit 0
+  // reported it - and this, the one place a trim is fitted, never set it, so
+  // every board said "voltage never calibrated" for ever and the app's
+  // commissioning gate could not be reached.
+  v_calibrated_ = true;
   const bool ok = save();
   LOG("Calib: voltage gain =", v_gain_, ok ? "(saved)" : "(NOT SAVED)");
   return ok;
@@ -283,6 +322,16 @@ void CalibClass::print() const {
   LOG(kRule);
   LOG("Calibration", stored_ ? "(loaded from NVS)" : "(DEFAULTS - nothing stored yet)");
   LOG("  voltage gain  ", v_gain_, "   offset", v_off_, "V");
+  if (!v_calibrated_) {
+    // Two different states share the clear flag, and they mean different
+    // things: a 1.0 trim is the compiled scale and nothing else; any other
+    // trim was fitted by a firmware older than 0.28, which did not record it.
+    if (v_gain_ == 1.0f)
+      LOG("  voltage trim NOT fitted (compiled scale) - 'cal volts' is a check");
+    else
+      LOG("  voltage trim stored but not flagged as fitted (pre-0.28 firmware",
+          "did not record it) - 'cal volts' against a reference re-fits it");
+  }
   LOG("  shunt         ", shunt_ * 1e6f, "uOhm");
   if (!zeroed_)
     LOG("  current zero   ", i_zero_, "counts   - NEVER ZEROED, run 'zero'");

@@ -113,13 +113,57 @@ int main() {
   near("migrated board reads the same",
        readsAt(c, kVoltageScale, v1to3), readsAt(c, kVoltageScaleV1, v1_gain), 1e-4f);
 
-  std::printf("\n-- an UNcalibrated board must NOT be 'improved' by migrating -------\n");
-  // Its trim is 1.0, so it becomes the scale ratio and it keeps reading exactly
-  // as wrong as it did before. A reading that changes because of a firmware
-  // update, on a board nobody calibrated, is a reading nobody can explain.
+  std::printf("\n-- an UNcalibrated board: what the OLD rule did -------------------\n");
+  // ⚠️ RULE REVERSED BY DESIGN (WP fw:FW-12, finding W1-050). This section used
+  // to be titled "an UNcalibrated board must NOT be 'improved' by migrating" and
+  // argued that a reading which moves on an update nobody calibrated for is a
+  // reading nobody can explain. The cost of that rule is this vector: a board
+  // that was only ever ZEROED - so the v2 store holds the 1.0 default trim -
+  // came out of the migration with 1.020005 and kept reading 2.00% HIGH, 250 mV
+  // at 12.6 V, in the direction that calls a tired battery healthy. A known
+  // wrong number is not made defensible by being stable. The arithmetic below
+  // still holds and is kept as the record of what that rule produced; the next
+  // section pins what migratedVoltTrim() does now, and Calib logs which branch
+  // ran, so the change IS explained on the console of every board it touches.
   const float v3_uncal = 1.0f * (kVoltageScaleV2 / kVoltageScale);
-  near("uncalibrated v2 keeps its old reading",
+  near("old rule: uncalibrated v2 kept its old (2% high) reading",
        readsAt(c, kVoltageScale, v3_uncal), readsAt(c, kVoltageScaleV2, 1.0f), 1e-4f);
+
+  std::printf("\n-- migratedVoltTrim(): fitted trims move, the unfitted default does not\n");
+  // The regression: a never-volts-calibrated v2 board (1.0 default, flag clear)
+  // must come out at exactly 1.0 and read the true voltage - not 1.020005.
+  near("v2, trim 1.0, not fitted -> 1.0 exactly",
+       migratedVoltTrim(kCalibMagicV2, 1.0f, false), 1.0f, 0.0f);
+  near("...and that board now reads the true voltage",
+       readsAt(c, kVoltageScale, migratedVoltTrim(kCalibMagicV2, 1.0f, false)), kTrueV, 1e-3f);
+  near("v1, trim 1.0, not fitted -> 1.0 exactly",
+       migratedVoltTrim(kCalibMagicV1, 1.0f, false), 1.0f, 0.0f);
+  // Every board calibrated before 0.28 has the flag CLEAR - setVoltGain() never
+  // set it - so a trim that is not exactly the default must still be treated as
+  // fitted and re-expressed, or genuinely calibrated boards drop 2% low.
+  // Expected value written with kVoltageScale rather than the brief's rounded
+  // 15.0828: the two differ by 2.6 ppm, which is above this 1e-6 tolerance.
+  near("v2, trim 1.0055, flag clear -> still re-expressed",
+       migratedVoltTrim(kCalibMagicV2, 1.0055f, false),
+       1.0055f * (kVoltageScaleV2 / kVoltageScale), 1e-6f);
+  // The flag wins over the 1.0 heuristic: a trim flagged as fitted moves even
+  // when it happens to be exactly 1.0.
+  near("v1, trim 1.0, FITTED -> 15.30 / kVoltageScale",
+       migratedVoltTrim(kCalibMagicV1, 1.0f, true), kVoltageScaleV1 / kVoltageScale, 1e-6f);
+  near("v2, trim 1.0, FITTED -> 15.3845 / kVoltageScale",
+       migratedVoltTrim(kCalibMagicV2, 1.0f, true), kVoltageScaleV2 / kVoltageScale, 1e-6f);
+  // A calibrated v2 board still reads identically across the update.
+  near("v2 calibrated board reads the same after migratedVoltTrim",
+       readsAt(c, kVoltageScale, migratedVoltTrim(kCalibMagicV2, v2_gain, false)),
+       readsAt(c, kVoltageScaleV2, v2_gain), 1e-4f);
+  // A magic that names no historical scale is not migrated at all.
+  near("current magic: trim untouched",
+       migratedVoltTrim(kCalibMagicV3, 1.0055f, true), 1.0055f, 0.0f);
+  near("unknown magic: trim untouched",
+       migratedVoltTrim(0x12345678u, 0.99f, false), 0.99f, 0.0f);
+  near("magic values are the ones in NVS (v1)", (float)(kCalibMagicV1 - 0x42420000u), 1.0f, 0.0f);
+  near("magic values are the ones in NVS (v2)", (float)(kCalibMagicV2 - 0x42420000u), 2.0f, 0.0f);
+  near("magic values are the ones in NVS (v3)", (float)(kCalibMagicV3 - 0x42420000u), 3.0f, 0.0f);
 
   std::printf("\n-- why migrateStoredTrim() must persist immediately -----------------\n");
   // If the save fails and the migration re-runs, it scales an already-scaled

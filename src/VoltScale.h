@@ -27,6 +27,7 @@
 // board. See the note on CalibClass::complete().
 
 #pragma once
+#include <stdint.h>
 
 // --- the ADC itself ---------------------------------------------------------
 // ADS131M02: +/-1.2 V full scale at gain 1, 24-bit signed.
@@ -94,7 +95,8 @@ constexpr float kVoltageScale = kDividerRatio * kPgaLoadingTrim;   // 15.0828
 // A stored `cal volts` trim was fitted against whatever kVoltageScale was at
 // the time, so correcting the scale has to move the trim the other way or the
 // total correction changes and every calibrated board jumps. Calib's v2->v3
-// migration multiplies by kVoltageScaleV2 / kVoltageScale.
+// migration multiplies a FITTED trim by kVoltageScaleV2 / kVoltageScale - see
+// migratedVoltTrim() below for why the unfitted 1.0 default is not moved.
 //
 // v1: the bare divider ratio, 15.30.  v2: 15.30 x the PGA trim computed from
 // the 14.3k source impedance. Both are frozen historical values and must NOT
@@ -102,3 +104,49 @@ constexpr float kVoltageScale = kDividerRatio * kPgaLoadingTrim;   // 15.0828
 // future divider correction silently skip the migration.
 constexpr float kVoltageScaleV1 = 15.30f;
 constexpr float kVoltageScaleV2 = 15.3845f;
+
+// --- Calib's NVS layout magics, which name the scale a stored trim was fitted
+// against. Here rather than in Calib.cpp so the host can test the migration
+// below; Calib.cpp takes its values from these and nowhere else. Prefixed
+// because SocStore.cpp has its own kMagicV1 and this header is included almost
+// everywhere through AdcSense.h.
+constexpr uint32_t kCalibMagicV1 = 0x42420001;   // trim fitted against kVoltageScaleV1
+constexpr uint32_t kCalibMagicV2 = 0x42420002;   // trim fitted against kVoltageScaleV2
+constexpr uint32_t kCalibMagicV3 = 0x42420003;   // trim fitted against kVoltageScale
+
+// The scale a stored trim was fitted against, by the magic it was stored
+// under. 0 for a magic that names no historical scale - the caller must not
+// migrate it.
+inline float voltScaleForMagic(uint32_t magic) {
+  return magic == kCalibMagicV1 ? kVoltageScaleV1
+       : magic == kCalibMagicV2 ? kVoltageScaleV2
+       : 0.0f;
+}
+
+// Re-express a stored `cal volts` trim against today's kVoltageScale.
+//
+// A FITTED trim absorbed whatever the old scale was wrong by, so it moves the
+// other way by old/new and the board's total correction is bit-identical.
+//
+// !! AN UNFITTED TRIM IS NOT A CORRECTION AND MUST NOT BE RE-EXPRESSED AS ONE.
+// save() writes every key together, so a board that was only ever ZEROED
+// stores the 1.0 default under the old magic. Multiplying that by old/new
+// "preserves" a correction nobody made: a v2 board came out at 1.020005 and
+// read 2.00% HIGH for ever - 250 mV at 12.6 V, half the SOC curve, in the
+// direction that calls a tired battery healthy. "No correction" against the
+// new scale is still no correction, so it stays 1.0 and the board adopts the
+// corrected scale.
+//
+// Why exactly 1.0f and the flag, and not the flag alone: `fitted` is Calib's
+// voltsCalibrated, which setVoltGain() never set before 0.28, so it is false on
+// EVERY board in the field, calibrated or not. Gating on it alone would skip
+// the migration on genuinely calibrated boards and leave them 2% low. A fitted
+// trim of exactly 1.0f is not a real outcome of a 64-frame average against a
+// meter, and the default is written bit-exactly, so `== 1.0f` is a sound
+// "never fitted" test. The flag, when set, wins.
+inline float migratedVoltTrim(uint32_t fromMagic, float storedTrim, bool fitted) {
+  const float was = voltScaleForMagic(fromMagic);
+  if (was == 0.0f) return storedTrim;                 // nothing to migrate from
+  if (!fitted && storedTrim == 1.0f) return 1.0f;     // never fitted: adopt the scale
+  return storedTrim * (was / kVoltageScale);          // fitted: total unchanged
+}

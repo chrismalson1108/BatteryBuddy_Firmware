@@ -137,6 +137,10 @@ class CalibClass {
    * whether the board reads correctly.
    */
   bool complete() const { return v_calibrated_ && zeroed_; }
+  // Set by setVoltGain() - a successful `cal volts` - and cleared by reset().
+  // ⚠️ Only since 0.28: before that nothing set it, so a board calibrated on
+  // older firmware reads false here until `cal volts` is run again. A false
+  // flag with a trim other than exactly 1.0 is that case; print() says so.
   bool voltsCalibrated() const { return v_calibrated_; }
 
  private:
