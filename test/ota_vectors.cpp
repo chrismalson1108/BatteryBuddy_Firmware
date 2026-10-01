@@ -11,6 +11,7 @@
 
 #include "../src/OtaPolicy.h"
 #include <cstdio>
+#include <cstring>
 
 static int fails = 0;
 static void boolv(const char* what, bool got, bool want) {
@@ -80,8 +81,71 @@ int main() {
   std::puts("\n-- shouldRevert(boots, kMaxBoots) --");
   boolv("boots 0 (confirmed or USB-flashed): stay", shouldRevert(0, kMaxBoots), false);
   boolv("boots 2: stay, count a third", shouldRevert(2, kMaxBoots), false);
-  boolv("boots 3: revert (the fourth unconfirmed boot)", shouldRevert(3, kMaxBoots), true);
+  // finish() arms 1; the new image's first boot reads 1 and writes 2, its
+  // second reads 2 and writes 3, its third reads 3 - and reverts. Two runs
+  // to confirm, reverted on the third boot.
+  boolv("boots 3: revert (the new image's third boot)", shouldRevert(3, kMaxBoots), true);
   boolv("boots 7 (corrupt or overshot): revert", shouldRevert(7, kMaxBoots), true);
+
+  std::puts("\n-- the boot report: the rollback decision, explained after Serial exists --");
+  // ⚠️ THE DECISION IS MADE BEFORE LOG.begin(), so whatever it logged went
+  // nowhere. A reverted board then showed a clean boot of the OLD version
+  // with no explanation - which reads as "the OTA never took", and the same
+  // bad release gets retried. The report survives the revert's reboot in NVS
+  // and is printed by the old image once Serial is up.
+  {
+    const BootEvent evs[] = {BootEvent::None, BootEvent::Unconfirmed, BootEvent::Reverted,
+                             BootEvent::RevertFailed, BootEvent::NoAlternate,
+                             BootEvent::NvsUnavailable, BootEvent::CounterWriteFailed};
+    for (BootEvent e : evs) {
+      BootReport r; r.event = e; r.slot = 1; r.boots = 3;
+      BootReport back; back.event = BootEvent::None; back.slot = 9; back.boots = 9;
+      const bool ok = decodeBootReport(encodeBootReport(r), &back) && back.event == r.event &&
+                      back.slot == r.slot && back.boots == r.boots;
+      char what[64];
+      std::snprintf(what, sizeof(what), "round-trips: event %u slot 1 boots 3", (unsigned)e);
+      boolv(what, ok, true);
+    }
+    BootReport big; big.event = BootEvent::Reverted; big.slot = 0; big.boots = 255;
+    BootReport back;
+    boolv("round-trips: slot 0 boots 255", decodeBootReport(encodeBootReport(big), &back) &&
+          back.slot == 0 && back.boots == 255 && back.event == BootEvent::Reverted, true);
+    // An erased key reads 0 and a key from something else reads anything:
+    // neither may print an explanation that did not happen.
+    boolv("0 (no record) does not decode", decodeBootReport(0, &back), false);
+    boolv("wrong tag does not decode", decodeBootReport(0x12000302u, &back), false);
+    boolv("event past the last does not decode",
+          decodeBootReport(encodeBootReport(big) | 0x7Fu, &back), false);
+  }
+  {
+    char buf[200];
+    BootReport none; none.event = BootEvent::None; none.slot = 0; none.boots = 0;
+    BootReport rev;  rev.event = BootEvent::Reverted; rev.slot = 1; rev.boots = 3;
+    BootReport unc;  unc.event = BootEvent::Unconfirmed; unc.slot = 0; unc.boots = 2;
+    BootReport nvs;  nvs.event = BootEvent::NvsUnavailable; nvs.slot = 0; nvs.boots = 0;
+
+    formatBootReports(rev, none, buf, sizeof(buf));
+    std::printf("    \"%s\"\n", buf);
+    boolv("revert explained, naming app1 and its 3 boots",
+          std::strstr(buf, "follows a revert from app1") && std::strstr(buf, "booted 3 times"), true);
+    formatBootReports(none, unc, buf, sizeof(buf));
+    std::printf("    \"%s\"\n", buf);
+    boolv("unconfirmed: says boot 2 and that boot 3 reverts",
+          std::strstr(buf, "unconfirmed image, boot 2") && std::strstr(buf, "boot 3"), true);
+    formatBootReports(none, nvs, buf, sizeof(buf));
+    std::printf("    \"%s\"\n", buf);
+    boolv("NVS unavailable says protection is NOT active",
+          std::strstr(buf, "NVS unavailable") && std::strstr(buf, "NOT active"), true);
+    formatBootReports(none, none, buf, sizeof(buf));
+    std::printf("    \"%s\"\n", buf);
+    boolv("nothing pending still says a USB flash is unprotected", std::strstr(buf, "USB") != nullptr, true);
+    formatBootReports(rev, unc, buf, sizeof(buf));
+    boolv("both a revert and this boot's state are kept",
+          std::strstr(buf, "follows a revert from app1") && std::strstr(buf, "unconfirmed image, boot 2"), true);
+    char tiny[8];
+    formatBootReports(rev, unc, tiny, sizeof(tiny));
+    boolv("a short buffer is truncated and terminated", std::strlen(tiny) == 7, true);
+  }
 
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);
   return fails ? 1 : 0;

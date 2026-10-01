@@ -15,10 +15,11 @@
 //     CONFIRM itself, and it does that from loop() - pollHealth() - only after
 //     90 s of uptime with loop() keeping its cadence and the sampler producing
 //     conversions (OtaPolicy.h, confirmCriteria). Until then a boot counter in
-//     NVS increments on every start, and on the fourth unconfirmed boot (the
-//     counter reads kMaxBoots = 3) the previous partition is restored and the
-//     board reboots into it. So the net now covers a reset loop inside the
-//     first 90 s of loop(), not only a crash inside setup().
+//     NVS increments on every start; finish() arms it at 1, so the new image
+//     gets two runs, and on its third boot (the counter reads kMaxBoots = 3)
+//     the previous partition is restored and the board reboots into it. So
+//     the net now covers a reset loop inside the first 90 s of loop(), not
+//     only a crash inside setup().
 //
 //  3. THE COUNTER IS WRITTEN BEFORE THE BOOT, NOT AFTER. Incrementing on the
 //     way up means a crash during early init still counts; incrementing on the
@@ -79,8 +80,25 @@ constexpr uint32_t kStallMs = 120000;
  * now booted too many times, the previous partition is restored and the board
  * reboots. Returns true when a rollback was triggered (the caller will not see
  * the next line execute).
+ *
+ * It logs nothing: it runs before LOG.begin(). See bootReport().
  */
 bool beginAndCheckRollback();
+
+/**
+ * The rollback decision, as one console line. Call right after LOG.begin()
+ * and LOG it. Never null; the first call renders it and clears the persisted
+ * revert record, so a revert is explained by exactly one boot.
+ *
+ *   OTA: this boot follows a revert from app1 - that image booted 3 times ...
+ *   OTA: unconfirmed image, boot 1 - confirms after 90 s of healthy running, reverts on boot 3
+ *   OTA: NVS unavailable - rollback protection NOT active, and OTA will be refused
+ *   OTA: no update pending - image confirmed, or flashed over USB (which has no rollback)
+ *
+ * The revert line is printed by the image reverted TO, so only when that
+ * image is 0.28 or later; an older one ignores the NVS key.
+ */
+const char *bootReport();
 
 /**
  * Declare this image good. After this the rollback counter is cleared and the

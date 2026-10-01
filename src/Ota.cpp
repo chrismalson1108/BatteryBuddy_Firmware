@@ -18,6 +18,7 @@ uint32_t running_crc = 0;
 
 constexpr const char *kNs         = "bbota";
 constexpr const char *kBootsKey   = "boots";      // unconfirmed boots of this image
+constexpr const char *kReportKey  = "report";     // a revert, for the image it reverted TO
 // kMaxBoots lives in OtaPolicy.h with the rest of the decision.
 
 bool confirm_done = false;   // pollHealth() has called markHealthy() this boot
@@ -32,6 +33,27 @@ bool armed = false;
 // What the counter said before arming, so a failed or abandoned update puts
 // the RUNNING image's count back rather than blessing it with a 0.
 uint32_t boots_before_arm = 0;
+
+// What beginAndCheckRollback() decided, for bootReport() to print once Serial
+// is up. prev_report is a revert persisted by the PREVIOUS boot.
+BootReport this_report = {BootEvent::None, 0, 0};
+BootReport prev_report = {BootEvent::None, 0, 0};
+bool       report_printed = false;
+char       report_text[224] = {0};
+
+uint8_t slotOf(const esp_partition_t *p) {
+  if (!p || p->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MIN || p->subtype > ESP_PARTITION_SUBTYPE_APP_OTA_MAX)
+    return 0xFF;
+  return (uint8_t)(p->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_MIN);
+}
+
+BootReport report(BootEvent e, uint8_t slot, uint32_t boots) {
+  BootReport r;
+  r.event = e;
+  r.slot  = slot;
+  r.boots = (uint8_t)(boots > 255 ? 255 : boots);
+  return r;
+}
 
 /** CRC-32 (IEEE), computed as the image streams so a bad transfer is caught. */
 uint32_t crc32Update(uint32_t crc, const uint8_t *d, size_t n) {
@@ -61,48 +83,76 @@ void fail(const char *why) {
 }  // namespace
 
 bool beginAndCheckRollback() {
+  // ⚠️ NO LOG() IN HERE. This runs before LOG.begin() - it has to, see
+  // main.cpp - so a line logged here goes nowhere. Every outcome is recorded
+  // in this_report instead and printed by bootReport() once Serial exists.
   if (!nvs.begin(kNs, false)) {
     // WARNING: NO NVS MEANS NO ROLLBACK COUNTER, SO DO NOT PRETEND THERE IS ONE.
     // Carrying on is right - refusing to boot because bookkeeping is broken
-    // would be a worse outcome than an unprotected update - but it is logged
+    // would be a worse outcome than an unprotected update - but it is reported
     // loudly because the safety net is genuinely absent until it is fixed.
-    LOG("OTA: NVS unavailable - rollback protection is NOT active");
     nvs_open = false;   // and finish() will refuse to arm an update it cannot undo
+    this_report = report(BootEvent::NvsUnavailable, 0xFF, 0);
     return false;
   }
   nvs_open = true;
 
+  // A revert recorded by the previous boot, which rebooted before it could say
+  // so. Left in NVS until bootReport() has printed it, so a crash between
+  // here and LOG.begin() does not lose it.
+  BootReport persisted;
+  if (decodeBootReport(nvs.getUInt(kReportKey, 0), &persisted)) prev_report = persisted;
+
   const esp_partition_t *running = esp_ota_get_running_partition();
   const uint32_t boots = nvs.getUInt(kBootsKey, 0);
 
-  // 0 means the running image already confirmed itself on an earlier boot.
+  // 0 means the running image already confirmed itself on an earlier boot -
+  // or was flashed over USB, which never arms the counter.
   if (boots == 0) return false;
 
   if (shouldRevert(boots, kMaxBoots)) {
     const esp_partition_t *other = esp_ota_get_next_update_partition(nullptr);
     if (other && other != running) {
-      LOG("OTA: image booted", boots, "times without confirming - reverting to", other->label);
+      // Persisted BEFORE the boot pointer moves: after esp_restart() the only
+      // code that can explain this boot is the image being reverted to.
+      nvs.putUInt(kReportKey, encodeBootReport(report(BootEvent::Reverted, slotOf(running), boots)));
       nvs.putUInt(kBootsKey, 0);
       if (esp_ota_set_boot_partition(other) == ESP_OK) {
         delay(100);
         esp_restart();
         return true;            // not reached
       }
-      LOG("OTA: revert FAILED - staying on the current image");
+      nvs.remove(kReportKey);   // it did not happen; do not let the next boot say it did
+      this_report = report(BootEvent::RevertFailed, slotOf(running), boots);
     } else {
       // Nothing to fall back to. Clear the counter rather than reboot-looping
       // forever on a board that has only ever had one image.
-      LOG("OTA: no alternate partition to revert to - clearing the counter");
       nvs.putUInt(kBootsKey, 0);
+      this_report = report(BootEvent::NoAlternate, slotOf(running), boots);
     }
     return false;
   }
 
   // WARNING: INCREMENTED ON THE WAY UP. Counting after a successful run would never
   // execute for the one image that needs counting: the one that crashes first.
-  nvs.putUInt(kBootsKey, boots + 1);
-  LOG("OTA: unconfirmed image, boot", boots + 1, "of", kMaxBoots);
+  // The number reported is THIS boot's (the value read): finish() armed 1, so
+  // the first boot of a new image is boot 1, and boot kMaxBoots reverts.
+  if (nvs.putUInt(kBootsKey, boots + 1) == 0)
+    this_report = report(BootEvent::CounterWriteFailed, slotOf(running), boots);
+  else
+    this_report = report(BootEvent::Unconfirmed, slotOf(running), boots);
   return false;
+}
+
+const char *bootReport() {
+  if (!report_printed) {
+    report_printed = true;
+    formatBootReports(prev_report, this_report, report_text, sizeof(report_text));
+    // ⚠️ CLEARED ONCE IT HAS BEEN RENDERED, so the explanation of a revert is
+    // printed by exactly one boot - the one it explains - and not forever.
+    if (nvs_open && prev_report.event != BootEvent::None) nvs.remove(kReportKey);
+  }
+  return report_text;
 }
 
 void pollHealth(uint32_t uptimeMs, uint32_t loopPasses, uint32_t samplesSinceBoot, bool adcOnline) {

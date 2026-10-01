@@ -8,6 +8,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 namespace ota {
 
@@ -52,9 +53,13 @@ constexpr uint32_t kConfirmMinSps = 3000;
 constexpr uint32_t kConfirmMinSamples = (kConfirmUptimeMs / 1000u) * kConfirmMinSps;
 
 /**
- * Unconfirmed boots tolerated before the previous partition is restored.
- * The counter reads N on the (N+1)th boot, so the revert happens on the
- * FOURTH unconfirmed boot: three tries, then back.
+ * The counter value at which the previous partition is restored.
+ *
+ * ⚠️ COUNT IT FROM finish(), NOT FROM ZERO. finish() arms the counter at 1,
+ * so the new image's first boot reads 1 (and writes 2), its second reads 2
+ * (writes 3), and its THIRD reads 3 and reverts. The image gets two full runs
+ * to meet confirmCriteria; its third boot goes back to the old slot. (Before
+ * 0.28 the log called the first of those "boot 2 of 3".)
  */
 constexpr uint32_t kMaxBoots = 3;
 
@@ -88,7 +93,7 @@ inline bool confirmCriteria(uint32_t uptimeMs, uint32_t samplesSinceBoot, bool a
   return true;
 }
 
-/** The fourth unconfirmed boot (counter at kMaxBoots) reverts. */
+/** The new image's third boot (counter at kMaxBoots) reverts. */
 inline bool shouldRevert(uint32_t boots, uint32_t maxBoots) { return boots >= maxBoots; }
 
 /**
@@ -142,5 +147,98 @@ inline bool abortMustDisarm(State s) { return s == State::Verifying || s == Stat
  * pointer to the running partition first and disarms only if that worked.
  */
 inline bool bootPointerMoved(State s) { return s == State::Ready; }
+
+/* ---- the boot report ----------------------------------------------------- *
+ * ⚠️ THE ROLLBACK DECISION IS MADE BEFORE SERIAL EXISTS. It has to be: it is
+ * the first line of setup() so that nothing before it can crash. But that
+ * means everything it LOGged went nowhere, and a reverted board showed a clean
+ * boot of the OLD firmware with no explanation - which reads as "the OTA never
+ * took", and the same bad release gets retried. So the decision records what
+ * it did here, setup() prints it after LOG.begin(), and a revert - which
+ * reboots before anything can print - is persisted in NVS and printed by the
+ * image it reverted TO. (Only if that image is 0.28 or later: an older one
+ * does not know the key and simply ignores it.)
+ * ------------------------------------------------------------------------ */
+
+enum class BootEvent : uint8_t {
+  None               = 0,   // counter 0: confirmed earlier, or flashed over USB (no net)
+  Unconfirmed        = 1,   // an OTA'd image that has not confirmed; boots = this boot's number
+  Reverted           = 2,   // the PREVIOUS boot rolled back from app<slot> after <boots> boots
+  RevertFailed       = 3,   // should have reverted, esp_ota_set_boot_partition refused
+  NoAlternate        = 4,   // should have reverted, nothing to revert to
+  NvsUnavailable     = 5,   // nvs.begin() failed: no counter, no net
+  CounterWriteFailed = 6,   // unconfirmed, but this boot could not be counted
+};
+constexpr uint8_t kBootEventLast = 6;
+
+struct BootReport {
+  BootEvent event;
+  uint8_t   slot;    // OTA slot index: 0 = app0 (ota_0), 1 = app1 (ota_1), per partitions_ota.csv
+  uint8_t   boots;   // the counter value the decision read (saturated at 255)
+};
+
+/** High byte of a stored report. An erased key reads 0 and is not a report. */
+constexpr uint8_t kBootReportTag = 0xB0;
+
+/** One NVS u32: tag | boots | slot | event, most significant first. */
+inline uint32_t encodeBootReport(const BootReport& r) {
+  return ((uint32_t)kBootReportTag << 24) | ((uint32_t)r.boots << 16) |
+         ((uint32_t)r.slot << 8) | (uint32_t)r.event;
+}
+
+/** False for anything that is not a report this code wrote - never invent one. */
+inline bool decodeBootReport(uint32_t w, BootReport* out) {
+  if ((uint8_t)(w >> 24) != kBootReportTag) return false;
+  const uint8_t ev = (uint8_t)(w & 0xFFu);
+  if (ev > kBootEventLast) return false;
+  out->event = (BootEvent)ev;
+  out->slot  = (uint8_t)(w >> 8);
+  out->boots = (uint8_t)(w >> 16);
+  return true;
+}
+
+/** One report as a console line. Returns snprintf's length (may exceed n). */
+inline int formatBootReport(const BootReport& r, char* buf, size_t n) {
+  const unsigned b = r.boots, slot = r.slot;
+  switch (r.event) {
+    case BootEvent::Unconfirmed:
+      return snprintf(buf, n, "OTA: unconfirmed image, boot %u - confirms after %u s of healthy running, "
+                      "reverts on boot %u", b, (unsigned)(kConfirmUptimeMs / 1000u), (unsigned)kMaxBoots);
+    case BootEvent::Reverted:
+      return snprintf(buf, n, "OTA: this boot follows a revert from app%u - that image booted %u times "
+                      "without confirming and was rolled back", slot, b);
+    case BootEvent::RevertFailed:
+      return snprintf(buf, n, "OTA: image booted %u times unconfirmed but the revert FAILED - "
+                      "staying on app%u, counter cleared", b, slot);
+    case BootEvent::NoAlternate:
+      return snprintf(buf, n, "OTA: image booted %u times unconfirmed and there is no other partition "
+                      "to revert to - counter cleared", b);
+    case BootEvent::NvsUnavailable:
+      return snprintf(buf, n, "OTA: NVS unavailable - rollback protection NOT active, and OTA will be refused");
+    case BootEvent::CounterWriteFailed:
+      return snprintf(buf, n, "OTA: unconfirmed image, boot %u, but the counter could not be written - "
+                      "rollback protection NOT active this boot", b);
+    case BootEvent::None:
+    default:
+      return snprintf(buf, n, "OTA: no update pending - image confirmed, or flashed over USB "
+                      "(which has no rollback)");
+  }
+}
+
+/**
+ * What setup() prints: the persisted report from the previous boot (a revert)
+ * if there is one, then this boot's - unless this boot's is None, which after
+ * a revert would only repeat that the counter is clear. Always terminated.
+ */
+inline void formatBootReports(const BootReport& prev, const BootReport& now, char* buf, size_t n) {
+  if (n == 0) return;
+  buf[0] = '\0';
+  if (prev.event == BootEvent::None) { formatBootReport(now, buf, n); return; }
+  int used = formatBootReport(prev, buf, n);
+  if (now.event == BootEvent::None || used < 0 || (size_t)used + 3 >= n) return;
+  snprintf(buf + used, n - (size_t)used, " | ");
+  used += 3;
+  formatBootReport(now, buf + used, n - (size_t)used);
+}
 
 }  // namespace ota
