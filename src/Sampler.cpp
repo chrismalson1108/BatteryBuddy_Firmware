@@ -692,8 +692,19 @@ bool SamplerClass::begin() {
   // was nothing new, and never downloaded the crank sitting on the board. The
   // console said "recorded since boot: 0 ... on flash: 1" and the two were both
   // right, which is what made it hard to see.
-  g_seq = Store.highestCrankSeq();
-  if (g_seq) LOG("Sampler: continuing crank numbering from #", g_seq);
+  // ⚠️ THE HIGHER OF THE TWO RINGS, NOT THE WAVEFORM RING ALONE (W2-019).
+  // saveCrank writes the 96-byte summary FIRST and the 32.9 KB waveform
+  // second, so a reset between the two leaves the summary ring one seq ahead
+  // of the waveform ring. Seeding from the waveform ring alone then handed the
+  // next start a seq the summary ring already holds - the collision the seed
+  // exists to prevent, moved to the first boot after a torn save.
+  {
+    const uint32_t wave = Store.highestCrankSeq();
+    const uint32_t meta = Store.highestMetaSeq();
+    g_seq = wave > meta ? wave : meta;
+    if (g_seq) LOG("Sampler: continuing crank numbering from #", g_seq,
+                   "(waveform ring", wave, ", summary ring", meta, ")");
+  }
 
   if (!AdcSense.isOnline()) {
     LOG("Sampler: ADC offline - not starting. Fix the ADC, then reboot.");
@@ -1032,6 +1043,15 @@ void SamplerClass::printCrank(uint8_t i) const {
   // the fallback for a filesystem that did not mount, and the dump says so
   // instead of printing an empty CSV block.
   CrankRecord *from_flash = Store.scratch();   // shared heap buffer
+  // ⚠️ nullptr HAS TWO MEANINGS AND THE OPERATOR NEEDS TO KNOW WHICH. The heap
+  // could not give the 32.9 KB up - or a BLE waveform transfer HOLDS the one
+  // buffer (W1-017: a dump typed during a download once spliced two cranks
+  // into one trace). The first is a fault; the second is "come back in a few
+  // seconds", and printing the summary without saying so reads as the record
+  // having no waveform.
+  if (!from_flash && Store.scratchBusy())
+    LOG("  scratch busy with a BLE transfer - try again when the transfer ends"
+        " (summary follows, waveform omitted)");
   const CrankMeta *c = nullptr;
   bool have_wave = false;
   if (from_flash && Store.loadCrank(i, from_flash)) { c = from_flash; have_wave = true; }
@@ -1057,8 +1077,13 @@ void SamplerClass::printCrank(uint8_t i) const {
       have_wave ? c->points : 0);
   printCrankPhases(c);
   if (!have_wave) {
-    LOG("  (summary only - this came from the RAM ring because the filesystem");
-    LOG("   is not mounted, and the waveform lives only on flash)");
+    if (Store.scratchBusy())
+      LOG("  (summary only - scratch busy with a BLE transfer; the waveform is on flash)");
+    else {
+      LOG("  (summary only - this came from the RAM ring because the filesystem");
+      LOG("   is not mounted or the scratch buffer could not be allocated, and the");
+      LOG("   waveform lives only on flash)");
+    }
     LOG(kRule);
     return;
   }
