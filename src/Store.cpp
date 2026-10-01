@@ -91,6 +91,11 @@ namespace {
 // every ten minutes next to the calibration, on a store whose whole risk is a
 // partial write losing the zero.
 const char *const kClockNs  = "bbclock";
+// The crank-seq floor clearCranks persists (see store::seqSeed). Same
+// namespace as the watermarks, for the same reason they share the clock's: a
+// fact about how far this device has got, written rarely. NVS keys are capped
+// at 15 characters and a longer one fails silently (Calib.cpp) - this is 8.
+const char *const kSeqFloorKey = "seqfloor";
 Preferences clock_prefs;
 bool clock_ns_open = false;
 
@@ -302,6 +307,19 @@ bool StoreClass::begin() {
     // of this existed. Losing the watermarks costs capacity, never data.
     if (durable_seq_)
       LOG("Store: durable up to crank #", durable_seq_, ", acked to #", acked_seq_);
+    // The floor a clearCranks() left behind, so the sequence continues past the
+    // cranks it deleted rather than restarting at #1 (store::seqSeed).
+    seq_floor_ = clock_prefs.getUInt(kSeqFloorKey, 0);
+    if (seq_floor_)
+      LOG("Store: crank numbering continues above #", seq_floor_, "(the floor a clear left)");
+  } else {
+    // ⚠️ SAID LOUDLY, BECAUSE THE FAILURE IS SILENT DOWNSTREAM. Without this
+    // namespace the floor a clearCranks() left is unknown, so a board emptied by
+    // a clear would number its next crank #1 - and the phone keys cranks by
+    // (device, seq) with INSERT OR IGNORE, so it would drop every new crank as a
+    // duplicate. 0.25.0's data has one boot where NVS failed to open.
+    LOG("Store: WARNING - the 'bbclock' NVS namespace did not open: the crank-number floor, the "
+        "acked and durable watermarks are unavailable this boot, and a cleared board may reuse crank numbers");
   }
 
   LOG("Store: LittleFS mounted,", (uint32_t)(LittleFS.totalBytes() / 1024), "KB total,",
@@ -674,13 +692,22 @@ uint32_t StoreClass::highestMetaSeq() const {
   // highest seq - WHEN IT PASSES VALIDATION. loadMeta refuses an entry that
   // does not, so walk newest-first to the first one it accepts; a seq that
   // reached this line always went through crankMetaSane(). A ring whose every
-  // entry is refused seeds nothing (0), and the waveform ring's max still
-  // applies - see Sampler::begin.
+  // entry is refused seeds nothing (0) unless a clear left a floor, and the
+  // waveform ring's max still applies - see Sampler::begin.
+  //
+  // ⚠️ FOLDED WITH THE CLEAR FLOOR, SO AN EMPTIED RING NEVER SEEDS 0. After
+  // clearCranks() both rings are empty and the only record of how far the
+  // numbering got is the floor it persisted (store::seqSeed, StorePolicy.h).
+  // Returning max(ring, floor) here is what lets Sampler::begin's existing
+  // max over the two rings stay monotonic across a clear and a reboot. The
+  // three outcomes are spelled out rather than folded into one expression so
+  // the "nothing accepted, never cleared" case still visibly seeds 0.
   const uint16_t n = metaCount();
   CrankMeta m;
   for (uint16_t i = 0; i < n; ++i)
-    if (loadMeta(i, &m)) return m.seq;
-  return 0;
+    if (loadMeta(i, &m)) return store::seqSeed(0, m.seq, seq_floor_);
+  if (seq_floor_) return seq_floor_;   // emptied (or all refused) after a clear: the floor alone
+  return 0;                            // nothing accepted and never cleared: seeds nothing
 }
 
 // How long clearCranks waits for a crank in progress before refusing. The
@@ -704,9 +731,34 @@ void StoreClass::clearCranks() {
         "ms. Send the clear again once it has finished.");
     return;
   }
+
+  // ⚠️ THE FLOOR GOES TO NVS FIRST, AND A CLEAR THAT CANNOT WRITE IT IS
+  // REFUSED. Both rings are about to be emptied, and Sampler::begin seeds the
+  // crank counter from them: with nothing left it would restart at #1, and the
+  // app - which keys cranks by (device, seq) and inserts with INSERT OR IGNORE
+  // - would drop every new crank as a duplicate of one it already holds. That
+  // is the 2026-09 seq-reset bug, silent and total. The floor is the highest
+  // seq about to be deleted (store::seqSeed, which highestMetaSeq already
+  // folds the previous floor into), written before either file is touched so a
+  // brownout mid-clear keeps it; a floor that will not write means the next
+  // boot could not be trusted to number cranks, so nothing is deleted at all.
+  const uint32_t newFloor = store::seqSeed(highestCrankSeq(), highestMetaSeq(), seq_floor_);
+  if (!clock_ns_open || clock_prefs.putUInt(kSeqFloorKey, newFloor) != sizeof(uint32_t)) {
+    LOG("Store: NOT cleared - the crank-seq floor #", newFloor, "could not be written to NVS,"
+        " and a clear without it would renumber new cranks from #1 (the phone drops those).");
+    return;
+  }
+  seq_floor_ = newFloor;
+
+  // ⚠️ BOTH RINGS. BULK_LIST_CRANKS serves the 512-entry summary ring, so a
+  // clear that removed only the twelve waveform slots left the phone listing
+  // every crank afterwards, merely without their traces.
   LittleFS.remove(kCrankFs);
   writeHeader(kCrankFs, {kCrankMagic, 0, 0});
-  LOG("Store: crank records on flash cleared");
+  LittleFS.remove(kMetaFs);
+  writeHeader(kMetaFs, {kMetaMagic, 0, 0});
+  LOG("Store: crank records on flash cleared (waveforms and summaries); numbering continues above #",
+      newFloor);
 }
 
 // ---------------------------------------------------------------------------
@@ -822,9 +874,7 @@ bool StoreClass::buildRow(LogSample *out) const {
   s.t_cc = logcodec::encodeCentiC(t);   // INT16_MIN when the sensor is not answering
   // Tenths of a percent, matching the app's decode. 0xFFFF stays "not
   // computed" whenever the estimator has no rest behind its number.
-  s.soc  = (soc_anchored_ && isfinite(soc_pct_))
-             ? (uint16_t)lroundf(fmaxf(0.0f, fminf(100.0f, soc_pct_)) * 10.0f)
-             : 0xFFFF;
+  s.soc  = logcodec::encodeSocPermille(soc_anchored_, soc_pct_);
   return true;
 }
 
@@ -836,8 +886,20 @@ void StoreClass::writeRow(const LogSample &s) {
   const size_t off = sizeof(RingHeader) + (size_t)l.head * sizeof(LogSample);
   if (f.size() < off && !padTo(f, off)) { f.close(); return; }
   f.seek(off);
-  f.write((const uint8_t *)&s, sizeof(s));
+  // ⚠️ CHECKED, AND A FAILED ROW DOES NOT MOVE THE RING (W2-100). The write
+  // used to be unchecked with head/used advanced regardless, so a full
+  // filesystem or a bad block left the ring claiming a row whose bytes were
+  // the slot's previous lap (or zero padding) - served later with a valid
+  // CRC. The saveCrank pattern: on a short write, leave head/used and the
+  // header alone; the next row retries the same slot. Logged once per boot,
+  // since poll() would otherwise repeat it every interval; `store` counts.
+  const bool ok = f.write((const uint8_t *)&s, sizeof(s)) == sizeof(s);
   f.close();
+  if (!ok) {
+    if (log_row_fails_++ == 0)
+      LOG("Store: log row write FAILED - the ring did not advance; further failures are counted in `store`");
+    return;
+  }
 
   l.head = (l.head + 1) % kMaxLogRows;
   if (l.used < kMaxLogRows) ++l.used;
@@ -950,14 +1012,20 @@ uint32_t StoreClass::logOldestRow() const {
 size_t StoreClass::readLogFrom(uint32_t base, uint32_t first_row, LogSample *out, size_t max) const {
   RingHeader l{};
   if (!mounted_ || !out || !readHeader(kLogFs, &l, kLogMagic)) return 0;
-  // ⚠️ REFUSE RATHER THAN RE-DERIVE. If the oldest slot is no longer `base`,
-  // a row has been overwritten since the caller latched it and every index it
-  // holds now names the next row. Zero rows here is the signal the BLE pump
-  // turns into FRAME_ERROR 4; the alternative was a transfer that silently
-  // skipped a row with every CRC valid.
-  if (!store::logBaseHolds(base, l.head, l.used, kMaxLogRows)) {
-    LOG("Store: log ring moved under a transfer (oldest row", base, "->",
-        store::logOldestSlot(l.head, l.used, kMaxLogRows), ") - refused, the phone retries");
+  // ⚠️ REFUSE RATHER THAN RE-DERIVE - BUT ONLY WHEN A ROW STILL TO BE READ
+  // WAS OVERWRITTEN. Rows are always addressed under the LATCHED base, so k
+  // appends since the latch destroy relative rows 0..k-1 and nothing else.
+  // This used to refuse on ANY movement of the oldest slot, which on a full
+  // ring is every append: one row written during a transfer failed the rest
+  // of it, and at the 10 s capture cadence a long transfer failed its retry
+  // too. Now a read at `first_row` is served while k <= first_row
+  // (store::logRowsIntactFrom). Zero rows is still the signal the BLE pump
+  // turns into FRAME_ERROR 4; the alternative is a transfer that silently
+  // serves a NEW row under an old index with every CRC valid.
+  if (!store::logRowsIntactFrom(base, first_row, l.head, l.used, kMaxLogRows)) {
+    LOG("Store: log ring overwrote row", first_row, "of a transfer latched at slot", base, "(",
+        store::logRowsOverwritten(base, l.head, l.used, kMaxLogRows),
+        "rows overwritten) - refused, the phone retries");
     return 0;
   }
   return readLogAt(base, l.used, first_row, out, max);
@@ -1001,8 +1069,11 @@ void StoreClass::printStatus() const {
   if (!mounted_) { LOG("Store: NOT MOUNTED - nothing persists"); LOG(kRule); return; }
   LOG("Store: LittleFS", (uint32_t)(LittleFS.usedBytes() / 1024), "KB used of",
       (uint32_t)(LittleFS.totalBytes() / 1024), "KB");
-  LOG("  cranks on flash", crankCount(), "of", kMaxCranksOnDisk);
+  LOG("  cranks on flash", crankCount(), "of", kMaxCranksOnDisk, " summaries", metaCount(),
+      "of", kMaxCrankMetas);
+  if (seq_floor_) LOG("  crank numbering floor #", seq_floor_, "(left by a clear)");
   LOG("  log rows", logRows(), "of", kMaxLogRows, " every", log_interval_s_, "s");
+  if (log_row_fails_) LOG("  !! log row writes FAILED this boot:", log_row_fails_, "(those rows were not kept)");
   if (flash_hold_ || held_.count)
     LOG("  flash", flash_hold_ ? "HELD (crank plausible)" : "released,",
         (uint32_t)held_.count, "rows waiting in RAM");

@@ -48,6 +48,7 @@
 #include "StorePolicy.h"    // store::flashHold - when the slow log may touch the flash
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 #include "Monitor.h"        // the ~1 Hz status block on the console -> Monitor.poll()
+#include "CrashReport.h"    // why the board last reset, over BLE -> crash::bootReport(), the loop() crumbs
 
 // ⚠️ Estimate.h COPIES the crank flag bits that disqualify a crank from SOH,
 // because it must stay free of Sampler.h to run on a host. This is the one
@@ -59,7 +60,9 @@ static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncerta
 
 
 // =====================================================================
-//  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
+//  Pin map  -  ESP32-DevKitC-32D (WROOM-32D), 38-pin, per the Battery Buddy
+//  schematic. U3 is socketed, so which DevKit is plugged in is not recorded
+//  anywhere; DeviceInfo byte 5 reports its flash size.
 //  (header photo). "L##" / "R##" below = physical pin number on the left /
 //  right header, counting from the 3V3 / GND end (top of the schematic symbol).
 //
@@ -317,7 +320,6 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
   const float rNew = est::rNewRuleOfThumb(cca);
   g_r0_smoothed    = est::smoothR0(r25, g_r0_smoothed);
   live::Estimates& est = live::get();
-  est.r0Ohm  = g_r0_smoothed;
   est.sohPct = est::sohRatioPct(g_r0_smoothed, rNew);
   LOG("SOH:", est.sohPct, "% = Rnew", rNew * 1000.0f, "/ R25", g_r0_smoothed * 1000.0f,
       "mOhm (crank #", m.seq, ": Rint", m.r_int * 1000.0f, "mOhm at", m.temp_c,
@@ -336,6 +338,19 @@ void setup() {
   // line - a revert, an unconfirmed boot, NVS missing, or nothing pending -
   // printed by exactly one boot (Ota.h, bootReport).
   LOG(ota::bootReport());
+  /* ---- why the board last reset, while the evidence is still there -------- *
+   * ⚠️ HERE, BEFORE BLE.begin() AND BEFORE ANYTHING ELSE OF OURS RUNS. The
+   * breadcrumbs in RTC memory describe the last death - which task the
+   * watchdog found starved, which step of loop() and of the sampler pass,
+   * whether a phone was connected and how long after its bulk request - and
+   * the panic handler's core dump sits on its partition. Ble::begin packs
+   * DeviceInfo exactly once, so the report must exist by then; and the first
+   * crash::loopFed() below would otherwise overwrite the crumbs it is about
+   * to read. The board on the car resets ~11 s after every sync and three
+   * diagnoses could not be told apart from the link data; this is what makes
+   * the next one a reading instead of a guess (CrashReport.h).
+   * ----------------------------------------------------------------------- */
+  crash::bootReport();
   StatusLed.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);   // RGB LED starts off
 
   LOG();
@@ -679,7 +694,11 @@ static void pollEstimators() {
             ocvMethodName(ocv.method), "); learning");
         g_soc.learn(socTrue, tAvg);
         g_trip_open = false;
+        // An NVS write on loopTask: named in the crumbs so a watchdog death
+        // here reads SocStore, not Estimators (CrashReport.h).
+        crash::loopPhase(crash::LP_SocStore);
         socstore::saveNow(g_soc, Store.epochNow());
+        crash::loopPhase(crash::LP_Estimators);
       }
 
       // ⚠️ RE-ANCHOR WHENEVER THE ANSWER IMPROVES, NOT ONCE PER REST. The
@@ -808,7 +827,9 @@ static void pollEstimators() {
     live::endRawWrite(rs);
   }
 
+  crash::loopPhase(crash::LP_SocStore);      // the ten-minute NVS save lives in here
   socstore::poll(g_soc, Store.epochNow());
+  crash::loopPhase(crash::LP_Estimators);
 
   // Everything from here on acts on THIS pass's reading: a crank evaluated
   // against it, a capture mode chosen by it, a transition seen in it.
@@ -872,9 +893,24 @@ static void pollEstimators() {
 }
 
 void loop() {
-  BLE.poll();            // BLE housekeeping (advertising restart, STATUS notify)
+  /* ---- the breadcrumbs the watchdog reads at death (CrashReport.h) -------- *
+   * ⚠️ THE FEED STAMP FIRST, THEN A PHASE BEFORE EVERY STEP, Idle AFTER THE
+   * LAST. enableLoopWDT() feeds the real watchdog between passes; this stamp
+   * is the same fact in RTC memory, so the ISR can tell "loopTask stopped
+   * feeding" from "IDLE0 was starved while loopTask kept its cadence" - the
+   * two hypotheses the live data could not separate. The phase names the
+   * step a 10 s stall was in. A step added here without a phase before it is
+   * reported under the previous step's name; test/mainwiring_vectors.cpp
+   * pins the order. These are single stores; they cost nothing measurable.
+   * ----------------------------------------------------------------------- */
+  crash::loopFed();
+  crash::loopPhase(crash::LP_BlePoll);
+  BLE.poll();            // BLE housekeeping (advertising restart, STATUS notify); names its own sub-steps
+  crash::loopPhase(crash::LP_Estimators);
   pollEstimators();      // car state, coulomb counting, sample-rate policy
+  crash::loopPhase(crash::LP_Console);
   Console.poll();        // serial command line; non-blocking
+  crash::loopPhase(crash::LP_TempSense);
 
   /* ---- the temperature every estimator uses, read WHATEVER `mon` SAYS ----- *
    * ⚠️ IT WAS INSIDE THE monitorEnabled BLOCK BELOW (W1-054). `mon off` is
@@ -912,6 +948,7 @@ void loop() {
 
   // `mon off` pauses the background PRINTING so command output stays readable,
   // and `led r|g|b` takes the pins so StatusLed must stand down while it does.
+  crash::loopPhase(crash::LP_Monitor);
   if (Console.monitorEnabled()) {
     // ⚠️ AdcSense.poll() is skipped while the Sampler owns the ADC. Two callers
     // driving the same SPI bus corrupts frames, and the Sampler already has
@@ -921,9 +958,12 @@ void loop() {
     if (!Sampler.running()) AdcSense.poll();
     Monitor.poll();      // the status block AdcSense.poll() used to print, from the Sampler
   }
+  crash::loopPhase(crash::LP_FlashHold);
   applyFlashHold();      // may the log touch the flash this pass? Decided BEFORE poll()
+  crash::loopPhase(crash::LP_StorePoll);
   Store.poll();          // one slow-log row every log interval (RAM while held)
 
+  crash::loopPhase(crash::LP_StatusLed);
   if (!Console.ledOverride())
     StatusLed.update();  // system state -> RGB LED (also drives LEDInterface)
 
@@ -932,7 +972,10 @@ void loop() {
   // which differs from confirmCriteria's - see Ota.h. Sampler.snapshot().samples
   // counts since the last resetWindow(), so an operator `window reset` only
   // delays confirmation by ~70 s; it cannot confirm early. Cheap once confirmed.
+  crash::loopPhase(crash::LP_OtaHealth);
   ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline());
 
+  crash::loopPhase(crash::LP_Yield);
   delay(20);             // yield to the BLE stack
+  crash::loopPhase(crash::LP_Idle);
 }

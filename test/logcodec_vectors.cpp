@@ -74,6 +74,25 @@ int main() {
   eq("-400 C clamps to -32767, never to the sentinel", encodeCentiC(-400.0f), -32767);
   eq("kLogTempNone is INT16_MIN", kLogTempNone, -32768);
 
+  std::puts("\n-- encodeSocPermille: the soc field, tenths of a percent --------------");
+  // ⚠️ THIS CONVERSION RAN IN NO TEST ON EITHER SIDE (re-audit round 2). It
+  // was inline in Store::buildRow, and test/wire_vectors.cpp built its
+  // logSamplesSoc rows from hand-written permille, so a *100 for *10 kept
+  // every suite green. The golden rows are now built through this function.
+  eq("not anchored -> 0xFFFF (not computed), whatever the number", encodeSocPermille(false, 50.0f), 0xFFFF);
+  eq("anchored NaN -> 0xFFFF", encodeSocPermille(true, NAN), 0xFFFF);
+  eq("anchored +inf -> 0xFFFF", encodeSocPermille(true, INFINITY), 0xFFFF);
+  eq("0 % -> 0 (a real reading, not 'not computed')", encodeSocPermille(true, 0.0f), 0);
+  eq("12.5 % -> 125", encodeSocPermille(true, 12.5f), 125);
+  eq("50 % -> 500", encodeSocPermille(true, 50.0f), 500);
+  eq("95.5 % -> 955", encodeSocPermille(true, 95.5f), 955);
+  eq("100 % -> 1000", encodeSocPermille(true, 100.0f), 1000);
+  eq("rounds to nearest: 66.66 % -> 667", encodeSocPermille(true, 66.66f), 667);
+  eq("rounds to nearest: 33.34 % -> 333", encodeSocPermille(true, 33.34f), 333);
+  eq("-3 % clamps to 0", encodeSocPermille(true, -3.0f), 0);
+  eq("104 % clamps to 1000", encodeSocPermille(true, 104.0f), 1000);
+  eq("no finite input reaches the sentinel", encodeSocPermille(true, 1e9f), 1000);
+
   std::puts("\n-- Store.cpp is Arduino-bound; pin that the row uses the codec --------");
   {
     const std::string row = functionBody("src/Store.cpp", "bool StoreClass::buildRow(");
@@ -83,6 +102,9 @@ int main() {
           row.find(": 0;") == std::string::npos, true);
     boolv("i_da comes from logcodec::encodeDeciAmps", row.find("logcodec::encodeDeciAmps(") != std::string::npos, true);
     boolv("...and the truncating `a.amps * 10.0f` cast is gone", row.find("a.amps * 10.0f") == std::string::npos, true);
+    boolv("soc comes from logcodec::encodeSocPermille(soc_anchored_, soc_pct_)",
+          row.find("logcodec::encodeSocPermille(soc_anchored_, soc_pct_)") != std::string::npos, true);
+    boolv("...and the inline `* 10.0f` permille arithmetic is gone", row.find("* 10.0f") == std::string::npos, true);
   }
 
   std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "all vectors pass", fails, fails == 1 ? "" : "s");

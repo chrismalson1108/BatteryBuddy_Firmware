@@ -235,6 +235,9 @@ struct DeviceInfoInputs {
   uint8_t  mac[6];                      // the deviceId
   uint16_t sampleRateHz;
   uint16_t crankCapacity;               // kCrankCapacity, the RAM ring
+  // The crash report, bytes 16-29: crash::packDeathReport (src/CrashReport.h)
+  // writes these 14; all zero reads as "firmware before 0.29" on the phone.
+  uint8_t  death[14];
 };
 
 inline void packDeviceInfo(const DeviceInfoInputs &in, uint8_t *b) {
@@ -252,6 +255,14 @@ inline void packDeviceInfo(const DeviceInfoInputs &in, uint8_t *b) {
   memcpy(b + 6, in.mac, 6);              // deviceId, 6 bytes
   put_u16(b, 12, in.sampleRateHz);
   put_u16(b, 14, in.crankCapacity);
+  // ⚠️ BYTES 16-29 WERE SPARE AND NOW CARRY WHY THE BOARD LAST RESET. Every
+  // firmware before 0.29 sent zeros here and the app read only 0-15 (codec.ts
+  // decodeDeviceInfo), so an old app ignores them and a new app reads byte 17
+  // == 0 as "not reported" - the kFlagPresent bit is set unconditionally on
+  // 0.29+ (the published 0.28.0 has no crash report). Static for the boot, read on every connect: the right cadence for
+  // a last-death record. Layout in CrashReport.h (crash::Report); the CRC at
+  // 30-31 does not move.
+  memcpy(b + 16, in.death, 14);
   seal(b, SIZE_DEVICE_INFO);             // CRC at 30..31
 }
 
@@ -302,8 +313,9 @@ inline uint8_t telemetryFlags(uint8_t carState, float volts, bool cranking,
   if (known) {
     flags |= car::telemetryFlags((car::State)carState);
   } else if (isfinite(volts)) {
-    // Unknown (or a byte this build does not name): today's voltage fallback.
-    flags |= (volts > 13.2f) ? (uint8_t)(TF_CHARGING | TF_ENGINE_RUNNING) : TF_AT_REST;
+    // Unknown (or a byte this build does not name): today's voltage fallback,
+    // on the classifier's own charging threshold rather than a second literal.
+    flags |= (volts > car::Thresholds().chargingVolts) ? (uint8_t)(TF_CHARGING | TF_ENGINE_RUNNING) : TF_AT_REST;
   }
   if (cranking)    flags |= TF_CRANK_IN_PROGRESS;
   if (socValid)    flags |= TF_SOC_VALID;

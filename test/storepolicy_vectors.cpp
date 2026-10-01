@@ -149,6 +149,57 @@ int main() {
     eq("kMaxLogRows is the 10,000-row ring",                    kMaxLogRows, 10000);
   }
 
+  std::puts("\n-- ...and which rows an append actually destroys -------------------");
+  {
+    // ⚠️ logBaseHolds REFUSED ON ANY HEAD MOVEMENT, AND A FULL RING MOVES ON
+    // EVERY ROW. Once the 10,000-row ring has wrapped, one append during a
+    // Samples transfer failed the rest of it - Probe or Send - and during the
+    // 10 s rest/drive capture a transfer longer than ten seconds collided on
+    // the attempt AND its single retry, so the samples download failed for the
+    // whole capture. But an append overwrites relative rows 0..k-1 FROM THE
+    // LATCH, which are the oldest; the rows at or past the cursor are intact as
+    // long as k <= cursor. So the refusal is now exact: a read at `firstRow` is
+    // served while the rows overwritten since the latch all lie behind it.
+    const uint32_t cap = 10000;
+    std::puts("   logRowsOverwritten(base, head, used, cap)");
+    eq("full ring, base 4000, no append: 0 overwritten",           logRowsOverwritten(4000, 4000, cap, cap), 0);
+    eq("full ring, base 4000, five appends (head 4005): 5",       logRowsOverwritten(4000, 4005, cap, cap), 5);
+    eq("full ring, base 9999, three appends wrap to head 2: 3",   logRowsOverwritten(9999, 2, cap, cap), 3);
+    eq("base 0, five rows appended BEFORE the wrap: 0",           logRowsOverwritten(0, 5, 5, cap), 0);
+    eq("base 0, the ring fills to exactly cap: 0",                logRowsOverwritten(0, 0, cap, cap), 0);
+    eq("base 0, one overwrite after the wrap: 1",                 logRowsOverwritten(0, 1, cap, cap), 1);
+    std::puts("   logRowsIntactFrom(base, firstRow, head, used, cap)");
+    // k = 5 appends: rows 0..4 are gone, row 5 onward are the rows they were.
+    boolv("k=5, cursor at row 0: REFUSED (row 0 was overwritten)",    logRowsIntactFrom(4000, 0, 4005, cap, cap), false);
+    boolv("k=5, cursor at row 4: REFUSED (row 4 was overwritten)",    logRowsIntactFrom(4000, 4, 4005, cap, cap), false);
+    boolv("k=5, cursor at row 5: served (first intact row)",          logRowsIntactFrom(4000, 5, 4005, cap, cap), true);
+    boolv("k=5, cursor at row 6: served",                             logRowsIntactFrom(4000, 6, 4005, cap, cap), true);
+    boolv("k=5, cursor at row 9999 (the last latched row): served",   logRowsIntactFrom(4000, 9999, 4005, cap, cap), true);
+    boolv("no append, cursor 0: served",                              logRowsIntactFrom(4000, 0, 4000, cap, cap), true);
+    boolv("one overwrite after the wrap, cursor 0: REFUSED (as before)", logRowsIntactFrom(0, 0, 1, cap, cap), false);
+    boolv("one overwrite after the wrap, cursor 1: served (NEW)",     logRowsIntactFrom(0, 1, 1, cap, cap), true);
+    boolv("appends before the wrap never refuse (cursor 0)",          logRowsIntactFrom(0, 0, 5, 5, cap), true);
+    boolv("wrap-around count: base 9999, head 2 (k=3), cursor 2: REFUSED", logRowsIntactFrom(9999, 2, 2, cap, cap), false);
+    boolv("wrap-around count: base 9999, head 2 (k=3), cursor 3: served",  logRowsIntactFrom(9999, 3, 2, cap, cap), true);
+    // The Send pass starts at the first in-window row the Probe found, so
+    // overwrites of old out-of-window rows never matter: a sync asking for the
+    // last hour of a week-long ring starts ~9,640 rows in, and ten seconds of
+    // appends (one row) is nowhere near it.
+    boolv("Send start 9640, one append during the Probe: served",     logRowsIntactFrom(0, 9640, 1, cap, cap), true);
+    boolv("Send start 300, 250 appends (a long transfer): served",    logRowsIntactFrom(0, 300, 250, cap, cap), true);
+    boolv("Send start 300, 300 appends: served (row 300 is the first intact)", logRowsIntactFrom(0, 300, 300, cap, cap), true);
+    boolv("Send start 300, 301 appends: REFUSED - FRAME_ERROR 4, the real case", logRowsIntactFrom(0, 300, 301, cap, cap), false);
+    // A ring cleared under the transfer: the base can no longer be a slot of a
+    // not-yet-wrapped ring, and nothing the cursor names still exists.
+    boolv("base 4000, ring cleared (head 0, used 0): REFUSED at any row", logRowsIntactFrom(4000, 50, 0, 0, cap), false);
+    boolv("base 10000 (not a slot) never holds",                      logRowsIntactFrom(cap, 0, 0, cap, cap), false);
+    // The old all-or-nothing rule survives as the k == 0 case of the new one.
+    boolv("logBaseHolds true  <=> 0 rows overwritten (base 4000, head 4000)",
+          logBaseHolds(4000, 4000, cap, cap) == (logRowsOverwritten(4000, 4000, cap, cap) == 0), true);
+    boolv("logBaseHolds false <=> rows overwritten (base 4000, head 4001)",
+          logBaseHolds(4000, 4001, cap, cap) == (logRowsOverwritten(4000, 4001, cap, cap) == 0), true);
+  }
+
   std::puts("\n-- Store.cpp is Arduino-bound; pin what poll() must do -------------");
   {
     const std::string poll = functionBody("src/Store.cpp", "void StoreClass::poll()");
@@ -179,10 +230,77 @@ int main() {
     boolv("saveCrank feeds the task watchdog", save.find("esp_task_wdt_reset()") != std::string::npos, true);
     boolv("saveCrank reports 'saved in' with the erase estimate",
           save.find("saved in") != std::string::npos && save.find("estimatedEraseBlocks(") != std::string::npos, true);
+    // ⚠️ writeRow WROTE THE 12-BYTE ROW UNCHECKED AND ADVANCED THE HEADER
+    // REGARDLESS (W2-100). A failed write - a full filesystem, a bad block -
+    // still moved head/used, so the ring claimed a row whose bytes were stale
+    // (the row that slot held a lap ago) or zero padding, and a later transfer
+    // served it with a valid CRC. The saveCrank pattern: check the length,
+    // and on failure leave head/used and the header untouched, logged once.
+    const std::string wr = functionBody("src/Store.cpp", "void StoreClass::writeRow(");
+    boolv("writeRow exists", !wr.empty(), true);
+    const size_t wrCheck = wr.find("f.write((const uint8_t *)&s, sizeof(s)) == sizeof(s)");
+    const size_t wrBail  = wr.find("if (!ok)");
+    const size_t wrHead  = wr.find("l.head = (l.head + 1)");
+    const size_t wrHdr   = wr.find("writeHeader(kLogFs, l)");
+    boolv("writeRow checks the row write's length (== sizeof(s))", wrCheck != std::string::npos, true);
+    boolv("...and bails on failure BEFORE advancing head/used",
+          wrBail != std::string::npos && wrHead != std::string::npos && wrBail < wrHead
+          && wr.find("return;", wrBail) < wrHead, true);
+    boolv("...so the header is written only after a good row",
+          wrHdr != std::string::npos && wrBail < wrHdr, true);
+    boolv("...and says so on the console, once per boot (not every row)",
+          wr.find("LOG(") != std::string::npos && wr.find("log_row_fails_") != std::string::npos, true);
+    // ⚠️ THE FLASH HOLD COVERED STORE'S WRITERS AND NOT SOCSTORE'S. Store::poll
+    // rows and the clock floor stand down while a crank is plausible
+    // (KeyOn/Cranking, W2-011), but socstore::poll's ten-minute saveNow() did
+    // not: an NVS write - a page erase when the page fills - could land with
+    // the starter about to engage. The periodic save now skips while held and
+    // leaves its cadence armed, so the first pass after release saves.
+    const std::string sp = functionBody("src/SocStore.cpp", "void poll(");
+    boolv("socstore::poll exists", !sp.empty(), true);
+    const size_t spHeld = sp.find("Store.flashHeld()");
+    boolv("socstore::poll consults Store.flashHeld()", spHeld != std::string::npos, true);
+    boolv("...and returns before saveNow() while held",
+          spHeld != std::string::npos && sp.find("return;", spHeld) < sp.find("saveNow(t, nowEpoch)"), true);
+    boolv("...without re-arming the cadence (no last_save_ms_ write on that path)",
+          spHeld != std::string::npos
+          && sp.substr(spHeld, sp.find("return;", spHeld) - spHeld).find("last_save_ms_") == std::string::npos, true);
+    // The explicit save after learn() is not the periodic path and stays.
+    const std::string sn = functionBody("src/SocStore.cpp", "bool saveNow(");
+    boolv("saveNow itself is NOT gated (the explicit post-learn save stays)",
+          !sn.empty() && sn.find("flashHeld") == std::string::npos, true);
     // clearCranks deletes the file the sampler may be writing (lead decision):
     // it waits, bounded, for Sampler.inCrank() to clear.
     const std::string clr = functionBody("src/Store.cpp", "void StoreClass::clearCranks(");
     boolv("clearCranks waits on Sampler.inCrank()", clr.find("Sampler.inCrank()") != std::string::npos, true);
+    // ⚠️ THE CLEAR MUST EMPTY WHAT THE PHONE LISTS. BULK_LIST_CRANKS serves the
+    // 512-entry summary ring (W1-043), and clearCranks removed only the twelve
+    // waveform slots - so after `crank clear` the app still listed every crank.
+    // Both rings go, under the same bounded wait.
+    boolv("clearCranks removes the summary ring file too (kMetaFs)",
+          clr.find("LittleFS.remove(kMetaFs)") != std::string::npos, true);
+    boolv("...and writes it an empty header (kMetaMagic)",
+          clr.find("kMetaMagic, 0, 0}") != std::string::npos, true);
+    // ⚠️ AND SEQ MUST STAY MONOTONIC ACROSS THE CLEAR AND A REBOOT. With both
+    // rings empty the next boot would seed g_seq = 0 and hand out #1 again; the
+    // app inserts cranks by (device, seq) with INSERT OR IGNORE, so every new
+    // crank would be dropped as a duplicate. The highest seq about to be
+    // deleted is persisted to NVS as a floor BEFORE either file is removed, so
+    // a torn clear cannot lose it, and the seed honours it via highestMetaSeq().
+    const size_t floorWrite = clr.find("putUInt(kSeqFloorKey");
+    const size_t firstRemove = clr.find("LittleFS.remove(");
+    boolv("clearCranks persists the seq floor (putUInt(kSeqFloorKey ...))", floorWrite != std::string::npos, true);
+    boolv("...BEFORE the first LittleFS.remove (a torn clear keeps the floor)",
+          floorWrite != std::string::npos && firstRemove != std::string::npos && floorWrite < firstRemove, true);
+    boolv("...through the pure seed rule (store::seqSeed)", clr.find("store::seqSeed(") != std::string::npos, true);
+    boolv("...and REFUSES the clear when the floor cannot be written (no silent reseed)",
+          clr.find("floor") != std::string::npos && clr.find("NOT cleared") != std::string::npos
+          && clr.rfind("return;") > floorWrite, true);
+    const std::string hms = functionBody("src/Store.cpp", "uint32_t StoreClass::highestMetaSeq(");
+    boolv("highestMetaSeq honours the persisted floor (seq_floor_), so Sampler::begin needs no change",
+          hms.find("seq_floor_") != std::string::npos && hms.find("store::seqSeed(") != std::string::npos, true);
+    boolv("begin() restores the floor from NVS (getUInt(kSeqFloorKey ...))",
+          begin.find("getUInt(kSeqFloorKey") != std::string::npos, true);
     // The seq seed and the header repair read every slot, through the pure
     // helpers the crankslots vectors pin.
     const std::string hs = functionBody("src/Store.cpp", "uint32_t StoreClass::highestCrankSeq(");
@@ -199,8 +317,27 @@ int main() {
           oldest.find("logOldestSlot(") != std::string::npos, true);
     const std::string from = functionBody("src/Store.cpp", "size_t StoreClass::readLogFrom(");
     boolv("readLogFrom(base, firstRow, out, max) exists", !from.empty(), true);
-    boolv("readLogFrom refuses (returns 0) when the base no longer holds",
-          from.find("logBaseHolds(") != std::string::npos && from.find("return 0;") != std::string::npos, true);
+    // RE-PINNED: this used to require logBaseHolds(), the all-or-nothing rule
+    // that refused the rest of a transfer on ANY append to a full ring. The
+    // rule changed by design (see the logRowsIntactFrom vectors above): refuse
+    // only when a row the cursor has not yet consumed was overwritten.
+    boolv("readLogFrom refuses (returns 0) only when a row at or past the cursor was overwritten",
+          from.find("logRowsIntactFrom(") != std::string::npos && from.find("return 0;") != std::string::npos
+          && from.find("logBaseHolds(") == std::string::npos, true);
+    // The BLE pump's half: the Send pass starts at the FIRST in-window row the
+    // Probe found, not at row 0, so an overwrite of an old out-of-window row
+    // never refuses anything; FRAME_ERROR 4 is kept for the real case.
+    const std::string pump = functionBody("lib/Ble/src/Ble.cpp", "static bool pumpBulk() {");
+    boolv("lib/Ble/src/Ble.cpp pumpBulk() readable", !pump.empty(), true);
+    boolv("the Probe records the first in-window row (first_in_window)",
+          pump.find("first_in_window") != std::string::npos
+          && pump.find("first_in_window") < pump.find("case BulkXfer::Phase::Header:"), true);
+    boolv("...and the Send pass starts there, not at row 0",
+          pump.find("g_xfer.row    = g_xfer.first_in_window;") != std::string::npos
+          && pump.find("g_xfer.row    = 0;") == std::string::npos, true);
+    boolv("FRAME_ERROR 4 is still sent for the real case (logStillAt)",
+          pump.find("logStillAt(g_xfer.row)") != std::string::npos
+          && functionBody("lib/Ble/src/Ble.cpp", "static bool logStillAt(").find("BULK_ERR_LOG_MOVED") != std::string::npos, true);
     const std::string rl = functionBody("src/Store.cpp", "uint16_t StoreClass::readLog(");
     boolv("readLog keeps its signature for today's callers", !rl.empty(), true);
     boolv("readLog and readLogFrom read rows through ONE helper (readLogAt)",

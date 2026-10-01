@@ -92,7 +92,7 @@ CH0 is current, CH1 is voltage.
 - RGB LED1 common cathode, 270 Ω ballast, anodes on **GPIO26 / GPIO13 / GPIO16**
   as nets R / G / B — **but `main.cpp` drives R = 16, G = 26, B = 13**, rotated by
   one, because driving them as named produced the wrong colours (see the comment
-  above `PIN_LED_R` in `src/main.cpp`, about lines 77-89). `PIN_LED_R/G/B` do
+  above `PIN_LED_R` in `src/main.cpp`; search for the symbol, line numbers drift). `PIN_LED_R/G/B` do
   **not** match the schematic's net names; that is deliberate, not a bug to fix
   without the board in hand ⚠️
 - SYNC/RESET pulled high through R12 10 kΩ, so reset is the SPI command ✓

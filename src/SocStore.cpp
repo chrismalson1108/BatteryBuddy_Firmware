@@ -6,6 +6,7 @@
 #include <math.h>
 #include <Arduino.h>
 #include <Log.h>
+#include "Store.h"   // Store.flashHeld() - the crank-plausible flash hold poll() honours
 
 namespace socstore {
 
@@ -185,6 +186,15 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   // hour. Losing the number costs ten minutes of counting; losing the anchor
   // costs a night in the driveway.
   if (!t.anchored() && restored_ && snap_.anchored) return;
+
+  // ⚠️ NOT WHILE STORE HOLDS FLASH. Store::poll's rows and the clock floor
+  // already stand down while a crank is plausible (KeyOn/Cranking, W2-011);
+  // this writer did not, so the ten-minute save could commit NVS - a page
+  // erase when the page fills - with the starter about to engage. Return
+  // WITHOUT touching last_save_ms_: the cadence stays elapsed, so the first
+  // pass after the hold releases saves. The explicit saveNow() after learn()
+  // is not this path and is not gated.
+  if (Store.flashHeld()) return;
 
   if (last_save_ms_ && (now - last_save_ms_) < kSaveIntervalMs) return;
 

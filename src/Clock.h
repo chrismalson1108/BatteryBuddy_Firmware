@@ -13,7 +13,7 @@
 // anchor plus slept-duration accounting reimplements it with more ways to be
 // wrong.
 //
-// ⚠️ THE WROOM-32E HAS NO 32.768 kHz CRYSTAL, so the RTC runs off an internal
+// ⚠️ THE WROOM-32D (AND -32E) HAS NO 32.768 kHz CRYSTAL, so the RTC runs off an internal
 // RC oscillator at roughly +/-2-5% and drifts with temperature - under a car
 // bonnet, a lot. That is up to ~30 minutes a day, which is useless for
 // timestamping an overnight rest on its own. The phone is therefore the
