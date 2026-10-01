@@ -1,11 +1,30 @@
 # Plan: continuous estimation, power, provenance
 
+> **Historical plan, written 2026-09-25. What shipped: see the table below.**
+> Sections further down are the plan as written and still speak in the future
+> tense about things that have since been built (or deliberately not built). Read
+> the code, not this file, to learn what the board does today.
+
 Scope: make the board measure SOC / SOH / EOL continuously and accurately, stop
 it flattening the battery it is monitoring, carry every number to the phone with
 its provenance, and let a second method be compared against the team's own.
 
-Written 2026-09-25. Nothing here is built yet except §3.1 (`src/Estimate.h`,
-validated on the host by `test/estimate_vectors.cpp`).
+Written 2026-09-25. When it was written, nothing was built except §3.1
+(`src/Estimate.h`, validated on the host by `test/estimate_vectors.cpp`).
+
+### What shipped (checked against the code on 2026-10-01, firmware 0.27.1)
+
+| Plan item | Status | Where / note |
+|---|---|---|
+| §3.1 estimators | **Shipped** | `src/Estimate.h`, `test/estimate_vectors.cpp` |
+| §3.2 continuous SOC, `LogSample.soc` populated | **Shipped** (log field since 0.25.0, commit `a8877c5`) | `src/Soc.h`; `Store.cpp` writes `soc` from the tracker (tenths of a percent), `0xFFFF` while it has no anchor |
+| §3.2 persist SOC / gains / trip accumulators | **Shipped** | `src/SocStore.cpp`, NVS namespace `bbsoc`, saved at most every `kSaveIntervalMs` (600 s) and after `learn()` |
+| §2 car state machine | **Shipped as a classifier only** | `src/CarState.h` exists and classifies. The **duty cycling is designed but DISABLED**: `dutyFor()` returns "continuous" for every state because STANDBY made the ADC read zeros; the intended policy is kept as `dutyForWhenProven()`. **Do not read the 50 / 250 SPS table in §2 as shipped.** |
+| OCV windows (CDR three-window extrapolation) | **Shipped** | `src/OcvWindows.h`, guarded by `looksLikeRelaxation()` |
+| §6.5 archive instead of delete | **Shipped, in the app** | app repo `src/db/index.ts` (`archiveVehicle`, `unarchiveVehicle`, `listArchivedVehicles`), not firmware |
+| §8 item 3, shunt value | **Assumed, unverified** | 100 µΩ in `src/Calib.h` (`kDefaultShuntOhms`), chosen 2026-09-24, not measured. Not "unknown", and not "confirmed" |
+| §3.3 SOH / EOL on device | **Verify before listing** | Not claimed here; read `src/main.cpp` and `src/Estimate.h` for what the gate is today |
+| §3.4 methods side by side, §4 RTC timekeeping, §5 BLE contract v3, §7 staging | **Not audited here** | Treat as plan, not status |
 
 ---
 
@@ -42,6 +61,9 @@ COP) are **both unconnected on V1**.
 | `CRANKING` | V dip ≥ 0.5 V and abs(I) over threshold | 3906 SPS | awake | waveform + R0 |
 | `CHARGING` | V > 13.2 V | 3906 SPS | awake, BLE fast | coulomb, sync, heavy work |
 | `RUNNING_NOT_CHARGING` | engine ran, V < 13.0 V | 250 SPS | awake | **alternator fault alert** |
+
+**⚠️ Not built, and the reasoning below is therefore untested on hardware: the
+50 / 250 SPS policy is disabled (see the status table above).**
 
 **⚠️ Why dropping to 50 SPS while parked does not lose the crank.** A crank is
 preceded by a human turning a key: ACC comes on, loads step, and the starter
@@ -81,7 +103,7 @@ read 100% SOH — that is the definition of the scale. Measured:
 2160 is `K₂₅` from the coulomb slide three pages earlier. Both are implemented
 (`RNewMethod`) so the comparison stays available on real data.
 
-### 3.2 To build — continuous SOC
+### 3.2 Continuous SOC — **built** (see the status table; text below is the original plan)
 
 Per the CDR's coulomb flowchart, on the device, every 60 s:
 `A_chg`/`A_dsg` accumulated from the sampler · `T_avg`, `I_avg` over the window ·
@@ -95,7 +117,7 @@ Error learning on car-off: predict OCV from the three recovery windows,
 Persist SOC, the LUT and the trip accumulators to NVS — a monitor that forgets
 its coulomb count every reboot is a monitor with no coulomb count.
 
-### 3.3 To build — SOH / EOL on device
+### 3.3 To build — SOH / EOL on device (verify before listing as shipped)
 
 R0 per crank via `normaliseR0` → `smoothR0` → `sohFromR0`. Gate exactly as the
 CDR says: SOC > 70%, T > 0 °C, rest > 8 h. EOL from the filtered dR0/day.
@@ -155,6 +177,10 @@ start being *shown*.
 
 ## 6.5 Nothing is ever deleted — measurements are archived
 
+**Shipped in the app** (`archiveVehicle` in the app repo's `src/db/index.ts`
+replaced the user-facing delete). The text below is the plan as written; "today"
+in it means 2026-09-25, before that landed.
+
 **⚠️ TODAY, DELETING A VEHICLE DESTROYS EVERY MEASUREMENT IT EVER TOOK.**
 `deleteVehicleDeep` issues seven `DELETE FROM` statements — waveforms,
 crank_events, samples, sample_rollups, soc_state, ocv_readings, devices — then
@@ -193,7 +219,7 @@ stated so nobody mistakes them for the above:
 3. SOC on device, `LogSample.soc` populated, NVS persistence
 4. SOH/EOL on device with method tagging
 5. Contract v3, app decode, schema, sync
-5b. Archive-not-delete (§6.5) — schema, DB layer, UI, sync
+5b. Archive-not-delete (§6.5) — schema, DB layer, UI, sync — **shipped in the app**
 6. App screens: live state, SOC/SOH/EOL with method comparison, versions
 7. Validate against real cranks and a real overnight rest
 
@@ -201,6 +227,8 @@ stated so nobody mistakes them for the above:
 
 1. **R_new** — confirm the derived `(V_rest−7.2)/CCA` as primary (§3.1).
 2. **32.768 kHz crystal on V1?** Decides whether timestamps survive sleep (§4).
-3. **Shunt value** — still unknown, so every current, and therefore every
-   coulomb count, is unscaled. This blocks quantitative SOC validation.
+3. **Shunt value** — 100 µΩ is **assumed, unverified** (chosen 2026-09-24, in
+   `src/Calib.h`), so every current, and therefore every coulomb count, carries
+   that uncertainty on top of the never-zeroed amplifier offset. This blocks
+   quantitative SOC validation.
 4. **Accept the remote-start gap** (§2), or never sleep and spend the 9.4 Ah?

@@ -1,25 +1,50 @@
-# Senior Design 2336 - Battery Buddy
+# Senior Design 2336 - Battery Buddy firmware
 
-ESP32 firmware, built with PlatformIO + the Arduino framework.
+The firmware for the BatteryBuddy V1 board: an ESP32 in a car's engine bay that
+measures a 12 V lead-acid battery's voltage, current and temperature and serves
+them over BLE to the Expo app (`chrismalson1108/BatteryBuddy`). PlatformIO +
+the Arduino framework. Current version: `src/Version.h`.
+
+The measurement is the point. A **TI ADS131M02** samples voltage and current
+**simultaneously**, so `R = dV/dI` during a crank is a real measurement and not
+timing error, and every figure the board publishes carries a qualifier. Read
+[`CLAUDE.md`](CLAUDE.md) before changing anything that produces a number.
 
 ## Repo layout
 
 ```
-platformio.ini     one env (batterybuddy)
+platformio.ini        one env (batterybuddy); extra_scripts run the pre-build guards
+partitions_ota.csv    dual OTA: two 1.5 MiB app slots + 896 KB LittleFS + NVS
 lib/
-  Log/             tiny variadic Serial logger
+  Ble/                the GATT server and the byte-exact wire codec (the contract)
+  Fault/              one shared "is anything wrong" flag (drives the red LED)
+  Log/                tiny variadic Serial logger
 src/
-  main.cpp         entry point + config constants  (skeleton)
-docs/              (empty)
+  main.cpp            pin map, config constants, setup() wiring, loop()
+  AdcSense  Calib  VoltScale   the ADS131M02 front end and its calibration
+  Sampler  Store  CrankSlots   continuous acquisition, crank capture, flash storage
+  TempSense           P3T1755 board-temperature sensor
+  Soc  SocStore  Estimate  OcvWindows  RestWindow  CarState   the estimators (pure maths)
+  Live                the latest estimates, shared between loop() and BLE
+  Clock  Ota          wall-clock time; over-the-air update
+  Console  Monitor    serial command line; the serial status block
+  StatusLed  LEDInterface   the RGB status LED
+  Version.h           the firmware version, in one place
+test/                 *_vectors.cpp - the host suites (see below)
+scripts/              run_host_tests.sh, the pre-build guards, the release scripts
+docs/                 HARDWARE_FINDINGS, STORAGE_POLICY, PLAN_ESTIMATORS_AND_POWER
+.github/workflows/    firmware-test.yml (every PR), firmware-release.yml (publish)
 ```
 
-Pins and config are `constexpr` at the top of [`src/main.cpp`](src/main.cpp) - edit those first.
+The pin map and the config constants live in [`src/main.cpp`](src/main.cpp)
+(the pin constants from about line 87), not in the module headers - edit those
+first. `StatusLed`, `TempSense` and `AdcSense` are handed their pins by `setup()`.
 
-## Build
+## Build, flash, monitor
 
 ```bash
-pio run              # build
-pio run -t upload    # flash
+pio run              # build; watch the flash percentage in the output
+pio run -t upload    # flash over USB
 pio device monitor   # serial console
 ```
 
@@ -27,23 +52,70 @@ The flash / monitor port is auto-detected - just have one ESP plugged in. With
 multiple serial devices attached, pass `--upload-port COMx` / `-p COMx` or set
 `upload_port` / `monitor_port` in `platformio.ini`.
 
-**Scaffold status:** `main.cpp` is a stub - it just blinks the onboard LED and
-logs on boot.
+The first flash after any change to `partitions_ota.csv` must be over USB: a
+partition table cannot arrive through the OTA mechanism it defines. A
+USB-flashed image is also **not** covered by the three-boot OTA rollback (see
+`docs/STORAGE_POLICY.md`).
 
-## Building locally
+## Tests - run these before you push
+
+```bash
+scripts/run_host_tests.sh
+```
+
+That one command is the gate. It needs only `g++` and `python3` - no board, no
+PlatformIO - and runs:
+
+1. every `test/*_vectors.cpp` (built with `g++ -std=gnu++17 -O1 -Wall -Wextra
+   -I src -I lib`, run from the repo root);
+2. every `scripts/test_*.py`, run as a script from the repo root;
+3. a `-std=gnu++11 -fsyntax-only` compile of every pure header, because the
+   **board builds as gnu++11** and the host suites do not - a C++14/17 feature
+   in a header passes every suite and then fails the ESP32 compile.
+
+There is no `pio test` environment; do not look for one. The suites cover the
+pure code (estimators, car state, crank slots, the CRC and bulk packing, voltage
+scaling). `Ble.cpp`, `Store.cpp` and `Ota.cpp` are bound to Arduino and have host
+coverage only for what has been extracted into a pure header, so a green run
+does not mean the board works - only flashing it does.
+
+### Building locally
 
 ```bash
 python3 -m venv /tmp/pioenv && /tmp/pioenv/bin/pip install platformio
 /tmp/pioenv/bin/pio run -e batterybuddy
 ```
 
-⚠️ **Do this before pushing firmware.** Homebrew's Python refuses a global
-`pip install` (PEP 668), so PlatformIO goes in a venv — that one line is the
+**Do this before pushing firmware.** Homebrew's Python refuses a global
+`pip install` (PEP 668), so PlatformIO goes in a venv - that one line is the
 whole reason two builds were merged broken and found by CI five minutes later.
 A local build is seven seconds and catches everything the host vectors and the
 pre-build guards structurally cannot: ambiguous types, redefinitions,
 declaration order, and anything else that needs a real compiler.
 
-The guards catch what a compiler would not say clearly (`check_ascii.py`,
-`check_decl_order.py`) and the host vectors cover the maths. Neither replaces
-compiling.
+The pre-build guards catch what a compiler would not say clearly
+(`check_ascii.py`, `check_decl_order.py`) and the host vectors cover the maths.
+Neither replaces compiling.
+
+## What a merge does
+
+⚠️ **Merging to `main` publishes a STABLE release that every phone running the
+app is offered.** `firmware-release.yml` builds the firmware and uploads it to
+the `stable` channel when a push to `main` touches firmware code, as long as
+`src/Version.h` was bumped (the version gate refuses an unchanged version).
+
+So every change arrives as a **pull request**, never a push to `main`.
+`firmware-test.yml` builds the firmware and runs `scripts/run_host_tests.sh` on
+every PR, and publishing waits for the same job. Nobody should merge a PR whose
+`test` check is red or missing.
+
+Bump `src/Version.h` whenever behaviour the app can observe changes, and say in
+the PR what the app has to do to match.
+
+## The wire contract
+
+`lib/Ble/src/Ble.cpp` and the app's `src/device/contract.ts` are one byte-exact
+protocol written in two languages. Change an offset, size or opcode in one and
+the other misreads - a CRC failure if you are lucky, plausible garbage if not.
+Prefer a spare byte so older firmware still decodes, and update the app's
+vector tests in the same change.
