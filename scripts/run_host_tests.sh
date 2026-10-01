@@ -87,7 +87,7 @@ for h in src/Estimate.h src/OcvWindows.h src/RestWindow.h src/VoltScale.h \
          src/CrankRecord.h src/CrankGate.h src/CrankAnalysis.h \
          src/StorePolicy.h src/ClockMath.h src/OtaPolicy.h src/Crc32.h \
          src/LogSample.h src/LogCodec.h src/CrankLayouts.h \
-         lib/Ble/src/Wire.h lib/Ble/src/Opcodes.h lib/Ble/src/BulkStage.h; do
+         lib/Ble/src/BleWire.h lib/Ble/src/Opcodes.h lib/Ble/src/BulkStage.h; do
   [ -e "$h" ] || continue
   n11=$((n11 + 1))
   if printf '#include "%s"\n' "$ROOT/$h" \
