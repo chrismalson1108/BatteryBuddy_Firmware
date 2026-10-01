@@ -371,6 +371,94 @@ B1 needs S1 (flash owner) to write safely, so it lands with or after S1. B3 is
 app-only and can ship first, over the air. 0.29.0's crash crumbs (S9) feed B1's
 BOOT event; keep them.
 
+## Part 6 - Capture coverage: board -> app screen -> phone DB -> cloud DB
+
+Requirement (Chris, 2026-10-01): everything the board can tell us and everything
+the app experiences is (a) shown in the app, (b) stored on the phone, and (c)
+stored in the cloud database, so any failure can be traced afterwards. The only
+accepted gap is what physically cannot be recorded (e.g. a power cut mid-crash).
+
+Audit 2026-10-01, read-only, app JS build 38 (BatteryBuddy 7e9728b) against
+firmware 0.28.0 BleWire.h. Paths are app paths.
+
+### Fully covered end to end (shown, phone, cloud)
+Crank summaries (all fields and flags), waveforms, log samples and hourly
+rollups, RawState accumulators (trip, gains, OCV fields, park values,
+stateSavedAt, reboots, ratedCca, capacityAh, minFreeHeap), Status reset reason /
+uptime / heap (devices + link_events), DeviceInfo firmware and hardware,
+link_events, location points, alerts.
+
+### C1. On the wire, decoded, but never stored (lost when the screen closes)
+- RawState car state (byte 3) - the only lasting record of "engine running, not
+  charging" (a dead alternator). Not in recordEstimatorState (db/index.ts:1547-1553).
+- Telemetry: device SoC/SoH, flags (engine, charging, at rest, cranking, time
+  synced, config valid), netAh, crankCount - live only. Engine/charging state over
+  time is lost.
+- RawState resting (92), restedS (96-99), version byte (0).
+- DeviceInfo contractVersion, flashMb, sampleRateHz, crankCapacity (store.ts:1228
+  upserts only firmware/hardware).
+- Config calibrationComplete (byte 28 bit 2) - no column.
+- OTA status frames - live only.
+Fix: an `estimator_state` / telemetry-summary column for each (or a compact
+`device_state_log` row per sync and on every flag/car-state change), plus cloud
+columns and the push.
+
+### C2. Stored on the phone but never pushed to the cloud
+- `device_calibration` - the whole Config snapshot. The cloud table exists
+  (migration 20261001170000, applied 2026-10-01) but sync.ts never pushes it.
+  Highest value: it holds zero counts, CRC-bad and reinit counters.
+- `devices.zeroed` - no cloud column (sync.ts:690).
+- `estimator_state.flags` - only park_rest_net is pushed; estimatorsRan is not
+  (sync.ts:735).
+- `ocv_readings.soc_method` (sync.ts:952), `devices.last_raw_state_error`,
+  `soc_state` - local by design; revisit.
+- `devices.js_build` - the cloud column exists and no app build writes it.
+
+### C3. On the wire but never decoded
+Nothing meaningful (Config 36-37 always zero; OTA frame has no error text).
+
+### C4. App failures with no record anywhere (feeds Part 5, B3)
+1. JS exceptions and render crashes - no ErrorBoundary or global handler in src/.
+2. Telemetry decode errors and monitor errors - dropped silently
+   (bleTransport.ts:242, 246); a contract mismatch looks like stale data.
+3. Waveform misses and bulk refusal codes - in-memory count only (store.ts:834-836).
+4. Bulk "timed out" / "stalled" - autoSyncError, memory only (store.ts:673).
+5. OTA failures - component state only (firmware.tsx:192, 225-234).
+6. Cloud push failures - cloudError, memory only (store.ts:1068).
+7. Swallowed: reportDurableToDevice (sync.ts:1241), calibration snapshot write
+   (store.ts:1340-1341), link-event writes (.catch(() => {}), store.ts:1192).
+8. GATT timeouts are recorded ONLY when they drop the link (link_events reason
+   app-timeout:<op>, bleTransport.ts:309).
+
+### C5. Cloud sync that can fail silently
+1. Pulls of batteries, devices, alerts read `{ data }` without the error
+   (sync.ts:306, 342, 411); an RLS refusal looks like "nothing to restore". The
+   waveform pull returns null on any error (sync.ts:229-233).
+2. Tombstones: `.update({deleted_at}).eq('id')` (sync.ts:1069-1073) clears the
+   local tombstone on "no error", but an RLS-filtered update affects 0 rows with
+   no error - a deleted vehicle can come back.
+3. A refused row blocks its watermark and is re-sent every 60 s forever; the only
+   sign is the in-memory cloudError. (The 20261001* migrations that build 38's new
+   columns needed WERE applied on 2026-10-01, so that cause is closed.)
+4. Every failure is summed into one `skipped` string and only the first non-
+   transport message is shown (sync.ts:1255-1258); anything that looks like a
+   dropped link reads as "will retry".
+
+### Fix plan (app-side unless noted; all over the air plus cloud migrations)
+1. B3 `app_events` table (Part 5) catching every item in C4, pushed to the cloud.
+2. Push `device_calibration`; add and push `devices.zeroed`, `js_build`,
+   estimator flags.
+3. Persist C1: car state and telemetry flags on change, device SoC/SoH, rest
+   fields, DeviceInfo capabilities, OTA outcomes.
+4. C5: check every pull's error; verify a tombstone update affected a row; record
+   each refused push in app_events with its reason; show per-table sync health on
+   Diagnostics.
+5. Board side, after S1: the event journal (B1) so failures the phone cannot see
+   are stored on the board and pulled like cranks.
+
+Revisit this part after the cloud session's 0.29.0 / app work lands (it changes
+DeviceInfo bytes 16-29 and the app's store.ts), then re-run this audit.
+
 ## Closed
 
 - (none yet)
