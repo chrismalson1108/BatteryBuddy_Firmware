@@ -118,10 +118,19 @@ class StoreClass {
   void releaseScratchHold() { scratch_busy_ = false; }
   void clearCranks();
 
-  // Highest seq ever written to flash. The Sampler seeds its counter from this
-  // so sequence numbers stay monotonic ACROSS REBOOTS - see the warning in
-  // Sampler::begin().
+  // Highest seq in the WAVEFORM ring. The Sampler seeds its counter from the
+  // max of this and highestMetaSeq() so sequence numbers stay monotonic ACROSS
+  // REBOOTS - see the warning in Sampler::begin().
+  // ⚠️ OVER EVERY SLOT, NOT THE HEADER'S `used` OF THEM. The first-ever crank,
+  // torn between the record write and the header write by a brownout, left
+  // slot 0 holding #1 under a header saying used = 0; the scan stopped at
+  // used and the next start became #1 again (W2-025). begin() also repairs
+  // `used` from the slots at mount, so crankCount() tells the phone the truth.
   uint32_t highestCrankSeq() const;
+  // Highest seq in the SUMMARY ring - the one written FIRST in saveCrank, so a
+  // crank whose 32.9 KB waveform write failed or was cut short by a reset is
+  // still counted and its seq is never reused (W2-019).
+  uint32_t highestMetaSeq() const;
 
   /* ---- the crank HISTORY, separate from the waveforms ------------------- *
    * ⚠️ A CRANK IS TWO VERY DIFFERENT THINGS STUCK TOGETHER: a 96-byte summary
@@ -295,7 +304,8 @@ class StoreClass {
   uint32_t chooseWaveformSlot() const;
   /** Read a record's scalars from a SLOT index, not an age index. */
   bool readSlotMeta(uint32_t slot, CrankMeta *out) const;
-  bool appendMeta(const CrankMeta &m);
+  /** `erasesEst`, when given, accumulates store::estimatedEraseBlocks. */
+  bool appendMeta(const CrankMeta &m, uint32_t *erasesEst = nullptr);
   /** Slot indices ordered newest-seq first. Returns how many were filled. */
   uint8_t orderSlotsByAge(uint32_t *out) const;
 };

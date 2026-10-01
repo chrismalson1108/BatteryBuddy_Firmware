@@ -8,6 +8,7 @@
 
 #include <LittleFS.h>
 #include <Preferences.h>
+#include <esp_task_wdt.h>
 #include <math.h>
 #include <Log.h>
 
@@ -140,25 +141,33 @@ bool migrateCrankRing() {
   CrankRecord   *v2  = (CrankRecord *)malloc(sizeof(CrankRecord));
   uint32_t moved = 0;
   if (v1 && v2s && v3s && v4s && v2) {
-    // ⚠️ WALK THE OLD RING IN ITS OWN ORDER, NOT SLOT ORDER. A ring that has
-    // wrapped holds its oldest record at (head - used), not at slot 0, so a
-    // linear 0..31 pass would compact them into the wrong sequence - and the
-    // result still reads as 32 valid records, just with the history shuffled.
-    // Only matters once a board has taken more than 32 cranks, which is exactly
-    // when the history is worth having.
+    // ⚠️ WALK THE OLD RING IN ITS OWN ORDER, NOT SLOT ORDER, AND KEEP ONLY ITS
+    // NEWEST TWELVE. A ring that has wrapped holds its oldest record at
+    // (head - used), not at slot 0, so a linear 0..31 pass would compact them
+    // into the wrong sequence - and the result still reads as valid records,
+    // just with the history shuffled. And the old rings were 32 deep where the
+    // new one holds kMaxCranksOnDisk: the first version of this loop walked
+    // from the oldest and wrote every record it met, so a 30-record v3 ring
+    // came through as 24 records in a 12-slot file - the OLDEST twelve where
+    // the reader looks, the newest in slots it never visits, `used` above the
+    // ring's depth, and every later waveform save failing for lack of space
+    // (W2-026). slots::migrationOrder picks the newest `keep`, oldest first,
+    // and is pinned by the crankslots vectors.
     // ⚠️ THE OLD RING'S CAPACITY, NOT TODAY'S. Every build that wrote a v1-v4
     // ring had kMaxCranksOnDisk = 32; commit 7bb95dd cut it to 12 in the same
     // change that grew the record, because 32 x 32.9 KB does not fit the
     // partition. Using the CURRENT constant as the modulus reads a 32-slot ring
     // as though it had 12 slots: the starting slot is wrong the moment head or
     // used exceeds 12, and every file offset after it points at the middle of
-    // some other record. It survives on a nearly-empty ring by arithmetic
-    // accident, which is the worst way for it to survive - it would have looked
-    // fine on the bench and scrambled a full one in the field.
-    const uint32_t old_cap = kOldCranksOnDisk;
-    const uint32_t first = (old_h.head + old_cap - old_h.used) % old_cap;
-    for (uint32_t k = 0; k < old_h.used && k < old_cap; ++k) {
-      const uint32_t slot = (first + k) % old_cap;
+    // some other record.
+    uint32_t order[kMaxCranksOnDisk];
+    const uint32_t n = slots::migrationOrder(old_h.head, old_h.used, kOldCranksOnDisk,
+                                             kMaxCranksOnDisk, order);
+    if (old_h.used > n)
+      LOG("Store: the old ring holds", old_h.used, "records and the new one twelve -"
+          " the", old_h.used - n, "oldest are left behind, the newest", n, "carried forward");
+    for (uint32_t k = 0; k < n; ++k) {
+      const uint32_t slot = order[k];
       const size_t off = sizeof(RingHeader) + (size_t)slot * src_size;
       if (!in.seek(off)) break;
       void *dst = (from == 1) ? (void *)v1 : (from == 2) ? (void *)v2s
@@ -192,8 +201,10 @@ bool migrateCrankRing() {
 
   if (!moved) { out.close(); LittleFS.remove(kCrankTmp); return false; }
 
+  // moved <= kMaxCranksOnDisk by construction of the order above; the min is
+  // the written-down guarantee that `used` can never again exceed the ring.
   nh.head = moved % kMaxCranksOnDisk;
-  nh.used = moved;
+  nh.used = moved < kMaxCranksOnDisk ? moved : kMaxCranksOnDisk;
   out.seek(0);
   out.write((const uint8_t *)&nh, sizeof(nh));
   out.close();
@@ -235,6 +246,25 @@ bool StoreClass::begin() {
       writeHeader(kCrankFs, h);
     } else {
       readHeader(kCrankFs, &h, kCrankMagic);
+    }
+  }
+  // ⚠️ `used` IS REPAIRED FROM THE SLOTS, BECAUSE A TEAR LEAVES IT WRONG.
+  // saveCrank closes the record and then writes the header; a brownout
+  // between the two leaves a record under a header that does not count it.
+  // crankCount() is the phone's only "anything new?" signal and highestCrankSeq
+  // used to be bounded by it, so the crank was both invisible and about to have
+  // its seq reused (W2-025). Twelve 96-byte reads at mount settle it.
+  {
+    slots::Entry e[kMaxCranksOnDisk];
+    CrankMeta m;
+    for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i)
+      if (readSlotMeta(i, &m) && m.seq != 0) { e[i].seq = m.seq; e[i].valid = true; }
+    const uint32_t written = slots::countValid(e, kMaxCranksOnDisk);
+    if (written != h.used) {
+      LOG("Store: crank ring header said", h.used, "records but", written,
+          "slots hold one - repaired (a save was torn between record and header)");
+      h.used = written;
+      writeHeader(kCrankFs, h);
     }
   }
   RingHeader l{};
@@ -435,39 +465,60 @@ bool StoreClass::saveCrank(const CrankRecord &c) {
   RingHeader h{};
   if (!readHeader(kCrankFs, &h, kCrankMagic)) return false;
 
+  // ⚠️ THIS RUNS ON THE SAMPLER TASK, AGAINST ITS 10 s PANIC WATCHDOG, AND IT
+  // IS O(RING), NOT O(RECORD). Three in-place writes - the summary, the 32.9 KB
+  // record, the header - and LittleFS rewrites every block from the written one
+  // to the end of the file for each: 60-190 erases, 3-10 s, during which the
+  // detector is blind and a re-crank after a failed start is simply missed
+  // (W2-012). The watchdog is fed between the writes so a slow or worn flash
+  // cannot turn a long save into a panic that also loses the crank, and the
+  // whole thing is timed and logged so the D4 redesign (per-slot files, an
+  // append-only log) gets a MEASUREMENT before anyone pulls it forward. The
+  // erase count beside it is store::estimatedEraseBlocks's model, labelled est.
+  const uint32_t t0 = millis();
+  uint32_t erasesEst = 0;
+
   // ⚠️ THE SUMMARY GOES DOWN FIRST AND UNCONDITIONALLY. It is 96 bytes against
   // the waveform's 32 KB, it is what the history ring keeps for months, and if
   // the big write fails - a full filesystem, a bad block - the knowledge that
   // this crank happened must survive anyway.
-  appendMeta(c);
+  appendMeta(c, &erasesEst);
+  esp_task_wdt_reset();
 
   const uint32_t slot = chooseWaveformSlot();
 
   File f = LittleFS.open(kCrankFs, "r+");
   if (!f) return false;
   const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord);
+  erasesEst += store::estimatedEraseBlocks((uint32_t)f.size(), (uint32_t)off, (uint32_t)sizeof(c));
   // Pad out to the slot if the file is still short - LittleFS will not seek
   // past EOF on a write.
   if (f.size() < off && !padTo(f, off)) { f.close(); return false; }
   f.seek(off);
   const bool ok = f.write((const uint8_t *)&c, sizeof(c)) == sizeof(c);
+  const uint32_t ringBytes = (uint32_t)f.size();
   f.close();
+  esp_task_wdt_reset();
   if (!ok) { LOG("Store: crank write FAILED - the summary is on flash, the waveform is not"); return false; }
 
   // head is kept moving for compatibility with anything still reading it, but
   // ordering now comes from orderSlotsByAge - see the note there.
   h.head = (slot + 1) % kMaxCranksOnDisk;
   if (h.used < kMaxCranksOnDisk) ++h.used;
+  erasesEst += store::estimatedEraseBlocks(ringBytes, 0, (uint32_t)sizeof(h));
   writeHeader(kCrankFs, h);
+  esp_task_wdt_reset();
   LOG("Store: crank #", c.seq, "-> slot", slot, "(", h.used, "waveforms,",
       metaCount(), "summaries )");
+  LOG("Store: crank #", c.seq, "saved in", millis() - t0, "ms (", erasesEst,
+      "erasures est. - the D4 measurement, see StorePolicy.h)");
   return true;
 }
 
 /* ---------------------------------------------------------------------- *
  * The history ring: summaries only.
  * ---------------------------------------------------------------------- */
-bool StoreClass::appendMeta(const CrankMeta &m) {
+bool StoreClass::appendMeta(const CrankMeta &m, uint32_t *erasesEst) {
   if (!mounted_) return false;
   RingHeader h{};
   if (!readHeader(kMetaFs, &h, kMetaMagic)) {
@@ -478,6 +529,11 @@ bool StoreClass::appendMeta(const CrankMeta &m) {
   if (!f) f = LittleFS.open(kMetaFs, "w+");
   if (!f) return false;
   const size_t off = sizeof(RingHeader) + (size_t)h.head * sizeof(CrankMeta);
+  if (erasesEst) {
+    const uint32_t bytes = (uint32_t)f.size();
+    *erasesEst += store::estimatedEraseBlocks(bytes, (uint32_t)off, (uint32_t)sizeof(m))
+                + store::estimatedEraseBlocks(bytes, 0, (uint32_t)sizeof(h));
+  }
   if (f.size() < off && !padTo(f, off)) { f.close(); return false; }
   f.seek(off);
   const bool ok = f.write((const uint8_t *)&m, sizeof(m)) == sizeof(m);
@@ -586,17 +642,43 @@ CrankRecord *StoreClass::scratch() {
 }
 
 uint32_t StoreClass::highestCrankSeq() const {
-  RingHeader h{};
-  if (!mounted_ || !readHeader(kCrankFs, &h, kCrankMagic)) return 0;
-  uint32_t best = 0;
-  CrankMeta m;                     // 96 B, not 32.9 KB - see loadCrankMeta
-  for (uint8_t i = 0; i < h.used && i < kMaxCranksOnDisk; ++i)
-    if (loadCrankMeta(i, &m) && m.seq > best) best = m.seq;
-  return best;
+  if (!mounted_) return 0;
+  // Every slot, twelve 96-byte reads, no header bound - see the note in
+  // Store.h. (This used to call loadCrankMeta(i) for i < used, which re-sorted
+  // the ring on every call: 144 reads to find a maximum.)
+  slots::Entry e[kMaxCranksOnDisk];
+  CrankMeta m;
+  for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i)
+    if (readSlotMeta(i, &m) && m.seq != 0) { e[i].seq = m.seq; e[i].valid = true; }
+  return slots::highestSeq(e, kMaxCranksOnDisk);
 }
+
+uint32_t StoreClass::highestMetaSeq() const {
+  CrankMeta m;
+  return loadMeta(0, &m) ? m.seq : 0;   // the ring is append-only: newest is index 0
+}
+
+// How long clearCranks waits for a crank in progress before refusing. The
+// capture window is about 2 s and the save after it 3-10 s on a full ring; a
+// clear that arrives inside that is rare, and the clear can be re-sent.
+constexpr uint32_t kClearCranksWaitMs = 3000;
 
 void StoreClass::clearCranks() {
   if (!mounted_) return;
+  // ⚠️ WAIT, BOUNDED, FOR A CRANK THAT IS RECORDING - THEN REFUSE RATHER THAN
+  // RACE. Sampler::clearCranks() is a request the sampler task honours between
+  // cranks; this side deletes the file that saveCrank, on that task, may be in
+  // the middle of writing. g_in_crank stays set until saveCrank has returned,
+  // so waiting on it is waiting on the write. If the crank outlasts the bound
+  // the file is left alone and the console says so: a clear can be typed again,
+  // a record destroyed in flight cannot be re-measured.
+  uint32_t waited = 0;
+  while (Sampler.inCrank() && waited < kClearCranksWaitMs) { delay(20); waited += 20; }
+  if (Sampler.inCrank()) {
+    LOG("Store: NOT cleared - a crank is still recording after", waited,
+        "ms. Send the clear again once it has finished.");
+    return;
+  }
   LittleFS.remove(kCrankFs);
   writeHeader(kCrankFs, {kCrankMagic, 0, 0});
   LOG("Store: crank records on flash cleared");

@@ -111,6 +111,55 @@ int main() {
     eq("no entries -> -1",                              (uint32_t)slots::findSeq(nullptr, 0, 14), (uint32_t)-1);
   }
 
+  std::printf("\n-- highest seq over ALL slots, not h.used of them (W2-025) -------\n");
+  {
+    // ⚠️ THE FIRST-EVER CRANK, TORN BETWEEN RECORD AND HEADER, RESEEDED THE
+    // SEQUENCE AT 0. highestCrankSeq bounded its scan by the header's `used`,
+    // which the brownout left at 0 while slot 0 held crank #1 - so the next
+    // start became #1 again with a different waveform. The max is taken over
+    // every slot that holds a record, and the header is repaired at mount.
+    Entry e[4] = { {1, true}, {0, false}, {0, false}, {0, false} };
+    eq("used==0 header, valid slot 0: highestSeq is still 1", slots::highestSeq(e, 4), 1);
+    Entry f[4] = { {10, true}, {11, true}, {14, true}, {9, true} };
+    eq("the max, wherever it sits (slot 2)", slots::highestSeq(f, 4), 14);
+    Entry g[2] = { {0, false}, {0, false} };
+    eq("an empty ring is 0", slots::highestSeq(g, 2), 0);
+    eq("no entries is 0", slots::highestSeq(nullptr, 0), 0);
+    eq("count of written slots (what h.used must equal)", slots::countValid(e, 4), 1);
+    eq("count of written slots, full", slots::countValid(f, 4), 4);
+  }
+
+  std::printf("\n-- which old-ring slots a migration carries forward (W2-026) -----\n");
+  {
+    // ⚠️ THE MIGRATION KEPT THE OLDEST RECORDS AND LEFT used > 12. A 30-record
+    // v3 ring came through as 24 records in a 12-slot ring - slots 0-11 held
+    // the OLDEST twelve, the newest sat in slots the reader never visits, and
+    // every later waveform save failed for lack of space. The order below is
+    // the NEWEST `keep` records of the old ring, oldest-first so the new ring
+    // fills in time order.
+    uint32_t out[32];
+    eq("30 records, head 30, keep 12 -> 12 chosen",
+       slots::migrationOrder(30, 30, 32, 12, out), 12);
+    eq("...the oldest kept is old slot 18", out[0], 18);
+    eq("...then 19", out[1], 19);
+    eq("...the newest kept is old slot 29 (head - 1)", out[11], 29);
+    eq("5 records, head 5, keep 12 -> all 5", slots::migrationOrder(5, 5, 32, 12, out), 5);
+    eq("...from slot 0", out[0], 0);
+    eq("...to slot 4", out[4], 4);
+    // A ring that has wrapped: head 3 with 32 used means the newest is slot 2
+    // and the oldest slot 3.
+    eq("wrapped full ring, head 3, keep 12 -> 12", slots::migrationOrder(3, 32, 32, 12, out), 12);
+    eq("...oldest kept is slot 23 (3 - 12 mod 32)", out[0], 23);
+    eq("...then 24", out[1], 24);
+    eq("...wraps to slot 0", out[9], 0);
+    eq("...newest kept is slot 2", out[11], 2);
+    eq("used 0 -> nothing", slots::migrationOrder(7, 0, 32, 12, out), 0);
+    eq("used beyond cap is clamped to cap (a corrupt header)", slots::migrationOrder(0, 99, 32, 12, out), 12);
+    eq("head beyond cap is taken modulo cap", slots::migrationOrder(34, 2, 32, 12, out), 2);
+    eq("...so the slots are 0 and 1", out[0], 0);
+    eq("no output buffer -> 0", slots::migrationOrder(30, 30, 32, 12, nullptr), 0);
+  }
+
   std::printf("\n-- degenerate inputs --------------------------------------------\n");
   {
     uint32_t order[1];

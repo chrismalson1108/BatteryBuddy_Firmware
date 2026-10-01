@@ -102,4 +102,29 @@ struct HeldRows {
   }
 };
 
+// LittleFS's block size on this partition (partitions_ota.csv / the ESP32's
+// 4 KB sectors). Only the estimate below reads it.
+constexpr uint32_t kFlashBlockBytes = 4096;
+
+/**
+ * How many blocks an in-place write of `len` bytes at `off` into a file of
+ * `fileBytes` costs, ESTIMATED.
+ *
+ * ⚠️ A MODEL, NOT A MEASUREMENT, AND THE LOG LINE SAYS "est." LittleFS files
+ * are copy-on-write skip lists: a block holds pointers back to earlier blocks,
+ * so changing block k means rewriting k and every block after it. An in-place
+ * write therefore costs the blocks from the one containing `off` to the end of
+ * the file (or of the write, if it grows the file) - a 96-byte header rewrite
+ * at offset 0 of a full 395 KB ring is about 97 blocks, which is the whole
+ * reason D4 exists. Metadata blocks and the allocator's own writes are not
+ * counted. The number this produces is to be compared with Chris's "saved in
+ * X ms" reading from the board, not quoted as a fact about the flash.
+ */
+inline uint32_t estimatedEraseBlocks(uint32_t fileBytes, uint32_t off, uint32_t len) {
+  const uint32_t end   = (off + len > fileBytes) ? off + len : fileBytes;
+  const uint32_t first = off / kFlashBlockBytes;
+  const uint32_t last  = end ? (end - 1) / kFlashBlockBytes : 0;
+  return end ? last - first + 1 : 0;
+}
+
 }  // namespace store

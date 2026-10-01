@@ -101,6 +101,20 @@ int main() {
     eq("a held row is the 12-byte LogSample", (long long)sizeof(LogSample), 12);
   }
 
+  std::puts("\n-- estimatedEraseBlocks: the model behind 'saved in X ms (Y est.)' -");
+  {
+    // A full twelve-slot ring: 12 B header + 12 x 32,864 B = 394,380 B.
+    const uint32_t ring = 12 + 12 * 32864;
+    eq("header rewrite at 0 costs the whole file, 97 blocks", estimatedEraseBlocks(ring, 0, 12), 97);
+    eq("slot 11 (last) costs its own 9 blocks", estimatedEraseBlocks(ring, 12 + 11 * 32864, 32864), 9);
+    eq("slot 0 costs nearly everything, 97", estimatedEraseBlocks(ring, 12, 32864), 97);
+    eq("slot 6 costs about half, 49", estimatedEraseBlocks(ring, 12 + 6 * 32864, 32864), 49);
+    eq("appending a slot to a 1-slot file costs 9 blocks", estimatedEraseBlocks(12 + 32864, 12 + 32864, 32864), 9);
+    eq("a 96 B meta at offset 12 of a 49 KB ring, 13 blocks", estimatedEraseBlocks(12 + 512 * 96, 12, 96), 13);
+    eq("an empty file, zero-length write: 0", estimatedEraseBlocks(0, 0, 0), 0);
+    eq("block size is the ESP32 sector", kFlashBlockBytes, 4096);
+  }
+
   std::puts("\n-- Store.cpp is Arduino-bound; pin what poll() must do -------------");
   {
     const std::string poll = functionBody("src/Store.cpp", "void StoreClass::poll()");
@@ -109,6 +123,26 @@ int main() {
     boolv("poll() flushes ONE held row per pass (held_.pop)", poll.find("held_.pop(") != std::string::npos, true);
     const std::string hold = functionBody("src/Store.cpp", "void StoreClass::setFlashHold(");
     boolv("setFlashHold exists", !hold.empty(), true);
+
+    // saveCrank runs on the sampler task against a 10 s panic watchdog and can
+    // take 3-10 s once the ring fills (W2-012): it must feed the watchdog
+    // between its three writes and time itself so D4 gets a measurement.
+    const std::string save = functionBody("src/Store.cpp", "bool StoreClass::saveCrank(");
+    boolv("saveCrank feeds the task watchdog", save.find("esp_task_wdt_reset()") != std::string::npos, true);
+    boolv("saveCrank reports 'saved in' with the erase estimate",
+          save.find("saved in") != std::string::npos && save.find("estimatedEraseBlocks(") != std::string::npos, true);
+    // clearCranks deletes the file the sampler may be writing (lead decision):
+    // it waits, bounded, for Sampler.inCrank() to clear.
+    const std::string clr = functionBody("src/Store.cpp", "void StoreClass::clearCranks(");
+    boolv("clearCranks waits on Sampler.inCrank()", clr.find("Sampler.inCrank()") != std::string::npos, true);
+    // The seq seed and the header repair read every slot, through the pure
+    // helpers the crankslots vectors pin.
+    const std::string hs = functionBody("src/Store.cpp", "uint32_t StoreClass::highestCrankSeq(");
+    boolv("highestCrankSeq takes the max over ALL slots (slots::highestSeq)",
+          hs.find("slots::highestSeq(") != std::string::npos && hs.find("h.used") == std::string::npos, true);
+    const std::string mig = functionBody("src/Store.cpp", "bool migrateCrankRing()");
+    boolv("migration selects the NEWEST twelve (slots::migrationOrder)",
+          mig.find("slots::migrationOrder(") != std::string::npos, true);
   }
 
   std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "all vectors pass", fails, fails == 1 ? "" : "s");
