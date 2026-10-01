@@ -214,11 +214,16 @@ constexpr float kCsaGainVperV = 10.0f;
 //    Power in the shunt is I^2 R: 16 W at 400 A, 36 W at 600 A. Brief, but the
 //    shunt must be rated for it and its tempco shows up as a gain error while
 //    it is hot.
-constexpr float kShuntOhms = 0.000100f;   // 100 uOhm, chosen 2026-09-24
+//
+//    The VALUE is not here. It is kDefaultShuntOhms in Calib.h, defined once,
+//    and Calib.shuntOhms() at run time. A kShuntOhms constant stayed in this
+//    file after Calib took the job, read by nothing, while `crc` went on
+//    quoting it as the placeholder that mattered.
 
 // To check: pass a known, steady current (a headlamp bulb and a clamp meter is
-// plenty) and compare amps() with the meter. Any constant ratio means kShuntOhms
-// is wrong. Fix the constant, do not add a fudge factor.
+// plenty) and compare amps() with the meter. Any constant ratio means the
+// shunt value is wrong: set the measured one with `cal shunt`, do not add a
+// fudge factor.
 // ⚠️ CURRENT POLARITY. The contract is explicit - "amps, signed: + = current
 // INTO the battery (charging)" - and this board reads the opposite way round.
 // Confirmed on a vehicle 2026-09-24: with the alternator running the app
@@ -238,8 +243,8 @@ constexpr float kShuntOhms = 0.000100f;   // 100 uOhm, chosen 2026-09-24
 constexpr float kCurrentSign = -1.0f;
 
 // Runtime, not constexpr: the shunt lives in Calib so it can be set in the
-// field with `cal shunt` without a rebuild. kShuntOhms above is only the
-// default Calib falls back to.
+// field with `cal shunt` without a rebuild. kDefaultShuntOhms (Calib.h) is
+// only the default Calib falls back to.
 inline float ampsPerVolt() {
   return kCurrentSign / (kCsaGainVperV * Calib.shuntOhms());
 }
@@ -570,8 +575,20 @@ void AdcSenseClass::printCrc() {
   LOG("  zero-frame reinits since boot", reinits_, "(the app's Config shows the same, capped at 255)");
   LOG("  last frame: device sent", hex16(crcLastRx_), " we computed", hex16(crcLastCalc_));
   LOG("  NOTE a passing CRC proves the twelve bytes arrived intact.");
-  LOG("       It says nothing about whether they mean the right thing -");
-  LOG("       kShuntOhms is still an unverified placeholder.");
+  LOG("       It says nothing about whether they mean the right thing:");
+  // Kept, not deleted, when the stale constant went: the caveat is the honest
+  // part. The shunt is a CHOSEN value, not a measured one, until somebody
+  // checks it against a meter, and an unzeroed current channel carries up to
+  // +/-200 mA of amplifier offset - more than the parasitic draw it measures.
+  if (Calib.shuntOhms() == kDefaultShuntOhms)
+    LOG("       shunt from Calib (default", kDefaultShuntOhms * 1e6f,
+        "uOhm, chosen not measured - unverified until `cal shunt`)");
+  else
+    LOG("       shunt from Calib,", Calib.shuntOhms() * 1e6f,
+        "uOhm set by `cal shunt` - as good as the meter it was set against");
+  if (!Calib.hasZero())
+    LOG("       current channel NEVER ZEROED - every amp figure carries up to",
+        "+/-200 mA of offset until `zero` (no current through the shunt)");
   LOG(kRule);
 }
 
