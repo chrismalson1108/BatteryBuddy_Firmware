@@ -72,7 +72,7 @@ int main() {
   near("9 mOhm measured at -20 C -> 25 C",
        normaliseR0(0.009f, -20.0f) * 1000.0f, 5.806f, 0.01f);
 
-  std::puts("\n-- SOH --");
+  std::puts("\n-- SOH: CDR formula, comparison only --");
   const float rNew600 = rNewFromCca(600.0f);
   near("R_new for 600 CCA (mOhm)", rNew600 * 1000.0f, 9.0f, 0.01f);
   near("a brand new battery reads 100%", sohFromR0(rNew600, rNew600), 100.0f, 1e-3f);
@@ -101,31 +101,50 @@ int main() {
   isnanv("a battery that is not degrading has no ETA", daysToEol(0.0100f, rNew600, 0.0f));
   isnanv("an improving trend has no ETA", daysToEol(0.0100f, rNew600, -1e-6f));
 
-  std::puts("\n-- R_new: the two methods, on the same battery --");
-  // Not a matter of taste, and decidable without a reference battery: a battery
-  // whose measured resistance is exactly what a healthy one of its rating
-  // should show MUST read 100% SOH. That is the definition of the scale.
+  std::puts("\n-- R_new: CDR formula, comparison only (the two CDR methods on one battery) --");
+  // RE-LABELLED 2026-10-01 (cross:X-02, D3): neither of these is the published
+  // R_new any more - that is rNewRuleOfThumb (2.268/CCA) with sohRatioPct, pinned
+  // in test/soh_vectors.cpp. This block is kept, with every assertion it had,
+  // because it is the record of WHY the slide constant was rejected.
   //
-  // The slide's 2160/CCA is unusable under EITHER reading of its units, which
-  // is the strongest evidence it is the coulomb constant pasted by mistake:
-  //   as ohms       -> 3.6 Ohm  for 600 CCA, ~400x too big  -> SOH ~ +200%
-  //   as milliohms  -> 3.6 mOhm for 600 CCA, 2.5x too small -> SOH ~ -50%
+  // Decidable without a reference battery: a battery whose measured resistance
+  // is exactly what the endpoint says a healthy one shows MUST read 100% under
+  // the CDR's linear formula. That is the definition of that scale.
+  //
+  // The slide's "2160/CCA" was unusable under EITHER reading of its units,
+  // which is the strongest evidence it is the coulomb constant pasted by
+  // mistake. rNewCdrSlide now returns 2.160/CCA ohm (unit bug fixed, 3.6 mOhm
+  // for 600 CCA); the pre-fix literal 2160/CCA ohm is reconstructed as x1000
+  // so both readings stay asserted:
+  //   literal 2160/CCA ohm -> 3.6 Ohm  for 600 CCA, ~400x too big  -> SOH ~ +200%
+  //   2.160/CCA ohm        -> 3.6 mOhm for 600 CCA, 2.5x too small -> SOH -50%
+  near("rNewCdrSlide(600) is 3.6 mOhm, not 3.6 Ohm (unit bug fixed)",
+       rNewCdrSlide(600.0f) * 1000.0f, 3.6f, 1e-4f);
   for (float cca : {400.0f, 600.0f, 800.0f}) {
-    const float rHealthy = 5.4f / cca;                 // a genuinely new battery
+    const float rHealthy = 5.4f / cca;                 // the endpoint's own healthy battery
     const float sohEndpoint = sohFromR0(rHealthy, rNewFromCca(cca, RNewMethod::CcaEndpoint));
-    const float rSlideOhm   = rNewCdrSlide(cca);       // taken literally, in ohms
-    const float rSlideMilli = rSlideOhm / 1000.0f;     // charitable reading
-    const float sohSlideOhm   = 100.0f - ((rHealthy - rSlideOhm)   / rSlideOhm)   * 100.0f;
-    const float sohSlideMilli = 100.0f - ((rHealthy - rSlideMilli) / rSlideMilli) * 100.0f;
-    std::printf("  %4.0f CCA new battery:  endpoint %6.1f%%   slide-as-ohm %7.1f%%   slide-as-mOhm %7.1f%%\n",
-                cca, sohEndpoint, sohSlideOhm, sohSlideMilli);
+    const float rSlide        = rNewCdrSlide(cca);       // 2.160/CCA ohm, units fixed
+    const float rSlideLiteral = rSlide * 1000.0f;        // the pre-fix 2160/CCA ohm
+    const float sohSlide        = 100.0f - ((rHealthy - rSlide)        / rSlide)        * 100.0f;
+    const float sohSlideLiteral = 100.0f - ((rHealthy - rSlideLiteral) / rSlideLiteral) * 100.0f;
+    std::printf("  %4.0f CCA new battery:  endpoint %6.1f%%   slide 2.160/CCA %7.1f%%   slide literal 2160/CCA %10.1f%%\n",
+                cca, sohEndpoint, sohSlide, sohSlideLiteral);
     if (std::fabs(sohEndpoint - 100.0f) > 0.5f) { fails++; std::puts("    FAIL: endpoint method"); }
     // Neither reading of the slide may land near the correct 100%.
-    if (std::fabs(sohSlideOhm - 100.0f) < 25.0f || std::fabs(sohSlideMilli - 100.0f) < 25.0f) {
+    if (std::fabs(sohSlide - 100.0f) < 25.0f || std::fabs(sohSlideLiteral - 100.0f) < 25.0f) {
       fails++; std::puts("    FAIL: a slide reading came out plausible - re-examine the constant");
     }
   }
-  std::puts("  -> endpoint is self-consistent; the slide constant is wrong under both unit readings.");
+  std::puts("  -> endpoint is self-consistent under the CDR formula; the slide constant is wrong under both unit readings.");
+
+  std::puts("\n-- the published SOH: resistance ratio vs 2.268/CCA (D3) --");
+  // The headline numbers live in test/soh_vectors.cpp with the app's fixture;
+  // this is the one row that shows the two definitions disagree on the same
+  // battery, so a reader of this file is not misled by the CDR block above.
+  near("Lukesmobile median 5.163 mOhm at 625 CCA, ratio form",
+       sohRatioPct(0.005163f, rNewRuleOfThumb(625.0f)), 70.3f, 0.05f);
+  near("...the CDR formula says 100 (saturated) for the same battery",
+       sohFromR0(0.005163f, rNewCcaEndpoint(625.0f)), 100.0f, 1e-4f);
 
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);
   return fails ? 1 : 0;

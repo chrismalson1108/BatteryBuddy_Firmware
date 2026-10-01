@@ -187,8 +187,102 @@ inline float normaliseR0(float rMeasured, float tempC) {
   return (f > 0.0f) ? rMeasured / f : rMeasured;
 }
 
+/* ------------------------------------------------------------------ *
+ * State of health (cross:X-02, D3, 2026-10-01)
+ *
+ * ⚠️ ONE FORMULA, ONE R_new, ON BOTH SIDES. The board published the CDR's
+ * linear SOH against a 5.4/CCA endpoint; the phone published a resistance
+ * ratio against 2.268/CCA. Lukesmobile read 100 % on one and 72.8 % on the
+ * other from the same cranks. D3 keeps the phone's definition, because it is
+ * the unit the 65 % replace threshold is stated in and the one the
+ * baseline-ratio design cancels the constant out of:
+ *
+ *     R_new = (12.6 - 7.2) * CCA_DERATE / CCA = 2.268 / CCA  ohm
+ *     SOH   = clamp(R_new / R25, 0, 1)
+ *
+ * CCA_DERATE = 0.42 is a rule of thumb (+/-30 %) and is presented as such in
+ * the app. test/soh_vectors.cpp pins the same golden rows as the app's
+ * __tests__/fixtures/sohVectors.json.
+ * ------------------------------------------------------------------ */
+constexpr float kCcaDerate      = 0.42f;
+constexpr float kSohReplaceBelow = 0.65f;   // and watch below 0.80
+
+/** R_new in ohms for a healthy battery of this rating; NaN without a rating. */
+inline float rNewRuleOfThumb(float cca) {
+  return (cca > 0.0f) ? ((12.6f - 7.2f) * kCcaDerate / cca) : NAN;
+}
+
+/** SOH in percent: 100 * clamp(rNew / r25, 0, 1). NaN when either is unusable. */
+inline float sohRatioPct(float r25, float rNew) {
+  if (!isfinite(r25) || !isfinite(rNew) || r25 <= 0.0f || rNew <= 0.0f) return NAN;
+  const float ratio = rNew / r25;
+  return 100.0f * (ratio > 1.0f ? 1.0f : ratio);
+}
+
+/* ---- the admission gate, fail CLOSED ------------------------------------- *
+ * ⚠️ THE OLD GATE SUBSTITUTED 25 C FOR A MISSING TEMPERATURE, took the SOC
+ * from a tracker that might not be anchored (and passed when it was NaN), used
+ * the loop's temperature rather than the crank's own, and replayed the stored
+ * crank after every reboot. Each of those admits a resistance that is a
+ * measurement of the conditions, not of the battery. This is the app's
+ * isMeasurementGrade, in the same order, so a console line names the first
+ * thing that disqualified the crank.
+ *
+ * Normalise with the RECORD's temp_c afterwards, never the live one.
+ * -------------------------------------------------------------------------- */
+enum class SohGate : uint8_t {
+  Ok = 0,
+  NoRint,     // r_int not finite or <= 0
+  BadFlags,   // a kSohRejectCflags bit is set
+  NoTemp,     // the record has no temperature - never substitute 25 C
+  Cold,       // tempC <= 0 C: the CDR refuses cold cranks outright
+  LowRest,    // v_rest < 11.0 V: not a battery at rest
+  LowSoc,     // socFromOcv(v_rest, chem, tempC) <= 70 %
+  NoCca,      // uncommissioned: no R_new to compare against
+};
+
 /**
- * The resistance a HEALTHY battery of this rating should show, in ohms.
+ * The crank flags that disqualify a crank from SOH, as CrankRecord.h numbers
+ * them: CurrentClipped (1<<0) | RestUncertain (1<<3) | NoStart (1<<4) |
+ * SamplesLost (1<<6). Copied, not included - this header must stay free of
+ * Sampler.h and CrankRecord.h so it runs on a host - and main.cpp
+ * static_asserts the copy against the originals (B07).
+ */
+constexpr uint16_t kSohRejectCflags = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 6);
+
+constexpr float kSohMinRestV   = 11.0f;
+constexpr float kSohMinSocPct  = 70.0f;
+
+inline SohGate sohGate(float rInt, uint16_t flags, bool tempValid, float tempC,
+                       float vRest, uint8_t chem, float cca) {
+  if (!isfinite(rInt) || rInt <= 0.0f)         return SohGate::NoRint;
+  if (flags & kSohRejectCflags)                return SohGate::BadFlags;
+  if (!tempValid || !isfinite(tempC))          return SohGate::NoTemp;
+  if (tempC <= 0.0f)                           return SohGate::Cold;
+  if (!isfinite(vRest) || vRest < kSohMinRestV) return SohGate::LowRest;
+  if (!(socFromOcv(vRest, chem, tempC) > kSohMinSocPct)) return SohGate::LowSoc;
+  if (!(cca > 0.0f))                           return SohGate::NoCca;
+  return SohGate::Ok;
+}
+
+inline const char* sohGateName(SohGate g) {
+  switch (g) {
+    case SohGate::Ok:       return "ok";
+    case SohGate::NoRint:   return "no-rint";
+    case SohGate::BadFlags: return "bad-flags";
+    case SohGate::NoTemp:   return "no-temp";
+    case SohGate::Cold:     return "cold";
+    case SohGate::LowRest:  return "low-rest";
+    case SohGate::LowSoc:   return "low-soc";
+    case SohGate::NoCca:    return "no-cca";
+  }
+  return "?";
+}
+
+/* ---- CDR formula, comparison only ---------------------------------------- *
+ * Everything from here to smoothR0 is the CDR's own SOH arithmetic, kept so it
+ * can be compared against the ratio form on real data. NOT the published SOH
+ * since 0.28.
  *
  * ⚠️ THE CDR SLIDE SAYS "R_new ~= 2160 / CCA" AND THAT NUMBER IS ALMOST
  * CERTAINLY THE COULOMB CONSTANT PASTED BY MISTAKE - 2160 is K_25 for the 600
@@ -198,25 +292,28 @@ inline float normaliseR0(float rMeasured, float tempC) {
  *
  *     R_new = (V_rest - 7.2) / CCA = 5.4 / CCA ohms   (V_rest 12.6)
  *
- * 600 CCA -> 9.0 mOhm. The slide's 2160/CCA gives 3.6 - which is 2.5x lower,
- * and since SOH = 100 - (R0 - R_new)/R_new * 100, a too-small R_new makes every
- * healthy battery look catastrophically degraded. Sampler.cpp's own cca_est
- * already uses the 5.4 V endpoint, so this keeps the firmware self-consistent:
- * feed cca_est back in and SOH of a new battery is 100.
- *
- * FLAGGED FOR THE TEAM rather than silently chosen - see the report.
- */
+ * 600 CCA -> 9.0 mOhm, which is the UNDERATED endpoint; the rule of thumb
+ * above derates it by 0.42 to 3.78 mOhm. Under the CDR's linear SOH a 9.0 mOhm
+ * R_new saturated: every real battery on the fleet (5-6 mOhm) came out above
+ * 100 % and clamped. Sampler.cpp's cca_est still uses the 5.4 V endpoint and
+ * its round trip with rNewCcaEndpoint is kept as a self-consistency check.
+ * -------------------------------------------------------------------------- */
 enum class RNewMethod : uint8_t {
-  CcaEndpoint = 0,  // (V_rest - 7.2) / CCA  -- derived, default
-  CdrSlide    = 1,  // 2160 / CCA            -- as literally printed
+  CcaEndpoint = 0,  // (V_rest - 7.2) / CCA  -- derived, underated
+  CdrSlide    = 1,  // 2.160 / CCA           -- the slide, units fixed
 };
 
-/** The CDR slide as printed, kept so the two can be compared on real data. */
+/**
+ * The CDR slide's constant. ⚠️ UNIT BUG FIXED 2026-10-01: this was `2160.0f /
+ * cca`, i.e. 3.6 OHM for 600 CCA, which no reading of the slide intends; the
+ * slide's figure is in milliohms, so 2.160/CCA ohm = 3.6 mOhm. Kept so the two
+ * can be compared on real data; never the published R_new.
+ */
 inline float rNewCdrSlide(float cca) {
-  return (cca > 1.0f) ? (2160.0f / cca) : NAN;
+  return (cca > 1.0f) ? (2.160f / cca) : NAN;
 }
 
-/** Derived from the CCA definition. See the note above. */
+/** Derived from the CCA definition, underated. See the note above. */
 inline float rNewCcaEndpoint(float cca) {
   return (cca > 1.0f) ? (5.4f / cca) : NAN;
 }
@@ -229,6 +326,7 @@ inline float rNewFromCca(float cca, RNewMethod m = RNewMethod::CcaEndpoint) {
  * CDR: SOH = 100 - ((R0 - R_new) / R_new) * 100, and "SOH = 0% when R0 is
  * twice the R_new resistance" - which the same expression already gives, so
  * the two statements agree and the clamp is only for beyond-dead batteries.
+ * Comparison only: it saturates at 100 for any R0 below R_new.
  */
 inline float sohFromR0(float r0, float rNew) {
   if (!isfinite(r0) || !isfinite(rNew) || rNew <= 0.0f) return NAN;
