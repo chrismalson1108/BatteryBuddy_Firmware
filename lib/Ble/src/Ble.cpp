@@ -312,13 +312,20 @@ static void publishConfig() {
 }
 
 /* -------------------------------------------------------------------------- *
- * ⚠️ EVERY CALLBACK BELOW OPENS WITH A crash::BleScope, AND SO DOES EVERY
- * notify(). These run on the Bluedroid host task (core 0); a watchdog death
- * while one of them is busy is reported with the phase it set, and the scope
- * guard restores the previous phase on every return path - a callback that
- * returned from six places with a bare store at the top would leave a stale
- * phase behind and the report would name the wrong callback for the next
- * death. test/wire_vectors.cpp pins the guard as the first statement of each.
+ * ⚠️ EVERY CALLBACK BELOW OPENS WITH A crash::BleScope, AND EVERY notify() ON
+ * loopTask WITH A crash::LoopNotifyScope. The callbacks run on the Bluedroid
+ * host task (core 0), the telemetry/status/bulk notifies on loopTask (core 1),
+ * concurrently - so the two kinds of scope write two different crumb bytes.
+ * One byte saved and restored by both tasks was left stale by the first
+ * overlap (loop-enter, callback-enter, loop-exit, callback-exit) and every
+ * later death then read "loopTask in notify()". A watchdog death while a
+ * callback is busy is reported with the phase it set, and the guard restores
+ * the previous phase on every return path - a callback that returned from six
+ * places with a bare store at the top would leave a stale phase behind and the
+ * report would name the wrong callback for the next death. notifyOtaStatus is
+ * only ever called from inside a callback, so it nests on the host task's
+ * byte. test/wire_vectors.cpp pins the guard as the first statement of each
+ * callback and the scope kind at every notify site.
  * -------------------------------------------------------------------------- */
 class ConfigCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *chr) override {
@@ -1016,7 +1023,7 @@ void Ble::notifyTelemetry() {
     // ⚠️ loopTask INSIDE notify(). esp_ble_gatts_send_indicate posts to the BTC
     // queue with an infinite timeout; if the host task is stalled the post
     // blocks loopTask and the watchdog fires on it. The crumb names this site.
-    crash::BleScope scope(crash::BP_NotifyTelemetry);
+    crash::LoopNotifyScope scope(crash::BP_NotifyTelemetry);
     g_telemetry->notify();
   }
 }
@@ -1030,7 +1037,7 @@ static void sendBulkFrame(uint8_t type, uint16_t chunk, uint16_t total,
   const size_t n = packBulkFrame(type, g_xfer_id, chunk, total, payload, len, f);
   g_bulk->setValue(f, n);
   {
-    crash::BleScope scope(crash::BP_NotifyBulk);   // the notify, not the pacing delay below
+    crash::LoopNotifyScope scope(crash::BP_NotifyBulk);   // the notify, not the pacing delay below
     g_bulk->notify();
   }
   // Pace the stack. Without this the notify queue overruns and the app sees
@@ -1497,7 +1504,7 @@ void Ble::poll() {
   // is a value it reads once at connect and never again.
   publishStatus();
   if (g_status) {
-    crash::BleScope scope(crash::BP_NotifyStatus);
+    crash::LoopNotifyScope scope(crash::BP_NotifyStatus);
     g_status->notify();
   }
   // Config carries the ADC's CRC counters and reinit count in bytes 30-37

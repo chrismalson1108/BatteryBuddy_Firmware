@@ -610,27 +610,48 @@ int main() {
         && countOf(srv, "crash::BleScope") == 2 && countOf(raw, "crash::BleScope") == 1 && countOf(otad, "crash::BleScope") == 1
         && countOf(stat, "crash::BleScope") == 1);
 
-    // The notify sites on loopTask (and notifyOtaStatus, which runs inside a callback).
+    // ⚠️ THE NOTIFY SITES ON loopTask USE crash::LoopNotifyScope, NOT BleScope.
+    // The callbacks run on the Bluedroid host task (core 0), the notifies on
+    // loopTask (core 1), concurrently; one byte saved and restored by both is
+    // left stale by the first overlap (crashreport_vectors.cpp shows the
+    // interleaving) and every later death then reads "loopTask in notify()".
+    // notifyOtaStatus is the exception: it is only ever called from inside a
+    // Bluedroid callback, so it nests on that task's byte.
     const std::string tel  = functionBody(full, "void Ble::notifyTelemetry()");
     const std::string poll = functionBody(full, "void Ble::poll()");
     const std::string sbf  = functionBody(full, "static void sendBulkFrame(");
     const std::string nos  = functionBody(full, "static void notifyOtaStatus() {");
-    yes("notifyTelemetry: BleScope(BP_NotifyTelemetry) immediately before g_telemetry->notify()",
-        tel.find("crash::BleScope scope(crash::BP_NotifyTelemetry);") != std::string::npos
-        && tel.find("crash::BleScope scope(crash::BP_NotifyTelemetry);") < tel.find("g_telemetry->notify()"));
-    yes("poll: BleScope(BP_NotifyStatus) immediately before g_status->notify()",
-        poll.find("crash::BleScope scope(crash::BP_NotifyStatus);") != std::string::npos
-        && poll.find("crash::BleScope scope(crash::BP_NotifyStatus);") < poll.find("g_status->notify()"));
-    yes("sendBulkFrame: BleScope(BP_NotifyBulk) before g_bulk->notify(), released before the delay(12)",
-        sbf.find("crash::BleScope scope(crash::BP_NotifyBulk);") != std::string::npos
-        && sbf.find("crash::BleScope scope(crash::BP_NotifyBulk);") < sbf.find("g_bulk->notify()")
+    yes("notifyTelemetry: LoopNotifyScope(BP_NotifyTelemetry) immediately before g_telemetry->notify()",
+        tel.find("crash::LoopNotifyScope scope(crash::BP_NotifyTelemetry);") != std::string::npos
+        && tel.find("crash::LoopNotifyScope scope(crash::BP_NotifyTelemetry);") < tel.find("g_telemetry->notify()"));
+    yes("poll: LoopNotifyScope(BP_NotifyStatus) immediately before g_status->notify()",
+        poll.find("crash::LoopNotifyScope scope(crash::BP_NotifyStatus);") != std::string::npos
+        && poll.find("crash::LoopNotifyScope scope(crash::BP_NotifyStatus);") < poll.find("g_status->notify()"));
+    yes("sendBulkFrame: LoopNotifyScope(BP_NotifyBulk) before g_bulk->notify(), released before the delay(12)",
+        sbf.find("crash::LoopNotifyScope scope(crash::BP_NotifyBulk);") != std::string::npos
+        && sbf.find("crash::LoopNotifyScope scope(crash::BP_NotifyBulk);") < sbf.find("g_bulk->notify()")
         && sbf.find("g_bulk->notify()") < sbf.find("delay(12)")
-        && sbf.find("{\n    crash::BleScope scope(crash::BP_NotifyBulk);") != std::string::npos);
-    yes("notifyOtaStatus: BleScope(BP_NotifyOta) before g_ota_status->notify()",
+        && sbf.find("{\n    crash::LoopNotifyScope scope(crash::BP_NotifyBulk);") != std::string::npos);
+    yes("notifyOtaStatus: BleScope(BP_NotifyOta) before g_ota_status->notify() (it runs inside a callback)",
         nos.find("crash::BleScope scope(crash::BP_NotifyOta);") != std::string::npos
         && nos.find("crash::BleScope scope(crash::BP_NotifyOta);") < nos.find("g_ota_status->notify()"));
-    yes("every ->notify() in Ble.cpp has a BleScope: 4 notify sites, 4 notify scopes",
+    yes("every ->notify() in Ble.cpp has a scope: 4 notify sites, 4 notify phases",
         countOf(s, "->notify()") == 4 && countOf(s, "BP_Notify") == 4);
+    yes("the three loopTask notify sites are the ONLY LoopNotifyScopes, and they hold no BleScope",
+        countOf(s, "crash::LoopNotifyScope") == 3
+        && countOf(tel, "crash::LoopNotifyScope") == 1 && countOf(poll, "crash::LoopNotifyScope") == 1
+        && countOf(sbf, "crash::LoopNotifyScope") == 1
+        && countOf(tel, "crash::BleScope") == 0 && countOf(poll, "crash::BleScope") == 0 && countOf(sbf, "crash::BleScope") == 0);
+    yes("no callback class touches loopTask's byte",
+        countOf(cmd, "LoopNotifyScope") == 0 && countOf(cfg, "LoopNotifyScope") == 0 && countOf(bulk, "LoopNotifyScope") == 0
+        && countOf(srv, "LoopNotifyScope") == 0 && countOf(raw, "LoopNotifyScope") == 0 && countOf(otad, "LoopNotifyScope") == 0
+        && countOf(stat, "LoopNotifyScope") == 0 && countOf(nos, "LoopNotifyScope") == 0);
+    yes("notifyOtaStatus is called only from the command and OTA-data callbacks (so BleScope is the right byte)",
+        countOf(s, "static void notifyOtaStatus();") == 1   // the forward declaration, which the count below includes
+        && countOf(s, "notifyOtaStatus();") == 1 + countOf(cmd, "notifyOtaStatus();") + countOf(otad, "notifyOtaStatus();")
+        && countOf(cmd, "notifyOtaStatus();") > 0 && countOf(otad, "notifyOtaStatus();") > 0);
+    yes("Ble.cpp never calls a swap setter directly: the RAII scopes are the only writers",
+        s.find("blePhaseSwap") == std::string::npos && s.find("bleNotifyPhaseSwap") == std::string::npos);
 
     // loopTask's phase inside Ble::poll, and the bulk marker's lifetime.
     yes("Ble::poll names its steps: LP_BleAdvertise < startAdvertising, LP_BlePending < servicePending, LP_BleBulk < serviceBulk, LP_BleTelemetry < notifyTelemetry",

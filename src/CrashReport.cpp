@@ -67,7 +67,7 @@ void clearCrumbs() {
   g_crumbs.loopFedMs = 0; g_crumbs.samplerFedMs = 0;
   g_crumbs.lastConnectMs = 0; g_crumbs.lastBulkReqMs = 0; g_crumbs.deathMs = 0;
   g_crumbs.loopPhase = 0; g_crumbs.blePhase = 0; g_crumbs.samplerPhase = 0; g_crumbs.bulkOp = 0;
-  g_crumbs.starved = 0; g_crumbs.connected = 0; g_crumbs.pad[0] = 0; g_crumbs.pad[1] = 0;
+  g_crumbs.starved = 0; g_crumbs.connected = 0; g_crumbs.bleNotifyPhase = 0; g_crumbs.pad[0] = 0;
 }
 
 crash::Crumbs snapshotCrumbs() {
@@ -79,7 +79,8 @@ crash::Crumbs snapshotCrumbs() {
   c.loopPhase = g_crumbs.loopPhase; c.blePhase = g_crumbs.blePhase;
   c.samplerPhase = g_crumbs.samplerPhase; c.bulkOp = g_crumbs.bulkOp;
   c.starved = g_crumbs.starved; c.connected = g_crumbs.connected;
-  c.pad[0] = 0; c.pad[1] = 0;
+  c.bleNotifyPhase = g_crumbs.bleNotifyPhase;
+  c.pad[0] = 0;
   return c;
 }
 
@@ -138,9 +139,19 @@ void loopPhase(uint8_t p)     { g_crumbs.loopPhase = p; }
 void samplerFed()             { g_crumbs.samplerFedMs = nowMs(); }
 void samplerPhase(uint8_t p)  { g_crumbs.samplerPhase = p; }
 void samplerSubscribed(bool on) { g_sampler_subscribed = on; }
+// ⚠️ ONE WRITER TASK PER BYTE. blePhase is written only from Bluedroid callbacks
+// (core 0), bleNotifyPhase only from loopTask (core 1): that is what makes a
+// plain load+store swap, and the save/restore pairs built on it, correct. A
+// scope of the wrong kind at a call site reintroduces the cross-core stale
+// value that test/wire_vectors.cpp pins against.
 uint8_t blePhaseSwap(uint8_t p) {
   const uint8_t prev = g_crumbs.blePhase;
   g_crumbs.blePhase = p;
+  return prev;
+}
+uint8_t bleNotifyPhaseSwap(uint8_t p) {
+  const uint8_t prev = g_crumbs.bleNotifyPhase;
+  g_crumbs.bleNotifyPhase = p;
   return prev;
 }
 void connected(bool on) {
@@ -212,6 +223,12 @@ void printReport() {
     snprintf(line, sizeof line, "  loop phase %u %s | BLE phase %u %s | sampler phase %u %s | bulk op %u %s",
              r.loopPhase, loopPhaseName(r.loopPhase), r.blePhase, blePhaseName(r.blePhase),
              r.samplerPhase, samplerPhaseName(r.samplerPhase), r.bulkOp, bulkOpName(r.bulkOp));
+    LOG(line);
+    // Byte 19 above is derived (CrashReport.h reportedBlePhase); the two bytes it
+    // came from, so the bench sees what each task was doing.
+    snprintf(line, sizeof line, "  BLE raw: host-task callback %u %s | loopTask notify %u %s",
+             g_last.blePhase, blePhaseName(g_last.blePhase),
+             g_last.bleNotifyPhase, blePhaseName(g_last.bleNotifyPhase));
     LOG(line);
     char a[16], b[16];
     fmtDs(a, sizeof a, r.dsSinceConnect);

@@ -20,6 +20,14 @@
 #include <cstring>
 #include <string>
 
+// ⚠️ THE TWO BLE PHASE BYTES ARE SIMULATED HERE. CrashReport.cpp defines the
+// swap setters over the RTC crumbs on the board; this suite defines them over a
+// local Crumbs so the RAII scopes can be driven through the cross-core
+// interleaving that a single shared byte got wrong (see "two BLE bytes" below).
+static crash::Crumbs g_sim = {};
+uint8_t crash::blePhaseSwap(uint8_t p)       { const uint8_t prev = g_sim.blePhase;       g_sim.blePhase = p;       return prev; }
+uint8_t crash::bleNotifyPhaseSwap(uint8_t p) { const uint8_t prev = g_sim.bleNotifyPhase; g_sim.bleNotifyPhase = p; return prev; }
+
 static int fails = 0;
 static void yes(const char* what, bool got) {
   if (!got) fails++;
@@ -203,23 +211,88 @@ int main() {
     yes("0xFFFF / 0xFFFE round trip", u.dsSinceConnect == 0xFFFF && u.dsSinceBulk == 0xFFFE);
   }
 
+  std::printf("\n-- two BLE bytes: the Bluedroid callback's and loopTask's notify site -----------\n");
+  {
+    // ⚠️ WHY TWO BYTES. The GATT callbacks run on the Bluedroid host task (core
+    // 0) and the notify() calls on loopTask (core 1), truly concurrently. With
+    // ONE byte saved and restored by both, the interleaving loop-enter,
+    // callback-enter, loop-exit, callback-exit leaves the byte holding the
+    // loopTask value for ever: every later scope faithfully restores the stale
+    // base, and the next TASK_WDT death anywhere is reported as "loopTask in
+    // notify()" - a false confirmation of exactly the hypothesis the byte
+    // exists to test. So each task owns a byte, and byte 19 of the wire is
+    // derived from the two at boot.
+    g_sim = Crumbs{};
+    LoopNotifyScope* loop = new LoopNotifyScope(BP_NotifyTelemetry);   // loopTask enters notify
+    BleScope*        cb   = new BleScope(BP_RawStateRead);             // a callback lands on core 0
+    eq("during the overlap: callback byte = RawStateRead", g_sim.blePhase,       BP_RawStateRead);
+    eq("during the overlap: notify byte = NotifyTelemetry", g_sim.bleNotifyPhase, BP_NotifyTelemetry);
+    delete loop;                                                       // loopTask leaves first
+    eq("loop left, callback still in: callback byte kept", g_sim.blePhase, BP_RawStateRead);
+    eq("...and the notify byte is None", g_sim.bleNotifyPhase, BP_None);
+    delete cb;
+    yes("both bytes None after the overlap", g_sim.blePhase == BP_None && g_sim.bleNotifyPhase == BP_None);
+    // The mirror order.
+    cb = new BleScope(BP_BulkCtrlWrite); loop = new LoopNotifyScope(BP_NotifyStatus);
+    delete cb; delete loop;
+    yes("mirror order: both bytes None after the overlap", g_sim.blePhase == BP_None && g_sim.bleNotifyPhase == BP_None);
+    // Same-task nesting still restores (notifyOtaStatus inside CommandCallbacks::onWrite).
+    {
+      BleScope outer(BP_CommandWrite);
+      { BleScope inner(BP_NotifyOta); eq("nested on one task: inner phase", g_sim.blePhase, BP_NotifyOta); }
+      eq("nested on one task: outer phase restored", g_sim.blePhase, BP_CommandWrite);
+    }
+    eq("nested on one task: None after both", g_sim.blePhase, BP_None);
+    // The hazard the split removes, demonstrated on one byte: the same overlap
+    // through two BleScopes leaves the loopTask value behind.
+    BleScope* a = new BleScope(BP_NotifyTelemetry); BleScope* b = new BleScope(BP_RawStateRead);
+    delete a; delete b;
+    eq("the same overlap on ONE shared byte: stale NotifyTelemetry - why loopTask has its own", g_sim.blePhase, BP_NotifyTelemetry);
+    g_sim = Crumbs{};
+
+    // Byte 19 from the two: the starved task's own site when loopTask is the
+    // victim; otherwise the callback in progress, if any; else the notify site.
+    eq("reportedBlePhase(none, none, loop not starved) = None",             reportedBlePhase(BP_None, BP_None, false),                  BP_None);
+    eq("(callback, none, not starved) = the callback",                      reportedBlePhase(BP_RawStateRead, BP_None, false),          BP_RawStateRead);
+    eq("(none, notify, not starved) = the notify site",                     reportedBlePhase(BP_None, BP_NotifyBulk, false),            BP_NotifyBulk);
+    eq("(callback, notify, not starved) = the callback wins",               reportedBlePhase(BP_RawStateRead, BP_NotifyBulk, false),    BP_RawStateRead);
+    eq("(callback, notify, LOOP STARVED) = loopTask's own site",            reportedBlePhase(BP_RawStateRead, BP_NotifyBulk, true),     BP_NotifyBulk);
+    eq("(callback, none, LOOP STARVED) = None: loopTask was NOT in notify",  reportedBlePhase(BP_RawStateRead, BP_None, true),           BP_None);
+    eq("(none, notify, LOOP STARVED) = the notify site",                    reportedBlePhase(BP_None, BP_NotifyTelemetry, true),        BP_NotifyTelemetry);
+  }
+
   std::printf("\n-- buildReport: the boot-time decision ---------------------------------------\n");
   // The death that the data describe: a sync starts (bulk Samples request at
   // 20.7 s), loopTask stops feeding, and the watchdog fires at 31.0 s with the
-  // loop in the bulk pump, inside a bulk-data notify. The ISR stamped deathMs
-  // and starved; the panic handler wrote a core dump.
+  // loop in the bulk pump, inside a bulk-data notify; the Bluedroid task is in
+  // no callback. The ISR stamped deathMs and starved; the panic handler wrote
+  // a core dump.
   Crumbs c = {};
   c.magic = kDeathMagic; c.loopFedMs = 20000; c.samplerFedMs = 30990; c.lastConnectMs = 20000;
-  c.lastBulkReqMs = 20700; c.deathMs = 31000; c.loopPhase = LP_BleBulk; c.blePhase = BP_NotifyBulk;
-  c.samplerPhase = SP_WaitDrdy; c.bulkOp = 3; c.connected = 1;
+  c.lastBulkReqMs = 20700; c.deathMs = 31000; c.loopPhase = LP_BleBulk; c.blePhase = BP_None;
+  c.bleNotifyPhase = BP_NotifyBulk; c.samplerPhase = SP_WaitDrdy; c.bulkOp = 3; c.connected = 1;
   c.starved = starvedBits(c.deathMs, c.loopFedMs, c.samplerFedMs, true);
   eq("the ISR's starved byte for these crumbs: loop", c.starved, kStarvedLoop);
+  eq("sizeof(Crumbs) still 32 with bleNotifyPhase in the former pad[0]", (long)sizeof(Crumbs), 32);
+  yes("bleNotifyPhase sits at offset 30 (pad[0]'s), pad is now one byte at 31",
+      (const uint8_t*)&c.bleNotifyPhase - (const uint8_t*)&c == 30 && (const uint8_t*)&c.pad[0] - (const uint8_t*)&c == 31);
   {
     const Report r = buildReport(RR_TaskWdt, c, true, true, 0x400d2130u);
     eq("TASK_WDT + death magic: PRESENT|SUMMARY_OK|CRUMBS_VALID|STARVED_LOOP|CONNECTED = 0x8f", r.flags, 0x8F);
     eq("resetReason 6",            r.resetReason, 6);
     eq("loopPhase BleBulk",        r.loopPhase, LP_BleBulk);
-    eq("blePhase NotifyBulk",      r.blePhase, BP_NotifyBulk);
+    eq("blePhase NotifyBulk (loopTask starved: its notify byte, not the idle callback byte)", r.blePhase, BP_NotifyBulk);
+    // The host task busy in a callback at the same instant does not hide
+    // where the starved task was...
+    Crumbs both = c; both.blePhase = BP_RawStateRead;
+    eq("...callback in progress too, loop starved: still NotifyBulk", buildReport(RR_TaskWdt, both, true, true, 1).blePhase, BP_NotifyBulk);
+    // ...but when loopTask was fed (IDLE0 by elimination) the callback is the news.
+    Crumbs fed = both; fed.loopFedMs = 30995; fed.starved = starvedBits(fed.deathMs, fed.loopFedMs, fed.samplerFedMs, true);
+    eq("...loop fed, callback in progress: RawStateRead", buildReport(RR_TaskWdt, fed, true, true, 1).blePhase, BP_RawStateRead);
+    // And after the cross-core overlap that used to poison the shared byte,
+    // a later death outside any BLE call reports None, not NotifyTelemetry.
+    Crumbs after = c; after.blePhase = BP_None; after.bleNotifyPhase = BP_None; after.loopPhase = LP_StorePoll;
+    eq("a later death outside BLE after an overlap: None", buildReport(RR_TaskWdt, after, true, true, 1).blePhase, BP_None);
     eq("samplerPhase WaitDrdy",    r.samplerPhase, SP_WaitDrdy);
     eq("bulkOp 3",                 r.bulkOp, 3);
     eq("excPc from the summary",   (long)r.excPc, 0x400d2130L);

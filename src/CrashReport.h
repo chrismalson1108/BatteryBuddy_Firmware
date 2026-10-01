@@ -71,11 +71,24 @@ enum LoopPhase : uint8_t {
 constexpr int kLoopPhaseCount = 16;
 
 /**
- * Where the BLE stack was. 1-10 run on the Bluedroid host task (core 0), inside
- * a GATT callback; 11-14 are loopTask inside notify(), which posts to the BTC
- * queue with an infinite timeout - hypothesis 2 of the root-cause report is
- * loopTask blocked there, so each notify site has its own value. Set on entry
- * and restored on every exit (crash::BleScope).
+ * Where the BLE stack was. One value set, two crumb bytes carry them:
+ *
+ *  - Crumbs::blePhase is the Bluedroid host task's (core 0): 1-9 are its GATT
+ *    callbacks, 14 the OTA status notify that only ever runs inside one of
+ *    them. 10 (onStatus) is invoked synchronously from inside notify() on
+ *    whichever task called notify - the host task for the OTA status, loopTask
+ *    for telemetry, status and bulk - and nests correctly either way.
+ *  - Crumbs::bleNotifyPhase is loopTask's (core 1): 11-13, the three notify()
+ *    sites that post to the BTC queue with an infinite timeout. Hypothesis 2 of
+ *    the root-cause report is loopTask blocked there, so each has its own value.
+ *
+ * ⚠️ TWO BYTES BECAUSE THE TWO TASKS RUN CONCURRENTLY. With one byte saved and
+ * restored by both, the overlap loop-enter / callback-enter / loop-exit /
+ * callback-exit left it holding the loopTask value until the next reboot, and
+ * every later death read "loopTask in notify()" - a false confirmation of the
+ * very hypothesis the byte exists to test. Byte 19 of the wire is derived from
+ * the two at boot (reportedBlePhase). Set on entry and restored on every exit
+ * (crash::BleScope on the host task, crash::LoopNotifyScope on loopTask).
  */
 enum BlePhase : uint8_t {
   BP_None            = 0,
@@ -88,11 +101,11 @@ enum BlePhase : uint8_t {
   BP_BulkCtrlWrite   = 7,
   BP_OtaDataWrite    = 8,    // an image chunk written to the inactive partition
   BP_RawStateRead    = 9,
-  BP_OnStatus        = 10,   // the refused-notify counter
-  BP_NotifyTelemetry = 11,   // loopTask in g_telemetry->notify()
-  BP_NotifyStatus    = 12,   // loopTask in g_status->notify()
-  BP_NotifyBulk      = 13,   // loopTask in g_bulk->notify() (sendBulkFrame)
-  BP_NotifyOta       = 14,   // g_ota_status->notify() (inside a callback, usually)
+  BP_OnStatus        = 10,   // the refused-notify counter; on the task that called notify()
+  BP_NotifyTelemetry = 11,   // loopTask in g_telemetry->notify()        (bleNotifyPhase)
+  BP_NotifyStatus    = 12,   // loopTask in g_status->notify()           (bleNotifyPhase)
+  BP_NotifyBulk      = 13,   // loopTask in g_bulk->notify(), sendBulkFrame (bleNotifyPhase)
+  BP_NotifyOta       = 14,   // g_ota_status->notify(), inside a command/OTA-data callback (blePhase)
 };
 constexpr int kBlePhaseCount = 15;
 
@@ -162,10 +175,11 @@ struct Crumbs {
   uint32_t lastConnectMs;   // onConnect
   uint32_t lastBulkReqMs;   // the last bulk request ARMED (every sync starts with one)
   uint32_t deathMs;         // the ISR's stamp; 0 unless magic == kDeathMagic
-  uint8_t  loopPhase, blePhase, samplerPhase, bulkOp;
+  uint8_t  loopPhase, blePhase, samplerPhase, bulkOp;   // blePhase: the Bluedroid host task's
   uint8_t  starved;         // kStarved*; the ISR's verdict
   uint8_t  connected;       // 1 while a central is connected
-  uint8_t  pad[2];
+  uint8_t  bleNotifyPhase;  // loopTask's notify() site (BP_Notify*), 0 outside one; was pad[0]
+  uint8_t  pad[1];
 };
 static_assert(sizeof(Crumbs) == 32, "Crumbs is read back by the next boot: the layout is fixed");
 
@@ -216,6 +230,22 @@ inline uint16_t deciseconds(uint32_t fromMs, uint32_t toMs, bool known) {
  */
 inline bool resetWritesCoredump(uint8_t reason) {
   return reason == RR_Panic || reason == RR_IntWdt || reason == RR_TaskWdt;
+}
+
+/**
+ * Byte 19 from the two BLE crumb bytes.
+ *
+ *  - loopTask starved: ITS notify site, whatever the host task was doing. That
+ *    is the question the byte exists to answer, and None here is an answer too:
+ *    loopTask starved while NOT inside notify(), so hypothesis 2 is refused for
+ *    that death rather than confirmed by a stale value.
+ *  - otherwise the callback in progress, if any, else the notify site - the
+ *    sampler or IDLE0 starved, and the news is what the BLE stack was busy with.
+ * The console prints both raw bytes, so nothing is lost on the bench.
+ */
+inline uint8_t reportedBlePhase(uint8_t callbackPhase, uint8_t notifyPhase, bool loopStarved) {
+  if (loopStarved) return notifyPhase;
+  return callbackPhase ? callbackPhase : notifyPhase;
 }
 
 /** The 14 bytes, as fields. */
@@ -296,7 +326,7 @@ inline Report buildReport(uint8_t resetReason, const Crumbs &c, bool coredumpPre
     }
     if (c.connected) r.flags |= kFlagWasConnected;
     r.loopPhase    = c.loopPhase;
-    r.blePhase     = c.blePhase;
+    r.blePhase     = reportedBlePhase(c.blePhase, c.bleNotifyPhase, (r.flags & kFlagStarvedLoop) != 0);
     r.samplerPhase = c.samplerPhase;
     r.bulkOp       = c.bulkOp;
     // The later of the two feeds, by signed difference so a wrap between them
@@ -391,22 +421,38 @@ void loopPhase(uint8_t p);           // before each step of loop(); LP_Idle at t
 void samplerFed();                   // beside the sampler's esp_task_wdt_reset()
 void samplerPhase(uint8_t p);
 void samplerSubscribed(bool on);     // at the sampler's esp_task_wdt_add / _delete sites
-uint8_t blePhaseSwap(uint8_t p);     // set, returning the previous value - see BleScope
+uint8_t blePhaseSwap(uint8_t p);        // the host task's byte: set, returning the previous value - see BleScope
+uint8_t bleNotifyPhaseSwap(uint8_t p);  // loopTask's byte - see LoopNotifyScope
 void connected(bool on);             // onConnect (stamps lastConnectMs, clears the bulk stamp) / onDisconnect
 void bulkReq(uint8_t op);            // a bulk request armed (stamps lastBulkReqMs); 0 when the transfer ends
 
 /**
- * Brackets a Bluedroid callback or a notify() call: sets the phase on entry
- * and restores the PREVIOUS one on every exit, including early returns, so a
- * callback that returns from six places cannot leave a stale phase behind - a
- * missed exit is a lie in the report. Restoring rather than clearing lets a
- * notify inside a callback (notifyOtaStatus from CommandCallbacks) nest.
+ * Brackets a Bluedroid callback (and notifyOtaStatus, which runs inside one):
+ * sets the host task's phase on entry and restores the PREVIOUS one on every
+ * exit, including early returns, so a callback that returns from six places
+ * cannot leave a stale phase behind - a missed exit is a lie in the report.
+ * Restoring rather than clearing lets the nested notify restore its caller.
+ *
+ * ⚠️ HOST TASK ONLY. A save/restore pair is only correct when every pair on
+ * the same byte runs on one task; loopTask's notify() sites use
+ * LoopNotifyScope and the other byte (see BlePhase). The swap is a plain
+ * load+store, which is fine with one writer task per byte and wrong with two.
  */
 struct BleScope {
   explicit BleScope(uint8_t p) : prev_(blePhaseSwap(p)) {}
   ~BleScope() { blePhaseSwap(prev_); }
   BleScope(const BleScope &) = delete;
   BleScope &operator=(const BleScope &) = delete;
+ private:
+  uint8_t prev_;
+};
+
+/** The same bracket for loopTask's three notify() sites, on loopTask's byte. */
+struct LoopNotifyScope {
+  explicit LoopNotifyScope(uint8_t p) : prev_(bleNotifyPhaseSwap(p)) {}
+  ~LoopNotifyScope() { bleNotifyPhaseSwap(prev_); }
+  LoopNotifyScope(const LoopNotifyScope &) = delete;
+  LoopNotifyScope &operator=(const LoopNotifyScope &) = delete;
  private:
   uint8_t prev_;
 };
