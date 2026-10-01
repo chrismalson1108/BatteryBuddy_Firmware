@@ -183,6 +183,34 @@ int main() {
     // it waits, bounded, for Sampler.inCrank() to clear.
     const std::string clr = functionBody("src/Store.cpp", "void StoreClass::clearCranks(");
     boolv("clearCranks waits on Sampler.inCrank()", clr.find("Sampler.inCrank()") != std::string::npos, true);
+    // ⚠️ THE CLEAR MUST EMPTY WHAT THE PHONE LISTS. BULK_LIST_CRANKS serves the
+    // 512-entry summary ring (W1-043), and clearCranks removed only the twelve
+    // waveform slots - so after `crank clear` the app still listed every crank.
+    // Both rings go, under the same bounded wait.
+    boolv("clearCranks removes the summary ring file too (kMetaFs)",
+          clr.find("LittleFS.remove(kMetaFs)") != std::string::npos, true);
+    boolv("...and writes it an empty header (kMetaMagic)",
+          clr.find("kMetaMagic, 0, 0}") != std::string::npos, true);
+    // ⚠️ AND SEQ MUST STAY MONOTONIC ACROSS THE CLEAR AND A REBOOT. With both
+    // rings empty the next boot would seed g_seq = 0 and hand out #1 again; the
+    // app inserts cranks by (device, seq) with INSERT OR IGNORE, so every new
+    // crank would be dropped as a duplicate. The highest seq about to be
+    // deleted is persisted to NVS as a floor BEFORE either file is removed, so
+    // a torn clear cannot lose it, and the seed honours it via highestMetaSeq().
+    const size_t floorWrite = clr.find("putUInt(kSeqFloorKey");
+    const size_t firstRemove = clr.find("LittleFS.remove(");
+    boolv("clearCranks persists the seq floor (putUInt(kSeqFloorKey ...))", floorWrite != std::string::npos, true);
+    boolv("...BEFORE the first LittleFS.remove (a torn clear keeps the floor)",
+          floorWrite != std::string::npos && firstRemove != std::string::npos && floorWrite < firstRemove, true);
+    boolv("...through the pure seed rule (slots::seqSeed)", clr.find("store::seqSeed(") != std::string::npos, true);
+    boolv("...and REFUSES the clear when the floor cannot be written (no silent reseed)",
+          clr.find("floor") != std::string::npos && clr.find("NOT cleared") != std::string::npos
+          && clr.rfind("return;") > floorWrite, true);
+    const std::string hms = functionBody("src/Store.cpp", "uint32_t StoreClass::highestMetaSeq(");
+    boolv("highestMetaSeq honours the persisted floor (seq_floor_), so Sampler::begin needs no change",
+          hms.find("seq_floor_") != std::string::npos && hms.find("store::seqSeed(") != std::string::npos, true);
+    boolv("begin() restores the floor from NVS (getUInt(kSeqFloorKey ...))",
+          begin.find("getUInt(kSeqFloorKey") != std::string::npos, true);
     // The seq seed and the header repair read every slot, through the pure
     // helpers the crankslots vectors pin.
     const std::string hs = functionBody("src/Store.cpp", "uint32_t StoreClass::highestCrankSeq(");

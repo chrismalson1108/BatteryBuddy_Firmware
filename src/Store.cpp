@@ -91,6 +91,11 @@ namespace {
 // every ten minutes next to the calibration, on a store whose whole risk is a
 // partial write losing the zero.
 const char *const kClockNs  = "bbclock";
+// The crank-seq floor clearCranks persists (see store::seqSeed). Same
+// namespace as the watermarks, for the same reason they share the clock's: a
+// fact about how far this device has got, written rarely. NVS keys are capped
+// at 15 characters and a longer one fails silently (Calib.cpp) - this is 8.
+const char *const kSeqFloorKey = "seqfloor";
 Preferences clock_prefs;
 bool clock_ns_open = false;
 
@@ -302,6 +307,11 @@ bool StoreClass::begin() {
     // of this existed. Losing the watermarks costs capacity, never data.
     if (durable_seq_)
       LOG("Store: durable up to crank #", durable_seq_, ", acked to #", acked_seq_);
+    // The floor a clearCranks() left behind, so the sequence continues past the
+    // cranks it deleted rather than restarting at #1 (store::seqSeed).
+    seq_floor_ = clock_prefs.getUInt(kSeqFloorKey, 0);
+    if (seq_floor_)
+      LOG("Store: crank numbering continues above #", seq_floor_, "(the floor a clear left)");
   }
 
   LOG("Store: LittleFS mounted,", (uint32_t)(LittleFS.totalBytes() / 1024), "KB total,",
@@ -676,11 +686,18 @@ uint32_t StoreClass::highestMetaSeq() const {
   // reached this line always went through crankMetaSane(). A ring whose every
   // entry is refused seeds nothing (0), and the waveform ring's max still
   // applies - see Sampler::begin.
+  //
+  // ⚠️ FOLDED WITH THE CLEAR FLOOR, SO AN EMPTIED RING NEVER SEEDS 0. After
+  // clearCranks() both rings are empty and the only record of how far the
+  // numbering got is the floor it persisted (store::seqSeed, StorePolicy.h).
+  // Returning max(ring, floor) here is what lets Sampler::begin's existing
+  // max over the two rings stay monotonic across a clear and a reboot.
   const uint16_t n = metaCount();
   CrankMeta m;
+  uint32_t ring = 0;
   for (uint16_t i = 0; i < n; ++i)
-    if (loadMeta(i, &m)) return m.seq;
-  return 0;
+    if (loadMeta(i, &m)) { ring = m.seq; break; }
+  return store::seqSeed(0, ring, seq_floor_);
 }
 
 // How long clearCranks waits for a crank in progress before refusing. The
@@ -704,9 +721,34 @@ void StoreClass::clearCranks() {
         "ms. Send the clear again once it has finished.");
     return;
   }
+
+  // ⚠️ THE FLOOR GOES TO NVS FIRST, AND A CLEAR THAT CANNOT WRITE IT IS
+  // REFUSED. Both rings are about to be emptied, and Sampler::begin seeds the
+  // crank counter from them: with nothing left it would restart at #1, and the
+  // app - which keys cranks by (device, seq) and inserts with INSERT OR IGNORE
+  // - would drop every new crank as a duplicate of one it already holds. That
+  // is the 2026-09 seq-reset bug, silent and total. The floor is the highest
+  // seq about to be deleted (store::seqSeed, which highestMetaSeq already
+  // folds the previous floor into), written before either file is touched so a
+  // brownout mid-clear keeps it; a floor that will not write means the next
+  // boot could not be trusted to number cranks, so nothing is deleted at all.
+  const uint32_t newFloor = store::seqSeed(highestCrankSeq(), highestMetaSeq(), seq_floor_);
+  if (!clock_ns_open || clock_prefs.putUInt(kSeqFloorKey, newFloor) != sizeof(uint32_t)) {
+    LOG("Store: NOT cleared - the crank-seq floor #", newFloor, "could not be written to NVS,"
+        " and a clear without it would renumber new cranks from #1 (the phone drops those).");
+    return;
+  }
+  seq_floor_ = newFloor;
+
+  // ⚠️ BOTH RINGS. BULK_LIST_CRANKS serves the 512-entry summary ring, so a
+  // clear that removed only the twelve waveform slots left the phone listing
+  // every crank afterwards, merely without their traces.
   LittleFS.remove(kCrankFs);
   writeHeader(kCrankFs, {kCrankMagic, 0, 0});
-  LOG("Store: crank records on flash cleared");
+  LittleFS.remove(kMetaFs);
+  writeHeader(kMetaFs, {kMetaMagic, 0, 0});
+  LOG("Store: crank records on flash cleared (waveforms and summaries); numbering continues above #",
+      newFloor);
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,7 +1043,9 @@ void StoreClass::printStatus() const {
   if (!mounted_) { LOG("Store: NOT MOUNTED - nothing persists"); LOG(kRule); return; }
   LOG("Store: LittleFS", (uint32_t)(LittleFS.usedBytes() / 1024), "KB used of",
       (uint32_t)(LittleFS.totalBytes() / 1024), "KB");
-  LOG("  cranks on flash", crankCount(), "of", kMaxCranksOnDisk);
+  LOG("  cranks on flash", crankCount(), "of", kMaxCranksOnDisk, " summaries", metaCount(),
+      "of", kMaxCrankMetas);
+  if (seq_floor_) LOG("  crank numbering floor #", seq_floor_, "(left by a clear)");
   LOG("  log rows", logRows(), "of", kMaxLogRows, " every", log_interval_s_, "s");
   if (flash_hold_ || held_.count)
     LOG("  flash", flash_hold_ ? "HELD (crank plausible)" : "released,",

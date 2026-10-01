@@ -542,7 +542,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         break;
       case CMD_CLEAR_CRANKS:
         // Two rings on two tasks: the sampler clears its own on its next pass
-        // (Sampler::clearCranks is itself a request), Store deletes the file
+        // (Sampler::clearCranks is itself a request), Store deletes both files
         // after waiting, bounded, for a crank in progress - and that wait is
         // a delay() loop, which is exactly what must not run here (W2-015).
         g_clear_cranks_request = true;

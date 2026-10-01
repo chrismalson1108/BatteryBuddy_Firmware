@@ -143,6 +143,28 @@ inline bool logBaseHolds(uint32_t base, uint32_t head, uint32_t used, uint32_t c
   return base < cap && logOldestSlot(head, used, cap) == base;
 }
 
+/* ---- the crank sequence across a clear ------------------------------------ *
+ * ⚠️ A CLEAR THAT EMPTIES BOTH RINGS RESEEDS THE SEQUENCE AT 0. Sampler::begin
+ * continues crank numbering from the highest seq on flash; the app keys cranks
+ * by (device, seq) and inserts with INSERT OR IGNORE. So `crank clear` (or
+ * CMD_CLEAR_CRANKS, 0x08) followed by a reboot would hand out #1, #2, #3 again
+ * for new events, and the phone would drop every one of them as a duplicate it
+ * already holds - the 2026-09 seq-reset bug through a new door, and silent.
+ *
+ * So the highest seq a clear is about to delete is persisted as a FLOOR (NVS,
+ * written BEFORE either file is removed, so a torn clear keeps it), and the
+ * seed is the max of every source. Store::highestMetaSeq() folds the floor in,
+ * so the existing seed in Sampler::begin needs no change.
+ * ------------------------------------------------------------------------- */
+
+/** The seq the next crank continues from: the highest of the two rings and the floor. */
+inline uint32_t seqSeed(uint32_t waveformRingSeq, uint32_t summaryRingSeq, uint32_t floor) {
+  uint32_t best = waveformRingSeq;
+  if (summaryRingSeq > best) best = summaryRingSeq;
+  if (floor > best) best = floor;
+  return best;
+}
+
 // LittleFS's block size on this partition (partitions_ota.csv / the ESP32's
 // 4 KB sectors). Only the estimate below reads it.
 constexpr uint32_t kFlashBlockBytes = 4096;

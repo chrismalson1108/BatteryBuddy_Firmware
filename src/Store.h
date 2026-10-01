@@ -18,9 +18,10 @@
 //
 //   void setup() { Store.begin(); }
 //
-// Two files, both append-only ring logs so neither can grow without bound:
-//   /cranks.bin   fixed-size CrankRecord blobs, newest wins when full
-//   /log.bin      12-byte LogSample rows, matching the app's LOG_SAMPLE
+// Three files, all ring logs so none can grow without bound:
+//   /cranks.bin     fixed-size CrankRecord blobs (twelve waveforms), oldest reused
+//   /crankmeta.bin  96-byte CrankMeta summaries, 512 of them - the crank HISTORY
+//   /log.bin        12-byte LogSample rows, matching the app's LOG_SAMPLE
 
 #pragma once
 #include <Arduino.h>
@@ -116,6 +117,13 @@ class StoreClass {
   bool scratchBusy() const { return scratch_busy_; }
   void holdScratch()        { scratch_busy_ = true; }
   void releaseScratchHold() { scratch_busy_ = false; }
+  /**
+   * Delete every crank on flash: the twelve waveforms AND the 512-entry
+   * summary ring the phone's listing is served from. Waits, bounded, for a
+   * crank in progress and refuses rather than races. Persists the highest seq
+   * it deletes as a floor BEFORE removing anything - see highestMetaSeq() -
+   * and refuses the clear if that floor cannot be written.
+   */
   void clearCranks();
 
   // Highest seq in the WAVEFORM ring. The Sampler seeds its counter from the
@@ -134,7 +142,15 @@ class StoreClass {
   // unchecked would have seeded 0xFFFFFFFF from one erased summary; the next
   // crank's ++seq wrapped to 0 and was written as a record every loader
   // refuses. Walks newest-first to the first accepted entry; 0 when none.
+  // ⚠️ AND NEVER BELOW THE CLEAR FLOOR. clearCranks() empties BOTH rings, so
+  // without this the next boot would seed 0 and reuse #1 for a new crank the
+  // phone then drops as a duplicate (see store::seqSeed in StorePolicy.h). The
+  // floor is the highest seq the last clear deleted, kept in NVS; this returns
+  // store::seqSeed(0, ring, floor), so Sampler::begin's max over the two rings
+  // honours it without knowing it exists.
   uint32_t highestMetaSeq() const;
+  /** The seq floor the last clearCranks() persisted; 0 when never cleared. */
+  uint32_t seqFloor() const { return seq_floor_; }
 
   /* ---- the crank HISTORY, separate from the waveforms ------------------- *
    * ⚠️ A CRANK IS TWO VERY DIFFERENT THINGS STUCK TOGETHER: a 96-byte summary
@@ -332,6 +348,7 @@ class StoreClass {
   bool scratch_busy_ = false;    // a BLE transfer is streaming out of scratch_
   uint32_t acked_seq_   = 0;     // diagnostics only - see ackedSeq()
   uint32_t durable_seq_ = 0;
+  uint32_t seq_floor_   = 0;     // highest seq a clearCranks() deleted - see highestMetaSeq()
   /**
    * Which slot the next waveform should take. See the note on its definition.
    *
