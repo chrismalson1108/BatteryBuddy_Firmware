@@ -67,6 +67,22 @@ bool restored();
 const Snapshot& snapshot();
 
 /**
+ * Epoch of the most recent SUCCESSFUL save - this boot's latest saveNow(), or
+ * the restored snapshot's stamp until one has happened. 0 = never saved with
+ * a clock. This is what RawState.stateSavedAt carries.
+ *
+ * ⚠️ A SEPARATE VALUE, NOT snapshot().savedAtEpoch (W2-024). The wire used to
+ * publish the snapshot's stamp, which is read ONCE at boot and never touched
+ * again - so a board that saved its anchored SOC every ten minutes all day
+ * reported state_saved_at = 0 (or hours stale) on every row. The obvious fix,
+ * updating snap_ inside saveNow(), was rejected: snap_ is the BOOT-RESTORE
+ * snapshot that poll()'s never-write-unanchored-over-anchored guard, applyTo()
+ * and restoredAgeSeconds() all read, and rewriting it mid-run changes what
+ * those guards compare against. So the last save is tracked here, alone.
+ */
+uint32_t lastSaveEpoch();
+
+/**
  * How old the restored state of charge is, in seconds, or -1 when unknowable.
  *
  * Unknowable means either no snapshot, or no clock at save time, or no clock

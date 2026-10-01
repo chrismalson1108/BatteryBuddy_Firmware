@@ -41,6 +41,9 @@ Snapshot snap_;
 
 uint32_t last_save_ms_ = 0;
 float    last_saved_soc_ = NAN;
+// The stamp of the last SUCCESSFUL save, for the wire. Deliberately not a
+// field of snap_ - see lastSaveEpoch() in the header.
+uint32_t last_save_epoch_ = 0;
 
 }  // namespace
 
@@ -64,6 +67,8 @@ void begin() {
   snap_.tripChg  = prefs.getDouble(kTripC, 0.0);
   snap_.tripDsg  = prefs.getDouble(kTripD, 0.0);
   snap_.savedAtEpoch = prefs.getUInt(kAt, 0);
+  // Until this boot saves, the last save IS the restored one.
+  last_save_epoch_ = snap_.savedAtEpoch;
 
   // ⚠️ CHECK THE LENGTH getBytes RETURNS. A short or missing blob leaves the
   // destination partly written, and a half-updated gain table is worse than
@@ -92,6 +97,7 @@ void begin() {
 
 bool restored() { return restored_; }
 const Snapshot& snapshot() { return snap_; }
+uint32_t lastSaveEpoch() { return last_save_epoch_; }
 
 int32_t restoredAgeSeconds(uint32_t nowEpoch) {
   if (!restored_ || snap_.savedAtEpoch == 0 || nowEpoch == 0) return -1;
@@ -158,6 +164,9 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
   if (ok) ok &= prefs.putUInt(kMagic, kMagicV1) > 0;
 
   if (!ok) LOG("SocStore: save FAILED - estimator state will not survive a reboot");
+  // Only a save that landed moves the stamp: a failed write must not advertise
+  // itself as a fresh snapshot to the app.
+  if (ok) last_save_epoch_ = nowEpoch;
   last_save_ms_ = millis();
   last_saved_soc_ = t.soc();
   return ok;
@@ -196,6 +205,7 @@ bool clear() {
   restored_ = false;
   snap_ = Snapshot{};
   last_saved_soc_ = NAN;
+  last_save_epoch_ = 0;
   return ok;
 }
 

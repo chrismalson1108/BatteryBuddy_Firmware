@@ -145,6 +145,10 @@ static float           g_temp_c = NAN;       // refreshed ~1 Hz by the monitor p
 static uint32_t        g_duty_mark_ms = 0;
 static bool            g_adc_parked = false;
 static uint16_t        g_last_crank_count = 0;
+// Set on the first pass that saw a finite voltage this boot and published as
+// live::kRawEstimatorsRan, so a RAW_STATE frame from a board whose ADC never
+// answered is marked as such instead of read as a measurement (W1-031).
+static bool            g_estimators_ran = false;
 
 /* --- anchoring and learning, which had no callers at all ------------------ *
  * ⚠️ soc::Tracker WAS FED SAMPLES AND NEVER ANCHORED, so anchored_ stayed
@@ -197,6 +201,28 @@ void setup() {
   socstore::begin();
   socstore::applyTo(g_soc, Store.epochNow());
   BLE.begin();   // name and UUIDs come from the app contract, not from us
+
+  /* ---- the RawState fields that exist BEFORE the first conversion -------- *
+   * ⚠️ FILLED HERE, SO THE FIRST READ AFTER BOOT IS NEVER THE STRUCT
+   * INITIALISER (W1-031). Twelve cloud rows hold live::RawState's compile-time
+   * defaults - NaN gains, ratedCca NaN, every accumulator 0, reboots 0 -
+   * because pollEstimators returned early while the ADC was silent and the
+   * BLE layer served whatever the struct held. The restored gains, the reboot
+   * count, the last save and the commissioned rating are known the moment
+   * applyTo and BLE.begin() have run, so they go out from here; pollEstimators
+   * rewrites the same fields on every pass afterwards. After BLE.begin()
+   * rather than before it only because that is what loads the commissioned
+   * rating from NVS; a phone cannot connect and read inside that gap.
+   * ----------------------------------------------------------------------- */
+  {
+    live::RawState& rs = live::raw();
+    const soc::Gains& g = g_soc.gains();
+    for (int i = 0; i < 4; i++) { rs.gainsChg[i] = g.chg[i]; rs.gainsDsg[i] = g.dsg[i]; }
+    rs.reboots      = socstore::snapshot().reboots;
+    rs.stateSavedAt = socstore::lastSaveEpoch();
+    rs.ratedCca     = BLE.ratedCca() > 0 ? (float)BLE.ratedCca() : NAN;
+    rs.anchored     = g_soc.anchored() ? 1 : 0;
+  }
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
   AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
@@ -328,52 +354,69 @@ static void pollEstimators() {
   // conversion and after any window reset, so the coulomb counter under-counted
   // in the SAME DIRECTION every time - which is the shape that does not average
   // out. The comment two lines above promises the opposite.
-  if (!isfinite(a.volts)) return;
-  g_last_estimate_ms = now;
+  //
+  // ⚠️ AND THE GUARD IS NO LONGER A return (W1-031). It used to leave the
+  // function, so with the ADC silent at boot NOTHING below ran: the RawState
+  // went out as its struct initialiser and twelve rows of exactly that -
+  // null gains, null rating, zero everything - sit in the cloud as
+  // estimator_state. Only what needs a finite reading now waits for one:
+  // integration, classification, the OCV windows and SOH. The publish block
+  // and socstore::poll run on EVERY pass, so the wire carries the tracker's
+  // real state - restored gains, reboot count, commissioned rating, last save -
+  // and a flag saying whether the estimators have run. Publishing without
+  // finite volts does not publish stale accumulators; they simply did not
+  // advance.
+  const bool haveReading = isfinite(a.volts);
+  car::State st = g_car.state();   // the last classification; Unknown until there is one
+  if (haveReading) {
+    g_last_estimate_ms = now;
+    g_estimators_ran = true;
 
-  // The log stamps whatever the estimator last knew. Anchored-or-not travels
-  // with it, because an unanchored number must still be written as the
-  // "not computed" sentinel rather than as a percentage - see Store::setSoc.
-  Store.setSoc(g_soc.soc(), g_soc.anchored());
+    // The log stamps whatever the estimator last knew. Anchored-or-not travels
+    // with it, because an unanchored number must still be written as the
+    // "not computed" sentinel rather than as a percentage - see Store::setSoc.
+    Store.setSoc(g_soc.soc(), g_soc.anchored());
 
-  const car::State st = g_car.update(a.volts, a.amps, dt);
-  // ⚠️ THE CACHED TEMPERATURE, NOT readCelsius(). That call is a blocking I2C
-  // transaction; at loop rate it would put ~50 bus transactions a second
-  // alongside the sampler's SPI traffic to feed a value that moves over
-  // minutes. TempSense.poll() already refreshes it about once a second.
-  /* ---- the park window, BEFORE the sample it governs ------------------- *
-   * ⚠️ ORDER IS LOAD-BEARING HERE, AND IT WAS WRONG IN 0.21.0. These calls
-   * lived in the `st != g_last_state` block further down, which runs AFTER
-   * g_soc.sample() in the same pass. Two consequences, both silent:
-   *
-   *   - The pass that first classifies Cranking folded the STARTER's current
-   *     into the park accumulator before endPark() closed it. One pass at
-   *     20 Hz is ~25 As of a -500 A crank, and because endPark() does not
-   *     clear the totals, that pollution stayed in the last park's figures for
-   *     the app to read. Against a healthy 180 As quiescent total it is a 14 %
-   *     error on the number the whole feature reports.
-   *   - Every sample used the PREVIOUS pass's quiescent flag.
-   *
-   * Called unconditionally rather than on a transition because both are
-   * idempotent by construction - which is what startPark() was written to be. */
-  if (st == car::State::Cranking || st == car::State::Charging) {
-    g_soc.endPark();
-  } else if (st == car::State::Resting || st == car::State::ParkedActive) {
-    g_soc.startPark();
-  }
-  // ⚠️ QUIESCENT IS Resting ALONE, NOT "engine off". ParkedActive means
-  // something is drawing more than 0.5 A and KeyOn means the key is in - a mean
-  // taken across those is somebody using the car, not a fault. A 200 mA
-  // parasitic drain sits below that 0.5 A threshold and therefore classifies as
-  // Resting, which is exactly where it needs to be counted.
-  g_soc.setQuiescent(st == car::State::Resting);
+    st = g_car.update(a.volts, a.amps, dt);
+    // ⚠️ THE CACHED TEMPERATURE, NOT readCelsius(). That call is a blocking I2C
+    // transaction; at loop rate it would put ~50 bus transactions a second
+    // alongside the sampler's SPI traffic to feed a value that moves over
+    // minutes. TempSense.poll() already refreshes it about once a second.
+    /* ---- the park window, BEFORE the sample it governs ----------------- *
+     * ⚠️ ORDER IS LOAD-BEARING HERE, AND IT WAS WRONG IN 0.21.0. These calls
+     * lived in the `st != g_last_state` block further down, which runs AFTER
+     * g_soc.sample() in the same pass. Two consequences, both silent:
+     *
+     *   - The pass that first classifies Cranking folded the STARTER's current
+     *     into the park accumulator before endPark() closed it. One pass at
+     *     20 Hz is ~25 As of a -500 A crank, and because endPark() does not
+     *     clear the totals, that pollution stayed in the last park's figures
+     *     for the app to read. Against a healthy 180 As quiescent total it is
+     *     a 14 % error on the number the whole feature reports.
+     *   - Every sample used the PREVIOUS pass's quiescent flag.
+     *
+     * Called unconditionally rather than on a transition because both are
+     * idempotent by construction - which is what startPark() was written to
+     * be. */
+    if (st == car::State::Cranking || st == car::State::Charging) {
+      g_soc.endPark();
+    } else if (st == car::State::Resting || st == car::State::ParkedActive) {
+      g_soc.startPark();
+    }
+    // ⚠️ QUIESCENT IS Resting ALONE, NOT "engine off". ParkedActive means
+    // something is drawing more than 0.5 A and KeyOn means the key is in - a
+    // mean taken across those is somebody using the car, not a fault. A 200 mA
+    // parasitic drain sits below that 0.5 A threshold and therefore classifies
+    // as Resting, which is exactly where it needs to be counted.
+    g_soc.setQuiescent(st == car::State::Resting);
 
-  g_soc.sample(a.amps, g_temp_c, dt);
+    g_soc.sample(a.amps, g_temp_c, dt);
 
-  // The CDR reports SOC every minute; the window close is what applies it.
-  if (now - g_window_started_ms >= 60000u) {
-    g_window_started_ms = now;
-    g_soc.closeWindow();
+    // The CDR reports SOC every minute; the window close is what applies it.
+    if (now - g_window_started_ms >= 60000u) {
+      g_window_started_ms = now;
+      g_soc.closeWindow();
+    }
   }
 
   // ⚠️ THE CAPACITY THE TRACKER NEEDS, FROM THE BATTERY THE APP COMMISSIONED.
@@ -391,9 +434,12 @@ static void pollEstimators() {
    * Resting is the only state where terminal voltage is open-circuit voltage,
    * and OCV is the only independent measure of charge this board has. So it is
    * both the anchor for the counter and the truth the learning step compares
-   * against.
+   * against. Behind the finite-volts guard: a NaN reading is neither a rest
+   * sample nor evidence that the rest has ended.
    * ----------------------------------------------------------------------- */
-  if (st == car::State::Resting) {
+  if (!haveReading) {
+    // nothing to add to the windows and no state to act on this pass
+  } else if (st == car::State::Resting) {
     if (g_resting_since_ms == 0) {
       g_resting_since_ms = now;
       g_ocv.reset();
@@ -495,13 +541,20 @@ static void pollEstimators() {
   est.carState = (uint8_t)st;
   if (g_soc.anchored()) est.socPct = g_soc.soc();
 
-  // ⚠️ PUBLISHED EVERY PASS, NOT ONLY WHEN SOMETHING HAPPENS. These are the
-  // accumulators a later algorithm will be re-run over, and a phone that syncs
-  // at an arbitrary moment must find them current rather than as of the last
-  // interesting event.
+  // ⚠️ PUBLISHED EVERY PASS, NOT ONLY WHEN SOMETHING HAPPENS - AND NOT ONLY
+  // WHEN THE ADC ANSWERS. These are the accumulators a later algorithm will be
+  // re-run over, and a phone that syncs at an arbitrary moment must find them
+  // current rather than as of the last interesting event. On a pass with no
+  // finite reading they are the same values as the pass before, which is the
+  // truth; what changes is that the frame now SAYS whether the estimators have
+  // run, so a board that never got a conversion is not mistaken for one that
+  // measured zero.
   {
     live::RawState& rs = live::raw();
     const soc::Gains& g = g_soc.gains();
+    // Both bits stated explicitly: bit 1 is the parkRestAs semantics this
+    // firmware uses (Live.h), bit 0 is whether a finite reading has been seen.
+    rs.flags = live::kRawParkRestIsNet | (g_estimators_ran ? live::kRawEstimatorsRan : 0);
     rs.tripChgAs = (float)g_soc.tripChargeAs();
     rs.tripDsgAs = (float)g_soc.tripDischargeAs();
     rs.parkAs           = (float)g_soc.parkAs();
@@ -510,9 +563,12 @@ static void pollEstimators() {
     rs.parkRestSeconds  = (uint32_t)g_soc.parkRestSeconds();
     rs.parkOpen         = g_soc.parkOpen() ? 1 : 0;
     for (int i = 0; i < 4; i++) { rs.gainsChg[i] = g.chg[i]; rs.gainsDsg[i] = g.dsg[i]; }
-    rs.stateSavedAt = socstore::snapshot().savedAtEpoch;
+    // The LAST save, not the boot-time snapshot's stamp - see socstore::lastSaveEpoch.
+    rs.stateSavedAt = socstore::lastSaveEpoch();
     rs.reboots      = socstore::snapshot().reboots;
-    rs.ratedCca     = g_battery_cca;
+    // NaN, not 0, when uncommissioned: the app reads NaN as "no rating" and 0
+    // as a battery rated at zero amps.
+    rs.ratedCca     = g_battery_cca > 0.0f ? g_battery_cca : NAN;
     rs.anchored     = g_soc.anchored() ? 1 : 0;
     // The board's own rest clock, so the app can show the 65-minute progress
     // instead of guessing from a timer that only runs while it is connected.
@@ -521,6 +577,10 @@ static void pollEstimators() {
   }
 
   socstore::poll(g_soc, Store.epochNow());
+
+  // Everything from here on acts on THIS pass's reading: a crank evaluated
+  // against it, a capture mode chosen by it, a transition seen in it.
+  if (!haveReading) return;
 
   // ⚠️ SOH ONLY FROM A CRANK THAT PASSES THE CDR's GATES: SOC > 70%, T > 0 C,
   // and the car rested beforehand. An R0 measured on a half-flat battery, or a
