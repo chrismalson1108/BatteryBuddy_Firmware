@@ -48,9 +48,18 @@ constexpr size_t   kFrameLen = kWords * 3;  // 24-bit words
 // CLKIN. The datasheet's nominal is 8.192 MHz; LEDC cannot synthesise that
 // cleanly from the 80 MHz APB, so we run 8.000 MHz - inside the 0.3-8.4 MHz
 // high-resolution range. Everything derived from the clock scales with it:
-// the output data rate is fCLKIN / 2 / OSR = 8.0e6 / 2 / 1024 = 3906 SPS, not
-// the datasheet's 4 kSPS. That 2.3% matters if you ever integrate current into
-// amp-hours; fit a real 8.192 MHz oscillator before trusting a coulomb count.
+// the output data rate is fCLKIN / 2 / OSR = 8.0e6 / 2 / 1024 = 3906.25 SPS,
+// not the datasheet's 4 kSPS, and Sampler.h's kAdcPeriodUs = 256 us is that
+// period exactly.
+//
+// !! THE 2.3% DOES NOT ENTER THE COULOMB COUNT. This comment used to say it
+// did and to want an 8.192 MHz oscillator before trusting one. Neither
+// integral counts conversions: the Sampler integrates amps over micros()
+// between conversions, and main.cpp's estimators integrate over millis() - the
+// ESP32's own clock in both cases, whatever the ADC's rate. Where the rate
+// DOES matter is the waveform time axis (a bucket is a sample count times
+// kAdcPeriodUs), which is right only while CLKIN stays at 8.000 MHz: change
+// one and change the other.
 constexpr uint32_t kClkinHz      = 8000000UL;
 constexpr uint8_t  kClkinBits    = 2;   // 80 MHz / 8 MHz leaves ~3 bits; 2 is safe
 constexpr uint8_t  kClkinChannel = 0;   // LEDC channel
