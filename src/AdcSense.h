@@ -88,7 +88,7 @@ class AdcSenseClass {
   // Measures the zero AND stamps the board temperature it was taken at, both
   // into NVS. Never call this automatically at boot: on a live vehicle it
   // would record whatever the alternator is pushing as "no current".
-  bool  zeroCurrent(uint16_t n = 256);
+  bool  zeroCurrent(uint16_t n = 256, bool force = false);
   int32_t currentZeroCounts() const;        // as stored
   int32_t effectiveZeroCounts() const { return zeroNow_; }   // temp-corrected
 
