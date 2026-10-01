@@ -175,9 +175,13 @@ struct CrankMeta {
   // 0 on a record written before the field existed, which reads as "not
   // counted", never as "none lost" - the flag is what says it was counted.
   uint16_t lost_samples;
-  // Reserved for a second, labelled resistance taken from the starter's
-  // plateau rather than the inrush dip. Written NAN until finishCrank computes
-  // it; 0.0 on a record written before the field existed = "not recorded".
+  // ⚠️ A SECOND, LABELLED RESISTANCE, NOT A REPLACEMENT FOR r_int. Ohms, from
+  // the starter's PLATEAU 150-400 ms after the trigger rather than the inrush
+  // dip - see crank::plateauResistance in CrankAnalysis.h. Stored on flash and
+  // printed by `crank dump` / `crank csv` for the report; it is NOT on the
+  // wire (the 64-byte record has no spare byte) and it does NOT feed state of
+  // health. NAN when the crank did not give enough plateau to compute it; 0.0
+  // on a record written before the field existed, which means "not recorded".
   float    r_plateau;
   uint8_t  reserved[8];   // i_at_vmin, bucket_us, lost_samples and r_plateau came out of here
 };

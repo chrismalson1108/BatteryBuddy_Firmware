@@ -8,6 +8,7 @@
 #include <esp_task_wdt.h>
 
 #include "AdcSense.h"
+#include "CrankAnalysis.h"
 #include "CrankGate.h"
 #include "TempSense.h"
 #include "Store.h"
@@ -293,7 +294,17 @@ void finishCrank() {
   // dV/dI are whatever survived either side of the gap.
   g_live.lost_samples = (uint16_t)(g_lost_this_crank > 65535u ? 65535u : g_lost_this_crank);
   if (g_lost_this_crank > 0) g_live.flags |= kCflagSamplesLost;
-  g_live.r_plateau = NAN;   // not computed yet - see CrankMeta
+
+  // The plateau resistance, beside r_int and NOT instead of it - see
+  // crank::plateauResistance for why it is a second labelled figure and why
+  // it does not feed state of health. NAN when the crank gave too little
+  // plateau to stand behind a number.
+  {
+    float rp = NAN;
+    crank::plateauResistance(g_live.wave, g_live.points, g_live.pre_points,
+                             g_live.bucket_us, g_live.v_rest, &rp, nullptr);
+    g_live.r_plateau = rp;
+  }
 
   // Internal resistance from SIMULTANEOUS samples - this is the measurement the
   // board's whole architecture exists for. dV/dI is only meaningful because V
@@ -918,6 +929,13 @@ void printCrankPhases(const CrankMeta *c) {
       LOG(b);
     }
   }
+  // 0.0 is a record older than the field; NAN is one that did not give enough
+  // plateau. Neither is printed as a resistance.
+  if (isfinite(c->r_plateau) && c->r_plateau > 0.0f) {
+    snprintf(b, sizeof(b), "  Rplateau  %.2f mOhm  starter's draw 150-400 ms"
+             " (second figure; SOH uses Rint)", c->r_plateau * 1000.0f);
+    LOG(b);
+  }
   if (c->flags & kCflagPreSignFix) {
     LOG("  ! CAPTURED BEFORE THE CURRENT-SIGN FIX. Discharge read positive, so");
     LOG("    i_peak measured the ALTERNATOR, not the starter - Rint and the");
@@ -1020,7 +1038,7 @@ void SamplerClass::printCrankCsv() const {
   LOG("seq,epoch_s,uptime_ms,v_rest,v_min,v_max,dip_v,i_peak_a,i_max_a,"
       "t_vmin_ms,t_ipeak_ms,t_recover_ms,t_catch_ms,duration_ms,"
       "r_int_mohm,endpoint_a,temp_c,samples,no_start,rest_uncertain,clipped,"
-      "pre_sign_fix,samples_lost,lost_samples");
+      "pre_sign_fix,samples_lost,lost_samples,r_plateau_mohm");
   CrankMeta fb;                    // scalars only - see Store::loadCrankMeta
   for (uint8_t i = 0; i < n; ++i) {
     const CrankMeta *c = Store.loadCrankMeta(i, &fb) ? &fb : crank(i);
@@ -1058,10 +1076,15 @@ void SamplerClass::printCrankCsv() const {
     else                     ipk[0] = '\0';
     if (c->cca_est) snprintf(cca, sizeof(cca), "%u", c->cca_est);
     else            cca[0] = '\0';
+    // Empty for 0.0 (older than the field) and NAN (not computable) alike.
+    char rpl[16];
+    if (isfinite(c->r_plateau) && c->r_plateau > 0.0f)
+      snprintf(rpl, sizeof(rpl), "%.3f", c->r_plateau * 1000.0f);
+    else rpl[0] = '\0';
 
     char line[320];
     snprintf(line, sizeof(line),
-             "%lu,%lu,%lu,%.3f,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%s,%lu,%s,%s,%s,%u,%d,%d,%d,%d,%d,%u",
+             "%lu,%lu,%lu,%.3f,%.3f,%s,%.3f,%s,%s,%s,%s,%s,%s,%lu,%s,%s,%s,%u,%d,%d,%d,%d,%d,%u,%s",
              (unsigned long)c->seq, (unsigned long)c->epoch_s,
              (unsigned long)c->uptime_ms, c->v_rest, c->v_min, vmax,
              c->v_rest - c->v_min, ipk, imax,
@@ -1077,7 +1100,7 @@ void SamplerClass::printCrankCsv() const {
              // "none lost" and for a record older than the count; samples_lost
              // is only ever 1 when the count was taken and was not zero.
              (c->flags & kCflagSamplesLost)    ? 1 : 0,
-             (unsigned)c->lost_samples);
+             (unsigned)c->lost_samples, rpl);
     LOG(line);
   }
   LOG("---8<--- END CSV ---8<---");
