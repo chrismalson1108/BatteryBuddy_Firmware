@@ -102,6 +102,47 @@ struct HeldRows {
   }
 };
 
+/* ---- the log ring under a transfer (W1-004) ------------------------------ *
+ * The slow log is a ring of kMaxLogRows 12-byte rows behind a {head, used}
+ * header. Readers address rows OLDEST-FIRST: row 0 is the oldest, which is
+ * slot 0 until the ring has wrapped and slot `head` (the next to be
+ * overwritten) once it has.
+ *
+ * ⚠️ A SAMPLES TRANSFER SPANS MANY loop() PASSES, AND THE LOG WRITES UNDER
+ * IT. Store::readLog re-derives the oldest slot from the header on every call,
+ * so once the ring is full every writeRow moves row 0 by one slot and the
+ * transfer's cursor - a row INDEX - now names the next row: one row is skipped
+ * with no sign on the wire. (Before the wrap, appends land past rows_total and
+ * move nothing; that case is harmless and these helpers say so.) The pump
+ * therefore latches logOldestSlot() when the transfer starts and reads through
+ * Store::readLogFrom(base, ...), which refuses - 0 rows - the moment the oldest
+ * is no longer `base`; the BLE layer answers FRAME_ERROR 4, "log ring moved
+ * under the transfer", and the app retries once from a fresh latch.
+ *
+ * Aliasing - head returning to `base` after exactly kMaxLogRows writes - would
+ * need 10,000 rows inside one transfer, 27 hours at the fastest 10 s cadence
+ * against a transfer of seconds. Not guarded, stated.
+ * ------------------------------------------------------------------------- */
+
+// Rows in the log ring. 10,000 x 12 B = 120 KB, about seven days at one row a
+// minute; halved from 20,000 to make room for full-resolution crank records
+// on the same 896 KB partition. Store.cpp sizes the file from this.
+constexpr uint32_t kMaxLogRows = 10000;
+
+/** The slot holding the OLDEST row: 0 until the ring has wrapped, then head. */
+inline uint32_t logOldestSlot(uint32_t head, uint32_t used, uint32_t cap) {
+  return (used >= cap) ? head : 0;
+}
+
+/**
+ * Whether a transfer that latched `base` as the oldest slot may still read
+ * rows by index. False the moment a row it could name has been overwritten,
+ * and for a base that is not a slot of this ring at all.
+ */
+inline bool logBaseHolds(uint32_t base, uint32_t head, uint32_t used, uint32_t cap) {
+  return base < cap && logOldestSlot(head, used, cap) == base;
+}
+
 // LittleFS's block size on this partition (partitions_ota.csv / the ESP32's
 // 4 KB sectors). Only the estimate below reads it.
 constexpr uint32_t kFlashBlockBytes = 4096;

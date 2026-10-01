@@ -115,6 +115,40 @@ int main() {
     eq("block size is the ESP32 sector", kFlashBlockBytes, 4096);
   }
 
+  std::puts("\n-- the log ring under a transfer: where the oldest row is (W1-004) --");
+  {
+    // ⚠️ THE SAMPLES TRANSFER SPANS MANY loop() PASSES AND THE LOG KEEPS
+    // WRITING UNDER IT. readLog() re-derives "oldest" from the header on every
+    // call; once the ring has wrapped, every writeRow moves it by one, so the
+    // transfer's row cursor silently skips a row (or, if it read the same
+    // index twice, duplicates one). The pump latches logOldestSlot() at the
+    // start and reads through readLogFrom(base, ...), which refuses - 0 rows,
+    // FRAME_ERROR 4 "log ring moved under the transfer" - rather than serve a
+    // row under the wrong index. The app retries once.
+    const uint32_t cap = 10000;
+    eq("empty ring: oldest is slot 0",                           logOldestSlot(0, 0, cap), 0);
+    eq("37 rows, not wrapped: oldest is slot 0 whatever head",   logOldestSlot(37, 37, cap), 0);
+    eq("9999 rows (one short of the wrap): still 0",             logOldestSlot(9999, 9999, cap), 0);
+    eq("exactly full, head back at 0: oldest is 0",              logOldestSlot(0, cap, cap), 0);
+    eq("full and one overwrite later: oldest is head, 1",        logOldestSlot(1, cap, cap), 1);
+    eq("full, head 4000: oldest is 4000",                        logOldestSlot(4000, cap, cap), 4000);
+    eq("full, head at the last slot: oldest is 9999",            logOldestSlot(9999, cap, cap), 9999);
+    // Appends BEFORE the wrap do not move the oldest row: the transfer latched
+    // rows_total, and every index it will read still means the same row.
+    boolv("base 0, five rows appended before the wrap: holds",  logBaseHolds(0, 5, 5, cap), true);
+    boolv("base 0, the ring fills to exactly cap: holds",       logBaseHolds(0, 0, cap, cap), true);
+    // The first overwrite after the wrap is the first time an index changes
+    // meaning - and the first time the pump must refuse.
+    boolv("base 0, one row overwritten after the wrap: MOVED",  logBaseHolds(0, 1, cap, cap), false);
+    boolv("base 4000 latched on a full ring, no write: holds",  logBaseHolds(4000, 4000, cap, cap), true);
+    boolv("base 4000, one row written: MOVED",                  logBaseHolds(4000, 4001, cap, cap), false);
+    boolv("base 4000, ring cleared (head 0, used 0): MOVED",    logBaseHolds(4000, 0, 0, cap), false);
+    // A base that cannot be the oldest of this ring is refused outright.
+    boolv("base 10000 (not a slot) never holds",                logBaseHolds(cap, 0, cap, cap), false);
+    // The pure helper takes the real ring bound; pin the number the Store uses.
+    eq("kMaxLogRows is the 10,000-row ring",                    kMaxLogRows, 10000);
+  }
+
   std::puts("\n-- Store.cpp is Arduino-bound; pin what poll() must do -------------");
   {
     const std::string poll = functionBody("src/Store.cpp", "void StoreClass::poll()");
@@ -143,6 +177,20 @@ int main() {
     const std::string mig = functionBody("src/Store.cpp", "bool migrateCrankRing()");
     boolv("migration selects the NEWEST twelve (slots::migrationOrder)",
           mig.find("slots::migrationOrder(") != std::string::npos, true);
+    // The base-row latch for the samples pump (W1-004): the oldest slot comes
+    // from the pure helper, and the latched read refuses when it has moved.
+    const std::string oldest = functionBody("src/Store.cpp", "uint32_t StoreClass::logOldestRow()");
+    boolv("logOldestRow exists", !oldest.empty(), true);
+    boolv("logOldestRow derives the slot through store::logOldestSlot",
+          oldest.find("logOldestSlot(") != std::string::npos, true);
+    const std::string from = functionBody("src/Store.cpp", "size_t StoreClass::readLogFrom(");
+    boolv("readLogFrom(base, firstRow, out, max) exists", !from.empty(), true);
+    boolv("readLogFrom refuses (returns 0) when the base no longer holds",
+          from.find("logBaseHolds(") != std::string::npos && from.find("return 0;") != std::string::npos, true);
+    const std::string rl = functionBody("src/Store.cpp", "uint16_t StoreClass::readLog(");
+    boolv("readLog keeps its signature for today's callers", !rl.empty(), true);
+    boolv("readLog and readLogFrom read rows through ONE helper (readLogAt)",
+          rl.find("readLogAt(") != std::string::npos && from.find("readLogAt(") != std::string::npos, true);
   }
 
   std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "all vectors pass", fails, fails == 1 ? "" : "s");

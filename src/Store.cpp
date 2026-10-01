@@ -27,10 +27,10 @@ const char *const kLogFs   = "/log.bin";
 const char *const kMetaFs  = "/crankmeta.bin";
 
 // Ring bounds. A log that can grow without limit fills the partition and then
-// fails silently at the worst possible moment, so both files wrap.
-// 10000 x 12 B = 120 KB, ~7 days at one row a minute. Halved to make room for
-// full-resolution crank records on the same 896 KB partition.
-constexpr uint32_t kMaxLogRows      = 10000;
+// fails silently at the worst possible moment, so both files wrap. The log's
+// bound lives in StorePolicy.h now, where the base-row latch helpers the
+// samples pump uses are vector-tested against the same number.
+constexpr uint32_t kMaxLogRows      = store::kMaxLogRows;
 
 // Both files are ring buffers with a tiny header so the wrap position survives
 // a reboot. Without the header, "which record is newest" would have to be
@@ -894,16 +894,14 @@ void StoreClass::clearLog() {
   LOG("Store: log cleared");
 }
 
-uint16_t StoreClass::readLog(uint32_t first_row, LogSample *out, uint16_t max) const {
-  RingHeader l{};
-  if (!mounted_ || !out || !readHeader(kLogFs, &l, kLogMagic)) return 0;
-  if (first_row >= l.used) return 0;
+size_t StoreClass::readLogAt(uint32_t oldest, uint32_t used, uint32_t first_row,
+                             LogSample *out, size_t max) const {
+  if (first_row >= used) return 0;
   File f = LittleFS.open(kLogFs, "r");
   if (!f) return 0;
-  uint16_t n = 0;
-  // Oldest first: when the ring has wrapped, row 0 is the slot after head.
-  const uint32_t oldest = (l.used == kMaxLogRows) ? l.head : 0;
-  while (n < max && (first_row + n) < l.used) {
+  size_t n = 0;
+  // Oldest first: row k lives at slot (oldest + k) mod the ring.
+  while (n < max && (first_row + n) < used) {
     const uint32_t slot = (oldest + first_row + n) % kMaxLogRows;
     f.seek(sizeof(RingHeader) + (size_t)slot * sizeof(LogSample));
     if (f.read((uint8_t *)&out[n], sizeof(LogSample)) != sizeof(LogSample)) break;
@@ -911,6 +909,39 @@ uint16_t StoreClass::readLog(uint32_t first_row, LogSample *out, uint16_t max) c
   }
   f.close();
   return n;
+}
+
+uint16_t StoreClass::readLog(uint32_t first_row, LogSample *out, uint16_t max) const {
+  RingHeader l{};
+  if (!mounted_ || !out || !readHeader(kLogFs, &l, kLogMagic)) return 0;
+  // ⚠️ RE-DERIVES THE OLDEST SLOT ON EVERY CALL, so two calls across a
+  // writeRow on a full ring do not agree on what row k is (W1-004). Right for
+  // a one-shot reader like printCsv; a transfer that spans passes latches
+  // logOldestRow() and reads through readLogFrom().
+  const uint32_t oldest = store::logOldestSlot(l.head, l.used, kMaxLogRows);
+  return (uint16_t)readLogAt(oldest, l.used, first_row, out, max);
+}
+
+uint32_t StoreClass::logOldestRow() const {
+  RingHeader l{};
+  if (!mounted_ || !readHeader(kLogFs, &l, kLogMagic)) return 0;
+  return store::logOldestSlot(l.head, l.used, kMaxLogRows);
+}
+
+size_t StoreClass::readLogFrom(uint32_t base, uint32_t first_row, LogSample *out, size_t max) const {
+  RingHeader l{};
+  if (!mounted_ || !out || !readHeader(kLogFs, &l, kLogMagic)) return 0;
+  // ⚠️ REFUSE RATHER THAN RE-DERIVE. If the oldest slot is no longer `base`,
+  // a row has been overwritten since the caller latched it and every index it
+  // holds now names the next row. Zero rows here is the signal the BLE pump
+  // turns into FRAME_ERROR 4; the alternative was a transfer that silently
+  // skipped a row with every CRC valid.
+  if (!store::logBaseHolds(base, l.head, l.used, kMaxLogRows)) {
+    LOG("Store: log ring moved under a transfer (oldest row", base, "->",
+        store::logOldestSlot(l.head, l.used, kMaxLogRows), ") - refused, the phone retries");
+    return 0;
+  }
+  return readLogAt(base, l.used, first_row, out, max);
 }
 
 void StoreClass::printCsv(uint32_t max_rows) const {

@@ -257,7 +257,32 @@ class StoreClass {
   void clearLog();
 
   // Reads rows into a caller buffer, oldest first. Returns how many were read.
+  // ⚠️ FOR A ONE-SHOT READER. It re-derives which slot is oldest on every
+  // call, so a reader that spans loop() passes on a full ring sees row k mean
+  // a different row after each writeRow (W1-004). Such a reader uses the pair
+  // below.
   uint16_t readLog(uint32_t first_row, LogSample *out, uint16_t max) const;
+
+  /* ---- the same rows, read under a LATCHED base (W1-004) ------------------ *
+   * The samples transfer streams across ~20 passes while poll() keeps writing.
+   * It takes logOldestRow() once when it starts and reads with readLogFrom():
+   *
+   *   const uint32_t base = Store.logOldestRow();        // at BULK_SAMPLES
+   *   ... per pass:
+   *   const size_t got = Store.readLogFrom(base, row, buf, 64);
+   *   if (!got && row < rows_total) -> FRAME_ERROR 4, the ring moved; the app
+   *                                     retries once from a fresh latch
+   *   if (!got)                     -> the end of the log, as readLog()
+   *
+   * readLogFrom returns 0 the moment the ring's oldest slot is no longer
+   * `base` - a row the cursor could name has been overwritten - rather than
+   * re-deriving and silently serving the next row under the old index. Both
+   * decide through store::logOldestSlot / store::logBaseHolds (StorePolicy.h),
+   * which the storepolicy vectors pin: appends before the wrap hold, the first
+   * overwrite after it refuses.
+   * ----------------------------------------------------------------------- */
+  uint32_t logOldestRow() const;
+  size_t readLogFrom(uint32_t base, uint32_t first_row, LogSample *out, size_t max) const;
 
   // Dumps the log to the console as CSV, for pasting straight into Excel.
   void printCsv(uint32_t max_rows = 0) const;
@@ -304,6 +329,8 @@ class StoreClass {
   bool buildRow(LogSample *out) const;
   /** The LittleFS write of one row - the part the hold keeps off the flash. */
   void writeRow(const LogSample &s);
+  /** Rows first_row.. from a ring whose oldest slot is `oldest`; both readers use it. */
+  size_t readLogAt(uint32_t oldest, uint32_t used, uint32_t first_row, LogSample *out, size_t max) const;
   uint32_t last_clock_save_ms_ = 0;
   CrankRecord *scratch_ = nullptr;
   bool scratch_busy_ = false;    // a BLE transfer is streaming out of scratch_
