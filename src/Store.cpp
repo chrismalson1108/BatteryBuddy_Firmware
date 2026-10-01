@@ -684,20 +684,22 @@ uint32_t StoreClass::highestMetaSeq() const {
   // highest seq - WHEN IT PASSES VALIDATION. loadMeta refuses an entry that
   // does not, so walk newest-first to the first one it accepts; a seq that
   // reached this line always went through crankMetaSane(). A ring whose every
-  // entry is refused seeds nothing (0), and the waveform ring's max still
-  // applies - see Sampler::begin.
+  // entry is refused seeds nothing (0) unless a clear left a floor, and the
+  // waveform ring's max still applies - see Sampler::begin.
   //
   // ⚠️ FOLDED WITH THE CLEAR FLOOR, SO AN EMPTIED RING NEVER SEEDS 0. After
   // clearCranks() both rings are empty and the only record of how far the
   // numbering got is the floor it persisted (store::seqSeed, StorePolicy.h).
   // Returning max(ring, floor) here is what lets Sampler::begin's existing
-  // max over the two rings stay monotonic across a clear and a reboot.
+  // max over the two rings stay monotonic across a clear and a reboot. The
+  // three outcomes are spelled out rather than folded into one expression so
+  // the "nothing accepted, never cleared" case still visibly seeds 0.
   const uint16_t n = metaCount();
   CrankMeta m;
-  uint32_t ring = 0;
   for (uint16_t i = 0; i < n; ++i)
-    if (loadMeta(i, &m)) { ring = m.seq; break; }
-  return store::seqSeed(0, ring, seq_floor_);
+    if (loadMeta(i, &m)) return store::seqSeed(0, m.seq, seq_floor_);
+  if (seq_floor_) return seq_floor_;   // emptied (or all refused) after a clear: the floor alone
+  return 0;                            // nothing accepted and never cleared: seeds nothing
 }
 
 // How long clearCranks waits for a crank in progress before refusing. The
