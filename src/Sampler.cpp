@@ -74,6 +74,18 @@ uint32_t g_above_since_ms = 0;
 CrankRecord g_live;                        // the one being filled
 uint32_t    g_seq = 0;                     // monotonic crank sequence number
 
+// ⚠️ THE CRANK THAT JUST FINISHED, HANDED TO loopTask BY VALUE. The estimator
+// used to notice crankCount() change and then read "the newest record" back
+// off flash. But ++g_seq happens BEFORE Store.saveCrank, which takes seconds,
+// so the newest record on flash at that moment was the PREVIOUS crank: every
+// SOH figure was one crank behind, and the new crank was marked seen without
+// ever being evaluated. finishCrank posts its own summary here
+// under g_mux and takeFinishedCrank() collects it under the same lock, so the
+// reader gets exactly the record that finished, whole, once. Both fields are
+// touched only under g_mux; ready is set LAST.
+CrankMeta g_crank_mail;
+bool      g_crank_mail_ready = false;
+
 // Rest voltage: a slow trailing average so a crank has something to be
 // measured against. Time constant of a few seconds - long enough not to follow
 // the dip, short enough to track a real change in the battery.
@@ -345,6 +357,15 @@ void finishCrank() {
   // after the event, and the record of it is exactly what must not be lost to
   // the thing it recorded.
   Store.saveCrank(g_live);
+
+  // Posted whether or not the flash write succeeded: the crank happened, and
+  // its summary is complete in g_live either way. A second crank finishing
+  // before loopTask collects the first overwrites it - the newest is the one
+  // the estimator wants.
+  portENTER_CRITICAL(&g_mux);
+  g_crank_mail       = static_cast<const CrankMeta &>(g_live);
+  g_crank_mail_ready = true;
+  portEXIT_CRITICAL(&g_mux);
 
   g_cranks[g_crank_head] = static_cast<const CrankMeta &>(g_live);
   g_crank_head = (g_crank_head + 1) % kCrankCapacity;
@@ -762,6 +783,19 @@ void SamplerClass::anchorCoulomb(double amp_seconds) {
 // the board had actually recorded, and the app had no reason to fetch one.
 uint16_t SamplerClass::crankCount() const { return (uint16_t)g_seq; }
 uint8_t  SamplerClass::cranksStored() const { return g_crank_used; }
+
+bool SamplerClass::takeFinishedCrank(CrankMeta *out) {
+  if (!out) return false;
+  bool got = false;
+  portENTER_CRITICAL(&g_mux);
+  if (g_crank_mail_ready) {
+    *out = g_crank_mail;            // 96 bytes - short enough for a spinlock
+    g_crank_mail_ready = false;
+    got = true;
+  }
+  portEXIT_CRITICAL(&g_mux);
+  return got;
+}
 
 const CrankMeta *SamplerClass::crank(uint8_t i) const {
   if (i >= g_crank_used) return nullptr;

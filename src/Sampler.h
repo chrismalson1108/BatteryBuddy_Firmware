@@ -95,6 +95,14 @@ class SamplerClass {
   // Newest first; index 0 is the most recent. Returns nullptr past the end.
   // ⚠️ SUMMARY ONLY - no waveform. Read a waveform through Store.loadCrank().
   const CrankMeta *crank(uint8_t index_from_newest) const;
+  // The summary of the crank that finished since the last call, exactly once:
+  // true and *out filled if one did, false otherwise. Safe from any task - the
+  // copy is taken under the sampler's lock, so it is never half-written. Only
+  // records that passed the crank gate are ever posted. This is how the
+  // estimator learns of a NEW crank; it must not infer one from crankCount()
+  // and then read "the newest" off flash - the count moves before the record
+  // is written, so that read returns the PREVIOUS crank.
+  bool takeFinishedCrank(CrankMeta *out);
   void clearCranks();
 
   // A crank is a FAST FALL: the 80 ms average dropping more than dipVolts()
