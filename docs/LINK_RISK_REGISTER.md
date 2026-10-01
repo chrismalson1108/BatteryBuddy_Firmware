@@ -122,9 +122,8 @@ Fix: one owner for the temperature (sampler or loop) and a cached value.
 **F10. LOG inside GATT callbacks can block ~180 ms when Serial's buffer is full.**
 CONFIRMED, LOW. Fix: no LOG on the host task; queue a message for loopTask.
 
-**F11. Current-zero guard refused every real zero on the bench board.** CONFIRMED,
-fixed on PR #14 (0.28.1, branch fix/zero-guard-budget). Not merged - collides with
-0.29.0's Version.h only.
+**F11. Current-zero guard refused every real zero on the bench board.** CLOSED -
+see Closed.
 
 ### App (BatteryBuddy, paths relative to that repo)
 
@@ -172,7 +171,9 @@ is remembered (store.ts:830); code 2/3 and empty traces are re-asked every 120 s
 (store.ts:818) - up to 12 x 15 s.
 - Fix: remember every refusal with a retry budget.
 
-**A8. ListCranks is not retried after FRAME_ERROR 4.** CONFIRMED, MEDIUM (contract).
+**A8. ListCranks is not retried after FRAME_ERROR 4.** FIXED IN JS BUILD 39 (the
+cloud session's PR #13: listCranks retries code 4 once) - verify on a phone, then
+move to Closed. Original finding, CONFIRMED, MEDIUM (contract):
 Firmware expects one retry (Ble.cpp:1066-1080); app only retries Samples
 (bleTransport.ts:507-515, store.ts:755). Most likely around engine start.
 
@@ -188,8 +189,9 @@ timeout and can wedge the connect queue (store.ts:541).
 
 ### Documentation
 
-**D1. OPEN_WORK Z1 (app) says 0.28.0 sends a crash report in DeviceInfo bytes
-16-29.** It does not: those bytes are zero (BleWire.h:240-256); only the reset
+**D1. RESOLVED by firmware 0.29.0** (DeviceInfo bytes 16-29 now carry the crash
+report, decoded by JS build 39). Original finding: OPEN_WORK Z1 (app) said 0.28.0
+sends a crash report in DeviceInfo bytes 16-29. It does not: those bytes are zero (BleWire.h:240-256); only the reset
 reason travels, in Status bytes 28-29. The crash report is 0.29.0 work.
 
 ---
@@ -270,8 +272,10 @@ restoration, A6).
 Status 2026-10-01: NONE of S1-S8 or B1-B4 is implemented yet. What exists is
 listed in Part 5, "What is recorded today".
 
-Coordination: a cloud session is building 0.29.0 in Ble.cpp/main.cpp (firmware)
-and store.ts (app). Do not edit those files in parallel without telling it.
+Release state 2026-10-01 23:20 UTC: firmware 0.29.1 on stable (0.29.0 crash
+report + the zero guard); app JS build 39 live (crash report decoded, calibration
+and js_build pushed, ListCranks retry). The cloud session's work is merged.
+Next: re-run the Part 6 coverage audit against build 39 / 0.29.1, then step 1.
 
 ## Part 5 - The black box: every failure leaves a record we can read in the car
 
@@ -404,15 +408,14 @@ Fix: an `estimator_state` / telemetry-summary column for each (or a compact
 columns and the push.
 
 ### C2. Stored on the phone but never pushed to the cloud
-- `device_calibration` - the whole Config snapshot. The cloud table exists
-  (migration 20261001170000, applied 2026-10-01) but sync.ts never pushes it.
-  Highest value: it holds zero counts, CRC-bad and reinit counters.
+- `device_calibration` - the whole Config snapshot. PUSHED FROM JS BUILD 39
+  (sync.ts pushCalibration). Was: cloud table existed, build 38 never pushed it.
 - `devices.zeroed` - no cloud column (sync.ts:690).
 - `estimator_state.flags` - only park_rest_net is pushed; estimatorsRan is not
   (sync.ts:735).
 - `ocv_readings.soc_method` (sync.ts:952), `devices.last_raw_state_error`,
   `soc_state` - local by design; revisit.
-- `devices.js_build` - the cloud column exists and no app build writes it.
+- `devices.js_build` - WRITTEN FROM JS BUILD 39. Was: no writer.
 
 ### C3. On the wire but never decoded
 Nothing meaningful (Config 36-37 always zero; OTA frame has no error text).
@@ -461,4 +464,6 @@ DeviceInfo bytes 16-29 and the app's store.ts), then re-run this audit.
 
 ## Closed
 
-- (none yet)
+- F11 - current-zero guard (band 4000 counts, console `zero force`): firmware
+  0.29.1, PR #14, published to stable 2026-10-01. Asserted by
+  test/zeroguard_vectors.cpp. Bench confirmation on the board still to record.
