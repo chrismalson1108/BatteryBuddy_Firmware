@@ -103,7 +103,15 @@ class SamplerClass {
   // and then read "the newest" off flash - the count moves before the record
   // is written, so that read returns the PREVIOUS crank.
   bool takeFinishedCrank(CrankMeta *out);
+  // Forgets the RAM ring of summaries. ⚠️ ONLY REQUESTS IT: the sampler task
+  // performs the clear at the top of its next pass when no crank is
+  // recording, because it is the task that writes the ring. Returns at once,
+  // so a caller cannot assume the ring is empty when it does. Flash is
+  // Store.clearCranks()'s business.
   void clearCranks();
+  // True from the trigger until finishCrank - including the flash write - has
+  // returned. What Store waits on before deleting the crank file.
+  bool inCrank() const;
 
   // A crank is a FAST FALL: the 80 ms average dropping more than dipVolts()
   // below the 3 s average, while the voltage is under triggerVolts(). That

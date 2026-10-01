@@ -65,7 +65,18 @@ CrankMeta g_cranks[kCrankCapacity];   // summaries only - see CrankMeta
 uint8_t     g_crank_head = 0;             // next slot to write
 uint8_t     g_crank_used = 0;
 
-bool     g_in_crank      = false;
+// ⚠️ VOLATILE BECAUSE OTHER TASKS ASK. inCrank() is read from loopTask (Store
+// waits on it before deleting the crank file) while this task writes it. It
+// stays true until finishCrank - including Store.saveCrank - has returned.
+volatile bool g_in_crank = false;
+// ⚠️ A REQUEST, NOT A CLEAR. The RAM ring is written by finishCrank on this
+// task; clearCranks() is called from the console on loopTask and from a BLE
+// command, and zeroing g_crank_used/g_crank_head from there could land between
+// finishCrank's three stores to the same two variables - leaving crank(0)
+// pointing at a stale or zeroed slot that is then packed as a real record. So
+// the caller only raises this, and samplerTask does the clear itself, at the
+// top of a pass and only when no crank is recording.
+volatile bool g_clear_request = false;
 uint32_t g_crank_start_us = 0;
 uint16_t g_bucket = 0;
 float    g_bucket_vmin = NAN;
@@ -386,6 +397,16 @@ static void samplerTask(void *) {
     // scheduler a chance. A reset placed after a blocking call would be a
     // watchdog that only proves the blocking call returned.
     esp_task_wdt_reset();
+    // Honoured here, before the parked check, so a stopped sampler still
+    // clears - and never mid-crank, so a record cannot be half in the ring.
+    if (g_clear_request && !g_in_crank) {
+      g_crank_used = 0;
+      g_crank_head = 0;
+      g_clear_request = false;
+      // g_seq is deliberately NOT reset. It is the app's "is there anything
+      // new" handle; restarting it at zero would make old records look new.
+      LOG("Sampler: crank records cleared");
+    }
     if (!g_want_run) {
       g_parked = true;
       vTaskDelay(pdMS_TO_TICKS(5));
@@ -804,12 +825,19 @@ const CrankMeta *SamplerClass::crank(uint8_t i) const {
 }
 
 void SamplerClass::clearCranks() {
-  g_crank_used = 0;
-  g_crank_head = 0;
-  // g_seq is deliberately NOT reset. It is the app's "is there anything new"
-  // handle; restarting it at zero would make old records look new.
-  LOG("Sampler: crank records cleared");
+  // No task means nothing else ever writes the ring (begin() refused with the
+  // ADC offline), so clearing here races nobody - and a request would wait for
+  // a task that will never run.
+  if (!g_task) {
+    g_crank_used = 0;
+    g_crank_head = 0;
+    LOG("Sampler: crank records cleared");
+    return;
+  }
+  g_clear_request = true;   // samplerTask clears, between cranks - see g_clear_request
 }
+
+bool SamplerClass::inCrank() const { return g_in_crank; }
 
 void SamplerClass::setTrigger(float v_trigger, float v_release, uint32_t hold_ms) {
   v_trigger_ = v_trigger;
