@@ -2,16 +2,20 @@
 //
 // One module per IC: each device's comms + helpers live in its own translation
 // unit (TempSense, Ble, StatusLed, ...). This file owns the pin map and the
-// config constants, wires the modules together in setup(), and in loop() does
-// nothing but pump each module.
+// config constants (from the pin map below), wires the modules together in
+// setup(), and in loop() pumps each module and runs the estimators
+// (pollEstimators: car state, coulomb counting, OCV anchoring, SOH).
 //
-// BLE: advertises as BLE_NAME. Connect with nRF Connect or LightBlue.
-//   * Battery Service (0x180F) — Battery Level (placeholder ramp until the ADC)
+// BLE: advertises as BLE_NAME and serves the app's GATT contract (lib/Ble,
+//   mirrored byte for byte in the app's src/device/contract.ts): telemetry,
+//   status, raw estimator state, crank records and waveforms, the slow log,
+//   commissioning and OTA. Readable with nRF Connect or LightBlue, but the
+//   packets are binary and CRC-sealed; the app is the decoder.
 //
-// ADC: AdcSense reads battery voltage and shunt current from the ADS131M02-Q1,
-//   both channels sampled simultaneously. Readings are logged at ~1 Hz; they
-//   are not on BLE yet.
-//   * write the custom RX characteristic; the ESP echoes it on TX and Serial
+// ADC: the Sampler owns the ADS131M02-Q1 and consumes every conversion at
+//   3906 SPS, both channels sampled simultaneously - the whole engineering
+//   argument for dV/dI during a crank. AdcSense is the driver and the bring-up
+//   diagnostics; it polls on its own only while the sampler is stopped.
 //
 // Status LED (RGB): green = nominal, blue = phone connected, red = a module
 //   raised a fault. Behaviour and thresholds live in StatusLed / lib/Fault, not
@@ -450,9 +454,9 @@ void setup() {
   // ⚠️ WHY THE BOARD LAST RESET, RECORDED AT BOOT. Luke's outage could not be
   // told apart from a brownout, a panic, a watchdog or his own power cycle -
   // and the difference decides whether the next fix is electrical or software.
-  // Serial only for now: putting it on the wire means appending to RawState,
-  // and the CRC is sealed at SIZE-2 so a longer frame needs the app to ship
-  // first. Logged here costs nothing and answers the question on a console.
+  // Also on the wire as STATUS byte 28 since 0.26.0 (lib/Ble packStatus), so
+  // the app records it with every connection; this line answers the same
+  // question on a console with no phone present.
   LOG("Boot: reset reason", (int)esp_reset_reason());
 
 }
@@ -868,7 +872,7 @@ static void pollEstimators() {
 }
 
 void loop() {
-  BLE.poll();            // BLE housekeeping (advertising restart, placeholder SoC)
+  BLE.poll();            // BLE housekeeping (advertising restart, STATUS notify)
   pollEstimators();      // car state, coulomb counting, sample-rate policy
   Console.poll();        // serial command line; non-blocking
 
