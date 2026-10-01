@@ -170,6 +170,49 @@ static float           g_last_rest_temp = NAN;
 static ocvw::Windows   g_ocv;
 static ocvw::Method    g_last_ocv_method = ocvw::Method::None;
 
+static float           g_r0_smoothed = NAN;
+// ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
+// a healthy battery of THIS rating should show, so with no rating there is no
+// scale and no SOH - which is why this starts at zero and gates the whole
+// block rather than defaulting to some typical value. Both the CCA and the
+// rated Ah are kept, because the counter is scaled by the Ah when the app sent
+// one and by CCA/10 only when it did not (cross:X-03).
+static float           g_battery_cca = 0.0f;
+static float           g_battery_ah  = 0.0f;
+
+/**
+ * Scale the tracker to the battery the app commissioned - called from setup()
+ * and on every estimator pass.
+ *
+ * ⚠️ THE RATED Ah WINS; CCA/10 IS ONLY THE FALLBACK (W2-002). The app has sent
+ * rated_ah in the commissioning write since the start and this loop handed the
+ * tracker the CCA alone, so the board divided by 62.5 Ah for Lukesmobile's
+ * 625 CCA / 50 Ah battery (+25 %) while the phone divided by 50: two SOC
+ * figures diverging from the same anchor, with nothing on screen saying why.
+ * Re-read rather than latched: the app can re-commission at any time, and a
+ * tracker still scaled to the old battery's Ah would report a confident wrong
+ * percentage. The Ah in use goes out in RawState bytes 73-74 so a
+ * disagreement is visible rather than inferred.
+ */
+static void refreshCapacity() {
+  const float cca = (float)BLE.ratedCca();
+  const float ah  = (float)BLE.ratedAh();
+  if (cca == g_battery_cca && ah == g_battery_ah) return;
+  g_battery_cca = cca;
+  g_battery_ah  = ah;
+  g_soc.setCapacity(cca, ah);
+  if (g_soc.capacityAh() > 0.0f)
+    LOG("SOC/SOH: capacity set from commissioning -", cca, "CCA,", g_soc.capacityAh(), "Ah",
+        ah > 0.0f ? "(rated)" : "(CCA/10 - no rated Ah commissioned)");
+}
+
+/** The Ah in use as the wire carries it: u16, 0 = not reported. */
+static uint16_t capacityAhForWire() {
+  const float ah = g_soc.capacityAh();
+  if (!(ah > 0.0f)) return 0;
+  return ah > 65535.0f ? 65535u : (uint16_t)lroundf(ah);
+}
+
 // How long the car must sit before its terminal voltage is a true OCV. The CDR
 // uses the settled value; surface charge on a lead-acid battery decays over
 // tens of minutes, and 30 is the usual compromise between waiting for the
@@ -214,6 +257,7 @@ void setup() {
    * rather than before it only because that is what loads the commissioned
    * rating from NVS; a phone cannot connect and read inside that gap.
    * ----------------------------------------------------------------------- */
+  refreshCapacity();   // the commissioned rating is in NVS; the tracker needs it before its first window
   {
     live::RawState& rs = live::raw();
     const soc::Gains& g = g_soc.gains();
@@ -221,7 +265,8 @@ void setup() {
     for (int i = 0; i < 4; i++) { rs.gainsChg[i] = g.chg[i]; rs.gainsDsg[i] = g.dsg[i]; }
     rs.reboots      = socstore::snapshot().reboots;
     rs.stateSavedAt = socstore::lastSaveEpoch();
-    rs.ratedCca     = BLE.ratedCca() > 0 ? (float)BLE.ratedCca() : NAN;
+    rs.ratedCca     = g_battery_cca > 0.0f ? g_battery_cca : NAN;
+    rs.capacityAh   = capacityAhForWire();
     rs.anchored     = g_soc.anchored() ? 1 : 0;
     live::endRawWrite(rs);
   }
@@ -286,13 +331,6 @@ void setup() {
   LOG("Boot: reset reason", (int)esp_reset_reason());
 
 }
-
-static float           g_r0_smoothed = NAN;
-// ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
-// a healthy battery of THIS rating should show, so with no rating there is no
-// scale and no SOH - which is why this starts at zero and gates the whole
-// block rather than defaulting to some typical value.
-static float           g_battery_cca = 0.0f;
 
 /**
  * Put the ADC in STANDBY for the idle part of the duty cycle.
@@ -421,16 +459,10 @@ static void pollEstimators() {
     }
   }
 
-  // ⚠️ THE CAPACITY THE TRACKER NEEDS, FROM THE BATTERY THE APP COMMISSIONED.
-  // Re-read rather than latched: the app can re-commission at any time, and a
-  // tracker still scaled to the old battery's Ah would report a confident
-  // wrong percentage with nothing on screen suggesting why.
-  const float cca = (float)BLE.ratedCca();
-  if (cca != g_battery_cca) {
-    g_battery_cca = cca;
-    g_soc.setCapacity(cca);
-    if (cca > 0.0f) LOG("SOC/SOH: capacity set from commissioning -", cca, "CCA");
-  }
+  // The capacity the tracker divides by, from the battery the app commissioned
+  // - re-read every pass, finite reading or not, because a re-commission is a
+  // configuration event rather than a measurement. See refreshCapacity().
+  refreshCapacity();
 
   /* ---- anchor and learn, on a true rest --------------------------------- *
    * Resting is the only state where terminal voltage is open-circuit voltage,
@@ -547,7 +579,13 @@ static void pollEstimators() {
   // Publish what BLE reports. Written as whole words; see Live.h.
   live::Estimates& est = live::get();
   est.carState = (uint8_t)st;
-  if (g_soc.anchored()) est.socPct = g_soc.soc();
+  // ⚠️ A PERCENTAGE NEEDS BOTH AN ANCHOR AND A CAPACITY (W2-008). Anchored
+  // with capacityAh 0 - a rest before any commissioning - the counter holds
+  // the OCV's figure but cannot advance it, and publishing it would present a
+  // frozen number as a live one. NaN here is TF_SOC_VALID clear on the wire.
+  // The anchor itself is kept: it is the night in the driveway that cannot be
+  // recreated, and the moment a rating arrives the counter runs from it.
+  est.socPct = (g_soc.anchored() && g_soc.capacityAh() > 0.0f) ? g_soc.soc() : NAN;
 
   // ⚠️ PUBLISHED EVERY PASS, NOT ONLY WHEN SOMETHING HAPPENS - AND NOT ONLY
   // WHEN THE ADC ANSWERS. These are the accumulators a later algorithm will be
@@ -584,6 +622,7 @@ static void pollEstimators() {
     // NaN, not 0, when uncommissioned: the app reads NaN as "no rating" and 0
     // as a battery rated at zero amps.
     rs.ratedCca     = g_battery_cca > 0.0f ? g_battery_cca : NAN;
+    rs.capacityAh   = capacityAhForWire();   // bytes 73-74: the Ah the counter divides by
     rs.anchored     = g_soc.anchored() ? 1 : 0;
     // Byte 3 on the wire: the classifier's state, so the app sees the SAME
     // state the telemetry flags were derived from (cross:X-05) - before this
