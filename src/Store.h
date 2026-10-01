@@ -290,12 +290,14 @@ class StoreClass {
    *                                     retries once from a fresh latch
    *   if (!got)                     -> the end of the log, as readLog()
    *
-   * readLogFrom returns 0 the moment the ring's oldest slot is no longer
-   * `base` - a row the cursor could name has been overwritten - rather than
-   * re-deriving and silently serving the next row under the old index. Both
-   * decide through store::logOldestSlot / store::logBaseHolds (StorePolicy.h),
-   * which the storepolicy vectors pin: appends before the wrap hold, the first
-   * overwrite after it refuses.
+   * readLogFrom returns 0 the moment a row at or past `row` has been
+   * overwritten since the latch - k appends destroy relative rows 0..k-1, so
+   * that is k > row - rather than re-deriving and silently serving a newer row
+   * under the old index. Rows behind the cursor may be overwritten freely; on
+   * a full ring that is every append. It decides through
+   * store::logRowsIntactFrom (StorePolicy.h), which the storepolicy vectors
+   * pin: appends before the wrap hold, and after it a read holds while the
+   * overwrites stay behind the cursor.
    * ----------------------------------------------------------------------- */
   uint32_t logOldestRow() const;
   size_t readLogFrom(uint32_t base, uint32_t first_row, LogSample *out, size_t max) const;

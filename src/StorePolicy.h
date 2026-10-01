@@ -115,9 +115,10 @@ struct HeldRows {
  * with no sign on the wire. (Before the wrap, appends land past rows_total and
  * move nothing; that case is harmless and these helpers say so.) The pump
  * therefore latches logOldestSlot() when the transfer starts and reads through
- * Store::readLogFrom(base, ...), which refuses - 0 rows - the moment the oldest
- * is no longer `base`; the BLE layer answers FRAME_ERROR 4, "log ring moved
- * under the transfer", and the app retries once from a fresh latch.
+ * Store::readLogFrom(base, ...), which refuses - 0 rows - the moment a row the
+ * cursor has not yet consumed has been overwritten (logRowsIntactFrom, below);
+ * the BLE layer answers FRAME_ERROR 4, "log ring moved under the transfer",
+ * and the app retries once from a fresh latch.
  *
  * Aliasing - head returning to `base` after exactly kMaxLogRows writes - would
  * need 10,000 rows inside one transfer, 27 hours at the fastest 10 s cadence
@@ -141,6 +142,49 @@ inline uint32_t logOldestSlot(uint32_t head, uint32_t used, uint32_t cap) {
  */
 inline bool logBaseHolds(uint32_t base, uint32_t head, uint32_t used, uint32_t cap) {
   return base < cap && logOldestSlot(head, used, cap) == base;
+}
+
+/* ---- ...and which rows an append actually destroys ------------------------ *
+ * ⚠️ logBaseHolds IS ALL-OR-NOTHING, AND A FULL RING MOVES ON EVERY ROW. Once
+ * the 10,000-row ring has wrapped, each writeRow overwrites the oldest slot,
+ * so one append during a Samples transfer refused the REST of it - Probe or
+ * Send - and during the 10 s rest/drive capture a transfer longer than ten
+ * seconds collided on the attempt AND its single retry.
+ *
+ * But k appends since the latch overwrite exactly the slots base..base+k-1,
+ * which are relative rows 0..k-1 under the latched base. Every row at index
+ * >= k is the row it was when the transfer latched. So a read starting at
+ * `firstRow` is exact while k <= firstRow, and the refusal is now that and
+ * only that. (The pump also starts its Send pass at the first in-window row
+ * the Probe found, so overwrites of old out-of-window rows never matter.)
+ *
+ * logBaseHolds stays as the k == 0 case; the vectors pin the equivalence.
+ * Aliasing after kMaxLogRows appends inside one transfer is still not
+ * guarded, as above.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * How many latched rows (relative rows 0..k-1 under `base`) have been
+ * overwritten since `base` was latched. 0 until the ring has wrapped: before
+ * the wrap, appends land past every latched row. `base` must be a slot
+ * (< cap); logRowsIntactFrom refuses one that is not.
+ */
+inline uint32_t logRowsOverwritten(uint32_t base, uint32_t head, uint32_t used, uint32_t cap) {
+  if (used < cap || base >= cap) return 0;
+  return (head + cap - base) % cap;
+}
+
+/**
+ * Whether rows from `firstRow` onward, indexed under the latched `base`, are
+ * still the rows they were at the latch. Before the wrap the oldest slot is
+ * always 0, so a base that is not 0 means the ring was cleared or rebuilt
+ * under the transfer and nothing the cursor names exists - refused.
+ */
+inline bool logRowsIntactFrom(uint32_t base, uint32_t firstRow,
+                              uint32_t head, uint32_t used, uint32_t cap) {
+  if (base >= cap) return false;
+  if (used < cap) return base == 0;
+  return logRowsOverwritten(base, head, used, cap) <= firstRow;
 }
 
 /* ---- the crank sequence across a clear ------------------------------------ *

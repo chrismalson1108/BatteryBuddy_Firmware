@@ -994,14 +994,20 @@ uint32_t StoreClass::logOldestRow() const {
 size_t StoreClass::readLogFrom(uint32_t base, uint32_t first_row, LogSample *out, size_t max) const {
   RingHeader l{};
   if (!mounted_ || !out || !readHeader(kLogFs, &l, kLogMagic)) return 0;
-  // ⚠️ REFUSE RATHER THAN RE-DERIVE. If the oldest slot is no longer `base`,
-  // a row has been overwritten since the caller latched it and every index it
-  // holds now names the next row. Zero rows here is the signal the BLE pump
-  // turns into FRAME_ERROR 4; the alternative was a transfer that silently
-  // skipped a row with every CRC valid.
-  if (!store::logBaseHolds(base, l.head, l.used, kMaxLogRows)) {
-    LOG("Store: log ring moved under a transfer (oldest row", base, "->",
-        store::logOldestSlot(l.head, l.used, kMaxLogRows), ") - refused, the phone retries");
+  // ⚠️ REFUSE RATHER THAN RE-DERIVE - BUT ONLY WHEN A ROW STILL TO BE READ
+  // WAS OVERWRITTEN. Rows are always addressed under the LATCHED base, so k
+  // appends since the latch destroy relative rows 0..k-1 and nothing else.
+  // This used to refuse on ANY movement of the oldest slot, which on a full
+  // ring is every append: one row written during a transfer failed the rest
+  // of it, and at the 10 s capture cadence a long transfer failed its retry
+  // too. Now a read at `first_row` is served while k <= first_row
+  // (store::logRowsIntactFrom). Zero rows is still the signal the BLE pump
+  // turns into FRAME_ERROR 4; the alternative is a transfer that silently
+  // serves a NEW row under an old index with every CRC valid.
+  if (!store::logRowsIntactFrom(base, first_row, l.head, l.used, kMaxLogRows)) {
+    LOG("Store: log ring overwrote row", first_row, "of a transfer latched at slot", base, "(",
+        store::logRowsOverwritten(base, l.head, l.used, kMaxLogRows),
+        "rows overwritten) - refused, the phone retries");
     return 0;
   }
   return readLogAt(base, l.used, first_row, out, max);

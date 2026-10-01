@@ -171,9 +171,18 @@ struct BulkXfer {
 
   // Log scan. `base` is the ring's oldest row LATCHED when the transfer was
   // armed (Store::logOldestRow); every read goes through readLogFrom(base, ..)
-  // so a ring that wraps under a ~20-pass transfer is refused (FRAME_ERROR 4)
-  // rather than silently serving the next row under the old index (W1-004).
+  // so a row overwritten under a ~20-pass transfer before the cursor reached
+  // it is refused (FRAME_ERROR 4) rather than silently served as a different
+  // row under the old index (W1-004).
+  // ⚠️ first_in_window: the Probe's first row inside [since, until]. The Send
+  // pass starts THERE, not at row 0. On a full ring every append overwrites
+  // the oldest rows, which a "last hour" sync never wanted; starting at row 0
+  // made the Send pass read them and refuse the whole transfer because rows
+  // nobody asked for had changed. readLogFrom refuses only when appends since
+  // the latch exceed the row being read, so from first_in_window onward an
+  // overwrite of an old out-of-window row can never fail a transfer.
   uint32_t since = 0, until = 0, rows_total = 0, row = 0, in_window = 0, base = 0;
+  uint32_t first_in_window = 0;
   // A waveform transfer streams straight out of Store.scratch() for ~22
   // passes, so it HOLDS the buffer (Store.holdScratch) until it ends - any end.
   bool holds_scratch = false;
@@ -1083,12 +1092,13 @@ static void sendBulkError(uint8_t code) {
 }
 
 /**
- * readLogFrom() returned 0 at `row`. Was that the end of the log, or did the
- * ring's oldest slot move away from the latched base (W1-004)?
+ * readLogFrom() returned 0 at `row`. Was that the end of the log, or has a
+ * row at or past `row` been overwritten since the latch (W1-004)?
  *
- * ⚠️ REFUSE, DO NOT RE-DERIVE. A row the cursor could still name has been
- * overwritten, so "row k" now means a different row: continuing would skip one
- * sample per overwrite with every CRC valid. The app retries once from a fresh
+ * ⚠️ REFUSE, DO NOT RE-DERIVE. A row the cursor has not yet consumed has been
+ * overwritten, so "row k" now means a different row: continuing would serve a
+ * newer row under an old index with every CRC valid. Overwrites BEHIND the
+ * cursor no longer reach here (store::logRowsIntactFrom). The app retries once from a fresh
  * latch (bleTransport.ts). Sent on the CURRENT xferId so the app ties the
  * error to the transfer it is assembling, then the transfer ends.
  */
@@ -1222,7 +1232,10 @@ static bool pumpBulk() {
         LogSample probe[64];
         if (g_xfer.row >= g_xfer.rows_total) {
           g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * sizeof(LogSample));
-          g_xfer.row    = 0;
+          // From the first in-window row, not 0: see BulkXfer::first_in_window.
+          // Every row the Probe counted is at or past it, so the Send pass
+          // reads exactly the rows the header was sized from.
+          g_xfer.row    = g_xfer.first_in_window;
           g_xfer.chunk  = 0;
           g_xfer.phase  = BulkXfer::Phase::Header;
           break;
@@ -1234,8 +1247,10 @@ static bool pumpBulk() {
           break;
         }
         for (size_t i = 0; i < got; ++i)
-          if (probe[i].epoch_s >= g_xfer.since && probe[i].epoch_s <= g_xfer.until)
+          if (probe[i].epoch_s >= g_xfer.since && probe[i].epoch_s <= g_xfer.until) {
+            if (!g_xfer.in_window) g_xfer.first_in_window = g_xfer.row + (uint32_t)i;
             ++g_xfer.in_window;
+          }
         g_xfer.row += (uint32_t)got;
         break;
       }
@@ -1427,6 +1442,8 @@ static void serviceBulk() {
     g_xfer.base       = Store.logOldestRow();   // latched once; see BulkXfer::base
     g_xfer.row        = 0;
     g_xfer.in_window  = 0;
+    // Nothing in the window leaves the Send pass already drained.
+    g_xfer.first_in_window = g_xfer.rows_total;
     g_xfer.phase      = BulkXfer::Phase::Probe;
     ++g_xfer_id;
     return;
