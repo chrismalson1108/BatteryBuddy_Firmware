@@ -585,6 +585,12 @@ static void pollEstimators() {
     // as a battery rated at zero amps.
     rs.ratedCca     = g_battery_cca > 0.0f ? g_battery_cca : NAN;
     rs.anchored     = g_soc.anchored() ? 1 : 0;
+    // Byte 3 on the wire: the classifier's state, so the app sees the SAME
+    // state the telemetry flags were derived from (cross:X-05) - before this
+    // the phone inferred "running" and "at rest" from a voltage threshold and
+    // could never say "running, not charging". Unknown (0) until the first
+    // classification, which the app reads as null.
+    rs.carState     = (uint8_t)st;
     // The board's own rest clock, so the app can show the 65-minute progress
     // instead of guessing from a timer that only runs while it is connected.
     rs.resting      = (st == car::State::Resting) ? 1 : 0;
