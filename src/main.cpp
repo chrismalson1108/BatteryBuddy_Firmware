@@ -60,7 +60,9 @@ static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncerta
 
 
 // =====================================================================
-//  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
+//  Pin map  -  ESP32-DevKitC-32D (WROOM-32D), 38-pin, per the Battery Buddy
+//  schematic. U3 is socketed, so which DevKit is plugged in is not recorded
+//  anywhere; DeviceInfo byte 5 reports its flash size.
 //  (header photo). "L##" / "R##" below = physical pin number on the left /
 //  right header, counting from the 3V3 / GND end (top of the schematic symbol).
 //
