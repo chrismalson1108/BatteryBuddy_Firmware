@@ -34,7 +34,30 @@ static std::string functionBody(const char* path, const char* signature) {
 int main() {
   using namespace logcodec;
 
-  std::puts("-- encodeCentiC: the temperature field and its 'no sensor' sentinel --");
+  std::puts("-- encodeDeciAmps: round to nearest, not truncate toward zero (D7) ----");
+  // ⚠️ THE DEFECT (W1-111, appA:FW-01): the row's current was `(int16_t)(a*10)`,
+  // which truncates toward zero - everything in -0.099..+0.099 A became 0, and
+  // the forensics measured the toward-zero bias across 6,000 parked rows. The
+  // field stays deci-amps (D7 keeps the 12-byte row); rounding narrows the dead
+  // band to +/-0.05 A and removes the bias. It is still a 0.1 A chart sample,
+  // never a parasitic-draw or zero-offset source.
+  eq("0.097 A -> 1 (truncation gave 0)", encodeDeciAmps(0.097f), 1);
+  eq("-0.097 A -> -1 (truncation gave 0)", encodeDeciAmps(-0.097f), -1);
+  eq("0.04 A -> 0", encodeDeciAmps(0.04f), 0);
+  eq("-0.04 A -> 0", encodeDeciAmps(-0.04f), 0);
+  eq("0.05 A -> 1 (half away from zero, lroundf)", encodeDeciAmps(0.05f), 1);
+  eq("-0.05 A -> -1", encodeDeciAmps(-0.05f), -1);
+  eq("0.149 A -> 1", encodeDeciAmps(0.149f), 1);
+  eq("0.151 A -> 2", encodeDeciAmps(0.151f), 2);
+  eq("12.34 A -> 123", encodeDeciAmps(12.34f), 123);
+  eq("-310.26 A -> -3103", encodeDeciAmps(-310.26f), -3103);
+  eq("NaN -> 0", encodeDeciAmps(NAN), 0);
+  eq("+inf -> 0 (not 32767: not a reading)", encodeDeciAmps(INFINITY), 0);
+  eq("1e6 A clamps to 32767", encodeDeciAmps(1e6f), 32767);
+  eq("-1e6 A clamps to -32768", encodeDeciAmps(-1e6f), -32768);
+  eq("3276.74 A -> 32767 (the top of the range)", encodeDeciAmps(3276.74f), 32767);
+
+  std::puts("\n-- encodeCentiC: the temperature field and its 'no sensor' sentinel --");
   // ⚠️ THE DEFECT (cross:X-07): a missing sensor was written as 0, which is
   // also 0.00 C. The sentinel is telemetry's INT16_MIN; the app reads it as null.
   eq("NaN (no sensor) -> INT16_MIN, not 0", encodeCentiC(NAN), -32768);
@@ -58,6 +81,8 @@ int main() {
     boolv("t_cc comes from logcodec::encodeCentiC", row.find("logcodec::encodeCentiC(") != std::string::npos, true);
     boolv("...and the old ': 0' fallback for a missing temperature is gone",
           row.find(": 0;") == std::string::npos, true);
+    boolv("i_da comes from logcodec::encodeDeciAmps", row.find("logcodec::encodeDeciAmps(") != std::string::npos, true);
+    boolv("...and the truncating `a.amps * 10.0f` cast is gone", row.find("a.amps * 10.0f") == std::string::npos, true);
   }
 
   std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "all vectors pass", fails, fails == 1 ? "" : "s");

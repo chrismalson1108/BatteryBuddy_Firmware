@@ -19,7 +19,12 @@ struct LogSample {
   // real value, which on a 12 V battery reads as 1.26 V and looks like a dead
   // cell rather than like a unit error.
   uint16_t v_mv;      // millivolts
-  int16_t  i_da;      // deci-amps, signed; + = into the battery
+  // ⚠️ DECI-AMPS, 100 mA PER LSB, ROUNDED TO NEAREST (LogCodec.h). A single
+  // instantaneous sample at 0.1 A: a chart of what the car was doing, never a
+  // parasitic-draw or zero-offset source - telemetry, the coulomb counter and
+  // `zero` run at full resolution and do not depend on it. Firmware 0.22-0.27
+  // truncated toward zero, sending everything in -0.099..+0.099 A to 0.
+  int16_t  i_da;      // signed; + = into the battery
   // ⚠️ kLogTempNone (INT16_MIN, -32768) MEANS "NO SENSOR", THE SAME SENTINEL
   // TELEMETRY USES. Firmware 0.22-0.27 wrote 0 for a missing temperature,
   // indistinguishable from 0.00 C; the app decodes the sentinel as null

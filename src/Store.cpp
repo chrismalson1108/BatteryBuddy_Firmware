@@ -778,7 +778,7 @@ bool StoreClass::buildRow(LogSample *out) const {
   LogSample &s = *out;
   s.epoch_s = epochNow();
   s.v_mv = (uint16_t)fmaxf(0.0f, fminf(65535.0f, a.volts * 1000.0f));
-  s.i_da = (int16_t)fmaxf(-32768.0f, fminf(32767.0f, a.amps * 10.0f));
+  s.i_da = logcodec::encodeDeciAmps(a.amps);   // nearest, not truncated toward zero
   s.t_cc = logcodec::encodeCentiC(t);   // INT16_MIN when the sensor is not answering
   // Tenths of a percent, matching the app's decode. 0xFFFF stays "not
   // computed" whenever the estimator has no rest behind its number.
