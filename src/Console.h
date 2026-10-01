@@ -41,6 +41,7 @@ class ConsoleClass {
   uint8_t r_ = 0, g_ = 0, b_ = 0;
   bool    monitor_      = true;
   bool    led_override_ = false;
+  bool    sampler_parked_ = false;   // `sampler stop` typed here; only that is resumable
   char    buf_[48];
   uint8_t len_ = 0;
 };

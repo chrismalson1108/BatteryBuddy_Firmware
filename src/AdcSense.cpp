@@ -560,9 +560,23 @@ void AdcSenseClass::printCrc() {
 // which is how we know the part heard it rather than assuming it did.
 bool AdcSenseClass::standby() {
   if (!online_ || !awake_) return !awake_;
-  const uint16_t r = transact(kCmdStandby);
+  uint16_t r = transact(kCmdStandby);
+  // ⚠️ AN UNEXPECTED ECHO DOES NOT MEAN THE PART STAYED AWAKE. The echo rides
+  // the NULL frame AFTER the command, and anything else that clocks a frame in
+  // between - historically the sampler, before the console refused `standby`
+  // while it runs - takes it. The part is then asleep while the driver believes
+  // it awake. So ask once more after a settle: STANDBY to a part already in
+  // standby is still answered with its echo, which turns "refused or lost?"
+  // into a definite answer instead of a guess either way.
+  if (r != kCmdStandby) {
+    delay(1);
+    r = transact(kCmdStandby);
+  }
+  // awake_ flips ONLY on the exact echo. On anything else it stays true and the
+  // caller hears "refused": claiming a sleep that was never confirmed would
+  // make sample() refuse every conversion from a part that is converting.
   awake_ = (r != kCmdStandby);
-  if (awake_) LOG("AdcSense: STANDBY refused, got", hex16(r));
+  if (awake_) LOG("AdcSense: STANDBY refused twice, last echo", hex16(r));
   return !awake_;
 }
 
