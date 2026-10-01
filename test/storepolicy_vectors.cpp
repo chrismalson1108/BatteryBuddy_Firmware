@@ -157,6 +157,20 @@ int main() {
     boolv("poll() flushes ONE held row per pass (held_.pop)", poll.find("held_.pop(") != std::string::npos, true);
     const std::string hold = functionBody("src/Store.cpp", "void StoreClass::setFlashHold(");
     boolv("setFlashHold exists", !hold.empty(), true);
+    // "Never write flash while a crank is plausible" includes the NVS floor
+    // save: smaller than a row rewrite, but the same SPI flash, and a page
+    // erase when the NVS page fills. The hold must gate it too, so the FIRST
+    // mention of the hold in poll() has to come before the floor save.
+    const size_t firstHold = poll.find("!flash_hold_");
+    const size_t floorSave = poll.find("clk::saveFloor(");
+    boolv("poll() saves the clock floor only when the flash is not held",
+          firstHold != std::string::npos && floorSave != std::string::npos && firstHold < floorSave, true);
+    // A W2-026-era ring file (more than twelve slots) keeps failing saves with
+    // ENOSPC after the header repair; the console must say what to do.
+    const std::string begin = functionBody("src/Store.cpp", "bool StoreClass::begin()");
+    boolv("begin() tells the console an oversized ring file needs `crank clear`",
+          begin.find("larger than twelve slots") != std::string::npos &&
+          begin.find("crank clear") != std::string::npos, true);
 
     // saveCrank runs on the sampler task against a 10 s panic watchdog and can
     // take 3-10 s once the ring fills (W2-012): it must feed the watchdog

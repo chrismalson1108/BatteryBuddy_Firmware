@@ -266,6 +266,19 @@ bool StoreClass::begin() {
       h.used = written;
       writeHeader(kCrankFs, h);
     }
+    // ⚠️ THE REPAIR FIXES THE HEADER, NOT THE FILE. A ring migrated before
+    // W2-026's fix could hold more than twelve slots; the bytes past slot 11
+    // stay on the partition, LittleFS has that much less to write into, and a
+    // save keeps failing with ENOSPC. No live board has one; if the line ever
+    // prints, the remedy is the console's.
+    File rf = LittleFS.open(kCrankFs, "r");
+    if (rf) {
+      const size_t twelve = sizeof(RingHeader) + (size_t)kMaxCranksOnDisk * sizeof(CrankRecord);
+      if (rf.size() > twelve)
+        LOG("Store: !! the crank ring file is larger than twelve slots (", (uint32_t)rf.size(),
+            "B) - saves may fail for lack of space; `crank clear` recovers it");
+      rf.close();
+    }
   }
   RingHeader l{};
   if (!readHeader(kLogFs, &l, kLogMagic)) {
@@ -733,7 +746,13 @@ void StoreClass::poll() {
   // it. The first poll with a clock advances the floor once (one NVS write per
   // boot; nvs_set_u32 does not erase for an unchanged value), then every 600 s.
   // The gate is the clock, not a Store member: ask clk::synced().
-  if (clk::synced() &&
+  //
+  // ⚠️ AND NOT WHILE THE FLASH IS HELD. The floor is one 32 B NVS entry - far
+  // smaller than the row rewrite the hold exists for - but it is the same SPI
+  // flash, and when the NVS page fills it is a page erase, during KeyOn or the
+  // crank. "Never write flash while a crank is plausible" has no footnote; the
+  // save waits for the hold to lift, which is seconds.
+  if (!flash_hold_ && clk::synced() &&
       (!floor_saved_this_boot_ || (millis() - last_clock_save_ms_) > 600000u)) {
     floor_saved_this_boot_ = true;
     last_clock_save_ms_ = millis();

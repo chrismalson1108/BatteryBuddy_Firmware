@@ -68,6 +68,13 @@ inline bool floorShouldAdvance(uint32_t lastSaved, uint32_t candidate) {
 struct SyncDecision {
   bool  accept;         // adopt phoneEpoch as now
   bool  learnDrift;     // the error was small enough to be oscillator drift
+  // The error was TOO LARGE to be drift: a stale floor, the old uptime bug, a
+  // phone with a wrong clock. Only set when drift could otherwise have been
+  // learned (a prior sync, a clock, enough elapsed) - a re-sync within
+  // kMinDriftElapsedS or the first sync of a boot is neither drift nor a step,
+  // and the console line that reports a step is gated on this, not on
+  // !learnDrift, so it never says "step of 0 s".
+  bool  step;
   float driftPpm;       // measured drift when learnDrift, else NAN
   float correctionPpm;  // the correction to carry forward (unchanged unless learnDrift)
 };
@@ -87,6 +94,7 @@ inline SyncDecision decideSync(uint32_t phoneEpoch, uint32_t ours, uint32_t last
   SyncDecision d;
   d.accept = acceptPhoneEpoch(phoneEpoch);
   d.learnDrift = false;
+  d.step = false;
   d.driftPpm = NAN;
   d.correctionPpm = correctionPpm;
   if (!d.accept || !lastSyncEpoch || !ours) return d;
@@ -97,7 +105,7 @@ inline SyncDecision decideSync(uint32_t phoneEpoch, uint32_t ours, uint32_t last
   const int32_t absErr = err < 0 ? -err : err;
   const float bound = (float)elapsed * kStepFraction;
   const float stepBound = bound > (float)kStepFloorS ? bound : (float)kStepFloorS;
-  if ((float)absErr > stepBound) return d;           // a step, not drift
+  if ((float)absErr > stepBound) { d.step = true; return d; }   // a step, not drift
 
   d.learnDrift = true;
   d.driftPpm = (float)err / (float)elapsed * 1e6f;

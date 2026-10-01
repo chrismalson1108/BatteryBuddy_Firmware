@@ -109,6 +109,13 @@ int main() {
     // lookup for 0 must never match an empty slot and serve its bytes.
     eq("seq 0 is -1 even though an empty slot holds 0", (uint32_t)slots::findSeq(e, 4, 0), (uint32_t)-1);
     eq("no entries -> -1",                              (uint32_t)slots::findSeq(nullptr, 0, 14), (uint32_t)-1);
+    // ⚠️ THE valid GATE ITSELF. Every invalid entry above carries seq 0, so a
+    // findSeq that forgot `e[i].valid` still passed them all (a reviewer ran
+    // the mutation). An invalid slot that happens to hold a non-zero seq - a
+    // refused record whose bytes are still there - must not be found.
+    Entry inv[3] = { {10, true}, {5, false}, {14, true} };
+    eq("an INVALID slot holding seq 5 is not found (-1)",   (uint32_t)slots::findSeq(inv, 3, 5), (uint32_t)-1);
+    eq("...while its valid neighbours are (14 -> slot 2)", (uint32_t)slots::findSeq(inv, 3, 14), 2);
   }
 
   std::printf("\n-- highest seq over ALL slots, not h.used of them (W2-025) -------\n");

@@ -88,6 +88,7 @@ int main() {
     SyncDecision d = decideSync(E + 3600, E, E - 3600, 0.0f);
     boolv("(c) 3600 s off over 7200 s: accept", d.accept, true);
     boolv("    ...but it is a STEP, not drift: learnDrift false", d.learnDrift, false);
+    boolv("    ...and it SAYS so: step true (the console line is gated on it)", d.step, true);
     boolv("    ...correction untouched (0)", d.correctionPpm == 0.0f, true);
     boolv("    ...driftPpm is NaN, not a number someone could log", std::isnan(d.driftPpm), true);
     // The old code would have learned -500000 ppm and clamped to +50000 - the
@@ -99,16 +100,33 @@ int main() {
     d = decideSync(E + 7200, E + 7205, E, 0.0f);
     boolv("(d) 5 s over 7200 s: accept", d.accept, true);
     boolv("    ...learnDrift true", d.learnDrift, true);
+    boolv("    ...not a step", d.step, false);
     near("    ...driftPpm ~ 694", d.driftPpm, 694.44f, 0.5f);
     near("    ...correction becomes -694 (accumulated from 0)", d.correctionPpm, -694.44f, 0.5f);
     d = decideSync(E + 7200, E + 7205, E, -300.0f);
     near("    with -300 in force it accumulates to -994", d.correctionPpm, -994.44f, 0.5f);
+
+    // ⚠️ "NOT LEARNED" IS NOT "A STEP". A re-sync inside kMinDriftElapsedS, or
+    // the first sync of a boot, is neither; the old console line printed
+    // "step of 0 s ... not folded into the drift correction" for a phone that
+    // reconnected within five minutes, which reads as a fault on the serial
+    // log Chris reads.
+    d = decideSync(E + 120, E + 120, E, 0.0f);
+    boolv("a re-sync 120 s later, no error: not learned", d.learnDrift, false);
+    boolv("    ...and NOT a step either", d.step, false);
+    d = decideSync(E + 120, E + 121, E, 0.0f);
+    boolv("a re-sync 120 s later, 1 s off (quantisation): not a step", d.step, false);
+    d = decideSync(E, 0, 0, 0.0f);
+    boolv("the first sync of a boot (no clock, no prior sync): not a step", d.step, false);
+    d = decideSync(E + 3600, E, 0, 0.0f);
+    boolv("a clock restored from the floor but no prior sync: not a step", d.step, false);
 
     // The boundary: 10 % of elapsed, floored at 60 s.
     d = decideSync(E + 7200, E + 7200 + 720, E, 0.0f);
     boolv("720 s over 7200 s (exactly 10 %): learned", d.learnDrift, true);
     d = decideSync(E + 7200, E + 7200 + 721, E, 0.0f);
     boolv("721 s over 7200 s: a step", d.learnDrift, false);
+    boolv("    ...flagged as one", d.step, true);
     d = decideSync(E + 400, E + 400 + 60, E, 0.0f);
     boolv("60 s over 400 s (the 60 s floor, 15 %): learned", d.learnDrift, true);
     d = decideSync(E + 400, E + 400 + 61, E, 0.0f);
@@ -169,6 +187,8 @@ int main() {
     boolv("src/Clock.cpp readable (run from the repo root)", !clock.empty(), true);
     const std::string sync = functionBody("src/Clock.cpp", "void syncFromPhone(uint32_t phoneEpoch)");
     boolv("syncFromPhone decides through clockmath::decideSync", sync.find("decideSync(") != std::string::npos, true);
+    boolv("syncFromPhone's 'step of N s' line is gated on d.step, not on 'not learned'",
+          sync.find("d.step") != std::string::npos, true);
     boolv("syncFromPhone persists the floor through saveFloor() - the monotonic guard",
           sync.find("saveFloor(") != std::string::npos, true);
     boolv("...and no longer writes the floor key directly",

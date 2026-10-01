@@ -119,8 +119,10 @@ void syncFromPhone(uint32_t phoneEpoch) {
     if (nvs_open) nvs.putFloat("ppm", d.correctionPpm);
     LOG("Clock: drift", d.driftPpm, "ppm over", (int32_t)(phoneEpoch - lastEpoch),
         "s; correction now", d.correctionPpm);
-  } else if (lastEpoch && ours) {
+  } else if (d.step) {
     // A step: adopted, logged, and deliberately NOT learned - see ClockMath.h.
+    // Gated on the decision's own flag: "not learned" also covers a re-sync
+    // inside five minutes, which used to print "step of 0 s" here.
     LOG("Clock: step of", (int32_t)(ours - phoneEpoch), "s since the last sync - adopted,"
         " not folded into the drift correction");
   }
