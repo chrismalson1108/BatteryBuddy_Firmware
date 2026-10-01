@@ -96,7 +96,12 @@ bool beginAndCheckRollback();
  *   OTA: no update pending - image confirmed, or flashed over USB (which has no rollback)
  *
  * The revert line is printed by the image reverted TO, so only when that
- * image is 0.28 or later; an older one ignores the NVS key.
+ * image is 0.28 or later; an older one ignores the NVS key. ⚠️ And only when
+ * the record provably explains THIS boot (OtaPolicy.h revertReportApplies:
+ * counter 0, the other slot, the image the revert named). A record an older
+ * image left behind is discarded silently by the next 0.28+ boot - otherwise
+ * a later successful OTA would print "rolled back" about itself. Residual:
+ * a USB flash of the byte-identical build the revert pointed at.
  */
 const char *bootReport();
 
@@ -121,6 +126,12 @@ void markHealthy();
  * (markHealthy(), once) the first time ota::confirmCriteria() holds: 90 s of
  * uptime, at least 1000 loop passes, and the sampler past 270 000 conversions
  * since boot unless there is no ADC. Cheap when there is nothing to do.
+ *
+ * ⚠️ NEVER WHILE AN UPDATE IS IN FLIGHT OR ARMED (OtaPolicy.h
+ * confirmAllowedIn): once finish() arms the counter it belongs to the new
+ * image, and clearing it would boot that image with no rollback. Deferred,
+ * not dropped - it tries again on later passes. markHealthy() refuses the
+ * same way for a direct caller.
  *
  * `samplesSinceBoot` is Sampler.snapshot().samples. ⚠️ That counter is reset
  * by resetWindow() (Sampler::begin and the console's window reset), so an
@@ -153,7 +164,9 @@ const Status& status();
 /**
  * Start receiving. Rejects a size that cannot fit the inactive partition, and
  * a crc32 of 0 (OtaPolicy.h, beginAllowed) - every published release carries
- * a real CRC-32, and 0 used to switch verification off.
+ * a real CRC-32, and 0 used to switch verification off. Also refuses up front
+ * when NVS never opened, since finish() could not arm a counter and would
+ * refuse only after the whole upload.
  */
 bool begin(uint32_t totalBytes, uint32_t crc32);
 
@@ -186,7 +199,9 @@ bool finish();
  * it is put back (OtaPolicy.h abortMustDisarm). In Ready the boot pointer has
  * already moved, so it is restored to the running partition FIRST and the
  * counter disarmed only if that worked - otherwise the new image stays the
- * boot image AND stays protected, which beats booting it unprotected.
+ * boot image AND stays protected, which beats booting it unprotected, and
+ * the state STAYS Ready (only the error is set), so a later begin() cannot
+ * erase the slot the bootloader now points at.
  *
  * busy() calls this from loop()'s task when a transfer stalls; finish() runs
  * on the BLE task. finish() refreshes the stall timer on entry so the two

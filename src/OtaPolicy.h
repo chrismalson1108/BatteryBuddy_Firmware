@@ -79,7 +79,7 @@ inline bool confirmDue(uint32_t uptimeMs) { return uptimeMs >= kConfirmUptimeMs;
  * answered at boot and then stopped converting is the exact fault three wrong
  * diagnoses were shipped on, and an image that produces it is not healthy.
  * ⚠️ BUT A BOARD WITH NO ADC MUST STILL CONFIRM. A bench board, or one whose
- * converter failed to answer, would otherwise revert every OTA on its fourth
+ * converter failed to answer, would otherwise revert every OTA on its third
  * boot - the image is not what is wrong with it.
  * ⚠️ NOT GATED ON A BLE CONNECTION. A board whose phone is out of range is
  * not a broken board, and an image that only confirms while connected would
@@ -148,6 +148,28 @@ inline bool abortMustDisarm(State s) { return s == State::Verifying || s == Stat
  */
 inline bool bootPointerMoved(State s) { return s == State::Ready; }
 
+/**
+ * May the RUNNING image confirm itself now?
+ *
+ * ⚠️ NOT WHILE AN UPDATE IS IN FLIGHT OR ARMED. There is one counter, and
+ * from the moment finish() arms it (boots = 1, on the BLE task) it belongs to
+ * the NEW image. pollHealth() runs on loop()'s task and its criteria can
+ * first come true at any uptime - a console window reset zeroes the sample
+ * count, the ADC watchdog revives a STANDBY-zero sampler, an OTA lands near
+ * 90 s - so a confirmation there would write 0 over the arm, and the new image
+ * would boot "already confirmed" with no rollback: the exact failure arming
+ * before Update.end(true) exists to remove. So: no confirmation in Receiving,
+ * Verifying or Ready, nor while `armed` survives an abort that could not put
+ * the boot pointer back. Receiving is refused as well because it spans the
+ * whole multi-minute transfer: a confirmation that checked Idle has finished
+ * long before any finish() can arm. Refused is not given up - pollHealth()
+ * tries again on the next pass, so an abandoned update still confirms later.
+ */
+inline bool confirmAllowedIn(State s, bool armed) {
+  if (armed) return false;
+  return s != State::Receiving && s != State::Verifying && s != State::Ready;
+}
+
 /* ---- the boot report ----------------------------------------------------- *
  * ⚠️ THE ROLLBACK DECISION IS MADE BEFORE SERIAL EXISTS. It has to be: it is
  * the first line of setup() so that nothing before it can crash. But that
@@ -158,6 +180,10 @@ inline bool bootPointerMoved(State s) { return s == State::Ready; }
  * reboots before anything can print - is persisted in NVS and printed by the
  * image it reverted TO. (Only if that image is 0.28 or later: an older one
  * does not know the key and simply ignores it.)
+ * ⚠️ AND IGNORING IT MEANS IT OUTLIVES THAT IMAGE. A record left by 0.28
+ * reverting to 0.25 is still in NVS when 0.25 later OTAs 0.28.1, so every
+ * 0.28+ boot judges the record with revertReportApplies() and discards it,
+ * silently, unless it provably explains THIS boot.
  * ------------------------------------------------------------------------ */
 
 enum class BootEvent : uint8_t {
@@ -194,6 +220,34 @@ inline bool decodeBootReport(uint32_t w, BootReport* out) {
   out->event = (BootEvent)ev;
   out->slot  = (uint8_t)(w >> 8);
   out->boots = (uint8_t)(w >> 16);
+  return true;
+}
+
+/**
+ * Does a persisted revert record explain THIS boot?
+ *
+ *   rec           the decoded record
+ *   bootsThisBoot the counter beginAndCheckRollback() read, before counting
+ *   runningSlot   slotOf(the running partition); 0xFF = not an OTA slot
+ *   idRecorded    the revert managed to record which image it pointed at
+ *   recordedId    first 4 bytes of that image's app_elf_sha256
+ *   runningId     the same 4 bytes of the running image's
+ *
+ * A genuine revert lands with the counter at 0 (the revert wrote 0), in the
+ * OTHER slot from the one it reverted away from, running the image it pointed
+ * at. An image that arrived by OTA reads >= 1 (finish() armed it), so a stale
+ * record is discarded on its first boot; a USB reflash is a different image,
+ * so the id discards that. RESIDUAL, stated rather than hidden: when the
+ * revert could not read the target's description (idRecorded false) a USB
+ * flash into that slot is not caught, and a USB flash of the byte-identical
+ * build the revert pointed at is indistinguishable from it by design.
+ */
+inline bool revertReportApplies(const BootReport& rec, uint32_t bootsThisBoot, uint8_t runningSlot,
+                                bool idRecorded, uint32_t recordedId, uint32_t runningId) {
+  if (rec.event != BootEvent::Reverted) return false;
+  if (bootsThisBoot != 0) return false;          // arrived armed: an OTA, not the revert
+  if (runningSlot == 0xFF || runningSlot == rec.slot) return false;
+  if (idRecorded && recordedId != runningId) return false;   // not the image reverted to
   return true;
 }
 

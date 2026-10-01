@@ -47,7 +47,7 @@ int main() {
   // produced almost nothing. That image is not healthy and must not confirm.
   boolv("ADC online but sampler produced 100 conversions: refuse", confirmCriteria(90000, 100, true, 2000), false);
   // A bench board with no ADC fitted must still be able to confirm, or every
-  // OTA onto it reverts on the fourth boot.
+  // OTA onto it reverts on its third boot.
   boolv("no ADC (bench board): uptime and loop alone confirm", confirmCriteria(90000, 0, false, 2000), true);
   // loop() at its normal 20-50 ms cadence makes >= 1800 passes in 90 s; 50
   // passes in two minutes means it was stalled, which is what a WDT reset
@@ -94,6 +94,21 @@ int main() {
   // new image with no rollback, which is worse than not aborting.
   boolv("Ready: boot pointer already moved", bootPointerMoved(State::Ready), true);
   boolv("Verifying: boot pointer not moved", bootPointerMoved(State::Verifying), false);
+
+  std::puts("\n-- confirmAllowedIn(state, armed): no confirmation while an update is in flight --");
+  // ⚠️ pollHealth() RUNS ON loop()'s TASK AND finish() ON THE BLE TASK. The
+  // counter is shared: once finish() has armed it at 1 for the NEW image, a
+  // confirmation of the RUNNING image would write 0 over that arm, and the new
+  // image would boot reading "already confirmed" with no rollback. Receiving
+  // is refused too, because it lasts the whole transfer and so closes the
+  // window between the state check and the counter write.
+  boolv("Idle, not armed: may confirm", confirmAllowedIn(State::Idle, false), true);
+  boolv("Failed (disarmed), not armed: may confirm", confirmAllowedIn(State::Failed, false), true);
+  boolv("Receiving: wait", confirmAllowedIn(State::Receiving, false), false);
+  boolv("Verifying: wait (finish() may be arming right now)", confirmAllowedIn(State::Verifying, false), false);
+  boolv("Ready: wait (the counter belongs to the new image)", confirmAllowedIn(State::Ready, true), false);
+  boolv("Idle but still armed (abort could not restore the pointer): wait",
+        confirmAllowedIn(State::Idle, true), false);
 
   std::puts("\n-- shouldRevert(boots, kMaxBoots) --");
   boolv("boots 0 (confirmed or USB-flashed): stay", shouldRevert(0, kMaxBoots), false);
@@ -159,9 +174,67 @@ int main() {
     formatBootReports(rev, unc, buf, sizeof(buf));
     boolv("both a revert and this boot's state are kept",
           std::strstr(buf, "follows a revert from app1") && std::strstr(buf, "unconfirmed image, boot 2"), true);
+    // formatBootReports() can combine the two, but Ota.cpp no longer hands it
+    // both: revertReportApplies() below requires boots == 0 for a revert to
+    // be printed, and boots == 0 is exactly the boot whose own report is None.
     char tiny[8];
     formatBootReports(rev, unc, tiny, sizeof(tiny));
     boolv("a short buffer is truncated and terminated", std::strlen(tiny) == 7, true);
+  }
+
+  std::puts("\n-- revertReportApplies(): a persisted revert is printed only by the boot it explains --");
+  // ⚠️ THE RECORD CAN OUTLIVE THE IMAGE IT WAS WRITTEN FOR. 0.28 reverting to
+  // 0.25 leaves it in NVS (0.25 does not know the key); when 0.25 later OTAs
+  // 0.28.1 into the same slot, 0.28.1's first boot would decode it and say
+  // "this boot follows a revert from app1" - false, and it reads as "the OTA
+  // did not take", the misdiagnosis the report exists to prevent. A genuine
+  // revert lands with boots == 0 (the revert wrote 0) in the OTHER slot,
+  // running the image the revert pointed at; an OTA'd image arrives armed at
+  // >= 1, and a USB flash is a different image.
+  {
+    BootReport rev; rev.event = BootEvent::Reverted; rev.slot = 1; rev.boots = 3;
+    const uint32_t target = 0x1A2B3C4Du, other = 0x99887766u;
+    boolv("genuine: boots 0, other slot, the image the revert pointed at",
+          revertReportApplies(rev, 0, 0, true, target, target), true);
+    boolv("genuine, target unidentified at revert time: boots 0, other slot",
+          revertReportApplies(rev, 0, 0, false, 0, target), true);
+    boolv("stale after a later OTA into the same slot (boots 1): discard",
+          revertReportApplies(rev, 1, 1, true, target, other), false);
+    boolv("stale after a later OTA, even with no id recorded: discard",
+          revertReportApplies(rev, 1, 1, false, 0, other), false);
+    // Each condition on its own: two updates later the OTA'd image can sit in
+    // the other slot, running the very build the revert named, and only the
+    // counter (armed at 1) shows it did not arrive by the revert.
+    boolv("boots 1 in the other slot, same build: discard (arrived armed)",
+          revertReportApplies(rev, 1, 0, true, target, target), false);
+    boolv("boots 0 but running the slot that was reverted FROM: discard",
+          revertReportApplies(rev, 0, 1, true, target, target), false);
+    boolv("USB reflash after a revert (boots 0, other slot, different image): discard",
+          revertReportApplies(rev, 0, 0, true, target, other), false);
+    boolv("running partition is not an OTA slot: discard",
+          revertReportApplies(rev, 0, 0xFF, true, target, target), false);
+    BootReport unc; unc.event = BootEvent::Unconfirmed; unc.slot = 1; unc.boots = 1;
+    boolv("a persisted record that is not a revert: discard",
+          revertReportApplies(unc, 0, 0, true, target, target), false);
+  }
+
+  std::puts("\n-- the counter is not confirmed under an update, and a stale revert is not printed (source text) --");
+  // ⚠️ pollHealth()/markHealthy()/beginAndCheckRollback() need NVS and the
+  // partition API, so their use of the predicates above is pinned as text.
+  {
+    const std::string poll = functionBody("src/Ota.cpp", "void pollHealth(");
+    const size_t gate = poll.find("confirmAllowedIn(");
+    const size_t done = poll.find("confirm_done = true");
+    boolv("pollHealth() checks confirmAllowedIn() before it gives up for the boot",
+          gate != std::string::npos && done != std::string::npos && gate < done, true);
+    const std::string mark = functionBody("src/Ota.cpp", "void markHealthy() {");
+    const size_t mgate = mark.find("confirmAllowedIn(");
+    const size_t mput = mark.find("nvs.putUInt(kBootsKey, 0)");
+    boolv("markHealthy() refuses under an update before it writes the counter",
+          mgate != std::string::npos && mput != std::string::npos && mgate < mput, true);
+    const std::string boot = functionBody("src/Ota.cpp", "bool beginAndCheckRollback() {");
+    boolv("beginAndCheckRollback() gates the persisted revert on revertReportApplies()",
+          boot.find("revertReportApplies(") != std::string::npos, true);
   }
 
   std::puts("\n-- finish() hands the reboot to its caller (source-text pin on src/Ota.cpp) --");
@@ -183,6 +256,12 @@ int main() {
     boolv("finish() arms before calling Update.end(true)",
           body.find("armVerified(") != std::string::npos && endCall != std::string::npos &&
           body.find("armVerified(") < endCall, true);
+    // ⚠️ begin() refusing crc 0 is the first line; this is the second. It was
+    // `if (expected_crc && running_crc != expected_crc)`, which let 0 switch
+    // verification off.
+    boolv("finish() compares the CRC unconditionally",
+          body.find("if (running_crc != expected_crc)") != std::string::npos &&
+          body.find("if (expected_crc &&") == std::string::npos, true);
   }
 
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);

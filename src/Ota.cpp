@@ -20,6 +20,7 @@ uint32_t running_crc = 0;
 constexpr const char *kNs         = "bbota";
 constexpr const char *kBootsKey   = "boots";      // unconfirmed boots of this image
 constexpr const char *kReportKey  = "report";     // a revert, for the image it reverted TO
+constexpr const char *kRevIdKey   = "rev_id";     // which image that revert pointed at (sha prefix)
 // kMaxBoots lives in OtaPolicy.h with the rest of the decision.
 
 bool confirm_done = false;   // pollHealth() has called markHealthy() this boot
@@ -30,7 +31,8 @@ bool confirm_done = false;   // pollHealth() has called markHealthy() this boot
 bool nvs_open = false;
 
 // finish() armed the counter (boots = 1, read back) and nothing has undone it.
-bool armed = false;
+// Written on the BLE task, read by pollHealth() on loop()'s - hence volatile.
+volatile bool armed = false;
 // What the counter said before arming, so a failed or abandoned update puts
 // the RUNNING image's count back rather than blessing it with a 0.
 uint32_t boots_before_arm = 0;
@@ -46,6 +48,18 @@ uint8_t slotOf(const esp_partition_t *p) {
   if (!p || p->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MIN || p->subtype > ESP_PARTITION_SUBTYPE_APP_OTA_MAX)
     return 0xFF;
   return (uint8_t)(p->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_MIN);
+}
+
+/** First 4 bytes of an image's app_elf_sha256, as one u32 - enough to tell two builds apart. */
+uint32_t imageId(const esp_app_desc_t &d) {
+  return ((uint32_t)d.app_elf_sha256[0] << 24) | ((uint32_t)d.app_elf_sha256[1] << 16) |
+         ((uint32_t)d.app_elf_sha256[2] << 8) | (uint32_t)d.app_elf_sha256[3];
+}
+
+/** Forget a persisted revert. isKey() first: removing an absent key logs an error. */
+void clearRevertRecord() {
+  if (nvs.isKey(kReportKey)) nvs.remove(kReportKey);
+  if (nvs.isKey(kRevIdKey)) nvs.remove(kRevIdKey);
 }
 
 BootReport report(BootEvent e, uint8_t slot, uint32_t boots) {
@@ -88,14 +102,27 @@ bool beginAndCheckRollback() {
   }
   nvs_open = true;
 
-  // A revert recorded by the previous boot, which rebooted before it could say
-  // so. Left in NVS until bootReport() has printed it, so a crash between
-  // here and LOG.begin() does not lose it.
-  BootReport persisted;
-  if (decodeBootReport(nvs.getUInt(kReportKey, 0), &persisted)) prev_report = persisted;
-
   const esp_partition_t *running = esp_ota_get_running_partition();
   const uint32_t boots = nvs.getUInt(kBootsKey, 0);
+
+  // A revert recorded by an earlier boot, which rebooted before it could say
+  // so. ⚠️ PRINTED ONLY IF IT PROVABLY EXPLAINS THIS BOOT (OtaPolicy.h,
+  // revertReportApplies): a pre-0.28 image reverted to never clears it, so it
+  // can still be here when a later OTA or USB flash boots, and printing it
+  // then would say "the update was rolled back" about one that just took.
+  // Anything else is discarded silently, now. One that applies stays in NVS
+  // until bootReport() has printed it, so a crash before LOG.begin() does not
+  // lose it.
+  BootReport persisted;
+  bool keep = false;
+  if (decodeBootReport(nvs.getUInt(kReportKey, 0), &persisted)) {
+    const bool idRecorded = nvs.isKey(kRevIdKey);
+    const uint32_t recordedId = idRecorded ? nvs.getUInt(kRevIdKey, 0) : 0;
+    const esp_app_desc_t *me = esp_ota_get_app_description();
+    keep = me && revertReportApplies(persisted, boots, slotOf(running), idRecorded, recordedId, imageId(*me));
+  }
+  if (keep) prev_report = persisted;
+  else clearRevertRecord();
 
   // 0 means the running image already confirmed itself on an earlier boot -
   // or was flashed over USB, which never arms the counter.
@@ -105,7 +132,14 @@ bool beginAndCheckRollback() {
     const esp_partition_t *other = esp_ota_get_next_update_partition(nullptr);
     if (other && other != running) {
       // Persisted BEFORE the boot pointer moves: after esp_restart() the only
-      // code that can explain this boot is the image being reverted to.
+      // code that can explain this boot is the image being reverted to. With
+      // it, WHICH image that is, so the record cannot be mistaken later for an
+      // explanation of a different one (a USB flash into the same slot). If
+      // the description cannot be read the id is left out, and the record
+      // falls back on the counter and slot alone - see revertReportApplies.
+      esp_app_desc_t target;
+      if (esp_ota_get_partition_description(other, &target) == ESP_OK) nvs.putUInt(kRevIdKey, imageId(target));
+      else if (nvs.isKey(kRevIdKey)) nvs.remove(kRevIdKey);
       nvs.putUInt(kReportKey, encodeBootReport(report(BootEvent::Reverted, slotOf(running), boots)));
       nvs.putUInt(kBootsKey, 0);
       if (esp_ota_set_boot_partition(other) == ESP_OK) {
@@ -113,7 +147,7 @@ bool beginAndCheckRollback() {
         esp_restart();
         return true;            // not reached
       }
-      nvs.remove(kReportKey);   // it did not happen; do not let the next boot say it did
+      clearRevertRecord();      // it did not happen; do not let the next boot say it did
       this_report = report(BootEvent::RevertFailed, slotOf(running), boots);
     } else {
       // Nothing to fall back to. Clear the counter rather than reboot-looping
@@ -141,7 +175,7 @@ const char *bootReport() {
     formatBootReports(prev_report, this_report, report_text, sizeof(report_text));
     // ⚠️ CLEARED ONCE IT HAS BEEN RENDERED, so the explanation of a revert is
     // printed by exactly one boot - the one it explains - and not forever.
-    if (nvs_open && prev_report.event != BootEvent::None) nvs.remove(kReportKey);
+    if (nvs_open && prev_report.event != BootEvent::None) clearRevertRecord();
   }
   return report_text;
 }
@@ -149,12 +183,30 @@ const char *bootReport() {
 void pollHealth(uint32_t uptimeMs, uint32_t loopPasses, uint32_t samplesSinceBoot, bool adcOnline) {
   if (confirm_done) return;
   if (!confirmCriteria(uptimeMs, samplesSinceBoot, adcOnline, loopPasses)) return;
-  confirm_done = true;   // once per boot, whatever markHealthy() finds
+  // ⚠️ NOT WHILE AN UPDATE IS IN FLIGHT OR ARMED (OtaPolicy.h confirmAllowedIn).
+  // From the moment finish() arms the counter on the BLE task it belongs to
+  // the NEW image; confirming here would write 0 over that arm and boot the
+  // new image with no rollback. Returns WITHOUT setting confirm_done, so the
+  // running image still confirms on a later pass if the update is abandoned.
+  if (!confirmAllowedIn(st.state, armed)) return;
+  // Once per boot, whatever markHealthy() finds. ⚠️ TRADE-OFF: a transient
+  // NVS write failure in markHealthy() is not retried this boot (retrying
+  // every 20 ms pass would flood the log), so that boot counts against a
+  // healthy image; markHealthy() says so in the log, and the next boot that
+  // reaches 90 s confirms it.
+  confirm_done = true;
   markHealthy();
 }
 
 void markHealthy() {
   if (!nvs_open) return;                            // no counter to clear
+  // ⚠️ THE SECOND LINE OF THE SAME GUARD, for a direct caller (main.cpp's
+  // setup() until the 0.28 wiring lands): a counter armed for a new image is
+  // not this image's to clear.
+  if (!confirmAllowedIn(st.state, armed)) {
+    LOG("OTA: confirmation deferred - an update is in flight or armed");
+    return;
+  }
   if (nvs.getUInt(kBootsKey, 0) == 0) return;      // already confirmed
   if (nvs.putUInt(kBootsKey, 0) == 0) {
     // Not confirmed, and saying so: the next boot will count against an
@@ -185,8 +237,16 @@ bool begin(uint32_t totalBytes, uint32_t crc32) {
   if (busy()) { fail("already receiving"); return false; }
   // A verified image is armed and the boot pointer has moved; its reboot is
   // moments away. Starting another transfer would write into the slot the
-  // bootloader now points at. Refused without touching the state.
-  if (st.state == State::Ready) { LOG("OTA: begin refused - a verified image is waiting for its reboot"); return false; }
+  // bootloader now points at. Refused without leaving Ready - only the reason
+  // is set, so the caller's log line says why.
+  if (st.state == State::Ready) {
+    snprintf(st.error, sizeof(st.error), "%s", "verified image awaiting reboot");
+    LOG("OTA: begin refused - a verified image is waiting for its reboot");
+    return false;
+  }
+  // No NVS, no counter: finish() would refuse this anyway, but only after the
+  // whole multi-minute upload. Say so in one round trip instead.
+  if (!nvs_open) { fail("no rollback counter - update over USB"); return false; }
 
   const esp_partition_t *target = esp_ota_get_next_update_partition(nullptr);
   if (!target) { fail("no OTA partition - flash partitions_ota.csv over USB"); return false; }
@@ -299,8 +359,16 @@ void abort(const char *why) {
       disarm();
     } else {
       const esp_partition_t *running = esp_ota_get_running_partition();
-      if (running && esp_ota_set_boot_partition(running) == ESP_OK) disarm();
-      else LOG("OTA: abort could not restore the boot pointer - the new image stays armed and protected");
+      if (running && esp_ota_set_boot_partition(running) == ESP_OK) {
+        disarm();
+      } else {
+        // ⚠️ AND STAY IN Ready. Going to Idle here would let a later begin()
+        // erase the slot the bootloader now points at, and the abort did not
+        // happen: the next boot IS the new image, armed. Only the reason is set.
+        snprintf(st.error, sizeof(st.error), "%s", "abort failed - new image boots next");
+        LOG("OTA: abort could not restore the boot pointer - the new image stays armed and protected");
+        return;
+      }
     }
   }
   if (Update.isRunning()) Update.abort();
