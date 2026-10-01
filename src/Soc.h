@@ -88,18 +88,22 @@ struct Window {
   double tempSum = 0.0;
   double currSum = 0.0;
   uint32_t n = 0;
+  // ⚠️ ITS OWN COUNT. A NaN temperature (a dropped I2C ping) is left out of
+  // tempSum, so it must be left out of the divisor too - dividing by n read
+  // 20 C plus one missed ping as 10 C, and this average picks the gain band.
+  uint32_t tempN = 0;
   float seconds = 0.0f;
 
   void add(float amps, float tempC, float dt) {
     if (!(dt > 0.0f) || !isfinite(amps)) return;
     if (amps >= 0.0f) asChg += (double)amps * dt;
     else              asDsg += (double)amps * dt;
-    if (isfinite(tempC)) tempSum += tempC;
+    if (isfinite(tempC)) { tempSum += tempC; tempN++; }
     currSum += amps;
     n++;
     seconds += dt;
   }
-  float tempAvg() const { return n ? (float)(tempSum / n) : NAN; }
+  float tempAvg() const { return tempN ? (float)(tempSum / tempN) : NAN; }
   float currAvg() const { return n ? (float)(currSum / n) : NAN; }
   void reset() { *this = Window{}; }
 };

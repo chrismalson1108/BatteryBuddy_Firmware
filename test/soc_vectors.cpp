@@ -130,6 +130,23 @@ int main() {
     near("discharge gain unchanged", t.gains().dsg[2], d0, 1e-6f);
   }
 
+  std::puts("\n-- a dropped temperature reading does not drag the window's average toward 0 C --");
+  {
+    // ⚠️ add() skipped a NaN temperature in the SUM but still counted it in n,
+    // so tempAvg() = tempSum / n read 20 C + one dropped I2C ping as 10 C. That
+    // average picks the gain band and the capacity temperature correction, so
+    // one missed ping moved a whole window toward the cold band.
+    Window w;
+    w.add(-1.0f, 20.0f, 1.0f);
+    w.add(-1.0f, NAN,   1.0f);
+    near("20 C then NaN averages 20 C, not 10", w.tempAvg(), 20.0f, 1e-4f);
+    near("...and the current average still counts both samples", w.currAvg(), -1.0f, 1e-6f);
+    Window none;
+    none.add(-1.0f, NAN, 1.0f);
+    if (!std::isnan(none.tempAvg())) { fails++; std::puts("   FAIL: an all-NaN window must average NaN, not 0"); }
+    else std::puts("an all-NaN window averages NaN                            ok");
+  }
+
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }
