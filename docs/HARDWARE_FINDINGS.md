@@ -209,5 +209,7 @@ What follows from that:
   `BENCH-TEST-V1.md` (hardware repo) pushes about 10 mA through 1 Ω across H1/H2
   and reads `shunt: X mV`; `shuntMillivolts()` applies `kCurrentSign` as well, so
   depending on which way the current is pushed the figure reads about -10 mV, not
-  +10 mV. It is the **magnitude** (about 10 mV confirms 10 V/V, about 5 mV would
-  mean 20 V/V) that settles the gain, not the sign.
+  +10 mV. It is the **magnitude** that settles the gain, not the sign: about 10 mV
+  confirms 10 V/V, about 20 mV would mean the fitted part is a 20 V/V (GT)
+  variant. `shuntMillivolts()` divides by the firmware's assumed gain of 10
+  (`kCsaGainVperV`), so a 20 V/V part reads double, not half.

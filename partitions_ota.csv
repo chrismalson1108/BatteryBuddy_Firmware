@@ -28,7 +28,9 @@
 # image would be rewriting the map underneath itself. Every flash after this
 # one can be over the air.
 #
-# Measured 2026-10-01 on 0.27.1: firmware.bin is 1,334,000 bytes (1.33 MB), 85 %
+# Measured 2026-10-01 on 0.27.1 with a LOCAL build (espressif32 6.9.0; the image
+# CI published was 1,334,192 bytes, run 36780578220): firmware.bin is about
+# 1,334,000 bytes (1.33 MB), 85 %
 # of the 1.5 MiB (0x180000 = 1,572,864 byte) slot, leaving about 239 KB. That
 # figure goes stale with every feature - re-measure it (the size line at the end
 # of a `pio run`) rather than trusting it, and do not write a new percentage here

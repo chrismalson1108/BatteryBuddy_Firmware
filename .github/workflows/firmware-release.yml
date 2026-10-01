@@ -5,6 +5,10 @@
 # this runs - the app compares the board's version against the newest row in
 # public.firmware_releases, and nothing else ever writes that row.
 #
+# NOTE: a merge that touches only test/** or scripts/** (no Version.h bump) starts
+# this workflow and release_check.py refuses it, so the run shows red. That is
+# the gate working, not a broken release: nothing was published.
+#
 # !! THE VERSION GATE IS THE POINT, NOT THE BUILD. Chris: "the master has to
 # have an incremental version update for the firmware." A build published under
 # a version that already exists would be invisible to every phone - the app
@@ -110,7 +114,7 @@ jobs:
           key: pio-${{ hashFiles('platformio.ini') }}
 
       - name: Install PlatformIO
-        run: pip install --upgrade platformio
+        run: pip install platformio==6.2.0
 
       - name: Require the Supabase secrets
         env:

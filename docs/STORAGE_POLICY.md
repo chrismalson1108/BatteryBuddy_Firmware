@@ -6,7 +6,7 @@ update, a power cut, or ten years of write cycles.
 
 | Store | Size | Survives | Holds |
 |---|---|---|---|
-| **NVS** | 20 KB | reboot, power loss, **OTA** | calibration (`bbcal`), clock floor and drift correction (`bbclock`), OTA boot counter (`bbota`), SOC anchor, learned gains and trip accumulators (`bbsoc`) |
+| **NVS** | 20 KB | reboot, power loss, **OTA** | calibration (`bbcal`), clock floor and drift correction (`bbclock`), OTA boot counter (`bbota`), commissioning - chemistry, rated CCA and Ah, reserve, install date (`bbcomm`, written by `lib/Ble/src/Ble.cpp`), SOC anchor, learned gains and trip accumulators (`bbsoc`) |
 | **LittleFS** (`spiffs`) | 896 KB | reboot, power loss, **OTA** | crank records + waveforms, the slow log |
 | **RTC RAM** | 8 KB | light/deep sleep only — **not** power loss | nothing durable |
 
