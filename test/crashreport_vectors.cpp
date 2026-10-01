@@ -318,8 +318,11 @@ int main() {
   {
     // A PANIC with the live magic: the crumbs are this boot's, the ISR never
     // ran, so the starved bits are unknown and deathMs is approximated by the
-    // most recent feed (the loop fed at 30980, the sampler at 30990).
-    Crumbs p = c; p.magic = kLiveMagic; p.deathMs = 0; p.starved = 0; p.loopFedMs = 30980;
+    // most recent feed (the loop fed at 30980, the sampler at 30990). The
+    // starved crumb is deliberately NON-ZERO here (stale RTC content from a
+    // build that did not clear it, say): without the death magic it must be
+    // ignored, and a vector with starved == 0 could not tell that it was.
+    Crumbs p = c; p.magic = kLiveMagic; p.deathMs = 0; p.starved = kStarvedLoop; p.loopFedMs = 30980;
     const Report r = buildReport(RR_Panic, p, true, true, 0x4008aaaau);
     eq("PANIC + live magic: PRESENT|SUMMARY_OK|CRUMBS_VALID|CONNECTED, no starved bits", r.flags, 0x87);
     eq("since connect from the last feed: (30990-20000)/100 = 109", r.dsSinceConnect, 109);

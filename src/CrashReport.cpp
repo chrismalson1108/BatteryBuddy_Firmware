@@ -208,7 +208,7 @@ const Crumbs &lastCrumbs() { return g_last; }
 
 void printReport() {
   const Report &r = g_report;
-  char line[160];
+  char line[208];   // "  backtrace:" + 16 x " 0x%08lX" + " (corrupted)" = 200 + NUL
   snprintf(line, sizeof line, "Crash report (DeviceInfo 16-29): reset %u %s, flags 0x%02X",
            r.resetReason, resetReasonName(r.resetReason), r.flags);
   LOG(line);
