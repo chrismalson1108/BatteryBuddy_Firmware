@@ -44,6 +44,14 @@
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 #include "Monitor.h"        // the ~1 Hz status block on the console -> Monitor.poll()
 
+// ⚠️ Estimate.h COPIES the crank flag bits that disqualify a crank from SOH,
+// because it must stay free of Sampler.h to run on a host. This is the one
+// place both headers are visible, so this is where the copy is held to the
+// original (B07). A new reject bit added to one side and not the other fails
+// here rather than admitting a crank the app refuses.
+static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart | kCflagSamplesLost),
+              "SOH gate mask drifted from CrankRecord.h");
+
 
 // =====================================================================
 //  Pin map  -  ESP32-WROOM-32E DevKit, 38-pin, per the Battery Buddy schematic
@@ -144,7 +152,8 @@ static car::State      g_last_state = car::State::Unknown;
 static float           g_temp_c = NAN;       // refreshed ~1 Hz by the monitor poll
 static uint32_t        g_duty_mark_ms = 0;
 static bool            g_adc_parked = false;
-static uint16_t        g_last_crank_count = 0;
+// The newest crank seq SOH has been evaluated for - see evaluateCrankForSoh.
+static uint32_t        g_last_soh_seq = 0;
 // Set on the first pass that saw a finite voltage this boot and published as
 // live::kRawEstimatorsRan, so a RAW_STATE frame from a board whose ADC never
 // answered is marked as such instead of read as a measurement (W1-031).
@@ -255,6 +264,48 @@ static uint16_t capacityAhForWire() {
   return ah > 65535.0f ? 65535u : (uint16_t)lroundf(ah);
 }
 
+/**
+ * Run one crank record through the SOH gate and, when it passes, publish SOH.
+ *
+ * ⚠️ FAIL CLOSED, ON THE RECORD'S OWN CONDITIONS (cross:X-02). The gate this
+ * replaces substituted 25 C for a missing temperature, took the SOC from a
+ * tracker that might not be anchored - and passed when it was NaN - normalised
+ * with the LOOP's temperature rather than the crank's, and learned of a new
+ * crank from crankCount(), which moves BEFORE the record is written, so the
+ * "newest" it then read off flash was the PREVIOUS crank. Each of those admits
+ * a resistance that measures the conditions, not the battery, and that is how
+ * a sound battery gets condemned in January.
+ *
+ * est::sohGate is the app's isMeasurementGrade in the same order, so the
+ * console names the FIRST thing that disqualified the crank; the record is
+ * then normalised with ITS temp_c, the temperature the resistance was measured
+ * at, never the loop's and never a substitute. SOH is the ratio form the app
+ * publishes (D3): R_new = 2.268/CCA, SOH = clamp(R_new / R25, 0, 1), on the
+ * CDR's 0.25/0.75 smoothed R25.
+ */
+static void evaluateCrankForSoh(const CrankMeta& m) {
+  const float   cca       = g_battery_cca;   // refreshCapacity() keeps it current
+  const uint8_t chem      = commissionedChemistry();
+  const bool    tempValid = (m.flags & kCflagTempValid) != 0;
+  const est::SohGate gate = est::sohGate(m.r_int, m.flags, tempValid, m.temp_c,
+                                         m.v_rest, chem, cca);
+  if (gate != est::SohGate::Ok) {
+    LOG("SOH: crank #", m.seq, "refused -", est::sohGateName(gate),
+        "(Rint", m.r_int * 1000.0f, "mOhm, Vrest", m.v_rest, "V, temp",
+        tempValid ? m.temp_c : NAN, "C, flags", m.flags, ", CCA", cca, ")");
+    return;
+  }
+  const float r25  = est::normaliseR0(m.r_int, m.temp_c);
+  const float rNew = est::rNewRuleOfThumb(cca);
+  g_r0_smoothed    = est::smoothR0(r25, g_r0_smoothed);
+  live::Estimates& est = live::get();
+  est.r0Ohm  = g_r0_smoothed;
+  est.sohPct = est::sohRatioPct(g_r0_smoothed, rNew);
+  LOG("SOH:", est.sohPct, "% = Rnew", rNew * 1000.0f, "/ R25", g_r0_smoothed * 1000.0f,
+      "mOhm (crank #", m.seq, ": Rint", m.r_int * 1000.0f, "mOhm at", m.temp_c,
+      "C, Vrest", m.v_rest, "V; CCA", cca, ")");
+}
+
 // How long the car must sit before its terminal voltage is a true OCV. The CDR
 // uses the settled value; surface charge on a lead-acid battery decays over
 // tens of minutes, and 30 is the usual compromise between waiting for the
@@ -336,6 +387,22 @@ void setup() {
   }
 
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
+
+  /* ---- SOH from the crank already on flash, ONCE ------------------------- *
+   * ⚠️ ONE EVALUATION AT BOOT, THEN ONLY THE MAILBOX. The record carries its
+   * own temperature and rest voltage, so running it through the same gate
+   * here is deterministic and gives the phone an SOH without waiting for the
+   * next start; it is NOT the old replay, which re-judged the stored crank
+   * against the LIVE temperature and an unanchored SOC on every boot.
+   * g_last_soh_seq is seeded AFTER it, from the ring, so pollEstimators never
+   * evaluates this crank a second time and only a crank that finishes from now
+   * on - delivered by Sampler.takeFinishedCrank() - is considered.
+   * ----------------------------------------------------------------------- */
+  {
+    CrankMeta m{};
+    if (Store.loadCrankMeta(0, &m)) evaluateCrankForSoh(m);
+    g_last_soh_seq = Store.highestCrankSeq();
+  }
   // ⚠️ LAST, AND ONLY HERE. Confirming at the top of setup() would bless an
   // image that is about to crash two functions later, which turns the rollback
   // net into a three-boot delay. Reaching this line means the ADC, the store,
@@ -698,27 +765,16 @@ static void pollEstimators() {
   // against it, a capture mode chosen by it, a transition seen in it.
   if (!haveReading) return;
 
-  // ⚠️ SOH ONLY FROM A CRANK THAT PASSES THE CDR's GATES: SOC > 70%, T > 0 C,
-  // and the car rested beforehand. An R0 measured on a half-flat battery, or a
-  // cold one, or one still warm from the last start, is not a health
-  // measurement - it is a measurement of those conditions. Publishing it anyway
-  // is how a sound battery gets condemned in January.
-  const uint16_t nCranks = Sampler.crankCount();
-  if (nCranks != g_last_crank_count) {
-    g_last_crank_count = nCranks;
+  // ⚠️ SOH ONLY FROM A CRANK THAT PASSES THE GATE, AND ONLY FROM THE MAILBOX.
+  // Sampler.takeFinishedCrank() hands over each finished, crank-gated record
+  // exactly once, AFTER finishCrank has written it - the crankCount() diff it
+  // replaces fired before the write and read the previous crank (W2-091).
+  // The seq test is belt and braces over the boot-time evaluation in setup().
+  {
     CrankMeta m{};
-    if (Store.loadCrankMeta(0, &m) && isfinite(m.r_int) && m.r_int > 0.0f) {
-      const bool socOk  = !isfinite(est.socPct) || est.socPct > 70.0f;
-      const bool tempOk = !isfinite(g_temp_c)   || g_temp_c   > 0.0f;
-      if (socOk && tempOk && g_battery_cca > 0.0f) {
-        const float r25 = est::normaliseR0(m.r_int, isfinite(g_temp_c) ? g_temp_c : 25.0f);
-        g_r0_smoothed  = est::smoothR0(r25, g_r0_smoothed);
-        est.r0Ohm      = g_r0_smoothed;
-        est.sohPct     = est::sohFromR0(g_r0_smoothed, est::rNewFromCca(g_battery_cca));
-        LOG("SOH:", est.sohPct, "% from R0", g_r0_smoothed * 1000.0f, "mOhm at", g_temp_c, "C");
-      } else {
-        LOG("SOH: crank ignored - SOC", est.socPct, "% temp", g_temp_c, "C (CDR gates)");
-      }
+    if (Sampler.takeFinishedCrank(&m) && m.seq > g_last_soh_seq) {
+      g_last_soh_seq = m.seq;
+      evaluateCrankForSoh(m);
     }
   }
 
