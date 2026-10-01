@@ -206,6 +206,31 @@ static void refreshCapacity() {
         ah > 0.0f ? "(rated)" : "(CCA/10 - no rated Ah commissioned)");
 }
 
+/**
+ * The commissioned chemistry byte, for the OCV curve and the SOH gate.
+ *
+ * ⚠️ est::socFromOcv FALLS BACK TO FLOODED ON A BYTE IT DOES NOT KNOW, AND
+ * THE CONTRACT ALLOWS THAT ONLY WITH A LOG LINE. The app refuses an unknown
+ * chemistry outright; the board still has to count coulombs between anchors,
+ * so it computes the Flooded figure - but silently, that is a wrong curve
+ * presented as the right one. The byte is written by the app and is always
+ * 0-3, so this line should never print; once per distinct bad value, not once
+ * per 50 ms pass.
+ */
+static uint8_t commissionedChemistry() {
+  const uint8_t chem = BLE.chemistry();
+  if (!est::isChemistry(chem)) {
+    static uint8_t warned = 0xFF;
+    if (warned != chem) {
+      warned = chem;
+      LOG("OCV/SOH: commissioned chemistry byte", chem,
+          "is not a known chemistry (0 Flooded, 1 AGM, 2 EFB, 3 Gel) - using the"
+          " Flooded curve until the app re-commissions");
+    }
+  }
+  return chem;
+}
+
 /** The Ah in use as the wire carries it: u16, 0 = not reported. */
 static uint16_t capacityAhForWire() {
   const float ah = g_soc.capacityAh();
@@ -499,7 +524,15 @@ static void pollEstimators() {
 
     const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts());
     if (ocv.method != ocvw::Method::None && isfinite(ocv.volts)) {
-      const float socTrue = est::socFromOcv(ocv.volts);
+      // ⚠️ THE COMMISSIONED CHEMISTRY AND THE TEMPERATURE OF THIS READING
+      // (cross:X-01, B08). The one-argument form was the Flooded BCI table
+      // uncorrected, and before 0.28 the CDR's straight line: an AGM battery's
+      // 12.70 V rested is 85.7 % on its own curve and 100 % on Flooded's, so
+      // the board and the phone disagreed by 10-20 points from the SAME anchor
+      // and nobody could tell method drift from coulomb drift. g_temp_c is the
+      // temperature the voltage was read at - the same value rs.lastOcvTempC
+      // records - and socFromOcv treats NaN as 25 C, never as 0 C.
+      const float socTrue = est::socFromOcv(ocv.volts, commissionedChemistry(), g_temp_c);
 
       // ⚠️ LEARN BEFORE RE-ANCHORING - see the note below - but only once per
       // rest. g_trip_open is the latch; without it every pass after 65 minutes
