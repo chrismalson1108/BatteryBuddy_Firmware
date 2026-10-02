@@ -339,7 +339,12 @@ more than once between phone connections.
   Diagnostics, so `esp-coredump` can decode it on a PC with the release ELF
   (release builds now keep the ELF - 0.28.0).
 
-### B3. An app event log
+### B3. An app event log - SHIPPED in JS build 40 (BatteryBuddy PR #15)
+
+Shipped 2026-10-01 as Settings -> Problems & events: local app_events (SQLite v19) + public.app_events,
+written by src/lib/eventLog.ts. Covers C4 items 1-6 (JS exceptions and screen crashes, telemetry decode
+failures, missed traces, sync failures, OTA outcomes, cloud failures). Verified in the iOS simulator.
+Original plan below.
 
 - A local `app_events` table, pushed to the cloud like `link_events`: every
   connect attempt and result, GATT timeouts (which call), transfer refusals and
@@ -350,7 +355,7 @@ more than once between phone connections.
   firmware version and board id.
 - Bounded locally (e.g. 30 days or 10,000 rows), never blocking the UI.
 
-### B4. One timeline
+### B4. One timeline - SHIPPED in JS build 40 (app_events + link_events; board journal B1 not yet)
 
 - Diagnostics gets an "Event history" view merging the board journal (B1) and the
   app log (B3) by time, filterable by board, so a drop reads as one story:
@@ -464,6 +469,9 @@ DeviceInfo bytes 16-29 and the app's store.ts), then re-run this audit.
 
 ## Closed
 
+- B3 / B4 (app side) - app event log and the Problems & events timeline: JS build 40, BatteryBuddy
+  PR #15, migration 20261001233700. Asserted by BatteryBuddy __tests__/problems.test.ts. The board-side
+  journal (B1) is still open and depends on S1.
 - F11 - current-zero guard (band 4000 counts, console `zero force`): firmware
   0.29.1, PR #14, published to stable 2026-10-01. Asserted by
   test/zeroguard_vectors.cpp. Bench confirmation on the board still to record.
