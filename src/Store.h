@@ -317,6 +317,22 @@ class StoreClass {
   uint32_t logOldestRow() const;
   size_t readLogFrom(uint32_t base, uint32_t first_row, LogSample *out, size_t max) const;
 
+  /**
+   * A run of rows a transfer can decide WITHOUT reading them (0.30.1).
+   *
+   * From relative row `first_row` under the latched `base`, the rows up to the
+   * end of their segment (at most `max`) - when that segment's epoch bounds say
+   * every one of them is inside [since, until] (*all = true) or none is
+   * (*all = false). Returns that many rows, or 0 when it cannot decide without
+   * reading: a segment that straddles the window, bounds not known, or rows
+   * that are no longer intact. On 0 the caller reads with readLogFrom, which is
+   * also what reports the end of the log or a ring that moved - so the two
+   * passes keep exactly the refusals they had. Never touches flash.
+   * See store::windowVerdict.
+   */
+  uint32_t logRunDecided(uint32_t base, uint32_t first_row, uint32_t max,
+                         uint32_t since, uint32_t until, bool *all) const;
+
   // Dumps the log to the console as CSV, for pasting straight into Excel.
   void printCsv(uint32_t max_rows = 0) const;
 
