@@ -59,7 +59,7 @@ void begin() {
   prefs.putUInt(kBoots, snap_.reboots);
 
   if (prefs.getUInt(kMagic, 0) != kMagicV1) {
-    LOG("SocStore: no saved estimator state (boot", snap_.reboots, ")");
+    LOG.field("saved state", "none yet - this is boot", snap_.reboots);
     return;
   }
 
@@ -92,8 +92,10 @@ void begin() {
   }
 
   restored_ = true;
-  LOG("SocStore: restored SOC", snap_.soc, "% anchored", snap_.anchored,
-      "saved at", snap_.savedAtEpoch, "(boot", snap_.reboots, ")");
+  char v[64];
+  snprintf(v, sizeof(v), "boot %lu - SOC %.1f %% %s, saved", (unsigned long)snap_.reboots,
+           snap_.soc, snap_.anchored ? "(anchored)" : "(not anchored)");
+  LOG.field("saved state", v, Utc(snap_.savedAtEpoch));
 }
 
 bool restored() { return restored_; }
@@ -132,17 +134,19 @@ bool applyTo(soc::Tracker &t, uint32_t nowEpoch) {
 
   const int32_t age = restoredAgeSeconds(nowEpoch);
   if (age < 0) {
-    LOG("SocStore: SOC restored without a usable age - leaving it unanchored");
+    LOG.field("SOC", "restored without a usable age - leaving it unanchored");
     return false;
   }
   if (age > kMaxRestoreAgeS) {
-    LOG("SocStore: saved SOC is", age / 3600, "h old - too stale to trust,"
-        " waiting for a real rest");
+    LOG.field("SOC", "saved value is", age / 3600, "h old - too stale to trust,"
+              " waiting for a real rest");
     return false;
   }
 
   t.setSoc(snap_.soc);
-  LOG("SocStore: resumed at", snap_.soc, "%, saved", age, "s ago");
+  char v[48];
+  snprintf(v, sizeof(v), "resumed at %.1f %%, saved %ld s ago", snap_.soc, (long)age);
+  LOG.field("SOC", v);
   return true;
 }
 

@@ -718,8 +718,12 @@ bool SamplerClass::begin() {
     const uint32_t wave = Store.highestCrankSeq();
     const uint32_t meta = Store.highestMetaSeq();
     g_seq = wave > meta ? wave : meta;
-    if (g_seq) LOG("Sampler: continuing crank numbering from #", g_seq,
-                   "(waveform ring", wave, ", summary ring", meta, ")");
+    if (g_seq) {
+      char v[112];
+      snprintf(v, sizeof(v), "crank numbering continues from #%lu (waveform ring %lu, summary ring %lu)",
+               (unsigned long)g_seq, (unsigned long)wave, (unsigned long)meta);
+      LOG.field("sampler", v);
+    }
   }
 
   if (!AdcSense.isOnline()) {
@@ -758,8 +762,8 @@ bool SamplerClass::begin() {
 
   resetWindow();
   start();
-  LOG("Sampler: running at ~3906 SPS on core 1, DRDY interrupt on GPIO",
-      AdcSense.drdyPin());
+  LOG.field("sampler", "running at ~3906 SPS on core 1, DRDY interrupt on GPIO",
+            AdcSense.drdyPin());
   return true;
 }
 

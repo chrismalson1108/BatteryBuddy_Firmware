@@ -163,7 +163,7 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
 
 ```
 src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store Ota
-          Console Monitor StatusLed LEDInterface CrashReport main
+          Console Monitor StatusLed LEDInterface CrashReport BootLog main
           PURE (host-tested, gnu++11-checked): Estimate OcvWindows RestWindow
           VoltScale Soc CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
@@ -187,8 +187,17 @@ partitions_ota.csv   platformio.ini
 - Never weaken, skip or delete a test to make it pass.
 - Say plainly what you did not get to, and what only Chris can verify on the
   board.
+- **The boot report is sections of aligned fields** (since 0.29.2): `setup()`
+  opens each group with `LOG.section("...")`, and a module prints its boot
+  lines as `LOG.field("key", values...)`, never a hand-padded `LOG("  key  ")`.
+  `src/BootLog` prints the title card first and the `[ OK ]/[WARN]/[FAIL]`
+  summary last; a new subsystem gets a row there. Lines that only print later
+  (a sync, a crank) keep the `Module: text` style.
+- Any merge needs a version bump, even a console-only one:
+  `scripts/release_check.py` refuses to publish a version that is not newer
+  than the live one.
 
-Current version: **0.29.0** (the crash report, PR #13). 0.28.0 was published to
-`stable` on 2026-10-01 at 20:22 UTC (release run 23, git 5f6b6f4); 0.29.0 is
-published by the squash merge of PR #13. Verify against `src/Version.h` and
-`firmware_releases` rather than trusting this line.
+Current version: **0.29.2** (the boot report, on top of 0.29.1's zero guard).
+0.28.0 was published to `stable` on 2026-10-01 at 20:22 UTC (release run 23,
+git 5f6b6f4); 0.29.1 was on stable by 23:20 UTC. Verify against
+`src/Version.h` and `firmware_releases` rather than trusting this line.

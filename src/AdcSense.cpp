@@ -400,10 +400,13 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
   // is the first question when it does not answer - and silence on success
   // leaves that unanswerable from the log alone.
   if (actual == 0)
-    LOG("AdcSense: WARNING - LEDC could not make", kClkinHz, "Hz on GPIO", clkin_);
-  else
-    LOG("AdcSense: CLKIN", actual, "Hz requested", kClkinHz, "on GPIO", clkin_,
-        "- a DMM on that pin should read about half of 3V3");
+    LOG.field("ADC clock", "WARNING - LEDC could not make", kClkinHz, "Hz on GPIO", clkin_);
+  else {
+    char v[80];
+    snprintf(v, sizeof(v), "CLKIN %lu Hz on GPIO %u (asked %lu) - a DMM there reads about half of 3V3",
+             (unsigned long)actual, (unsigned)clkin_, (unsigned long)kClkinHz);
+    LOG.field("ADC clock", v);
+  }
 #endif
   delay(5);   // let the clock settle before the part sees a chip select
 
@@ -426,8 +429,10 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
 
   printStatus();
   if (!online_) {
-    LOG("AdcSense: reset ack", hex16(ack), "(want", hex16(kRstAck), ") id", hex16(id),
-        "(want 0x22xx)");
+    char v[64];
+    snprintf(v, sizeof(v), "reset ack 0x%04X (want 0x%04X), id 0x%04X (want 0x22xx)",
+             (unsigned)ack, (unsigned)kRstAck, (unsigned)id);
+    LOG.field("", v);
     // NOT "0x0000 means held low". There is no pull-up anywhere on ADC_MISO -
     // the net is R15.2 and U2.15 and nothing else, R15 being a 33R SERIES
     // resistor - and SPI.begin() routes MISO through pinMode(miso, INPUT),
@@ -436,10 +441,10 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
     // CS, an unpowered core, a dead die and a genuine short to ground ALL
     // produce. It does not discriminate, and reading it as "held low" sent
     // this bring-up looking for a bridge when it had no evidence of one.
-    LOG("AdcSense: 0x0000 says only that nothing drove MISO - it does NOT say");
-    LOG("          the net is held low. There is no pull-up on ADC_MISO, so an");
-    LOG("          open joint reads zero here too. Run 'selftest': it applies");
-    LOG("          its own pulls and can tell open from held-low.");
+    LOG.field("", "0x0000 says only that nothing drove MISO - NOT that the net is");
+    LOG.field("", "held low. ADC_MISO has no pull-up, so an open joint reads zero");
+    LOG.field("", "too. Run 'selftest': it applies its own pulls and can tell an");
+    LOG.field("", "open net from a held-low one.");
   }
   Fault.set(FaultId::Adc, !online_);
   return online_;
@@ -497,11 +502,11 @@ void AdcSenseClass::probeCrc() {
 
     if (winners != 0 || got != kProbeFrames) break;
     if (attempt < kProbeAttempts)
-      LOG("AdcSense: frame CRC probe attempt", attempt, "of", kProbeAttempts,
-          "- no variant fit all", got, "frames; probing again");
+      LOG.field("ADC frame CRC", "probe", attempt, "of", kProbeAttempts,
+                "- no variant fit all", got, "frames; probing again");
     else
-      LOG("AdcSense: frame CRC probe attempt", attempt, "of", kProbeAttempts,
-          "- no variant fit all", got, "frames; giving up");
+      LOG.field("ADC frame CRC", "probe", attempt, "of", kProbeAttempts,
+                "- no variant fit all", got, "frames; giving up");
   }
 
   if (winners == 1) {
@@ -509,16 +514,16 @@ void AdcSenseClass::probeCrc() {
     crcCover_ = kC[which].cover;
     crcProven_ = true;
     crcEnforce_ = true;
-    LOG("AdcSense: frame CRC verified -", kC[which].name, "- enforcing");
+    LOG.field("ADC frame CRC", "verified -", kC[which].name, "- enforcing");
   } else if (winners > 1) {
     // Several agree, so we cannot tell them apart from this data. Keep the
     // datasheet default and count, but do not reject anything.
-    LOG("AdcSense: frame CRC ambiguous (", winners, "variants fit ", got,
-        "frames ) - counting only, not enforcing");
+    LOG.field("ADC frame CRC", "ambiguous -", winners, "variants fit", got,
+              "frames; counting only, not enforcing");
   } else {
-    LOG("AdcSense: frame CRC did NOT verify over", got,
-        "frames - counting only, not enforcing");
-    LOG("          readings are still delivered; check `crc` if they look wrong");
+    LOG.field("ADC frame CRC", "did NOT verify over", got,
+              "frames - counting only, not enforcing");
+    LOG.field("", "readings are still delivered; check `crc` if they look wrong");
   }
 }
 
@@ -883,33 +888,30 @@ bool AdcSenseClass::calibrateVolts(float applied, uint16_t n) {
 // ---------------------------------------------------------------------------
 
 void AdcSenseClass::printStatus() {
-  LOG(kRule);
-
   if (cs_ == 0 && drdy_ == 0) {
-    LOG("ADC: not configured - call AdcSense.configure() in setup()");
-    LOG(kRule);
+    LOG.field("ADC", "not configured - call AdcSense.configure() in setup()");
     return;
   }
   if (!online_) {
-    LOG("ADC: OFFLINE - ADS131M02 did not answer");
-    LOG(kRule);
+    LOG.field("ADC", "OFFLINE - the ADS131M02 did not answer");
     lastLogV_ = NAN;
     return;
   }
 
   const bool fresh = sample();
-  LOG("ADC: online   Volts:", volts(), "  Amps:", amps());
+  char v[48];
+  snprintf(v, sizeof(v), "%.3f V   %.3f A", volts(), amps());
+  LOG.field("ADC", v);
   // Print BOTH zeros when they differ: the stored one and the one actually in
   // use after temperature correction. A single number hides whether the
   // correction is doing anything, which is exactly what you want to see.
-  LOG("  counts  V:", raw_v_, "  I:", raw_i_, "  I-zero:", zeroNow_,
-      "  shunt:", shuntMillivolts(), "mV");
+  LOG.field("", "counts V", raw_v_, " I", raw_i_, " I-zero", zeroNow_,
+            " shunt", shuntMillivolts(), "mV");
   if (zeroNow_ != Calib.currentZeroCounts())
-    LOG("    (zero", Calib.currentZeroCounts(), "stored at", Calib.currentZeroTempC(),
-        "degC, corrected to", zeroNow_, "for the board's temperature now)");
+    LOG.field("", "(zero", Calib.currentZeroCounts(), "stored at", Calib.currentZeroTempC(),
+              "degC, corrected to", zeroNow_, "for the board's temperature now)");
   if (!fresh)
-    LOG("  (DRDY did not assert - reading is the previous frame)");
-  LOG(kRule);
+    LOG.field("", "(DRDY did not assert - reading is the previous frame)");
 
   lastLogV_ = volts();
 }
@@ -921,15 +923,12 @@ void AdcSenseClass::printRegisters() {
   const uint16_t mode  = readRegister(kRegMode);
   const uint16_t clk   = readRegister(kRegClock);
   const uint16_t gain  = readRegister(kRegGain1);
-  LOG(kRule);
-  LOG("ADC registers");
-  LOG("  ID    ", hex16(id),   " channels:", (uint8_t)((id >> 8) & 0x0F));
-  LOG("  STATUS", hex16(st));
-  LOG("  MODE  ", hex16(mode), " (reset default 0x0510)");
-  LOG("  CLOCK ", hex16(clk),  " CH0_EN:", (bool)(clk & 0x0100),
-      " CH1_EN:", (bool)(clk & 0x0200), " OSR code:", (uint8_t)((clk >> 2) & 0x07));
-  LOG("  GAIN1 ", hex16(gain), " (0x0000 = gain 1 on both channels)");
-  LOG(kRule);
+  LOG.field("ADC registers", "ID    ", hex16(id),   " channels:", (uint8_t)((id >> 8) & 0x0F));
+  LOG.field("", "STATUS", hex16(st));
+  LOG.field("", "MODE  ", hex16(mode), " (reset default 0x0510)");
+  LOG.field("", "CLOCK ", hex16(clk),  " CH0_EN:", (bool)(clk & 0x0100),
+            " CH1_EN:", (bool)(clk & 0x0200), " OSR code:", (uint8_t)((clk >> 2) & 0x07));
+  LOG.field("", "GAIN1 ", hex16(gain), " (0x0000 = gain 1 on both channels)");
 }
 
 void AdcSenseClass::poll() {

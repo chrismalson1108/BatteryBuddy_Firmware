@@ -11,11 +11,19 @@
 
 #pragma once
 #include <Arduino.h>
+#include <stdarg.h>
 
 // Wrap a 32-bit value to log it as zero-padded hex:  LOG("id", Hex(id))
 struct Hex {
   uint32_t value;
   explicit Hex(uint32_t v) : value(v) {}
+};
+
+// Wrap a Unix epoch to log it as a UTC date:  LOG("saved", Utc(t))  ->  saved 2026-10-01 23:20 UTC
+// 0 prints as "never" - every epoch this firmware stores uses 0 for "not recorded".
+struct Utc {
+  uint32_t epoch;
+  explicit Utc(uint32_t e) : epoch(e) {}
 };
 
 class Log {
@@ -39,9 +47,32 @@ class Log {
     Serial.println();
   }
 
+  // ---- the boot report's layout: sections of aligned fields ----------------
+  //
+  //   LOG.section("Calibration");            [      116]
+  //                                          [      116] == CALIBRATION ===========...
+  //   LOG.field("shunt", 100.0f, "uOhm");    [      166]   shunt           100.00 uOhm
+  //   LOG.field("", "a second line");        [      166]                   a second line
+  //
+  // Every key is padded to kKeyWidth, so the values of every section start in
+  // one column; the values are formatted exactly as LOG() formats them. A field
+  // also reads on its own, so a line that prints after boot can be one too.
+  static constexpr int kKeyWidth = 15;
+  void section(const char *title) const;   // one write: nothing can land inside the rule
+
+  template <typename... Args>
+  void field(const char *key, const Args &...args) const {
+    char head[48];
+    snprintf(head, sizeof(head), "[%9lu]   %-*s ", (unsigned long)millis(), kKeyWidth, key);
+    Serial.print(head);
+    write(args...);
+    Serial.println();
+  }
+
  private:
   // ---- format one value, picking a sensible representation for its type ----
   static void one(bool v)      { Serial.print(v ? "true" : "false"); }
+  static void one(Utc u);      // Log.cpp: needs <time.h>'s gmtime_r
   static void one(uint8_t v)   { Serial.print((unsigned)v); }  // plain print() would treat it as a char
   static void one(int8_t v)    { Serial.print((int)v); }
   static void one(Hex h) {
@@ -85,9 +116,12 @@ extern Log LOG;   // single shared instance (defined in Log.cpp)
 class LogBlock {
  public:
   void line(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+  // The same, with no [millis] stamp - for a title card that is not a timeline event.
+  void text(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
   void print();   // write everything added so far, then start empty
 
  private:
+  void append(bool stamped, const char *fmt, va_list ap);
   char   buf_[768];
   size_t len_ = 0;
 };

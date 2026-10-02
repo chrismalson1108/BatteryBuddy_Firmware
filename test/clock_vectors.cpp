@@ -215,7 +215,8 @@ int main() {
       const std::string inside = clock.substr(pos, exitAt - pos);
       if (inside.find("nvs.") != std::string::npos || inside.find("settimeofday") != std::string::npos ||
           inside.find("setNowUs(") != std::string::npos || inside.find("gettimeofday") != std::string::npos ||
-          inside.find("nowUs()") != std::string::npos || inside.find("LOG(") != std::string::npos)
+          inside.find("nowUs()") != std::string::npos || inside.find("LOG(") != std::string::npos ||
+          inside.find("LOG.") != std::string::npos)   // LOG.field / LOG.section print too
         nvsInsideLock = true;
       pos = exitAt;
     }

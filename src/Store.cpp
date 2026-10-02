@@ -305,13 +305,10 @@ bool StoreClass::begin() {
     // defaulting to 0 means no waveform qualifies as durable, so the ring
     // falls back to overwriting the oldest - the behaviour it had before any
     // of this existed. Losing the watermarks costs capacity, never data.
-    if (durable_seq_)
-      LOG("Store: durable up to crank #", durable_seq_, ", acked to #", acked_seq_);
+    // (Printed with the crank count at the end of begin().)
     // The floor a clearCranks() left behind, so the sequence continues past the
     // cranks it deleted rather than restarting at #1 (store::seqSeed).
     seq_floor_ = clock_prefs.getUInt(kSeqFloorKey, 0);
-    if (seq_floor_)
-      LOG("Store: crank numbering continues above #", seq_floor_, "(the floor a clear left)");
   } else {
     // ⚠️ SAID LOUDLY, BECAUSE THE FAILURE IS SILENT DOWNSTREAM. Without this
     // namespace the floor a clearCranks() left is unknown, so a board emptied by
@@ -322,10 +319,20 @@ bool StoreClass::begin() {
         "acked and durable watermarks are unavailable this boot, and a cleared board may reuse crank numbers");
   }
 
-  LOG("Store: LittleFS mounted,", (uint32_t)(LittleFS.totalBytes() / 1024), "KB total,",
-      (uint32_t)(LittleFS.usedBytes() / 1024), "KB used");
-  LOG("  cranks on disk", h.used, " log rows", l.used,
-      " logging every", log_interval_s_, "s");
+  char v[80];
+  snprintf(v, sizeof(v), "LittleFS mounted - %lu of %lu KB used",
+           (unsigned long)(LittleFS.usedBytes() / 1024), (unsigned long)(LittleFS.totalBytes() / 1024));
+  LOG.field("flash", v);
+  if (durable_seq_)
+    snprintf(v, sizeof(v), "%lu on disk - durable to #%lu, acked to #%lu", (unsigned long)h.used,
+             (unsigned long)durable_seq_, (unsigned long)acked_seq_);
+  else
+    snprintf(v, sizeof(v), "%lu on disk", (unsigned long)h.used);
+  LOG.field("cranks", v);
+  if (seq_floor_)
+    LOG.field("", "numbering continues above #", seq_floor_, "(the floor a clear left)");
+  snprintf(v, sizeof(v), "%lu rows, one every %u s", (unsigned long)l.used, (unsigned)log_interval_s_);
+  LOG.field("log", v);
   return true;
 }
 
