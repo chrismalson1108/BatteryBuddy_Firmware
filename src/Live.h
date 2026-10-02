@@ -42,6 +42,9 @@ struct Estimates {
  * ------------------------------------------------------------------ */
 constexpr uint8_t kRawEstimatorsRan = 0x01;   // first pass with finite volts this boot
 constexpr uint8_t kRawParkRestIsNet = 0x02;   // parkRestAs is a signed net integral
+// 0.30.0: RawState bytes 75, 93-95 and 121 carry the board's storage health
+// (Store::health). Clear = older firmware, or Store not mounted - the app shows nothing.
+constexpr uint8_t kRawStoreHealth   = 0x04;
 
 /* ------------------------------------------------------------------ *
  * The RAW inputs those estimates were computed from.
@@ -110,6 +113,17 @@ struct RawState {
   uint16_t capacityAh = 0;
   /** Bytes 100-103: esp_get_minimum_free_heap_size(), 0 = not reported. */
   uint32_t minFreeHeap = 0;
+  /* ---- 0.30.0: storage health, valid when flags has kRawStoreHealth ------ *
+   * The crash after every crank (docs/CRASH_2026-10-01_LFS_NOSPC.md) was the
+   * filesystem filling up, and nothing on the wire could have said so. These
+   * are Store::health(), in RawState's spare bytes so the frame size and every
+   * older app's decode are unchanged. Blocks are 4 KB; the partition has 224.
+   * ----------------------------------------------------------------------- */
+  uint8_t  fsFreeBlocks = 0;     // byte 121: free now (saturating at 255)
+  uint8_t  fsFreeMinBlocks = 0;  // byte 75: the lowest seen this boot
+  uint8_t  wavesStored = 0;      // byte 93: waveform slot files holding a record
+  uint8_t  lastSaveResult = 0;   // byte 94: store::SaveResult of the last crank save
+  uint8_t  savesRefused = 0;     // byte 95: writes refused for lack of space this boot
   /* ---- how the last OCV was arrived at, and from what ------------------- *
    * ⚠️ THE METHOD IS PART OF THE MEASUREMENT. An OCV extrapolated from three
    * 20-minute windows and one read after a 12-hour rest are different claims

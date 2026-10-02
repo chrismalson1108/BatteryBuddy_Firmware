@@ -33,12 +33,39 @@
 #include "StorePolicy.h"  // when the log may write flash, and what it holds meanwhile
 #include "FlashLayout.h"  // kMaxCranksOnDisk, kMaxCrankMetas, and what fits the partition
 
+
+/**
+ * The storage health the board reports to the phone (RawState bytes 75, 93-95
+ * and 121 under live::kRawStoreHealth). Added because the 2026-10-01 PANIC
+ * was a full flash that nothing on the wire could show. Every number comes
+ * from a measurement Store already makes (the free-space checks before each
+ * write, and once after each crank save) - health() never walks the
+ * filesystem, so it is safe to call at the 2 Hz telemetry rate.
+ */
+enum StoreSaveResult : uint8_t {
+  kSaveNone           = 0,   // no crank saved since boot
+  kSaveOk             = 1,
+  kSaveRefusedSpace   = 2,   // the waveform was refused for lack of space (summary kept)
+  kSaveWriteFailed    = 3,   // the waveform write itself failed
+  kSaveSummaryRefused = 4,   // the waveform saved, its 96-byte summary did not
+};
+struct StoreHealth {
+  bool    valid;          // mounted and measured at least once
+  uint8_t freeBlocks;     // free 4 KB blocks at the last measurement, saturates at 255
+  uint8_t freeMinBlocks;  // the lowest seen since boot
+  uint8_t wavesStored;    // waveform files on flash, of kMaxCranksOnDisk
+  uint8_t lastSaveResult; // StoreSaveResult
+  uint8_t savesRefused;   // writes refused for lack of space since boot, saturates at 255
+};
+
 class StoreClass {
  public:
   bool begin();
   bool mounted() const { return mounted_; }
   /** Free LittleFS blocks right now (a filesystem walk - not for every loop pass). */
   uint32_t freeBlocks() const;
+  /** The cached storage health for the phone - see StoreHealth. Never touches flash. */
+  StoreHealth health() const;
 
   // ---- cranks --------------------------------------------------------------
   bool saveCrank(const CrankRecord &c);
@@ -341,6 +368,7 @@ class StoreClass {
   uint32_t seq_floor_   = 0;     // highest seq a clearCranks() deleted - see highestMetaSeq()
   uint32_t log_row_fails_ = 0;   // writeRow short writes this boot; the first is LOGged (W2-100)
   uint32_t waveform_refusals_ = 0;   // waveforms refused for lack of space this boot
+  volatile uint8_t last_save_ = kSaveNone;   // StoreSaveResult of the last saveCrank
   // Which /crank/NN files hold a valid waveform. Set by scanSlots() at boot and
   // by saveWaveform() on the sampler task; read by the loaders on loop(). One
   // 16-bit store, so a reader sees the slot before or after, never half.

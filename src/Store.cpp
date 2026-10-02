@@ -73,10 +73,21 @@ bool readLegacyHeader(const char *path, LegacyHeader *h, uint32_t magic) {
 }
 
 // ---- space -----------------------------------------------------------------------
+// What the last measurement said, for StoreClass::health(). Written wherever
+// the free space is measured anyway, so reporting it costs no filesystem walk.
+volatile uint32_t g_freeNow = 0;
+volatile uint32_t g_freeMin = UINT32_MAX;
+volatile uint32_t g_spaceRefusals = 0;
+volatile bool     g_freeKnown = false;
+
 uint32_t fsFreeBlocks() {
   const size_t total = LittleFS.totalBytes();
   const size_t used  = LittleFS.usedBytes();
-  return used >= total ? 0 : (uint32_t)((total - used) / flash::kBlockBytes);
+  const uint32_t f = used >= total ? 0 : (uint32_t)((total - used) / flash::kBlockBytes);
+  g_freeNow = f;
+  if (f < g_freeMin) g_freeMin = f;
+  g_freeKnown = true;
+  return f;
 }
 
 /**
@@ -86,7 +97,11 @@ uint32_t fsFreeBlocks() {
  * zero formatting "No more free space" (FlashLayout.h). A refusal costs a row or
  * a waveform and says so; running out costs the board.
  */
-bool haveRoom(uint32_t blocks) { return fsFreeBlocks() >= blocks + flash::kReserveBlocks; }
+bool haveRoom(uint32_t blocks) {
+  const bool ok = fsFreeBlocks() >= blocks + flash::kReserveBlocks;
+  if (!ok) ++g_spaceRefusals;
+  return ok;
+}
 
 void ensureDir(const char *path) {
   if (!LittleFS.exists(path)) LittleFS.mkdir(path);
@@ -395,6 +410,20 @@ bool StoreClass::begin() {
 }
 
 uint32_t StoreClass::freeBlocks() const { return mounted_ ? fsFreeBlocks() : 0; }
+
+static uint8_t sat8(uint32_t v) { return v > 255 ? 255 : (uint8_t)v; }
+
+StoreHealth StoreClass::health() const {
+  StoreHealth h{};
+  h.valid = mounted_ && g_freeKnown;
+  if (!h.valid) return h;
+  h.freeBlocks     = sat8(g_freeNow);
+  h.freeMinBlocks  = sat8(g_freeMin);
+  h.wavesStored    = (uint8_t)crankCount();
+  h.lastSaveResult = last_save_;
+  h.savesRefused   = sat8(g_spaceRefusals);
+  return h;
+}
 
 // ---------------------------------------------------------------------------
 //  the pre-0.30 layout, migrated once
@@ -826,11 +855,17 @@ bool StoreClass::saveCrank(const CrankRecord &c) {
   // the waveform's 32 KB, it is what the history ring keeps for months, and if
   // the big write fails - no room, a bad block - the knowledge that this crank
   // happened must survive anyway.
-  appendMeta(c);
+  const bool metaOk = appendMeta(c);
   esp_task_wdt_reset();
 
   uint32_t slot = 0;
-  if (!saveWaveform(c, &slot)) return false;
+  const uint32_t refusedBefore = waveform_refusals_;
+  if (!saveWaveform(c, &slot)) {
+    last_save_ = waveform_refusals_ != refusedBefore ? kSaveRefusedSpace : kSaveWriteFailed;
+    return false;
+  }
+  last_save_ = metaOk ? kSaveOk : kSaveSummaryRefused;
+  fsFreeBlocks();   // re-measure once, so the phone sees what this save cost
   LOG("Store: crank #", c.seq, "-> slot", slot, "(", crankCount(), "waveforms,", metaCount(),
       "summaries ) saved in", millis() - t0, "ms");
   return true;
@@ -1027,6 +1062,8 @@ void StoreClass::clearCranks() {
   }
   if (LittleFS.exists(kWaveTmp)) LittleFS.remove(kWaveTmp);
   g_meta.clear();
+  last_save_ = kSaveNone;
+  fsFreeBlocks();   // the phone's storage line should show the space the clear gave back
   LOG("Store: crank records on flash cleared (waveforms and summaries); numbering continues above #",
       newFloor);
 }

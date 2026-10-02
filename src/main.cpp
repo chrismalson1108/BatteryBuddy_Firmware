@@ -834,6 +834,22 @@ static void pollEstimators() {
     // two reads; the minimum is the number that says how close the board came
     // to a failed malloc (W1-016..020). 0 = not reported, as older boards send.
     rs.minFreeHeap  = esp_get_minimum_free_heap_size();
+    // Bytes 75, 93-95, 121: the storage health Store caches. It is measured
+    // at boot, before every write that can need a new block (each waveform,
+    // each log/summary segment start - about every 5.7 h at one row a minute),
+    // after each crank save and after a clear; never here, because usedBytes()
+    // walks the filesystem. The flag says the five bytes mean something.
+    {
+      const StoreHealth sh = Store.health();
+      if (sh.valid) {
+        rs.flags |= live::kRawStoreHealth;
+        rs.fsFreeBlocks    = sh.freeBlocks;
+        rs.fsFreeMinBlocks = sh.freeMinBlocks;
+        rs.wavesStored     = sh.wavesStored;
+        rs.lastSaveResult  = sh.lastSaveResult;
+        rs.savesRefused    = sh.savesRefused;
+      }
+    }
     // Byte 3 on the wire: the classifier's state, so the app sees the SAME
     // state the telemetry flags were derived from (cross:X-05) - before this
     // the phone inferred "running" and "at rest" from a voltage threshold and

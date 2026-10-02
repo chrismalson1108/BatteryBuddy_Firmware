@@ -1528,7 +1528,15 @@ void Ble::poll() {
   }
   crash::loopPhase(crash::LP_BlePending);
   servicePending();                  // BEFORE the connected check - see the pending block
-  if (!g_connected) return;
+  if (!g_connected) {
+    // ⚠️ F3: A DISCONNECT ENDS THE TRANSFER. pumpBulk drops its cursor on
+    // !g_connected, but pumpBulk is not reached while disconnected - so the
+    // old cursor survived, resumed on its old xferId after a reconnect, and the
+    // phone could take its Header as the answer to a NEW request (seen in the
+    // field 2026-10-01: a ListCranks in flight in a session that sent none).
+    if (g_xfer.phase != BulkXfer::Phase::Idle) endTransfer();
+    return;
+  }
 
   crash::loopPhase(crash::LP_BleBulk);
   serviceBulk();
