@@ -65,6 +65,8 @@ static const char* kDeviceInfoDeath =   // crashreport_vectors.cpp generates it;
   "0201001c0004441d645096ae420f0800068f040d020330210d406e0067005026";
 static const char* kRawState =
   "0101010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100418e";
+static const char* kRawStateStoreHealth =   // firmware_vectors.json rawStateStoreHealth (0.30.0)
+  "0100070200000000000000000000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f000000000000000000000000b80100000000c07f000000340000c07f0000c07f0000c07f0000c07f000c0203000000000000000000000000000000000000000000000000003d7673";
 static const char* kConfig =
   "0201ee0248008c000097f1626400000024fafffffc0800000097f1620780830205002afd00006fcc";
 static const char* kStatus =
@@ -266,6 +268,28 @@ int main() {
     eq("bytes 100-103 = minFreeHeap", heap, 123456);
     yes("the seqlock word is nowhere in the frame", h.find("79563412") == std::string::npos);
     emit("rawState124", h);
+  }
+  {
+    // 0.30.0: storage health in RawState's spare bytes 75, 93-95, 121, valid
+    // under flags bit kRawStoreHealth. The frame size does not change, and the
+    // rawState124 vector above (fields 0) is byte-identical to 0.29's.
+    live::RawState r;
+    r.flags = live::kRawParkRestIsNet | live::kRawEstimatorsRan | live::kRawStoreHealth;
+    r.carState = 2;
+    r.reboots = 440;
+    r.fsFreeBlocks = 61; r.fsFreeMinBlocks = 52; r.wavesStored = 12;
+    r.lastSaveResult = 2; r.savesRefused = 3;
+    uint8_t b[SIZE_RAW_STATE];
+    packRawState(r, b);
+    const std::string h = hex(b, sizeof b);
+    hexeq("rawStateStoreHealth", h, kRawStateStoreHealth);
+    eq("byte 2 carries kRawStoreHealth (0x04)", b[2] & 0x04, 0x04);
+    eq("byte 75 = fsFreeMinBlocks", b[75], 52);
+    eq("byte 93 = wavesStored", b[93], 12);
+    eq("byte 94 = lastSaveResult", b[94], 2);
+    eq("byte 95 = savesRefused", b[95], 3);
+    eq("byte 121 = fsFreeBlocks", b[121], 61);
+    emit("rawStateStoreHealth", h);
   }
   {
     // The initialiser Live.h gives the struct: byte 2 is never 0 on 0.28.

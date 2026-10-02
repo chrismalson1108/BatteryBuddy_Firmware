@@ -92,16 +92,48 @@ delivered to a board that resets every minute or two. A USB flash always boots
 `app0` (PlatformIO's upload writes `boot_app0.bin` at `0xe000`), so no `otadata`
 erase step is needed first.
 
-## Known cost, deliberately deferred: LittleFS write amplification
+## D4, LittleFS write amplification: it was a crash, and 0.30.0 removes it
 
-`saveCrank` rewrites a 32.9 KB record and the slow log rewrites its header on
-every row, which on LittleFS costs many more flash erases than the bytes
-written, and a crank save is long enough to have stalled the sampler. The 0.28.0
-fix removes the *demonstrated* harm without touching an on-flash format (a write
-hold during key-on, watchdog feeds in the save, and a `Store: crank #N saved in
-X ms` log line). The layout change that removes the cost itself (per-slot
-waveform files and 64-row log segments) touches two on-flash formats and needs a
-host littlefs-emulation harness first, so it is deferred. The full design and
-the measurement to take on the board before pulling it forward are recorded in
-the app repo's `OPEN_WORK.md`, section "D4 - LittleFS write amplification,
-deferred design".
+Up to 0.29.x each ring (cranks, summaries, log) was ONE file with a 12-byte
+header at offset 0, rewritten on every append. LittleFS cannot change bytes in
+place - a write copies everything after it into fresh blocks - so:
+
+- every log row copied the whole 120 KB log (~30 blocks) plus its tail: **~45
+  block erases a row**, and the flash wear that goes with it;
+- every crank's header rewrite copied the whole 395 KB crank ring: **~97
+  blocks**, on a partition that had ~92 free once the log filled.
+
+The second one is FD1 in LINK_RISK_REGISTER: LittleFS ran out of space, and the
+littlefs this core bundles (v2.9.1) divides by `cfg->block_count` - which
+esp_littlefs leaves at 0 - while formatting its "No more free space" message
+(lfs.c:689, fixed upstream in v2.9.2). **On this core, LittleFS running out of
+space is a PANIC, not an error.** Lukesmobile reset after every crank on
+2026-10-01 and kept none of the waveforms.
+
+0.30.0 is the D4 layout (`src/FlashLayout.h` has the files, the budget and the
+compile-time proof that the worst case fits):
+
+| | file(s) | an append costs |
+|---|---|---|
+| waveforms | `/crank/00`..`/crank/11`, one record each (9 blocks) | write `/crank/tmp`, rename over the slot |
+| summaries | `/meta/00`..`/meta/13`, 42 per segment (1 block) | one block's copy-on-write |
+| log | `/log/00`..`/log/30`, 340 rows per segment (1 block) | one block's copy-on-write |
+
+No header is ever rewritten: where a ring stands is read back from the
+segments' own headers at boot. Every write that can need a new block checks for
+it first and refuses rather than reaching littlefs's divide. Worst case (every
+ring full, a waveform in flight): 179 of 224 blocks.
+
+Measured by the storage harness (`test/littlefs/`, the real `Store.cpp` on the
+real littlefs v2.9.1 over an emulated partition; `scripts/run_host_tests.sh`
+step 5): **0.96 erases per log row, 10.1 per crank**, the most-worn block on
+course for 100k cycles in ~12 years at one row a minute. The pre-0.30 code, on
+the same harness with Lukesmobile's flash, dies with the same divide by zero.
+
+Boards migrate at the first 0.30 boot, once: summaries and log first, then the
+waveforms one at a time from the end of the old file, cutting each off it
+(`fsops::truncate`) so the old and new copies never coexist beyond one record.
+A reset anywhere in it resumes without loss or duplication (the harness cuts
+power at ~100 points). The migration also leaves an NVS seq floor, so a
+rollback to 0.29.x - which no longer finds its files - keeps numbering cranks
+above the migrated ones instead of restarting at #1.

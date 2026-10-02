@@ -467,6 +467,67 @@ Nothing meaningful (Config 36-37 always zero; OTA frame has no error text).
 Revisit this part after the cloud session's 0.29.0 / app work lands (it changes
 DeviceInfo bytes 16-29 and the app's store.ts), then re-run this audit.
 
+## Part 7 - Field data, 2026-10-01 (cloud, read-only)
+
+Lukesmobile (441d644f733a) drove 18:12-19:56 CDT; four cranks. Millennium Falcon (441d644f7402) on the bench.
+Both boards report 0.29.1; both phones' last push was JS build 40. Releases: 0.28.0 15:21, 0.29.0 18:06,
+0.29.1 18:19 CDT.
+
+**FD1. Every crank today was followed by a PANIC reset ~7-11 s later.** CONFIRMED from link_events, HIGH.
+Cranks 18:12:04, 19:49:44, 19:50:29, 19:53:19; 'up' rows with reset_reason 4 (PANIC) and uptime 1.2-1.5 s at
+18:12:16, 19:49:57, 19:50:45, 19:53:32. estimator_state.reboots moves by exactly one per crank (423->424,
+437->438->439->440). The window matches saveCrank (3 in-place writes, 3-10 s, F1). Not a TASK_WDT: an
+exception. The crash report was NOT captured: those 'up' rows carry no crash columns and their reason text has
+no "crash=" part, so the phone that recorded them ran a build before 39. The core dump is on the board.
+Next: USB `crash` on that board, or reconnect it with a build-40 phone and read Diagnostics -> Last reset.
+
+**FD1 update, 20:08 CDT - the crash report arrived (Luke's phone on build 40).** Two PANICs, both with
+crash_flags 0x87 (PRESENT, CORE_SUMMARY_OK, CRUMBS_VALID, WAS_CONNECTED), loop phase BleBulk, sampler phase
+SaveCrank, bulk op ListCranks, and the SAME exception PC 0x4010550a, which the 0.29.1 release ELF (CI run
+36939912426) resolves to lfs_alloc (esp_littlefs littlefs/lfs.c:689) - LittleFS's block allocator, at an
+assert/argument-setup site. So: the sampler task was writing the crank to flash while loopTask was serving
+the phone's crank-list download, and the board died inside the filesystem's allocator. Store has no lock of
+its own (F2). The first PANIC (boot 20:01:49) had ds_since_bulk saturated - no bulk request in that
+session - yet a ListCranks was in flight: a stale transfer surviving a reconnect, which is F3 seen in the
+field. Each crank is followed by a phone connect (advertising speeds up at KeyOn) and an immediate sync, so
+the two always overlap. Full backtrace still wanted: USB `crash` on Luke's board.
+
+**FD1 ROOT CAUSE (supersedes the concurrency reading above): the filesystem runs out of space during
+saveCrank, and this SDK's littlefs panics (divide by zero in its "No more free space" message) instead of
+returning LFS_ERR_NOSPC.** Proven from the release ELF and the core dump; full write-up and fix in
+docs/CRASH_2026-10-01_LFS_NOSPC.md. The ListCranks overlap was coincidence.
+
+**FD2. Every 0.29.x crank is SAMPLES_LOST and has no waveform.** CONFIRMED, HIGH. flags 68/76 = TEMP_VALID |
+SAMPLES_LOST (| REST_UNCERTAIN), WAVEFORM_STORED clear; cranks up to 9-30 were 6 (WAVEFORM_STORED |
+TEMP_VALID) with a trace in the cloud. SAMPLES_LOST makes every crank fail isMeasurementGrade, so health
+cannot update from new cranks. Consistent with F6 (flash/NVS work stalling the DRDY ISR during a crank) and
+with FD1 (the board dies before the waveform is written). Crank 13 (9-30, older firmware) also has no trace.
+
+**FD3. 13 board restarts in ~10 minutes while driving, with no phone connected.** CONFIRMED count, cause
+unknown, HIGH. reboots 424 (18:28) -> 437 (19:49); the 19:41 'up' had 3783 s uptime, so the board booted at
+18:38:53 and was stable after. The link was down 18:30-19:41, so these were not sync-triggered. One
+candidate is a firmware install (the 0.29.0 -> 0.29.1 window), unproven.
+
+**FD4. A 70-minute hole in Luke's drive log.** CONFIRMED in the cloud, cause unproven, MEDIUM. samples has
+nothing 18:30-19:40 (the disconnected window) though the board logs every 10 s while driving. Either not yet
+downloaded, or lost to FD3. Check after the next connected sync.
+
+**FD5. Board history downloads time out.** CONFIRMED, MEDIUM. app_events: "Downloading history timed out"
+twice on the bench board (19:02, 20:02 CDT). Matches F4/F5.
+
+**FD6. Crank CCA estimates run ~1.7x the rated 625 CCA.** CONFIRMED values, cause unproven, MEDIUM. cca_est
+971-1126 and i_peak -842 to -902 A on a 625 CCA battery; r_int 4.9-5.4 mOhm. cca_est is the 5.4 V endpoint
+with no derate (documented), but a current scale that reads high would inflate it the same way - the 100 uOhm
+shunt value is still unverified (`cal shunt` against a clamp meter).
+
+**FD7. Problem-log rows can carry the wrong firmware.** CONFIRMED, LOW. A connect.failed for the old
+Toyota board (441d645096ae, 0.14.0) is stamped firmware 0.29.1: eventLog's context is the LAST connected
+board, applied even when the row names a different one. Fix: stamp firmware only when deviceId matches.
+
+**Good news in the same data.** The bench board's current reads -0.03 to -0.04 A from 18:30 CDT on (0.30 A
+before): the 0.29.1 zero took. Luke's alternator charges to 14.1 V while driving. The problem log worked on
+both phones on its first night (7 rows).
+
 ## Closed
 
 - B3 / B4 (app side) - app event log and the Problems & events timeline: JS build 40, BatteryBuddy

@@ -50,8 +50,6 @@ constexpr uint32_t kMagicV2 = kCalibMagicV2;
 static_assert(kMagic == 0x42420003 && kMagicV1 == 0x42420001 &&
               kMagicV2 == 0x42420002, "Calib NVS magics are on-flash values");
 
-const char *const kRule = "----------------------------------------";
-
 Preferences prefs;
 
 }  // namespace
@@ -359,30 +357,33 @@ bool CalibClass::setCurrentTcCountsPerC(float c) {
 }
 
 void CalibClass::print() const {
-  LOG(kRule);
-  LOG("Calibration", stored_ ? "(loaded from NVS)" : "(DEFAULTS - nothing stored yet)");
-  LOG("  voltage gain  ", v_gain_, "   offset", v_off_, "V");
+  char v[64];
+  LOG.field("source", stored_ ? "loaded from NVS" : "DEFAULTS - nothing stored yet");
+  snprintf(v, sizeof(v), "gain %.4f   offset %.3f V", v_gain_, v_off_);
+  LOG.field("voltage", v);
   if (!v_calibrated_) {
     // Two different states share the clear flag, and they mean different
     // things: a 1.0 trim is the compiled scale and nothing else; any other
     // trim was fitted by a firmware older than 0.28, which did not record it.
     if (v_gain_ == 1.0f)
-      LOG("  voltage trim NOT fitted (compiled scale) - 'cal volts' is a check");
+      LOG.field("voltage trim", "NOT fitted (compiled scale) - 'cal volts' is a check");
     else
-      LOG("  voltage trim stored but not flagged as fitted (pre-0.28 firmware",
-          "did not record it) - 'cal volts' against a reference re-fits it");
+      LOG.field("voltage trim", "stored but not flagged as fitted (pre-0.28 firmware did",
+                "not record it) - 'cal volts' against a reference re-fits it");
+  } else {
+    LOG.field("voltage trim", "fitted against a reference");
   }
-  LOG("  shunt         ", shunt_ * 1e6f, "uOhm");
+  snprintf(v, sizeof(v), "%.2f uOhm", shunt_ * 1e6f);
+  LOG.field("shunt", v);
   if (!zeroed_)
-    LOG("  current zero   ", i_zero_, "counts   - NEVER ZEROED, run 'zero'");
+    LOG.field("current zero", (long)i_zero_, "counts - NEVER ZEROED, run 'zero'");
   else if (isnan(i_zero_c_))
-    LOG("  current zero   ", i_zero_, "counts   - zeroed, but no temperature was",
-        "recorded (sensor offline), so drift cannot be corrected");
+    LOG.field("current zero", (long)i_zero_, "counts - zeroed, but no temperature was recorded",
+              "(sensor offline), so drift cannot be corrected");
   else
-    LOG("  current zero   ", i_zero_, "counts   taken at", i_zero_c_, "degC");
+    LOG.field("current zero", (long)i_zero_, "counts, taken at", i_zero_c_, "degC");
   if (i_tc_ == 0.0f)
-    LOG("  current tempco  off - offset drift is NOT corrected. See 'cal itc'.");
+    LOG.field("current tempco", "off - offset drift is NOT corrected, see 'cal itc'");
   else
-    LOG("  current tempco ", i_tc_, "counts/degC");
-  LOG(kRule);
+    LOG.field("current tempco", i_tc_, "counts/degC");
 }

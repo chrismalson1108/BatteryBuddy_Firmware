@@ -49,10 +49,16 @@ notices.
 ## The gate
 
 ```bash
-scripts/run_host_tests.sh   # every test/*_vectors.cpp, the scripts/test_*.py, and a
-                            # gnu++11 compile of each pure header
+scripts/run_host_tests.sh   # every test/*_vectors.cpp, the scripts/test_*.py, a gnu++11
+                            # compile of each pure header, and the storage harness
 pio run                     # the real ESP32 build; watch the flash percentage
 ```
+
+The storage harness (`test/littlefs/`, step 5, needs `gcc` as well as `g++`)
+builds the REAL `src/Store.cpp` against the vendored littlefs v2.9.1 - the
+board's version, bug included - on an emulated 896 KB partition, and runs the
+board's own state, migration, 60 days of use, power cuts at ~200 points and a
+full partition. Any change to how Store touches the flash must keep it passing.
 
 Both must pass before you claim anything works. There is NO `native` PlatformIO
 environment - `pio test -e native` fails; the host script is the test gate, and
@@ -79,6 +85,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.19.0 | 1,321,717 B | 84.0 % |
 | 0.28.0 (CI-published bin, `firmware_releases.size_bytes`) | 1,356,144 B | 86.2 % |
 | 0.29.0 (local build, espressif32 6.9.0; CI's 7.1.3 bin differs by a few hundred bytes) | 1,367,488 B | 86.9 % |
+| 0.30.0 (local build, espressif32 7.1.3) | 1,370,669 B | 87.1 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -157,20 +164,32 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
   ```
 
   The ELF must be the exact build that crashed. Release CI keeps it as a run
-  artifact from 0.28.0; earlier releases kept only the .bin.
+  artifact from 0.28.0; earlier releases kept only the .bin. Symbolise a PC
+  with `xtensa-esp32-elf-addr2line -pfiaC -e firmware.elf <pcs>`; the summary's
+  PCs are IDF's minus 3, the faulting one included.
+- **ON THIS CORE, LittleFS RUNNING OUT OF SPACE IS A PANIC, NOT AN ERROR.** The
+  bundled littlefs v2.9.1 divides by `cfg->block_count` (which esp_littlefs
+  leaves at 0) formatting "No more free space" (lfs.c:689, fixed upstream in
+  v2.9.2). Up to 0.29.x every crank on a board with a full log hit it - the
+  crank ring's header rewrite copied 97 blocks with ~92 free - and reset ~10 s
+  after the start (FD1). 0.30.0's layout (`src/FlashLayout.h`) copies at most
+  one small file per write and guards every write that can need a block. Never
+  add a Store write that rewrites a large file, or skips `haveRoom()`.
 
 ## Layout
 
 ```
 src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store Ota
-          Console Monitor StatusLed LEDInterface CrashReport main
+          Console Monitor StatusLed LEDInterface CrashReport BootLog FsOps main
           PURE (host-tested, gnu++11-checked): Estimate OcvWindows RestWindow
           VoltScale Soc CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
-          Live CrashReport.h Version
+          Live CrashReport.h Version FlashLayout
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
           BulkStage.h (the resumable bulk stager)   Fault   Log
 test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
+          littlefs/ - the storage harness (build.sh, shims, store_harness.cpp)
+          third_party/littlefs - littlefs v2.9.1, vendored on purpose (the board's)
 docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER STORAGE_POLICY
           RESET_INVESTIGATION_2026-10-01
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
@@ -187,8 +206,19 @@ partitions_ota.csv   platformio.ini
 - Never weaken, skip or delete a test to make it pass.
 - Say plainly what you did not get to, and what only Chris can verify on the
   board.
+- **The boot report is sections of aligned fields** (since 0.29.2): `setup()`
+  opens each group with `LOG.section("...")`, and a module prints its boot
+  lines as `LOG.field("key", values...)`, never a hand-padded `LOG("  key  ")`.
+  `src/BootLog` prints the title card first and the `[ OK ]/[WARN]/[FAIL]`
+  summary last; a new subsystem gets a row there. Lines that only print later
+  (a sync, a crank) keep the `Module: text` style.
+- Any merge needs a version bump, even a console-only one:
+  `scripts/release_check.py` refuses to publish a version that is not newer
+  than the live one.
 
-Current version: **0.29.0** (the crash report, PR #13). 0.28.0 was published to
-`stable` on 2026-10-01 at 20:22 UTC (release run 23, git 5f6b6f4); 0.29.0 is
-published by the squash merge of PR #13. Verify against `src/Version.h` and
+Current version: **0.30.0** (the D4 storage layout, which ends the crash after
+every crank, on top of 0.29.2's boot report and 0.29.1's zero guard). The first
+0.30 boot migrates the pre-0.30 files once (STORAGE_POLICY.md). 0.28.0 was
+published to `stable` on 2026-10-01 at 20:22 UTC (release run 23, git 5f6b6f4);
+0.29.1 was on stable by 23:20 UTC. Verify against `src/Version.h` and
 `firmware_releases` rather than trusting this line.

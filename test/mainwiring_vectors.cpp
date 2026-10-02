@@ -243,7 +243,10 @@ int main() {
 
   std::puts("\n-- fw-diag: setup() takes the boot report after LOG.begin and BEFORE BLE.begin() --");
   boolv("crash::bootReport() in setup()",                        has(setupB, "crash::bootReport();"));
-  boolv("...after LOG(ota::bootReport())",                       before(setupB, "LOG(ota::bootReport());", "crash::bootReport();"));
+  // The OTA line is printed through bootlog::update() since 0.29.2 (a field of
+  // the LAST RESET section); the order it pins is unchanged.
+  boolv("...after the OTA line, bootlog::update(ota::bootReport())",
+        before(setupB, "bootlog::update(ota::bootReport());", "crash::bootReport();"));
   boolv("...before BLE.begin(), which packs DeviceInfo once",    before(setupB, "crash::bootReport();", "BLE.begin();"));
 
   std::puts("\n-- fw-diag: the sampler feeds the crumb beside the watchdog and names its steps --");

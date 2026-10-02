@@ -26,7 +26,7 @@ static void eq(const char* what, long long got, long long want) {
   if (got != want) fails++;
   std::printf("%-70s got %5lld want %5lld %s\n", what, got, want, got == want ? "ok" : "FAIL");
 }
-static std::string functionBody(const char* path, const char* signature) {
+static std::string readAll(const char* path) {
   std::FILE* f = std::fopen(path, "rb");
   if (!f) return std::string();
   std::string all;
@@ -34,6 +34,11 @@ static std::string functionBody(const char* path, const char* signature) {
   size_t n;
   while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) all.append(chunk, n);
   std::fclose(f);
+  return all;
+}
+static std::string functionBody(const char* path, const char* signature) {
+  const std::string all = readAll(path);
+  if (all.empty()) return std::string();
   const size_t at = all.find(signature);
   if (at == std::string::npos) return std::string();
   const size_t end = all.find("\n}\n", at);
@@ -216,38 +221,63 @@ int main() {
     const size_t floorSave = poll.find("clk::saveFloor(");
     boolv("poll() saves the clock floor only when the flash is not held",
           firstHold != std::string::npos && floorSave != std::string::npos && firstHold < floorSave, true);
-    // A W2-026-era ring file (more than twelve slots) keeps failing saves with
-    // ENOSPC after the header repair; the console must say what to do.
+    // A W2-026-era ring file (more than twelve slots) kept failing saves with
+    // ENOSPC. RE-PINNED for 0.30: there is no ring file any more; the migration
+    // that reads the old one carries at most twelve slots and then deletes it,
+    // so an oversized file cannot outlive the first 0.30 boot.
     const std::string begin = functionBody("src/Store.cpp", "bool StoreClass::begin()");
-    boolv("begin() tells the console an oversized ring file needs `crank clear`",
-          begin.find("larger than twelve slots") != std::string::npos &&
-          begin.find("crank clear") != std::string::npos, true);
+    const std::string migw = functionBody("src/Store.cpp", "void StoreClass::migrateLegacyCranks()");
+    boolv("the migration carries at most twelve slots of an oversized legacy ring",
+          migw.find("if (slots > kMaxCranksOnDisk) slots = kMaxCranksOnDisk;") != std::string::npos, true);
+    boolv("...and deletes the legacy file afterwards",
+          migw.find("LittleFS.remove(src)") != std::string::npos, true);
 
-    // saveCrank runs on the sampler task against a 10 s panic watchdog and can
-    // take 3-10 s once the ring fills (W2-012): it must feed the watchdog
-    // between its three writes and time itself so D4 gets a measurement.
+    // saveCrank runs on the sampler task against a 10 s panic watchdog: it
+    // must feed the watchdog between its writes and time itself. RE-PINNED for
+    // 0.30: the erase ESTIMATE is gone with the ring rewrites it estimated; the
+    // cost is now MEASURED by the storage harness (test/littlefs: under 16 block
+    // erases a crank, asserted), which is stronger than a model in a log line.
     const std::string save = functionBody("src/Store.cpp", "bool StoreClass::saveCrank(");
     boolv("saveCrank feeds the task watchdog", save.find("esp_task_wdt_reset()") != std::string::npos, true);
-    boolv("saveCrank reports 'saved in' with the erase estimate",
-          save.find("saved in") != std::string::npos && save.find("estimatedEraseBlocks(") != std::string::npos, true);
+    boolv("saveCrank reports 'saved in' with its own time",
+          save.find("saved in") != std::string::npos && save.find("millis() - t0") != std::string::npos, true);
+    boolv("...and writes the summary BEFORE the waveform (appendMeta, then saveWaveform)",
+          save.find("appendMeta(c)") != std::string::npos && save.find("saveWaveform(c") != std::string::npos
+          && save.find("appendMeta(c)") < save.find("saveWaveform(c"), true);
+    // ⚠️ THE WAVEFORM WRITE IS GUARDED AND COMMITTED BY RENAME (FD1). Running
+    // out of space is a PANIC on this core (FlashLayout.h), so the room check
+    // must come before the temp file is opened, and the slot is replaced only
+    // by the rename - never written in place.
+    const std::string sw = functionBody("src/Store.cpp", "bool StoreClass::saveWaveform(");
+    boolv("saveWaveform checks haveRoom BEFORE opening the temp file",
+          sw.find("haveRoom(flash::kWaveformWriteBlocks)") != std::string::npos
+          && sw.find("LittleFS.open(kWaveTmp, \"w\")") != std::string::npos
+          && sw.find("haveRoom(flash::kWaveformWriteBlocks)") < sw.find("LittleFS.open(kWaveTmp, \"w\")"), true);
+    boolv("...and commits by renaming the temp file over the slot",
+          sw.find("LittleFS.rename(kWaveTmp, p)") != std::string::npos, true);
     // ⚠️ writeRow WROTE THE 12-BYTE ROW UNCHECKED AND ADVANCED THE HEADER
     // REGARDLESS (W2-100). A failed write - a full filesystem, a bad block -
     // still moved head/used, so the ring claimed a row whose bytes were stale
     // (the row that slot held a lap ago) or zero padding, and a later transfer
-    // served it with a valid CRC. The saveCrank pattern: check the length,
-    // and on failure leave head/used and the header untouched, logged once.
+    // served it with a valid CRC. RE-PINNED for 0.30: the row goes through the
+    // segment ring's append, which checks the length and moves total_ (the
+    // ring's only position) strictly after a good write - and no header exists
+    // to rewrite.
     const std::string wr = functionBody("src/Store.cpp", "void StoreClass::writeRow(");
     boolv("writeRow exists", !wr.empty(), true);
-    const size_t wrCheck = wr.find("f.write((const uint8_t *)&s, sizeof(s)) == sizeof(s)");
-    const size_t wrBail  = wr.find("if (!ok)");
-    const size_t wrHead  = wr.find("l.head = (l.head + 1)");
-    const size_t wrHdr   = wr.find("writeHeader(kLogFs, l)");
-    boolv("writeRow checks the row write's length (== sizeof(s))", wrCheck != std::string::npos, true);
-    boolv("...and bails on failure BEFORE advancing head/used",
-          wrBail != std::string::npos && wrHead != std::string::npos && wrBail < wrHead
-          && wr.find("return;", wrBail) < wrHead, true);
-    boolv("...so the header is written only after a good row",
-          wrHdr != std::string::npos && wrBail < wrHdr, true);
+    boolv("writeRow appends through the segment ring (g_log.append)", wr.find("g_log.append(&s)") != std::string::npos, true);
+    const std::string app = functionBody("src/Store.cpp", "uint32_t SegRing::appendMany(");
+    const size_t apCheck = app.find("f.write(src + (size_t)done * g_.recBytes, bytes) == bytes");
+    const size_t apBail  = app.find("if (!ok) break;");
+    const size_t apMove  = app.find("total_ = a + take");
+    boolv("the append checks the write's length (== bytes)", apCheck != std::string::npos, true);
+    boolv("...and bails on failure BEFORE advancing the ring (total_)",
+          apBail != std::string::npos && apMove != std::string::npos && apBail < apMove, true);
+    boolv("...and checks haveRoom before starting a segment",
+          app.find("haveRoom(flash::kSegmentStartBlocks)") != std::string::npos
+          && app.find("haveRoom(flash::kSegmentStartBlocks)") < app.find("LittleFS.open(p, \"w\")"), true);
+    boolv("no ring header is rewritten anywhere in Store.cpp (D4: the cause of FD1)",
+          readAll("src/Store.cpp").find("writeHeader(") == std::string::npos, true);
     boolv("...and says so on the console, once per boot (not every row)",
           wr.find("LOG(") != std::string::npos && wr.find("log_row_fails_") != std::string::npos, true);
     // ⚠️ THE FLASH HOLD COVERED STORE'S WRITERS AND NOT SOCSTORE'S. Store::poll
@@ -276,11 +306,17 @@ int main() {
     // ⚠️ THE CLEAR MUST EMPTY WHAT THE PHONE LISTS. BULK_LIST_CRANKS serves the
     // 512-entry summary ring (W1-043), and clearCranks removed only the twelve
     // waveform slots - so after `crank clear` the app still listed every crank.
-    // Both rings go, under the same bounded wait.
-    boolv("clearCranks removes the summary ring file too (kMetaFs)",
-          clr.find("LittleFS.remove(kMetaFs)") != std::string::npos, true);
-    boolv("...and writes it an empty header (kMetaMagic)",
-          clr.find("kMetaMagic, 0, 0}") != std::string::npos, true);
+    // Both rings go, under the same bounded wait. RE-PINNED for 0.30: the
+    // summaries are segment files (g_meta.clear() removes every one) and the
+    // waveforms are slot files, whose RAM map is emptied with them.
+    boolv("clearCranks removes the summary ring too (g_meta.clear())",
+          clr.find("g_meta.clear()") != std::string::npos, true);
+    boolv("...and every waveform slot file, and the slot map",
+          clr.find("slotPath(i, p, sizeof(p))") != std::string::npos
+          && clr.find("slot_bits_ = 0") != std::string::npos, true);
+    boolv("...both AFTER the floor is persisted",
+          clr.find("putUInt(kSeqFloorKey") < clr.find("g_meta.clear()")
+          && clr.find("putUInt(kSeqFloorKey") < clr.find("slot_bits_ = 0"), true);
     // ⚠️ AND SEQ MUST STAY MONOTONIC ACROSS THE CLEAR AND A REBOOT. With both
     // rings empty the next boot would seed g_seq = 0 and hand out #1 again; the
     // app inserts cranks by (device, seq) with INSERT OR IGNORE, so every new
@@ -306,9 +342,10 @@ int main() {
     const std::string hs = functionBody("src/Store.cpp", "uint32_t StoreClass::highestCrankSeq(");
     boolv("highestCrankSeq takes the max over ALL slots (slots::highestSeq)",
           hs.find("slots::highestSeq(") != std::string::npos && hs.find("h.used") == std::string::npos, true);
-    const std::string mig = functionBody("src/Store.cpp", "bool migrateCrankRing()");
+    // RE-PINNED for 0.30: the v1-v4 conversion lives in migrateLegacyCranks.
     boolv("migration selects the NEWEST twelve (slots::migrationOrder)",
-          mig.find("slots::migrationOrder(") != std::string::npos, true);
+          migw.find("slots::migrationOrder(") != std::string::npos
+          && migw.find("kOldCranksOnDisk") != std::string::npos, true);
     // The base-row latch for the samples pump (W1-004): the oldest slot comes
     // from the pure helper, and the latched read refuses when it has moved.
     const std::string oldest = functionBody("src/Store.cpp", "uint32_t StoreClass::logOldestRow()");

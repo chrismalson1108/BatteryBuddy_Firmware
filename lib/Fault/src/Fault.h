@@ -37,3 +37,5 @@ class FaultRegistry {
 };
 
 extern FaultRegistry Fault;   // the one shared instance
+
+const char *faultName(FaultId id);   // "temperature sensor", "bluetooth", "ADC" - for the console
