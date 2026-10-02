@@ -37,6 +37,9 @@ class Ble {
   uint16_t streamRateMs() const { return stream_ms_; }
 
   const char *deviceName() const { return name_; }
+  // "BBUD-XXXX" from the BT MAC - the name begin() advertises. Static so the
+  // boot banner can print it before begin() has run; one formula, not two.
+  static void formatName(char *out, size_t n);
 
   /* --- the commissioned battery, for the estimators ----------------------- *
    * ⚠️ IT LIVED ONLY IN THIS FILE AND THAT MADE TWO ESTIMATORS DEAD CODE.

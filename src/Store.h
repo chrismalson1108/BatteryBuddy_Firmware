@@ -18,39 +18,54 @@
 //
 //   void setup() { Store.begin(); }
 //
-// Three files, all ring logs so none can grow without bound:
-//   /cranks.bin     fixed-size CrankRecord blobs (twelve waveforms), oldest reused
-//   /crankmeta.bin  96-byte CrankMeta summaries, 512 of them - the crank HISTORY
-//   /log.bin        12-byte LogSample rows, matching the app's LOG_SAMPLE
+// Three rings, none of which can grow without bound - laid out, budgeted and
+// justified in FlashLayout.h (read it before touching how this writes):
+//   /crank/00..11   one CrankRecord each - twelve waveforms, oldest reused
+//   /meta/NN        96-byte CrankMeta summaries, 512 of them - the crank HISTORY
+//   /log/NN         12-byte LogSample rows, matching the app's LOG_SAMPLE
+// Boards from before 0.30 carry /cranks.bin, /crankmeta.bin and /log.bin;
+// begin() migrates them once and deletes them.
 
 #pragma once
 #include <Arduino.h>
 #include "Sampler.h"
 #include "LogSample.h"    // the 12-byte row, pure so the host suites can build one
 #include "StorePolicy.h"  // when the log may write flash, and what it holds meanwhile
+#include "FlashLayout.h"  // kMaxCranksOnDisk, kMaxCrankMetas, and what fits the partition
 
-// How many crank records the flash ring holds. ⚠️ THIS IS PUBLIC BECAUSE THE
-// BLE LAYER HAS TO AGREE WITH IT. It lived in Store.cpp's anonymous namespace
-// while serviceBulk() hardcoded 16, so the transfer scanned half the ring and
-// the other half was unreachable from the app.
-// ⚠️ 12, DOWN FROM 32, BECAUSE A RECORD IS NOW 32.9 KB. 32 of them would be
-// 1.05 MB on an 896 KB partition - it would not fit, and LittleFS would fail
-// the write silently at whatever crank crossed the line. 12 x 32.9 KB = 395 KB
-// alongside a 120 KB log leaves comfortable headroom. Twelve full-resolution
-// cranks is a test session; `crank csv` exports them before the ring wraps.
-constexpr uint8_t kMaxCranksOnDisk = 12;
 
-// How many crank SUMMARIES the history ring holds. 512 x 96 B = 49 KB, which
-// at two to four starts a day is four to eight months. Sized against the 896 KB
-// partition alongside 395 KB of waveforms and 120 KB of slow log, leaving
-// comfortable headroom - LittleFS needs free blocks to write at all, and a full
-// filesystem fails in ways that are much harder to read than a wrapped ring.
-constexpr uint16_t kMaxCrankMetas = 512;
+/**
+ * The storage health the board reports to the phone (RawState bytes 75, 93-95
+ * and 121 under live::kRawStoreHealth). Added because the 2026-10-01 PANIC
+ * was a full flash that nothing on the wire could show. Every number comes
+ * from a measurement Store already makes (the free-space checks before each
+ * write, and once after each crank save) - health() never walks the
+ * filesystem, so it is safe to call at the 2 Hz telemetry rate.
+ */
+enum StoreSaveResult : uint8_t {
+  kSaveNone           = 0,   // no crank saved since boot
+  kSaveOk             = 1,
+  kSaveRefusedSpace   = 2,   // the waveform was refused for lack of space (summary kept)
+  kSaveWriteFailed    = 3,   // the waveform write itself failed
+  kSaveSummaryRefused = 4,   // the waveform saved, its 96-byte summary did not
+};
+struct StoreHealth {
+  bool    valid;          // mounted and measured at least once
+  uint8_t freeBlocks;     // free 4 KB blocks at the last measurement, saturates at 255
+  uint8_t freeMinBlocks;  // the lowest seen since boot
+  uint8_t wavesStored;    // waveform files on flash, of kMaxCranksOnDisk
+  uint8_t lastSaveResult; // StoreSaveResult
+  uint8_t savesRefused;   // writes refused for lack of space since boot, saturates at 255
+};
 
 class StoreClass {
  public:
   bool begin();
   bool mounted() const { return mounted_; }
+  /** Free LittleFS blocks right now (a filesystem walk - not for every loop pass). */
+  uint32_t freeBlocks() const;
+  /** The cached storage health for the phone - see StoreHealth. Never touches flash. */
+  StoreHealth health() const;
 
   // ---- cranks --------------------------------------------------------------
   bool saveCrank(const CrankRecord &c);
@@ -352,6 +367,20 @@ class StoreClass {
   uint32_t durable_seq_ = 0;
   uint32_t seq_floor_   = 0;     // highest seq a clearCranks() deleted - see highestMetaSeq()
   uint32_t log_row_fails_ = 0;   // writeRow short writes this boot; the first is LOGged (W2-100)
+  uint32_t waveform_refusals_ = 0;   // waveforms refused for lack of space this boot
+  volatile uint8_t last_save_ = kSaveNone;   // StoreSaveResult of the last saveCrank
+  // Which /crank/NN files hold a valid waveform. Set by scanSlots() at boot and
+  // by saveWaveform() on the sampler task; read by the loaders on loop(). One
+  // 16-bit store, so a reader sees the slot before or after, never half.
+  volatile uint16_t slot_bits_ = 0;
+  void scanSlots();
+  /** The waveform alone, into the slot chooseWaveformSlot picks. See its note. */
+  bool saveWaveform(const CrankRecord &c, uint32_t *slotOut);
+  /** The pre-0.30 files, once (see the note on its definition). */
+  void migrateLegacy();
+  void migrateLegacyRing(const char *path, uint32_t magic, const char *marker, void *ring, bool summaries);
+  void migrateLegacyCranks();
+  bool carryWaveform(const CrankRecord &rec);
   /**
    * Which slot the next waveform should take. See the note on its definition.
    *
@@ -365,8 +394,7 @@ class StoreClass {
   uint32_t chooseWaveformSlot() const;
   /** Read a record's scalars from a SLOT index, not an age index. */
   bool readSlotMeta(uint32_t slot, CrankMeta *out) const;
-  /** `erasesEst`, when given, accumulates store::estimatedEraseBlocks. */
-  bool appendMeta(const CrankMeta &m, uint32_t *erasesEst = nullptr);
+  bool appendMeta(const CrankMeta &m);
   /** Slot indices ordered newest-seq first. Returns how many were filled. */
   uint8_t orderSlotsByAge(uint32_t *out) const;
 };

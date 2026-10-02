@@ -95,6 +95,24 @@ const char *bulkOpName(uint8_t op) {
   }
 }
 
+/**
+ * The Xtensa EXCCAUSE values a panic on this firmware can plausibly carry, by
+ * name, so the console says "IntegerDivideByZero" rather than "cause 6".
+ * 0 is also how abort() traps (panic_abort), so a TASK_WDT death reads 0 too.
+ */
+const char *excCauseName(uint32_t c) {
+  switch (c) {
+    case 0:  return "IllegalInstruction (also how abort() traps)";
+    case 2:  return "InstructionFetchError";
+    case 3:  return "LoadStoreError";
+    case 6:  return "IntegerDivideByZero";
+    case 9:  return "LoadStoreAlignment";
+    case 28: return "LoadProhibited";
+    case 29: return "StoreProhibited";
+    default: return "see the Xtensa EXCCAUSE table";
+  }
+}
+
 /** "11.0 s" from deciseconds, or "n/a" for the sentinel. */
 void fmtDs(char *out, size_t n, uint16_t ds) {
   if (ds == 0xFFFF) snprintf(out, n, "n/a");
@@ -203,7 +221,6 @@ void bootReport() {
                          g_summary_ok ? g_summary.exc_pc : 0u);
   g_last   = (g_report.flags & kFlagCrumbsValid) ? c : Crumbs{};
 
-  LOG("Crash report: summary struct", (unsigned)sizeof(g_summary), "bytes in .bss");
   printReport();
 }
 
@@ -212,72 +229,84 @@ const Crumbs &lastCrumbs() { return g_last; }
 
 void printReport() {
   const Report &r = g_report;
-  char line[208];   // "  backtrace:" + 16 x " 0x%08lX" + " (corrupted)" = 200 + NUL
-  snprintf(line, sizeof line, "Crash report (DeviceInfo 16-29): reset %u %s, flags 0x%02X",
+  char line[208];
+  snprintf(line, sizeof line, "%u %s - flags 0x%02X, as DeviceInfo bytes 16-29 tell the app",
            r.resetReason, resetReasonName(r.resetReason), r.flags);
-  LOG(line);
-  LOG(" ", (r.flags & kFlagCrumbsValid)    ? "crumbs valid;" : "no crumbs for this reset (power-on, or a deliberate reboot);",
-           (r.flags & kFlagStarvedLoop)    ? "loopTask STARVED;" : "",
-           (r.flags & kFlagStarvedSampler) ? "sampler STARVED;" : "",
-           (r.flags & kFlagStarvedIdle0)   ? "IDLE0 starved (by elimination: both of ours fed);" : "",
-           (r.flags & kFlagWasConnected)   ? "phone connected at death;" : "",
-           (r.flags & kFlagCoreSummaryOk)  ? "core dump summary ok;" : "no core dump summary;",
-           (r.flags & kFlagCoredumpStale)  ? "dump is STALE (an earlier crash)" : "");
-  if (r.flags & kFlagCrumbsValid) {
-    snprintf(line, sizeof line, "  loop phase %u %s | BLE phase %u %s | sampler phase %u %s | bulk op %u %s",
+  LOG.field("reset", line);
+  if (!(r.flags & kFlagCrumbsValid)) {
+    LOG.field("crumbs", "none for this reset (power-on, or a deliberate reboot)");
+  } else {
+    // Only the verdicts that are true, so the line never carries empty slots.
+    size_t n = (size_t)snprintf(line, sizeof line, "valid");
+    const struct { uint8_t flag; const char *text; } verdicts[] = {
+      {kFlagStarvedLoop,    "; loopTask STARVED"},
+      {kFlagStarvedSampler, "; sampler STARVED"},
+      {kFlagStarvedIdle0,   "; IDLE0 starved (by elimination: both of ours fed)"},
+      {kFlagWasConnected,   "; phone connected at death"},
+    };
+    for (const auto &v : verdicts)
+      if ((r.flags & v.flag) && n < sizeof line)
+        n += (size_t)snprintf(line + n, sizeof line - n, "%s", v.text);
+    LOG.field("crumbs", line);
+    snprintf(line, sizeof line, "loop %u %s | BLE %u %s | sampler %u %s | bulk %u %s",
              r.loopPhase, loopPhaseName(r.loopPhase), r.blePhase, blePhaseName(r.blePhase),
              r.samplerPhase, samplerPhaseName(r.samplerPhase), r.bulkOp, bulkOpName(r.bulkOp));
-    LOG(line);
+    LOG.field("phases", line);
     // Byte 19 above is derived (CrashReport.h reportedBlePhase); the two bytes it
     // came from, so the bench sees what each task was doing.
-    snprintf(line, sizeof line, "  BLE raw: host-task callback %u %s | loopTask notify %u %s",
+    snprintf(line, sizeof line, "host-task callback %u %s | loopTask notify %u %s",
              g_last.blePhase, blePhaseName(g_last.blePhase),
              g_last.bleNotifyPhase, blePhaseName(g_last.bleNotifyPhase));
-    LOG(line);
+    LOG.field("BLE raw", line);
     char a[16], b[16];
     fmtDs(a, sizeof a, r.dsSinceConnect);
     fmtDs(b, sizeof b, r.dsSinceBulk);
-    snprintf(line, sizeof line, "  death %s after the last connect, %s after the last bulk request", a, b);
-    LOG(line, g_last.magic == kDeathMagic ? "" : "(death time = the last feed; the ISR did not run)");
-    snprintf(line, sizeof line, "  crumbs ms: loopFed %lu samplerFed %lu connect %lu bulkReq %lu death %lu",
+    snprintf(line, sizeof line, "%s after the last connect, %s after the last bulk request", a, b);
+    LOG.field("death", line);
+    if (g_last.magic != kDeathMagic)
+      LOG.field("", "(death time = the last feed; the ISR did not run)");
+    snprintf(line, sizeof line, "loopFed %lu samplerFed %lu connect %lu bulkReq %lu death %lu",
              (unsigned long)g_last.loopFedMs, (unsigned long)g_last.samplerFedMs,
              (unsigned long)g_last.lastConnectMs, (unsigned long)g_last.lastBulkReqMs,
              (unsigned long)g_last.deathMs);
-    LOG(line);
+    LOG.field("crumbs ms", line);
   }
   if (!g_image_present) {
-    LOG("Core dump: none on the partition");
+    LOG.field("core dump", "none on the partition");
     return;
   }
   if (!g_summary_ok) {
-    LOG("Core dump: an image is on the partition but its summary could not be read -"
-        " pull it over USB (below)");
+    LOG.field("core dump", "an image is on the partition but its summary could not be read -");
+    LOG.field("", "pull it over USB (below)");
   } else {
     // exc_task is char[16] with no guarantee of a terminator; the SHA is a string.
     char task[17]; memcpy(task, g_summary.exc_task, 16); task[16] = '\0';
     char sha[APP_ELF_SHA256_SZ]; memcpy(sha, g_summary.app_elf_sha256, sizeof sha); sha[sizeof sha - 1] = '\0';
-    snprintf(line, sizeof line, "Core dump: task \"%s\" pc 0x%08lX cause %lu vaddr 0x%08lX%s",
-             task, (unsigned long)g_summary.exc_pc, (unsigned long)g_summary.ex_info.exc_cause,
-             (unsigned long)g_summary.ex_info.exc_vaddr,
-             (r.flags & kFlagCoredumpStale) ? "  (STALE: from an EARLIER crash, not this reset)" : "  (this reset)");
-    LOG(line);
+    LOG.field("core dump", (r.flags & kFlagCoredumpStale) ? "STALE - from an EARLIER crash, not this reset"
+                                                          : "from THIS reset");
+    snprintf(line, sizeof line, "task \"%s\"  pc 0x%08lX  vaddr 0x%08lX",
+             task, (unsigned long)g_summary.exc_pc, (unsigned long)g_summary.ex_info.exc_vaddr);
+    LOG.field("", line);
+    snprintf(line, sizeof line, "cause %lu - %s", (unsigned long)g_summary.ex_info.exc_cause,
+             excCauseName(g_summary.ex_info.exc_cause));
+    LOG.field("", line);
     // For a TASK_WDT death this is the task the ISR interrupted on core 0, not
     // the starved one - the crumbs above carry that. The other tasks' frames
-    // are in the full dump.
-    size_t n = 0;
-    n += snprintf(line + n, sizeof line - n, "  backtrace:");
+    // are in the full dump. Five addresses a line, so it fits 80 columns.
     const uint32_t depth = g_summary.exc_bt_info.depth > 16 ? 16 : g_summary.exc_bt_info.depth;
-    for (uint32_t i = 0; i < depth && n < sizeof line - 12; ++i)
-      n += snprintf(line + n, sizeof line - n, " 0x%08lX", (unsigned long)g_summary.exc_bt_info.bt[i]);
-    if (g_summary.exc_bt_info.corrupted) snprintf(line + n, sizeof line - n, " (corrupted)");
-    LOG(line);
-    snprintf(line, sizeof line, "  app ELF sha256 starts %s - match `esptool.py image_info --version 2 firmware.bin`", sha);
-    LOG(line);
+    for (uint32_t i = 0; i < depth; i += 5) {
+      size_t n = 0;
+      for (uint32_t j = i; j < depth && j < i + 5; ++j)
+        n += (size_t)snprintf(line + n, sizeof line - n, "0x%08lX ", (unsigned long)g_summary.exc_bt_info.bt[j]);
+      if (i + 5 >= depth && g_summary.exc_bt_info.corrupted) snprintf(line + n, sizeof line - n, "(corrupted)");
+      LOG.field(i == 0 ? "backtrace" : "", line);
+    }
+    LOG.field("app ELF sha256", sha, "- match `esptool.py image_info --version 2 firmware.bin`");
   }
-  LOG("  To decode (needs the EXACT firmware.elf of the build that crashed; the release run archives it):");
-  LOG("    esptool.py --chip esp32 read_flash 0x3F0000 0x10000 coredump.bin");
-  LOG("    esp-coredump --chip esp32 info_corefile --core coredump.bin --core-format raw firmware.elf");
-  LOG("  `crash erase` erases the image once it has been pulled.");
+  LOG.field("to decode", "needs the EXACT firmware.elf of the crashed build (release runs keep it):");
+  LOG.field("", "esptool.py --chip esp32 read_flash 0x3F0000 0x10000 coredump.bin");
+  LOG.field("", "esp-coredump --chip esp32 info_corefile --core coredump.bin --core-format raw firmware.elf");
+  LOG.field("", "then `crash erase` clears it.");
 }
 
 bool eraseCoredump() {

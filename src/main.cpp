@@ -49,6 +49,7 @@
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 #include "Monitor.h"        // the ~1 Hz status block on the console -> Monitor.poll()
 #include "CrashReport.h"    // why the board last reset, over BLE -> crash::bootReport(), the loop() crumbs
+#include "BootLog.h"        // the boot report's title card and closing summary
 
 // ⚠️ Estimate.h COPIES the crank flag bits that disqualify a crank from SOH,
 // because it must stay free of Sampler.h to run on a host. This is the one
@@ -231,9 +232,12 @@ static void refreshCapacity() {
   g_battery_cca = cca;
   g_battery_ah  = ah;
   g_soc.setCapacity(cca, ah);
-  if (g_soc.capacityAh() > 0.0f)
-    LOG("SOC/SOH: capacity set from commissioning -", cca, "CCA,", g_soc.capacityAh(), "Ah",
-        ah > 0.0f ? "(rated)" : "(CCA/10 - no rated Ah commissioned)");
+  if (g_soc.capacityAh() > 0.0f) {
+    char v[80];
+    snprintf(v, sizeof(v), "%.0f CCA, %.1f Ah %s", cca, g_soc.capacityAh(),
+             ah > 0.0f ? "(rated)" : "(CCA/10 - no rated Ah commissioned)");
+    LOG.field("SOC/SOH scale", v);
+  }
 }
 
 /**
@@ -311,9 +315,11 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
   const est::SohGate gate = est::sohGate(m.r_int, m.flags, tempValid, m.temp_c,
                                          m.v_rest, chem, cca);
   if (gate != est::SohGate::Ok) {
-    LOG("SOH: crank #", m.seq, "refused -", est::sohGateName(gate),
-        "(Rint", m.r_int * 1000.0f, "mOhm, Vrest", m.v_rest, "V, temp",
-        tempValid ? m.temp_c : NAN, "C, flags", m.flags, ", CCA", cca, ")");
+    char v[136];
+    snprintf(v, sizeof(v), "crank #%lu refused - %s (Rint %.2f mOhm, rest %.2f V, %.1f C, flags 0x%02X, CCA %.0f)",
+             (unsigned long)m.seq, est::sohGateName(gate), m.r_int * 1000.0f, m.v_rest,
+             tempValid ? m.temp_c : NAN, (unsigned)m.flags, cca);
+    LOG.field("SOH", v);
     return;
   }
   const float r25  = est::normaliseR0(m.r_int, m.temp_c);
@@ -321,9 +327,13 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
   g_r0_smoothed    = est::smoothR0(r25, g_r0_smoothed);
   live::Estimates& est = live::get();
   est.sohPct = est::sohRatioPct(g_r0_smoothed, rNew);
-  LOG("SOH:", est.sohPct, "% = Rnew", rNew * 1000.0f, "/ R25", g_r0_smoothed * 1000.0f,
-      "mOhm (crank #", m.seq, ": Rint", m.r_int * 1000.0f, "mOhm at", m.temp_c,
-      "C, Vrest", m.v_rest, "V; CCA", cca, ")");
+  char v[96];
+  snprintf(v, sizeof(v), "%.1f %% = Rnew %.2f / R25 %.2f mOhm (CCA %.0f)", est.sohPct,
+           rNew * 1000.0f, g_r0_smoothed * 1000.0f, cca);
+  LOG.field("SOH", v);
+  snprintf(v, sizeof(v), "from crank #%lu: Rint %.2f mOhm at %.1f C, rest %.2f V",
+           (unsigned long)m.seq, m.r_int * 1000.0f, m.temp_c, m.v_rest);
+  LOG.field("", v);
 }
 
 void setup() {
@@ -334,10 +344,14 @@ void setup() {
   ota::beginAndCheckRollback();
 
   LOG.begin(SERIAL_BAUD);
+  // The title card - version, build, chip, running slot, reset reason - and
+  // then the boot report in sections, closed by bootlog::summary() below.
+  bootlog::banner();
+  LOG.section("Last reset");
   // The decision above ran before Serial existed; this is its one console
   // line - a revert, an unconfirmed boot, NVS missing, or nothing pending -
   // printed by exactly one boot (Ota.h, bootReport).
-  LOG(ota::bootReport());
+  bootlog::update(ota::bootReport());
   /* ---- why the board last reset, while the evidence is still there -------- *
    * ⚠️ HERE, BEFORE BLE.begin() AND BEFORE ANYTHING ELSE OF OURS RUNS. The
    * breadcrumbs in RTC memory describe the last death - which task the
@@ -353,10 +367,9 @@ void setup() {
   crash::bootReport();
   StatusLed.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);   // RGB LED starts off
 
-  LOG();
-  LOG("Battery Buddy - boot");
-
+  LOG.section("Calibration");
   Calib.begin();         // load calibration BEFORE anything reads a sensor
+  LOG.section("Clock and storage");
   // The clock must be up before anything timestamps a row.
   clk::begin();
   Store.begin();         // mount LittleFS so a crank survives the brownout after it
@@ -367,6 +380,7 @@ void setup() {
   // that was perfectly good ten minutes ago.
   socstore::begin();
   socstore::applyTo(g_soc, Store.epochNow());
+  LOG.section("Bluetooth");
   BLE.begin();   // name and UUIDs come from the app contract, not from us
 
   /* ---- the RawState fields that exist BEFORE the first conversion -------- *
@@ -394,6 +408,7 @@ void setup() {
     rs.anchored     = g_soc.anchored() ? 1 : 0;
     live::endRawWrite(rs);
   }
+  LOG.section("Sensors");
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
   AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
@@ -407,8 +422,8 @@ void setup() {
     // much out, silently, with the board perfectly confident. The zero now
     // comes from NVS, and is re-measured only when somebody types `zero`.
     if (!Calib.hasZero())
-      LOG("AdcSense: current channel has NEVER been zeroed - run 'zero' with no "
-          "current flowing before trusting an amp reading");
+      LOG.field("current zero", "NEVER zeroed - run 'zero' with no current flowing"
+                " before trusting an amp reading");
 
     // Take over the ADC and start consuming EVERY conversion. Until this
     // existed, poll() read one frame a second and binned the other 3905 - and
@@ -419,6 +434,7 @@ void setup() {
 
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
 
+  LOG.section("Battery health");
   /* ---- SOH from the crank already on flash, ONCE ------------------------- *
    * ⚠️ ONE EVALUATION AT BOOT, THEN ONLY THE MAILBOX. The record carries its
    * own temperature and rest voltage, so running it through the same gate
@@ -432,6 +448,7 @@ void setup() {
   {
     CrankMeta m{};
     if (Store.loadCrankMeta(0, &m)) evaluateCrankForSoh(m);
+    else LOG.field("SOH", "no crank on flash yet - measured at the next engine start");
     g_last_soh_seq = Store.highestCrankSeq();
   }
   // ⚠️ NO ota::markHealthy() HERE ANY MORE (W1-097, W2-018). It sat at this
@@ -466,14 +483,17 @@ void setup() {
   esp_task_wdt_init(10, true);   // 10 s, panic on expiry
   enableLoopWDT();               // subscribes loopTask and resets it each pass
 
-  // ⚠️ WHY THE BOARD LAST RESET, RECORDED AT BOOT. Luke's outage could not be
+  // ⚠️ WHY THE BOARD LAST RESET IS ON THE TITLE CARD, by name and in words. It
+  // used to be this line ("Boot: reset reason N"): Luke's outage could not be
   // told apart from a brownout, a panic, a watchdog or his own power cycle -
   // and the difference decides whether the next fix is electrical or software.
   // Also on the wire as STATUS byte 28 since 0.26.0 (lib/Ble packStatus), so
-  // the app records it with every connection; this line answers the same
+  // the app records it with every connection; the card answers the same
   // question on a console with no phone present.
-  LOG("Boot: reset reason", (int)esp_reset_reason());
-
+  //
+  // LAST: every subsystem's state on one row, so a board that came up wrong
+  // says so on the lines still on screen when the boot finishes.
+  bootlog::summary(g_soc.soc(), g_soc.anchored());
 }
 
 /**
@@ -814,6 +834,22 @@ static void pollEstimators() {
     // two reads; the minimum is the number that says how close the board came
     // to a failed malloc (W1-016..020). 0 = not reported, as older boards send.
     rs.minFreeHeap  = esp_get_minimum_free_heap_size();
+    // Bytes 75, 93-95, 121: the storage health Store caches. It is measured
+    // at boot, before every write that can need a new block (each waveform,
+    // each log/summary segment start - about every 5.7 h at one row a minute),
+    // after each crank save and after a clear; never here, because usedBytes()
+    // walks the filesystem. The flag says the five bytes mean something.
+    {
+      const StoreHealth sh = Store.health();
+      if (sh.valid) {
+        rs.flags |= live::kRawStoreHealth;
+        rs.fsFreeBlocks    = sh.freeBlocks;
+        rs.fsFreeMinBlocks = sh.freeMinBlocks;
+        rs.wavesStored     = sh.wavesStored;
+        rs.lastSaveResult  = sh.lastSaveResult;
+        rs.savesRefused    = sh.savesRefused;
+      }
+    }
     // Byte 3 on the wire: the classifier's state, so the app sees the SAME
     // state the telemetry flags were derived from (cross:X-05) - before this
     // the phone inferred "running" and "at rest" from a voltage threshold and

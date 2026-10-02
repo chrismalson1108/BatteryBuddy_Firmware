@@ -44,8 +44,8 @@ void ConsoleClass::begin(uint8_t r_pin, uint8_t g_pin, uint8_t b_pin) {
   r_ = r_pin; g_ = g_pin; b_ = b_pin;
   len_ = 0;
   buf_[0] = '\0';
-  LOG("Console: ready - type 'help' and press Enter");
-  LOG("  (what you type is echoed back; if you see nothing, the link is one-way)");
+  // "Ready - type 'help'" is the last line of the boot summary (BootLog.cpp),
+  // so it is the line on screen when the boot report finishes.
 }
 
 void ConsoleClass::poll() {
@@ -230,7 +230,7 @@ void ConsoleClass::dispatch(char *line) {
 
   // cal | cal volts <V> | cal shunt <ohms> | cal itc <counts/degC> | cal reset
   if (is(line, "cal")) {
-    if (!arg) { Calib.print(); return; }
+    if (!arg) { LOG.section("Calibration"); Calib.print(); return; }
     char *val = strchr(arg, ' ');
     if (val) { *val = '\0'; ++val; while (*val == ' ') ++val; }
 
@@ -243,6 +243,7 @@ void ConsoleClass::dispatch(char *line) {
       const bool was = Sampler.running(); if (was) Sampler.stop();
       AdcSense.calibrateVolts(static_cast<float>(num));
       if (was) Sampler.start();
+      LOG.section("Calibration");
       Calib.print();
       return;
     }
@@ -270,7 +271,7 @@ void ConsoleClass::dispatch(char *line) {
       Calib.setCurrentTcCountsPerC(static_cast<float>(num));
       return;
     }
-    if (is(arg, "reset")) { Calib.reset(); Calib.print(); return; }
+    if (is(arg, "reset")) { Calib.reset(); LOG.section("Calibration"); Calib.print(); return; }
     LOG("usage: cal | cal volts <V> | cal shunt <ohms> | cal itc <n> | cal reset");
     return;
   }
@@ -441,6 +442,7 @@ void ConsoleClass::dispatch(char *line) {
       // whether it is stale, then the esptool/esp-coredump procedure. It
       // scrolls off a bench terminal before anyone reads it; this brings it
       // back without a reboot (CrashReport.h).
+      LOG.section("Crash report");
       crash::printReport();
       return;
     }

@@ -275,9 +275,11 @@ static void loadCommissioning() {
   g_comm.rated_ah     = g_comm_prefs.getUShort("ah", 0);
   g_comm.reserve_min  = g_comm_prefs.getUShort("rc", 0);
   g_comm.installed_at = g_comm_prefs.getUInt("inst", 0);
-  if (g_comm.installed_at)
-    LOG("BLE: commissioned battery -", g_comm.rated_cca, "CCA,", g_comm.rated_ah,
-        "Ah, installed", g_comm.installed_at);
+  if (g_comm.rated_cca || g_comm.installed_at)
+    LOG.field("battery", g_comm.rated_cca, "CCA,", g_comm.rated_ah, "Ah - installed",
+              Utc(g_comm.installed_at));
+  else
+    LOG.field("battery", "not commissioned yet - set it up in the app");
 }
 
 static void saveCommissioning() {
@@ -877,13 +879,20 @@ void Ble::applyAdvertisingRate() {
   adv->setMaxInterval(maxU);
 }
 
-void Ble::begin() {
+void Ble::formatName(char *out, size_t n) {
   // ⚠️ THE NAME MUST START WITH "BBUD-". It is the app's fallback scan filter
   // (ADV_NAME_PREFIX) for when iOS serves a cached advertisement with the
   // service UUID missing - which iOS does, aggressively.
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_BT);
-  snprintf(name_, sizeof(name_), "BBUD-%02X%02X", mac[4], mac[5]);
+  snprintf(out, n, "BBUD-%02X%02X", mac[4], mac[5]);
+}
+
+void Ble::begin() {
+  formatName(name_, sizeof(name_));
+  // The same BT MAC, kept for DeviceInfo's deviceId bytes below.
+  uint8_t mac[6] = {0};
+  esp_read_mac(mac, ESP_MAC_BT);
 
   BLEDevice::init(name_);
   BLEDevice::setMTU(247);          // telemetry is 28 B; the 23 B default is short
@@ -991,8 +1000,8 @@ void Ble::begin() {
   svc->start();
   startAdvertising();
   Fault.set(FaultId::Ble, false);
-  LOG("BLE: advertising as", name_, "service b0a70001-...");
-  LOG("     the app scans for that exact UUID and for the BBUD- name prefix");
+  LOG.field("advertising", name_, "on service b0a70001-...");
+  LOG.field("", "(the app finds the board by that UUID, or by the BBUD- name prefix)");
 }
 
 void Ble::notifyTelemetry() {
@@ -1519,7 +1528,15 @@ void Ble::poll() {
   }
   crash::loopPhase(crash::LP_BlePending);
   servicePending();                  // BEFORE the connected check - see the pending block
-  if (!g_connected) return;
+  if (!g_connected) {
+    // ⚠️ F3: A DISCONNECT ENDS THE TRANSFER. pumpBulk drops its cursor on
+    // !g_connected, but pumpBulk is not reached while disconnected - so the
+    // old cursor survived, resumed on its old xferId after a reconnect, and the
+    // phone could take its Header as the answer to a NEW request (seen in the
+    // field 2026-10-01: a ListCranks in flight in a session that sent none).
+    if (g_xfer.phase != BulkXfer::Phase::Idle) endTransfer();
+    return;
+  }
 
   crash::loopPhase(crash::LP_BleBulk);
   serviceBulk();

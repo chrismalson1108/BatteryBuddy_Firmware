@@ -51,7 +51,7 @@ void setNowUs(int64_t us) {
 
 void begin() {
   nvs_open = nvs.begin("bbclock", false);
-  if (!nvs_open) { LOG("Clock: NVS unavailable - time will not survive a reboot"); return; }
+  if (!nvs_open) { LOG.field("clock", "NVS unavailable - time will not survive a reboot"); return; }
 
   // ⚠️ A FLOOR, NOT A RESTORE. The persisted value is the newest time we are
   // SURE has already happened, so adopting it can only move the clock forward.
@@ -68,7 +68,10 @@ void begin() {
   const uint32_t ownFloor = nvs.getUInt("floor", 0);
   const uint32_t legacy   = nvs.getUInt("last_epoch", 0);
   const uint32_t floorS   = ownFloor > legacy ? ownFloor : legacy;
-  const float ppm = nvs.getFloat("ppm", 0.0f);
+  // isKey() first: until the first phone sync there is no "ppm", and reading an
+  // absent float makes the core print "[E][Preferences.cpp] ... NOT_FOUND" -
+  // straight to the UART, through the middle of the boot report.
+  const float ppm = nvs.isKey("ppm") ? nvs.getFloat("ppm", 0.0f) : 0.0f;
   portENTER_CRITICAL(&g_mux);
   correction_ppm = ppm;
   portEXIT_CRITICAL(&g_mux);
@@ -79,7 +82,11 @@ void begin() {
   last_floor_save = floorS;
   if (floorS && (uint32_t)(nowUs() / 1000000LL) < floorS) {
     setNowUs((int64_t)floorS * 1000000LL);
-    LOG("Clock: restored floor", floorS, "- unsynced, treat stamps as approximate");
+    LOG.field("clock", "restored to", Utc(floorS), "- not synced, stamps are approximate");
+  } else if (!floorS) {
+    LOG.field("clock", "never set - stamps start when the app first syncs it");
+  } else {
+    LOG.field("clock", "carried through the reset -", Utc(epochNow()), "- unconfirmed until the app syncs");
   }
 }
 

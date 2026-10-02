@@ -44,8 +44,6 @@ constexpr float kLogDeadbandC = 0.1f;
 // poll() touches the I2C bus at most this often, however fast loop() spins.
 constexpr uint32_t kPollIntervalMs = 1000;
 
-const char* const kRule = "----------------------------------------";
-
 // Short "0x48" form for a byte (lib/Log's Hex always prints 8 digits).
 // OK to return the static buffer: LOG copies each arg before the next call.
 const char* hexByte(uint8_t v) {
@@ -186,18 +184,15 @@ void TempSenseClass::writeRegister16(uint8_t pointer, uint16_t value) {
 // ---------------------------------------------------------------------------
 
 void TempSenseClass::printStatus() {
-  LOG(kRule);
-
   if (dev_ == nullptr) {
-    LOG("Temp sense: not configured - call TempSense.configure() in setup()");
-    LOG(kRule);
+    LOG.field("temperature", "not configured - call TempSense.configure() in setup()");
     return;
   }
 
   online_ = dev_->ping();
   if (!online_) {
-    LOG("Temp sense: OFFLINE   addr:", hexByte(addr_), "- check wiring / address straps");
-    LOG(kRule);
+    LOG.field("temperature", "OFFLINE - nothing answered at", hexByte(addr_),
+              "(check the wiring and address straps)");
     lastLogC_ = NAN;
     return;
   }
@@ -208,9 +203,10 @@ void TempSenseClass::printStatus() {
   const uint8_t  conf = dev_->read_r8(P3T1755::Conf);
   const uint16_t ct   = kConvMs[(conf & CONF_CR) >> 5];
 
-  LOG("Temp sense: online   TempC:", c, "  TempF:", f);
-  LOG("  addr:", hexByte(addr_), "  raw:", raw, "counts   conv:", ct, "ms");
-  LOG(kRule);
+  char v[40];
+  snprintf(v, sizeof(v), "%.2f C   %.2f F", c, f);
+  LOG.field("temperature", v);
+  LOG.field("", "P3T1755 at", hexByte(addr_), "- raw", raw, "counts, conversion", ct, "ms");
 
   lastLogC_ = c;
 }

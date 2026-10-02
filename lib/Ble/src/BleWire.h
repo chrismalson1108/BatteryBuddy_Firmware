@@ -502,13 +502,20 @@ inline void packRawState(const live::RawState &r, uint8_t *b) {
   // The OCV provenance, in the space reserved for exactly this.
   put_u8 (b, 72, r.ocvMethod);
   // 73-74: the amp-hours the coulomb counter is scaled to (cross:X-03); 0 =
-  // not reported, which is what 0.21-0.27 sent. 75 stays 0.
+  // not reported, which is what 0.21-0.27 sent.
   put_u16(b, 73, r.capacityAh);
+  // 75, 93-95, 121: storage health (0.30.0), meaningful only with flags bit
+  // kRawStoreHealth. All five were padding and always 0 before, so an older
+  // app ignores them and an older board reads as "not reported".
+  put_u8 (b, 75, r.fsFreeMinBlocks);
   put_f32(b, 76, r.ocvV0);
   put_f32(b, 80, r.ocvV1);
   put_f32(b, 84, r.ocvV2);
   put_f32(b, 88, r.ocvExtrapolated);
   put_u8 (b, 92, r.resting);
+  put_u8 (b, 93, r.wavesStored);
+  put_u8 (b, 94, r.lastSaveResult);
+  put_u8 (b, 95, r.savesRefused);
   put_u32(b, 96, r.restedS);
   // 100-103 were a hole between restedS and parkAs (FW-03): the heap low-water
   // mark, so "did the board run out of memory" is answerable from the data.
@@ -519,6 +526,7 @@ inline void packRawState(const live::RawState &r, uint8_t *b) {
   put_f32(b, 112, r.parkRestAs);
   put_u32(b, 116, r.parkRestSeconds);
   put_u8 (b, 120, r.parkOpen);
+  put_u8 (b, 121, r.fsFreeBlocks);
   // r.seq - the seqlock - is deliberately NOT written anywhere.
   seal(b, SIZE_RAW_STATE);
 }
