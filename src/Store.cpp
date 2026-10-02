@@ -194,8 +194,18 @@ class SegRing {
     khi_[seg] = hi;
     kok_[seg] = true;
   }
-  /** Read segment `seg`'s `n` records from `f` (just past the header) into its bounds. */
-  void boundFromFile(uint32_t seg, File &f, uint32_t n);
+  /**
+   * Read segment `seg`'s `n` records from `f` (just past the header) into its bounds.
+   *
+   * ⚠️ NOINLINE, AND CALLED ONLY FOR A KEYED RING - IT IS A STACK QUESTION. Its
+   * 768-byte buffer, inlined, became part of load()'s frame (400 B -> 1200 B in
+   * 0.30.1), and load() also runs for the UNKEYED summary ring on the SAMPLER
+   * task's 4 KB stack: saveCrank -> appendMeta -> appendMany's "not the size
+   * the ring expects" branch. That is the crank-save path, already the deepest
+   * point on that task. Kept out of line, the buffer exists only while the log
+   * ring - loop task only - is being read.
+   */
+  __attribute__((noinline)) void boundFromFile(uint32_t seg, File &f, uint32_t n);
 
   const char *dir_;
   uint32_t magic_;
@@ -216,6 +226,7 @@ void SegRing::boundFromFile(uint32_t seg, File &f, uint32_t n) {
   // a handful of sequential reads per segment, once per boot.
   uint8_t buf[768];
   const uint32_t per = (uint32_t)sizeof(buf) / g_.recBytes;
+  if (!per) return;   // a record larger than the buffer: unknown, never a loop that cannot advance
   bool fresh = true;
   for (uint32_t done = 0; done < n;) {
     const uint32_t take = (n - done < per) ? n - done : per;
@@ -246,14 +257,15 @@ void SegRing::load() {
     const size_t sz = f.size();
     const bool hdr = f.read((uint8_t *)&h, sizeof(h)) == sizeof(h);
     const uint32_t n = hdr && sz >= sizeof(h) ? (uint32_t)((sz - sizeof(h)) / g_.recBytes) : 0;
+    // Ours: our magic, and where its own header says it belongs. Decided once,
+    // so the bounds and the ring can never disagree about which files count.
     const bool mine = hdr && h.magic == magic_ && sz >= sizeof(h) && h.base % g_.perSeg == 0
                       && flash::segOf(g_, h.base) == i && n <= g_.perSeg;
-    // The keys of its records, read now while the file is open (keyed rings only).
-    if (mine) boundFromFile(i, f, n);
+    // The keys of its records, read now while the file is open - keyed rings only
+    // (see boundFromFile: the summary ring never pays for the buffer).
+    if (mine && keyOff_ >= 0) boundFromFile(i, f, n);
     f.close();
-    if (!hdr || h.magic != magic_ || sz < sizeof(h)) continue;
-    // A segment that is not where its own header says it belongs is not ours.
-    if (h.base % g_.perSeg != 0 || flash::segOf(g_, h.base) != i || n > g_.perSeg) continue;
+    if (!mine) continue;
     // ⚠️ A PART-RECORD TAIL IS CUT OFF HERE, OR THE RING WEDGES. Appends check
     // that the file is exactly the size total_ implies; a tail that is not a
     // whole record would fail that check on every append, for ever. Our own
@@ -384,6 +396,7 @@ void SegRing::truncateTo(uint32_t t) {
   load();
 }
 
+static_assert(sizeof(LogSample) <= 768, "boundFromFile reads whole log rows into a 768-byte buffer");
 SegRing g_log(kLogDir, kLogSegMagic, flash::kLogGeom, (int)offsetof(LogSample, epoch_s));
 SegRing g_meta(kMetaDir, kMetaSegMagic, flash::kMetaGeom);
 
