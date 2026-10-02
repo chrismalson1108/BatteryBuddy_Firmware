@@ -1,6 +1,9 @@
 // Host implementations behind the shims - see LittleFS.h and HarnessShim.h.
+// <sys/types.h> for off_t only. NOT <unistd.h>: under build.sh's
+// -Dtruncate=bb_vfs_truncate, glibc's `truncate(...) __THROW __nonnull` would
+// become a noexcept, nonnull declaration of the function defined below, and g++
+// rejects the mismatch.
 #include <sys/types.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cstdarg>
