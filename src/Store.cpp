@@ -19,6 +19,8 @@
 #include <Preferences.h>
 #include <esp_task_wdt.h>
 #include <math.h>
+#include <stddef.h>   // offsetof - the log ring is keyed on LogSample::epoch_s
+#include <string.h>
 #include <Log.h>
 
 #include "TempSense.h"
@@ -125,7 +127,10 @@ void ensureDir(const char *path) {
  */
 class SegRing {
  public:
-  SegRing(const char *dir, uint32_t magic, const flash::SegGeom &g) : dir_(dir), magic_(magic), g_(g) {}
+  // keyOff >= 0: keep, per segment, the lowest and highest uint32 found at
+  // that byte offset in its records (the log's epoch_s) - see keyBounds().
+  SegRing(const char *dir, uint32_t magic, const flash::SegGeom &g, int keyOff = -1)
+      : dir_(dir), magic_(magic), g_(g), keyOff_(keyOff) {}
 
   void reset() { total_ = 0; floor_ = 0; }
   void load();
@@ -143,6 +148,25 @@ class SegRing {
   /** Drop every record at or after `total` - undoing an interrupted migration. */
   void truncateTo(uint32_t total);
 
+  /**
+   * The lowest and highest key among the records segment `seg` holds, or false
+   * when that is not known (an unkeyed ring, a segment load() could not read).
+   *
+   * ⚠️ THE ONE PROMISE: EVERY RECORD IN THE FILE HAS ITS KEY INSIDE [lo, hi].
+   * Never narrower - so a caller may decide a whole segment from the bounds
+   * without reading it - but possibly WIDER (a record cut off by a truncate, a
+   * failed write that was counted before it was tried). Wider only costs a
+   * read; narrower would hide a row. So the bounds are widened BEFORE a record
+   * is written, reset only once a new lap has truncated the file, and dropped
+   * to "unknown" rather than guessed.
+   */
+  bool keyBounds(uint32_t seg, uint32_t *lo, uint32_t *hi) const {
+    if (keyOff_ < 0 || seg >= g_.segs || !kok_[seg]) return false;
+    *lo = klo_[seg];
+    *hi = khi_[seg];
+    return true;
+  }
+
  private:
   struct SegHeader {
     uint32_t magic;
@@ -151,18 +175,62 @@ class SegRing {
   void segPath(uint32_t seg, char *out, size_t n) const {
     snprintf(out, n, "%s/%02u", dir_, (unsigned)seg);
   }
+  uint32_t keyOf(const uint8_t *rec) const {
+    uint32_t k;
+    memcpy(&k, rec + keyOff_, sizeof(k));
+    return k;
+  }
+  /** Fold `n` records into segment `seg`'s bounds, starting them when `fresh`. */
+  void widen(uint32_t seg, const uint8_t *recs, uint32_t n, bool fresh) {
+    if (keyOff_ < 0 || seg >= g_.segs || !n) return;
+    if (!fresh && !kok_[seg]) return;   // unknown stays unknown: never guess a bound
+    uint32_t lo = fresh ? keyOf(recs) : klo_[seg], hi = fresh ? lo : khi_[seg];
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint32_t k = keyOf(recs + (size_t)i * g_.recBytes);
+      if (k < lo) lo = k;
+      if (k > hi) hi = k;
+    }
+    klo_[seg] = lo;
+    khi_[seg] = hi;
+    kok_[seg] = true;
+  }
+  /** Read segment `seg`'s `n` records from `f` (just past the header) into its bounds. */
+  void boundFromFile(uint32_t seg, File &f, uint32_t n);
+
   const char *dir_;
   uint32_t magic_;
   flash::SegGeom g_;
   volatile uint32_t total_ = 0;
   uint32_t floor_ = 0;   // the oldest record the segments still hold
+  int keyOff_ = -1;
+  uint32_t klo_[32] = {}, khi_[32] = {};
+  bool kok_[32] = {};
 };
 
 static_assert(flash::kLogGeom.segs <= 32 && flash::kMetaGeom.segs <= 32, "load() sizes its table at 32");
 
+void SegRing::boundFromFile(uint32_t seg, File &f, uint32_t n) {
+  kok_[seg] = false;
+  if (keyOff_ < 0 || !n) return;
+  // A whole number of records per read, from one 768-byte buffer: one open and
+  // a handful of sequential reads per segment, once per boot.
+  uint8_t buf[768];
+  const uint32_t per = (uint32_t)sizeof(buf) / g_.recBytes;
+  bool fresh = true;
+  for (uint32_t done = 0; done < n;) {
+    const uint32_t take = (n - done < per) ? n - done : per;
+    const size_t bytes = (size_t)take * g_.recBytes;
+    if (f.read(buf, bytes) != bytes) { kok_[seg] = false; return; }
+    widen(seg, buf, take, fresh);
+    fresh = false;
+    done += take;
+  }
+}
+
 void SegRing::load() {
   total_ = 0;
   floor_ = 0;
+  for (uint32_t i = 0; i < 32; ++i) kok_[i] = false;
   uint32_t base[32], count[32];
   bool ok[32];
   bool any = false;
@@ -177,9 +245,13 @@ void SegRing::load() {
     SegHeader h{};
     const size_t sz = f.size();
     const bool hdr = f.read((uint8_t *)&h, sizeof(h)) == sizeof(h);
+    const uint32_t n = hdr && sz >= sizeof(h) ? (uint32_t)((sz - sizeof(h)) / g_.recBytes) : 0;
+    const bool mine = hdr && h.magic == magic_ && sz >= sizeof(h) && h.base % g_.perSeg == 0
+                      && flash::segOf(g_, h.base) == i && n <= g_.perSeg;
+    // The keys of its records, read now while the file is open (keyed rings only).
+    if (mine) boundFromFile(i, f, n);
     f.close();
     if (!hdr || h.magic != magic_ || sz < sizeof(h)) continue;
-    const uint32_t n = (uint32_t)((sz - sizeof(h)) / g_.recBytes);
     // A segment that is not where its own header says it belongs is not ours.
     if (h.base % g_.perSeg != 0 || flash::segOf(g_, h.base) != i || n > g_.perSeg) continue;
     // ⚠️ A PART-RECORD TAIL IS CUT OFF HERE, OR THE RING WEDGES. Appends check
@@ -224,6 +296,8 @@ uint32_t SegRing::appendMany(const void *recs, uint32_t n) {
       if (!haveRoom(flash::kSegmentStartBlocks)) break;
       f = LittleFS.open(p, "w");           // truncates the lap this segment last held
       if (!f) break;
+      // The old lap is gone now; the bounds start again from what this write adds.
+      widen(flash::segOf(g_, a), src + (size_t)done * g_.recBytes, take, true);
       const SegHeader h{magic_, a};
       if (f.write((const uint8_t *)&h, sizeof(h)) != sizeof(h)) { f.close(); break; }
     } else {
@@ -237,6 +311,8 @@ uint32_t SegRing::appendMany(const void *recs, uint32_t n) {
         load();
         break;
       }
+      // Before the write: if it lands only in part, the bounds are merely wide.
+      widen(flash::segOf(g_, a), src + (size_t)done * g_.recBytes, take, false);
     }
     const size_t bytes = (size_t)take * g_.recBytes;
     const bool ok = f.write(src + (size_t)done * g_.recBytes, bytes) == bytes;
@@ -286,6 +362,7 @@ void SegRing::clear() {
   }
   total_ = 0;
   floor_ = 0;
+  for (uint32_t i = 0; i < 32; ++i) kok_[i] = false;
 }
 
 void SegRing::truncateTo(uint32_t t) {
@@ -307,7 +384,7 @@ void SegRing::truncateTo(uint32_t t) {
   load();
 }
 
-SegRing g_log(kLogDir, kLogSegMagic, flash::kLogGeom);
+SegRing g_log(kLogDir, kLogSegMagic, flash::kLogGeom, (int)offsetof(LogSample, epoch_s));
 SegRing g_meta(kMetaDir, kMetaSegMagic, flash::kMetaGeom);
 
 // ---- the waveform slots ----------------------------------------------------------
@@ -1315,6 +1392,29 @@ size_t StoreClass::readLogFrom(uint32_t base, uint32_t first_row, LogSample *out
     return 0;
   }
   return readLogAt(base, used, first_row, out, max);
+}
+
+uint32_t StoreClass::logRunDecided(uint32_t base, uint32_t first_row, uint32_t max,
+                                   uint32_t since, uint32_t until, bool *all) const {
+  if (!mounted_ || !all || !max) return 0;
+  const uint32_t total = g_log.total(), used = g_log.used();
+  if (first_row >= used) return 0;
+  // The same intact test readLogFrom applies: a run it would refuse is not decided here.
+  if (!store::logRowsIntactFrom(base, first_row, g_log.head(), used, store::kMaxLogRows)) return 0;
+  uint32_t abs;
+  if (!flash::absOfSlot(flash::kLogGeom, total, used, (base + first_row) % store::kMaxLogRows, &abs))
+    return 0;
+  // Consecutive relative rows are consecutive records, so the run is the rest of this segment.
+  uint32_t run = flash::kLogGeom.perSeg - flash::offOf(flash::kLogGeom, abs);
+  if (run > max) run = max;
+  if (run > used - first_row) run = used - first_row;
+  if (run > total - abs) run = total - abs;
+  uint32_t lo, hi;
+  if (!run || !g_log.keyBounds(flash::segOf(flash::kLogGeom, abs), &lo, &hi)) return 0;
+  const store::RunVerdict v = store::windowVerdict(lo, hi, since, until);
+  if (v == store::RunVerdict::Straddles) return 0;
+  *all = (v == store::RunVerdict::AllIn);
+  return run;
 }
 
 void StoreClass::printCsv(uint32_t max_rows) const {

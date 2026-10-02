@@ -548,6 +548,202 @@ void scenarioRollback() {
 
 }  // namespace
 
+// =============================================================================
+//  0.30.1: a history transfer decides whole segments from their epoch bounds
+// =============================================================================
+
+/** What a phone gets from one BulkOp.Samples transfer, pumped as Ble.cpp pumps it. */
+struct Xfer {
+  bool refused = false;
+  uint32_t counted = 0;               // the Probe's in_window: what the Header announces
+  std::vector<LogSample> rows;        // what the Send pass emits
+  uint64_t probeReadBytes = 0;        // flash the Probe alone read
+};
+
+/**
+ * Both passes of a Samples transfer over the real Store. `decided` is 0.30.1
+ * (runs decided from the segment bounds, reads capped at the latched count);
+ * false is 0.30.0 (every row read, 64 at a time). `between` runs after the
+ * Probe and before the Send: rows the board logs while the Header is in flight.
+ */
+Xfer pumpSamples(uint32_t since, uint32_t until, bool decided, Model *m = nullptr,
+                 void (*between)(Model &) = nullptr) {
+  Xfer x;
+  const uint32_t total = Store.logRows();
+  const uint32_t base = Store.logOldestRow();
+  uint32_t row = 0, first = total;
+  LogSample buf[64];
+  const uint64_t r0 = shim::stats().readBytes;
+  while (row < total) {                                   // ---- Probe
+    if (decided) {
+      bool all = false;
+      const uint32_t run = Store.logRunDecided(base, row, total - row, since, until, &all);
+      if (run) {
+        if (all) { if (!x.counted) first = row; x.counted += run; }
+        row += run;
+        continue;
+      }
+    }
+    const size_t want = decided ? std::min<uint32_t>(64u, total - row) : 64u;
+    const size_t got = Store.readLogFrom(base, row, buf, want);
+    if (!got) { if (row < total) { x.refused = true; return x; } break; }
+    for (size_t i = 0; i < got; ++i)
+      if (buf[i].epoch_s >= since && buf[i].epoch_s <= until) {
+        if (!x.counted) first = row + (uint32_t)i;
+        ++x.counted;
+      }
+    row += (uint32_t)got;
+  }
+  x.probeReadBytes = shim::stats().readBytes - r0;
+  if (between && m) between(*m);
+  row = first;
+  while (row < total) {                                   // ---- Send
+    if (decided) {
+      bool all = false;
+      const uint32_t run = Store.logRunDecided(base, row, total - row, since, until, &all);
+      if (run && !all) { row += run; continue; }
+    }
+    const size_t want = decided ? std::min<uint32_t>(64u, total - row) : 64u;
+    const size_t got = Store.readLogFrom(base, row, buf, want);
+    if (!got) { if (row < total) { x.refused = true; return x; } break; }
+    for (size_t i = 0; i < got; ++i)
+      if (buf[i].epoch_s >= since && buf[i].epoch_s <= until) x.rows.push_back(buf[i]);
+    row += (uint32_t)got;
+  }
+  return x;
+}
+
+/** The rows a phone must get: the ring's newest rows, filtered one by one. */
+std::vector<uint32_t> expectedRows(const Model &m, uint32_t since, uint32_t until) {
+  const size_t keep = std::min<size_t>(m.rows.size(), store::kMaxLogRows);
+  std::vector<uint32_t> out;
+  for (size_t i = m.rows.size() - keep; i < m.rows.size(); ++i)
+    if (m.rows[i] >= since && m.rows[i] <= until) out.push_back(m.rows[i]);
+  return out;
+}
+
+bool sameRows(const Xfer &x, const std::vector<uint32_t> &want) {
+  if (x.refused || x.counted != want.size() || x.rows.size() != want.size()) return false;
+  for (size_t i = 0; i < want.size(); ++i) {
+    const LogSample w = makeRow(want[i]);
+    if (memcmp(&w, &x.rows[i], sizeof(LogSample)) != 0) return false;
+  }
+  return true;
+}
+
+void logFive(Model &m)        { for (int i = 0; i < 5; ++i)   logRow(m, m.rows.back() + 60); }
+void logFourHundred(Model &m) { for (int i = 0; i < 400; ++i) logRow(m, m.rows.back() + 60); }
+
+void scenarioProbe() {
+  std::printf("== probe: history transfers decided from segment epoch bounds (0.30.1)\n");
+  shim::formatFlash();
+  Model m;
+  check(bootStore(), "Store.begin() on a blank partition");
+  {
+    // A short log first: two segments, nothing wrapped.
+    bool ok = true;
+    for (uint32_t i = 0; i < 500 && ok; ++i) ok = logRow(m, 1790000000u + 60u * i);
+    check(ok, "500 rows logged");
+    const uint32_t last = m.rows.back();
+    const uint32_t wins[][2] = {{0, 0xFFFFFFFFu}, {last - 120, 0xFFFFFFFFu}, {last + 1, 0xFFFFFFFFu},
+                                {1790000000u + 60u * 300, 1790000000u + 60u * 360}};
+    bool all = true;
+    for (const auto &w : wins) all = all && sameRows(pumpSamples(w[0], w[1], true), expectedRows(m, w[0], w[1]));
+    check(all, "short log: every window gives exactly the rows a row-by-row filter gives");
+  }
+
+  // Wrap the ring, with the clock doing what clocks here do: two steps BACK (a
+  // phone sync correcting a fast oscillator), a burst of unsynced rows stamped
+  // 0, and a stretch of equal stamps (a boot loop).
+  bool ok = true;
+  uint32_t e = m.rows.back() + 60;
+  for (uint32_t i = 0; i < 10400 && ok; ++i) {
+    if (i == 3500) e -= 1800;
+    if (i == 8200) e -= 900;
+    uint32_t stamp = e;
+    if (i >= 6000 && i < 6040) stamp = 0;
+    if (i >= 7000 && i < 7030) stamp = 1790400000u;
+    ok = logRow(m, stamp);
+    e += 60;
+  }
+  check(ok, "10,400 more rows logged: the ring has wrapped");
+  check(Store.logRows() == store::kMaxLogRows, "the ring holds 10,000 rows");
+
+  const uint32_t last = m.rows.back();
+  std::vector<std::pair<uint32_t, uint32_t>> wins = {
+      {last - 120, 0xFFFFFFFFu},            // an incremental sync: the last two minutes
+      {last + 1, 0xFFFFFFFFu},              // nothing new
+      {0, 0xFFFFFFFFu},                     // everything, the unsynced rows included
+      {last - 6 * 3600, 0xFFFFFFFFu},       // the app's reboot lookback
+      {last - 3600 * 30, last - 3600 * 29}, // an hour in the middle
+      {1790400000u, 1790400000u},           // exactly the boot-loop stamp
+      {1, 1790400000u},                     // everything up to it, the unsynced rows excluded
+  };
+  uint32_t lcg = 12345;
+  for (int i = 0; i < 40; ++i) {   // and forty windows nobody chose
+    lcg = lcg * 1103515245u + 12345u;
+    const uint32_t a = m.rows[m.rows.size() - 1 - (lcg >> 8) % 10000];
+    lcg = lcg * 1103515245u + 12345u;
+    const uint32_t b = a + (lcg >> 8) % 40000;
+    wins.push_back({a, b});
+  }
+  bool exact = true, agree = true;
+  for (const auto &w : wins) {
+    const std::vector<uint32_t> want = expectedRows(m, w.first, w.second);
+    exact = exact && sameRows(pumpSamples(w.first, w.second, true), want);
+    agree = agree && pumpSamples(w.first, w.second, false).counted == want.size();
+  }
+  check(exact, "47 windows over a wrapped log with clock steps back: exactly the rows a row-by-row filter gives");
+  check(agree, "...and the 0.30.0 full scan counts the same rows (the model is right)");
+
+  const Xfer fast = pumpSamples(last - 120, 0xFFFFFFFFu, true);
+  const Xfer slow = pumpSamples(last - 120, 0xFFFFFFFFu, false);
+  note("incremental sync, Probe flash read: 0.30.0 %llu bytes, 0.30.1 %llu bytes",
+       (unsigned long long)slow.probeReadBytes, (unsigned long long)fast.probeReadBytes);
+  check(fast.probeReadBytes * 10 <= slow.probeReadBytes, "an incremental sync's Probe reads at least 10x less flash");
+
+  // A reboot: the bounds are rebuilt by load(), so the first sync is fast too.
+  const uint64_t b0 = shim::stats().readBytes;
+  check(bootStore(), "a reboot");
+  note("boot read %llu bytes of flash (bounds included)", (unsigned long long)(shim::stats().readBytes - b0));
+  bool afterBoot = true;
+  for (size_t i = 0; i < 7; ++i)
+    afterBoot = afterBoot && sameRows(pumpSamples(wins[i].first, wins[i].second, true),
+                                      expectedRows(m, wins[i].first, wins[i].second));
+  check(afterBoot, "after a reboot: the same exact rows");
+  const Xfer fastBoot = pumpSamples(last - 120, 0xFFFFFFFFu, true);
+  check(fastBoot.probeReadBytes * 10 <= slow.probeReadBytes, "...and the first sync after it is as fast");
+
+  // Rows logged between the Probe and the Send: the same rows, or a refusal - never a miscount.
+  {
+    const std::vector<uint32_t> want = expectedRows(m, last - 120, 0xFFFFFFFFu);
+    const Xfer x = pumpSamples(last - 120, 0xFFFFFFFFu, true, &m, logFive);
+    check(sameRows(x, want), "5 rows logged mid-transfer: the latched rows, exactly");
+  }
+  {
+    const uint32_t l2 = m.rows.back();
+    const std::vector<uint32_t> want = expectedRows(m, l2 - 120, 0xFFFFFFFFu);
+    const Xfer x = pumpSamples(l2 - 120, 0xFFFFFFFFu, true, &m, logFourHundred);
+    check(sameRows(x, want), "400 rows mid-transfer (a segment started, one dropped): the latched rows");
+  }
+  {
+    const std::vector<uint32_t> want = expectedRows(m, 0, 0xFFFFFFFFu);
+    const Xfer x = pumpSamples(0, 0xFFFFFFFFu, true, &m, logFive);
+    check(x.refused || sameRows(x, want), "the whole log with rows landing mid-transfer: refused or exact");
+  }
+
+  // An emptied log answers with nothing, and a refilled one from fresh bounds.
+  Store.clearLog();
+  const Xfer none = pumpSamples(0, 0xFFFFFFFFu, true);
+  check(!none.refused && none.counted == 0 && none.rows.empty(), "a cleared log: nothing, no refusal");
+  Model fresh;
+  ok = true;
+  for (uint32_t i = 0; i < 700 && ok; ++i) ok = logRow(fresh, 1791000000u + 60u * i);
+  check(ok && sameRows(pumpSamples(1791000000u + 60u * 650, 0xFFFFFFFFu, true),
+                       expectedRows(fresh, 1791000000u + 60u * 650, 0xFFFFFFFFu)),
+        "refilled after the clear: exact");
+}
+
 int main(int argc, char **argv) {
   std::signal(SIGFPE, onDivideByZero);
 #ifdef _WIN32
@@ -557,11 +753,11 @@ int main(int argc, char **argv) {
   const std::map<std::string, void (*)()> all = {
       {"board", scenarioBoard},   {"migrate", scenarioMigrate},   {"steady", scenarioSteady},
       {"powercut", scenarioPowercut}, {"full", scenarioFull},     {"rollback", scenarioRollback},
-      {"torn", scenarioTorn},
+      {"torn", scenarioTorn},     {"probe", scenarioProbe},
   };
   std::vector<std::string> run;
   for (int i = 1; i < argc; ++i) run.push_back(argv[i]);
-  if (run.empty()) run = {"board", "migrate", "steady", "full", "torn", "rollback", "powercut"};
+  if (run.empty()) run = {"board", "migrate", "steady", "full", "torn", "rollback", "probe", "powercut"};
   for (const auto &name : run) {
     auto it = all.find(name);
     if (it == all.end()) { std::printf("unknown scenario %s\n", name.c_str()); return 2; }
