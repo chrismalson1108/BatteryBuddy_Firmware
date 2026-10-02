@@ -2,7 +2,6 @@
 
 #include <ctype.h>
 #include <stdarg.h>
-#include <time.h>
 
 Log LOG;
 
@@ -22,14 +21,28 @@ void Log::section(const char *title) const {
   Serial.write(reinterpret_cast<const uint8_t *>(buf), (size_t)n);
 }
 
+// Days since 1970-01-01 to a civil date (Howard Hinnant's civil_from_days), so
+// Utc needs no libc time functions and formats identically on every target.
+static void civilFromDays(uint32_t days, unsigned *y, unsigned *m, unsigned *d) {
+  const uint32_t z = days + 719468;           // shift the epoch to 0000-03-01
+  const uint32_t era = z / 146097;
+  const uint32_t doe = z - era * 146097;      // [0, 146096]
+  const uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const uint32_t mp = (5 * doy + 2) / 153;
+  *d = doy - (153 * mp + 2) / 5 + 1;
+  *m = mp < 10 ? mp + 3 : mp - 9;
+  *y = yoe + era * 400 + (*m <= 2 ? 1 : 0);
+}
+
 void Log::one(Utc u) {
   if (u.epoch == 0) { Serial.print("never"); return; }
-  const time_t t = (time_t)u.epoch;
-  struct tm tm;
-  gmtime_r(&t, &tm);
-  char buf[64];   // 21 used; the compiler cannot bound struct tm's fields
-  snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d UTC",
-           tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+  unsigned y, m, d;
+  civilFromDays(u.epoch / 86400u, &y, &m, &d);
+  const uint32_t s = u.epoch % 86400u;
+  char buf[48];   // 21 used; the compiler cannot bound the fields
+  snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02lu:%02lu UTC", y, m, d,
+           (unsigned long)(s / 3600u), (unsigned long)(s / 60u % 60u));
   Serial.print(buf);
 }
 

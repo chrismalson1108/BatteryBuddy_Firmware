@@ -817,7 +817,10 @@ bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
     sum += raw_i_;
     ++got;
   }
-  if (got < n / 2) {
+  // ⚠️ `got == 0` SEPARATELY: for n == 1, n / 2 is 0 and `got < 0` is never
+  // true of an unsigned count, so one failed sample reached `sum / got` - an
+  // integer divide by zero, which on this core is a PANIC, not a NaN.
+  if (got == 0 || got < n / 2) {
     LOG("AdcSense: zeroCurrent got only", got, "of", n, "frames - not trusting it");
     return false;
   }

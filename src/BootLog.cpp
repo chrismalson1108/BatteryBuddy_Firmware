@@ -123,10 +123,14 @@ void summary(float socPct, bool socAnchored) {
   char t[112];
 
   if (Store.mounted()) {
-    snprintf(t, sizeof(t), "%u cranks, %lu log rows - %lu of %lu KB used", (unsigned)Store.crankCount(),
-             (unsigned long)Store.logRows(), (unsigned long)(LittleFS.usedBytes() / 1024),
-             (unsigned long)(LittleFS.totalBytes() / 1024));
-    row(b, Tag::Ok, "storage", t);
+    // [FAIL] when the next waveform would be refused - the board keeps running,
+    // but a crank's trace would not be kept (Store.cpp, haveRoom).
+    const uint32_t freeB = Store.freeBlocks();
+    const bool room = freeB >= flash::kWaveformWriteBlocks + flash::kReserveBlocks;
+    snprintf(t, sizeof(t), "%u waveforms, %u summaries, %lu log rows - %lu blocks free%s",
+             (unsigned)Store.crankCount(), (unsigned)Store.metaCount(), (unsigned long)Store.logRows(),
+             (unsigned long)freeB, room ? "" : ", TOO FEW for a waveform");
+    row(b, room ? Tag::Ok : Tag::Fail, "storage", t);
   } else {
     row(b, Tag::Fail, "storage", "LittleFS did not mount - nothing is being saved");
   }

@@ -72,7 +72,7 @@ class Log {
  private:
   // ---- format one value, picking a sensible representation for its type ----
   static void one(bool v)      { Serial.print(v ? "true" : "false"); }
-  static void one(Utc u);      // Log.cpp: needs <time.h>'s gmtime_r
+  static void one(Utc u);      // Log.cpp: a pure calendar, no libc time functions
   static void one(uint8_t v)   { Serial.print((unsigned)v); }  // plain print() would treat it as a char
   static void one(int8_t v)    { Serial.print((int)v); }
   static void one(Hex h) {

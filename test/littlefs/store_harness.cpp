@@ -1,0 +1,573 @@
+// The storage harness: the REAL src/Store.cpp, on the REAL littlefs the board
+// runs (test/third_party/littlefs, v2.9.1), over an emulated copy of the
+// board's 896 KB partition. scripts/run_host_tests.sh builds and runs it.
+//
+// ⚠️ WHY THIS EXISTS. On 2026-10-01 every crank on Luke's board ("Lukesmobile")
+// was followed by a PANIC: saveCrank rewrote the 395 KB crank ring to change
+// its 12-byte header, LittleFS ran out of free blocks doing it, and littlefs
+// v2.9.1's "No more free space" message divides by cfg->block_count, which
+// esp_littlefs leaves at 0 (lfs.c:689, fixed upstream in v2.9.2). Nothing on
+// the host could see that: the vector suites do not run a filesystem. This
+// does, with the board's configuration - including block_count = 0 at mount, so
+// running out of space here is the same integer divide by zero, and kills the
+// test the way it kills the board.
+//
+// Every scenario checks what Store SERVES against a model of what was written:
+// the newest twelve waveforms byte for byte, the newest 512 summaries in order,
+// the newest 10,000 log rows in order - across reboots, power cuts, migration
+// from the pre-0.30 layout, and a downgrade-then-upgrade.
+//
+//   store_harness [scenario...]     (no argument: all of them)
+
+#include <algorithm>
+#include <csignal>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <new>
+#include <string>
+#include <vector>
+
+#include "HarnessShim.h"
+#include "LittleFS.h"
+#include "Store.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace {
+
+int g_fails = 0;
+int g_checks = 0;
+
+void check(bool ok, const char *what) {
+  ++g_checks;
+  if (!ok) {
+    ++g_fails;
+    std::printf("    FAIL  %s\n", what);
+  }
+}
+
+void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void note(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  std::printf("    ");
+  std::vprintf(fmt, ap);
+  std::printf("\n");
+  va_end(ap);
+}
+
+void onDivideByZero(int) {
+  std::printf("\n    CRASH: integer divide by zero inside littlefs - on the board this is the\n"
+              "           lfs_alloc PANIC: LittleFS ran out of free blocks.\n");
+  std::fflush(stdout);
+  std::_Exit(70);
+}
+
+#ifdef _WIN32
+LONG WINAPI onSehFault(EXCEPTION_POINTERS *e) {
+  if (e->ExceptionRecord->ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO) onDivideByZero(SIGFPE);
+  std::printf("\n    CRASH: exception 0x%08lX\n", (unsigned long)e->ExceptionRecord->ExceptionCode);
+  std::fflush(stdout);
+  std::_Exit(71);
+}
+#endif
+
+// ---- the reference model -----------------------------------------------------
+
+uint32_t mix(uint32_t x) {
+  x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+  return x;
+}
+
+/** Crank #seq's record, the same bytes every time it is asked for. */
+void makeRecord(uint32_t seq, CrankRecord *r) {
+  memset(r, 0, sizeof(*r));
+  r->seq = seq;
+  r->epoch_s = 1790000000u + seq * 3600u;
+  r->points = kWaveformPoints;
+  r->flags = (uint16_t)(seq & 0x3F);
+  for (uint32_t i = 0; i < kWaveformPoints; ++i) {
+    const uint32_t h = mix(seq * 0x9E3779B9u + i);
+    r->wave[i].v_mv = (uint16_t)(9000 + (h & 0x0FFF));
+    r->wave[i].i_da = (int16_t)(h >> 16);
+  }
+}
+
+bool recordMatches(uint32_t seq, const CrankRecord &got) {
+  static CrankRecord *want = (CrankRecord *)malloc(sizeof(CrankRecord));
+  makeRecord(seq, want);
+  return memcmp(want, &got, sizeof(CrankRecord)) == 0;
+}
+
+/** The log row whose epoch is `e`: everything in it follows from e. */
+LogSample makeRow(uint32_t e) {
+  LogSample s{};
+  s.epoch_s = e;
+  s.v_mv = (uint16_t)(11000 + e % 2000);
+  s.i_da = (int16_t)((int32_t)(e % 300) - 150);
+  s.t_cc = 2450;
+  s.soc = 0xFFFF;
+  return s;
+}
+
+struct Model {
+  std::vector<uint32_t> metas;    // every seq whose SUMMARY is on flash, in order
+  std::vector<uint32_t> waves;    // every seq whose WAVEFORM was saved, in order
+  std::vector<uint32_t> rows;     // every log row's epoch, in order
+};
+
+CrankRecord *g_rec = (CrankRecord *)malloc(sizeof(CrankRecord));
+
+// ---- driving Store -----------------------------------------------------------
+
+void rebootStore() {
+  shim::reboot();
+  Store.~StoreClass();
+  new (&Store) StoreClass();
+}
+
+bool bootStore() {
+  rebootStore();
+  return Store.begin();
+}
+
+bool saveCrank(Model &m, uint32_t seq) {
+  makeRecord(seq, g_rec);
+  shim::setInCrank(true);
+  const bool ok = Store.saveCrank(*g_rec);
+  shim::setInCrank(false);
+  // The summary goes down first and can land without the waveform (a refusal,
+  // a cut): record what is actually on flash, not what was asked for.
+  CrankMeta newest{};
+  if (Store.metaCount() && Store.loadMeta(0, &newest) && newest.seq == seq) m.metas.push_back(seq);
+  if (Store.findSlotBySeq(seq) >= 0) m.waves.push_back(seq);
+  return ok;
+}
+
+/** One log row through poll(), stamped with epoch `e`. Returns whether it landed. */
+bool logRow(Model &m, uint32_t e) {
+  const uint32_t before = Store.logRows();
+  const LogSample want = makeRow(e);
+  shim::setEpoch(e);
+  shim::setSampler(want.v_mv / 1000.0f, want.i_da / 10.0f);
+  shim::advanceMs(60001);
+  Store.poll();
+  // A full ring keeps logRows() at 10,000; the newest row is the evidence.
+  LogSample last{};
+  const uint32_t n = Store.logRows();
+  const bool landed = n > 0 && Store.readLog(n - 1, &last, 1) == 1 && last.epoch_s == e
+                      && (n > before || n == store::kMaxLogRows);
+  if (landed) m.rows.push_back(e);
+  return landed;
+}
+
+// ---- verifying what Store serves ----------------------------------------------
+
+void verify(const Model &m, const char *when) {
+  char what[200];
+  // Waveforms: the newest twelve seqs, newest first, byte for byte.
+  std::vector<uint32_t> want(m.waves.end() - std::min<size_t>(m.waves.size(), kMaxCranksOnDisk),
+                             m.waves.end());
+  uint32_t order[kMaxCranksOnDisk];
+  const uint8_t n = Store.slotOrder(order);
+  snprintf(what, sizeof(what), "%s: %u waveforms on flash, want %u", when, n, (unsigned)want.size());
+  check(n == want.size() && Store.crankCount() == want.size(), what);
+  bool bytes = n == want.size();
+  for (uint8_t i = 0; bytes && i < n; ++i) {
+    const uint32_t seq = want[want.size() - 1 - i];
+    bytes = Store.loadCrankBySlot(order[i], g_rec) && recordMatches(seq, *g_rec)
+            && Store.findSlotBySeq(seq) == (int)order[i];
+  }
+  snprintf(what, sizeof(what), "%s: every waveform served byte-for-byte, newest first", when);
+  check(bytes, what);
+  if (!want.empty()) {
+    snprintf(what, sizeof(what), "%s: highestCrankSeq is the newest saved", when);
+    check(Store.highestCrankSeq() == want.back(), what);
+  }
+
+  // Summaries: the newest 512, newest first.
+  const size_t wantMeta = std::min<size_t>(m.metas.size(), kMaxCrankMetas);
+  snprintf(what, sizeof(what), "%s: %u summaries, want %u", when, Store.metaCount(), (unsigned)wantMeta);
+  check(Store.metaCount() == wantMeta, what);
+  bool metas = true;
+  for (size_t i = 0; metas && i < wantMeta; ++i) {
+    CrankMeta cm{};
+    metas = Store.loadMeta((uint16_t)i, &cm) && cm.seq == m.metas[m.metas.size() - 1 - i];
+  }
+  snprintf(what, sizeof(what), "%s: every summary in order", when);
+  check(metas, what);
+
+  // The log: the newest 10,000 rows, oldest first, every field.
+  const size_t wantRows = std::min<size_t>(m.rows.size(), store::kMaxLogRows);
+  snprintf(what, sizeof(what), "%s: %lu log rows, want %u", when, (unsigned long)Store.logRows(),
+           (unsigned)wantRows);
+  check(Store.logRows() == wantRows, what);
+  std::vector<LogSample> buf(64);
+  bool rows = true;
+  size_t first = m.rows.size() - wantRows;
+  for (uint32_t r = 0; rows && r < wantRows;) {
+    const uint16_t got = Store.readLog(r, buf.data(), 64);
+    if (!got) { rows = false; break; }
+    for (uint16_t k = 0; rows && k < got; ++k) {
+      const LogSample w = makeRow(m.rows[first + r + k]);
+      rows = memcmp(&w, &buf[k], sizeof(LogSample)) == 0;
+    }
+    r += got;
+  }
+  snprintf(what, sizeof(what), "%s: every log row in order, every field", when);
+  check(rows, what);
+}
+
+// ---- the legacy (pre-0.30) layout, as a board carries it today ----------------
+//
+// Three ring files, each a 12-byte header {magic, head, used} then fixed-size
+// slots. The magics are Store.cpp's, folded with the struct sizes.
+struct RingHeader { uint32_t magic, head, used; };
+constexpr uint32_t kLegacyCrankMagic = (0x424243524e4bULL & 0xFFFFFFFF) ^ (uint32_t)sizeof(CrankRecord);
+constexpr uint32_t kLegacyMetaMagic  = 0x4d455441u ^ (uint32_t)sizeof(CrankMeta);
+constexpr uint32_t kLegacyLogMagic   = 0x424c4f47;
+
+/** Legacy files holding `m`'s newest data, written the way the old Store left them. */
+void writeLegacy(const Model &m, uint32_t logHead, uint32_t metaHead) {
+  // cranks.bin: newest twelve, slot by slot in save order from slot 0.
+  {
+    const size_t n = std::min<size_t>(m.waves.size(), kMaxCranksOnDisk);
+    std::vector<uint8_t> f(sizeof(RingHeader) + n * sizeof(CrankRecord));
+    RingHeader h{kLegacyCrankMagic, (uint32_t)(n % kMaxCranksOnDisk), (uint32_t)n};
+    memcpy(f.data(), &h, sizeof(h));
+    for (size_t i = 0; i < n; ++i) {
+      makeRecord(m.waves[m.waves.size() - n + i], g_rec);
+      memcpy(&f[sizeof(h) + i * sizeof(CrankRecord)], g_rec, sizeof(CrankRecord));
+    }
+    if (n) shim::writeWholeFile("/cranks.bin", f.data(), f.size());
+  }
+  // crankmeta.bin: a ring of 512, oldest at (head - used).
+  {
+    const uint32_t used = (uint32_t)std::min<size_t>(m.metas.size(), kMaxCrankMetas);
+    const uint32_t slots = used < kMaxCrankMetas ? used : kMaxCrankMetas;
+    const uint32_t head = used < kMaxCrankMetas ? used : metaHead % kMaxCrankMetas;
+    std::vector<uint8_t> f(sizeof(RingHeader) + slots * sizeof(CrankMeta), 0);
+    RingHeader h{kLegacyMetaMagic, head % kMaxCrankMetas, used};
+    memcpy(f.data(), &h, sizeof(h));
+    for (uint32_t k = 0; k < used; ++k) {
+      const uint32_t slot = (head + kMaxCrankMetas - used + k) % kMaxCrankMetas;
+      makeRecord(m.metas[m.metas.size() - used + k], g_rec);
+      memcpy(&f[sizeof(h) + slot * sizeof(CrankMeta)], g_rec, sizeof(CrankMeta));
+    }
+    if (used) shim::writeWholeFile("/crankmeta.bin", f.data(), f.size());
+  }
+  // log.bin: a ring of 10,000, oldest at (head - used).
+  {
+    const uint32_t cap = store::kMaxLogRows;
+    const uint32_t used = (uint32_t)std::min<size_t>(m.rows.size(), cap);
+    const uint32_t slots = used < cap ? used : cap;
+    const uint32_t head = used < cap ? used : logHead % cap;
+    std::vector<uint8_t> f(sizeof(RingHeader) + slots * sizeof(LogSample), 0);
+    RingHeader h{kLegacyLogMagic, head % cap, used};
+    memcpy(f.data(), &h, sizeof(h));
+    for (uint32_t k = 0; k < used; ++k) {
+      const uint32_t slot = (head + cap - used + k) % cap;
+      const LogSample s = makeRow(m.rows[m.rows.size() - used + k]);
+      memcpy(&f[sizeof(h) + slot * sizeof(LogSample)], &s, sizeof(s));
+    }
+    if (used) shim::writeWholeFile("/log.bin", f.data(), f.size());
+  }
+}
+
+/** The board on 2026-10-01: twelve cranks, a full wrapped log, 40 summaries. */
+Model boardModel() {
+  Model m;
+  for (uint32_t s = 1; s <= 40; ++s) { m.metas.push_back(s); m.waves.push_back(s); }
+  for (uint32_t r = 0; r < 13127; ++r) m.rows.push_back(1789000000u + r * 60u);
+  return m;
+}
+
+void legacyBoard(const Model &m) {
+  shim::formatFlash();
+  if (!LittleFS.begin(false)) { check(false, "format and mount"); return; }
+  writeLegacy(m, 13127 % store::kMaxLogRows, 40);
+  LittleFS.end();
+}
+
+bool exists(const char *p) { return LittleFS.exists(p); }
+
+// =============================================================================
+//  Scenarios
+// =============================================================================
+
+/** The board's state today, then one more crank. The pre-0.30 Store dies here. */
+void scenarioBoard() {
+  std::printf("== board: Lukesmobile's flash on 2026-10-01, then a crank\n");
+  Model m = boardModel();
+  legacyBoard(m);
+  rebootStore();
+  LittleFS.begin(false);
+  note("legacy layout: %u of %u blocks free (the board reported 528 of 896 KB used)",
+       shim::freeBlocks(), shim::kBlockCount);
+  LittleFS.end();
+  check(bootStore(), "Store.begin() on the board's flash");
+  check(saveCrank(m, 41), "crank #41 saved");
+  verify(m, "after the crank");
+  note("%u blocks free afterwards", shim::freeBlocks());
+}
+
+/** Migration: everything the old layout held comes through, the old files go. */
+void scenarioMigrate() {
+  std::printf("== migrate: pre-0.30 rings -> per-slot waveforms and segment rings\n");
+  Model m = boardModel();
+  legacyBoard(m);
+  shim::resetStats();
+  shim::serialClear();
+  const uint32_t errs = shim::coreErrors();
+  check(bootStore(), "Store.begin() migrates");
+  verify(m, "after migration");
+  check(!exists("/cranks.bin") && !exists("/log.bin") && !exists("/crankmeta.bin"),
+        "the legacy files are gone");
+  check(shim::coreErrors() == errs, "no core error lines during the migration");
+  note("migration: %llu erases, %u blocks free after",
+       (unsigned long long)shim::stats().erases, shim::freeBlocks());
+  check(bootStore(), "a second boot");
+  verify(m, "after a second boot");
+}
+
+/** Months of a parked car: rows every minute, a few cranks a day, reboots. */
+void scenarioSteady() {
+  std::printf("== steady: 60 days of logging, 3 cranks a day, a reboot a day\n");
+  shim::formatFlash();
+  Model m;
+  check(bootStore(), "Store.begin() on a blank partition");
+  shim::resetStats();
+  const uint32_t errs = shim::coreErrors();
+  uint32_t e = 1790000000u, seq = 0;
+  uint64_t rowErases = 0, crankErases = 0, rowsTimed = 0, cranksTimed = 0;
+  uint32_t minFree = shim::kBlockCount;
+  bool allLanded = true;
+  for (int day = 0; day < 60; ++day) {
+    for (int i = 0; i < 1440; ++i) {
+      const uint64_t before = shim::stats().erases;
+      allLanded &= logRow(m, e += 60);
+      rowErases += shim::stats().erases - before;
+      ++rowsTimed;
+      if (i % 480 == 240) {
+        const uint64_t b2 = shim::stats().erases;
+        allLanded &= saveCrank(m, ++seq);
+        crankErases += shim::stats().erases - b2;
+        ++cranksTimed;
+        const uint32_t f = shim::freeBlocks();
+        if (f < minFree) minFree = f;
+      }
+    }
+    if (day % 7 == 6) verify(m, "weekly check");
+    check(bootStore(), "daily reboot");
+  }
+  check(allLanded, "every row and every crank landed");
+  verify(m, "after 60 days");
+  check(shim::coreErrors() == errs, "no core error lines in 60 days");
+  const double perRow = (double)rowErases / (double)rowsTimed;
+  const double perCrank = (double)crankErases / (double)cranksTimed;
+  note("%.2f erases per log row, %.1f per crank, worst block erased %u times, %u blocks free at the lowest",
+       perRow, perCrank, shim::stats().maxBlockErases, minFree);
+  check(perRow < 2.0, "under 2 block erases per log row (the old layout: ~45)");
+  check(perCrank < 16.0, "under 16 block erases per crank (the old layout: ~110-200)");
+  // 100,000 cycles is the usual NOR rating. Extrapolate the worst block's wear.
+  const double years = 100000.0 / ((double)shim::stats().maxBlockErases / 60.0) / 365.0;
+  note("at this rate the most-worn block reaches 100k cycles in %.0f years", years);
+  check(years > 10.0, "the most-worn block lasts more than ten years at one row a minute");
+}
+
+/** Power lost at every Nth flash operation of a migration, then of normal use. */
+void scenarioPowercut() {
+  std::printf("== powercut: power lost mid-migration and mid-write, at many points\n");
+  Model m = boardModel();
+  legacyBoard(m);
+  const std::vector<uint8_t> legacy = shim::image();
+  // How long is a clean migration, in flash operations?
+  shim::resetStats();
+  check(bootStore(), "a clean migration, to size the sweep");
+  const uint64_t total = shim::flashOps();
+  const uint64_t step = total / 97 + 1;
+  int trials = 0, survived = 0, fired = 0;
+  for (uint64_t cut = 1; cut < total; cut += step) {
+    shim::setImage(legacy);
+    shim::resetStats();
+    rebootStore();
+    if (setjmp(shim::cutPoint()) == 0) {
+      shim::armCut(cut);
+      Store.begin();
+      shim::disarmCut();
+    } else {
+      ++fired;   // the power really did go, part-way through
+    }
+    shim::disarmCut();
+    ++trials;
+    // Power back: an uninterrupted boot must finish the job with nothing lost.
+    const int before = g_fails;
+    if (!bootStore()) { check(false, "boot after the cut"); continue; }
+    char when[64];
+    snprintf(when, sizeof(when), "cut at op %llu of %llu", (unsigned long long)cut,
+             (unsigned long long)total);
+    verify(m, when);
+    if (g_fails == before) ++survived;
+  }
+  note("%d of %d cut points: migration resumed and every crank, summary and row survived",
+       survived, trials);
+  check(fired == trials && trials > 50, "every armed cut fired mid-migration (a cut that never fires proves nothing)");
+
+  // Normal use: cut inside crank saves and row writes.
+  shim::setImage(legacy);
+  check(bootStore(), "migrated baseline");
+  std::vector<uint8_t> base = shim::image();
+  int useTrials = 0, useOk = 0, useFired = 0;
+  for (int t = 0; t < 120; ++t) {
+    const bool crank = (t % 2) == 0;
+    const uint32_t seq = 1000 + (uint32_t)t, epoch = 1800000000u + (uint32_t)t * 60;
+    // Size the operation on a scratch run, then rerun it from the same image
+    // with the power cut part-way through - a different point each trial.
+    shim::setImage(base);
+    check(bootStore(), "boot the baseline");
+    Model sizing = m;
+    shim::resetStats();
+    if (crank) saveCrank(sizing, seq); else logRow(sizing, epoch);
+    const uint64_t ops = shim::flashOps();
+    shim::setImage(base);
+    check(bootStore(), "boot the baseline again");
+    const uint64_t cut = 1 + (ops * (uint64_t)(t / 2 + 1)) / 61;
+    shim::resetStats();
+    Model scratchModel = m;
+    if (setjmp(shim::cutPoint()) == 0) {
+      shim::armCut(cut);
+      if (crank) saveCrank(scratchModel, seq); else logRow(scratchModel, epoch);
+    } else {
+      ++useFired;
+    }
+    shim::disarmCut();
+    ++useTrials;
+    // Power back. Each piece either landed whole or not at all, and the
+    // summary never lands after its waveform. Nothing else may have moved.
+    const int f0 = g_fails;
+    check(bootStore(), "boot after a mid-write cut");
+    Model after = m;
+    if (crank) {
+      CrankMeta newest{};
+      const bool meta = Store.metaCount() && Store.loadMeta(0, &newest) && newest.seq == seq;
+      const bool wave = Store.findSlotBySeq(seq) >= 0;
+      check(!wave || meta, "a waveform is never on flash without its summary");
+      if (meta) after.metas.push_back(seq);
+      if (wave) after.waves.push_back(seq);
+    } else {
+      LogSample s{};
+      const uint32_t n = Store.logRows();
+      if (n && Store.readLog(n - 1, &s, 1) == 1 && s.epoch_s == epoch) after.rows.push_back(epoch);
+    }
+    verify(after, crank ? "after a cut inside saveCrank" : "after a cut inside a row write");
+    if (g_fails == f0) ++useOk;
+  }
+  note("%d of %d cuts inside saves and row writes: all-or-nothing, nothing else disturbed", useOk, useTrials);
+  check(useFired == useTrials, "every armed cut fired inside the save or the row write");
+}
+
+/** A nearly full partition: Store refuses the write, it does not crash. */
+void scenarioFull() {
+  std::printf("== full: a partition with almost nothing free\n");
+  shim::formatFlash();
+  Model m;
+  check(bootStore(), "blank partition");
+  for (uint32_t s = 1; s <= 12; ++s) saveCrank(m, s);
+  for (uint32_t r = 0; r < 500; ++r) logRow(m, 1790000000u + r * 60);
+  // Something else fills the flash - a stray file, a future feature.
+  std::vector<uint8_t> junk(4096, 0x5A);
+  uint32_t junkFiles = 0;
+  while (shim::freeBlocks() > 12) {
+    char p[32];
+    snprintf(p, sizeof(p), "/junk%u", junkFiles++);
+    shim::writeWholeFile(p, junk.data(), junk.size());
+  }
+  note("%u blocks free after the filler", shim::freeBlocks());
+  check(bootStore(), "boot with the filler present");
+  const bool saved = saveCrank(m, 13);
+  check(!saved, "a waveform that does not fit is REFUSED, not attempted");
+  check(Store.metaCount() == 13 || Store.metaCount() == 12, "the summary path still behaves");
+  for (int i = 0; i < 200; ++i) logRow(m, 1800000000u + i * 60);
+  note("%u blocks free at the end; the board is still running", shim::freeBlocks());
+  for (uint32_t i = 0; i < junkFiles; ++i) {
+    char p[32];
+    snprintf(p, sizeof(p), "/junk%u", i);
+    LittleFS.remove(p);
+  }
+  check(saveCrank(m, 14), "with the space back, waveforms save again");
+}
+
+/** A segment that ends in part of a record must not wedge the ring. */
+void scenarioTorn() {
+  std::printf("== torn: the newest log segment ends in half a row\n");
+  shim::formatFlash();
+  Model m;
+  check(bootStore(), "blank partition");
+  for (uint32_t r = 0; r < 500; ++r) logRow(m, 1790000000u + r * 60);
+  // Find the segment holding the newest row (row 499 -> segment 1) and add 5
+  // bytes - less than a 12-byte row - straight through littlefs.
+  lfs_file_t f;
+  check(lfs_file_open(shim::lfs(), &f, "/log/01", LFS_O_WRONLY | LFS_O_APPEND) == 0, "open the newest segment");
+  const uint8_t junk[5] = {1, 2, 3, 4, 5};
+  lfs_file_write(shim::lfs(), &f, junk, sizeof(junk));
+  lfs_file_close(shim::lfs(), &f);
+  check(bootStore(), "boot over the torn segment");
+  verify(m, "after the boot (the half row is not served)");
+  bool landed = true;
+  for (uint32_t r = 0; r < 400; ++r) landed &= logRow(m, 1795000000u + r * 60);
+  check(landed, "rows keep landing after the repair");
+  verify(m, "after 400 more rows");
+}
+
+/** 0.30 migrates, gets rolled back to 0.29.x, which writes its own rings, then 0.30 again. */
+void scenarioRollback() {
+  std::printf("== rollback: migrated, downgraded, written by the old firmware, upgraded again\n");
+  Model m = boardModel();
+  legacyBoard(m);
+  check(bootStore(), "first upgrade migrates");
+  check(Store.seqFloor() >= 40, "the migration leaves an NVS seq floor (0.29.x then numbers above it)");
+  // 0.29.x after the rollback sees no legacy files, starts empty rings, and -
+  // seeded from the floor - records cranks 41..43 and 600 rows.
+  Model older = m;
+  Model newer;
+  for (uint32_t s = 41; s <= 43; ++s) { newer.metas.push_back(s); newer.waves.push_back(s); }
+  for (uint32_t r = 0; r < 600; ++r) newer.rows.push_back(1795000000u + r * 60u);
+  LittleFS.begin(false);
+  writeLegacy(newer, 600, 3);
+  LittleFS.end();
+  check(bootStore(), "upgrade again");
+  for (uint32_t s : newer.metas) older.metas.push_back(s);
+  for (uint32_t s : newer.waves) older.waves.push_back(s);
+  for (uint32_t r : newer.rows) older.rows.push_back(r);
+  verify(older, "after the re-upgrade (both eras, in order)");
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  std::signal(SIGFPE, onDivideByZero);
+#ifdef _WIN32
+  SetUnhandledExceptionFilter(onSehFault);
+#endif
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  const std::map<std::string, void (*)()> all = {
+      {"board", scenarioBoard},   {"migrate", scenarioMigrate},   {"steady", scenarioSteady},
+      {"powercut", scenarioPowercut}, {"full", scenarioFull},     {"rollback", scenarioRollback},
+      {"torn", scenarioTorn},
+  };
+  std::vector<std::string> run;
+  for (int i = 1; i < argc; ++i) run.push_back(argv[i]);
+  if (run.empty()) run = {"board", "migrate", "steady", "full", "torn", "rollback", "powercut"};
+  for (const auto &name : run) {
+    auto it = all.find(name);
+    if (it == all.end()) { std::printf("unknown scenario %s\n", name.c_str()); return 2; }
+    it->second();
+  }
+  std::printf("\n%s (%d checks, %d failed)\n", g_fails ? "STORAGE HARNESS: FAIL" : "STORAGE HARNESS: PASS",
+              g_checks, g_fails);
+  return g_fails ? 1 : 0;
+}

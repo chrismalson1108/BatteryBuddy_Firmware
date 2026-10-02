@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Run every host-side test: the C++ vector suites, the Python script tests, and
-# a C++11 syntax check over the pure headers.  scripts/run_host_tests.sh
+# Run every host-side test: the C++ vector suites, the Python script tests, a
+# C++11 syntax check over the pure headers, and the LittleFS storage harness.
+#   scripts/run_host_tests.sh
 #
 # This is the gate CLAUDE.md names and CI runs on every pull request and before
-# every publish.  It needs only g++ and python3 - no PlatformIO, no board.
+# every publish.  It needs only g++, gcc and python3 - no PlatformIO, no board.
 #
 # !! IT RUNS FROM THE REPO ROOT, WHATEVER DIRECTORY YOU CALL IT FROM. The Python
 # tests assume root-relative paths, and `python3 -m unittest discover` fails on
@@ -21,6 +22,7 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 2
 CXX="${CXX:-g++}"
+CC="${CC:-gcc}"
 export PYTHONDONTWRITEBYTECODE=1
 
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/bb-host-tests.XXXXXX")"
@@ -30,7 +32,7 @@ failed=0
 ran=0
 fail() { echo "  FAIL $1"; failed=$((failed + 1)); }
 
-echo "== [1/4] C++ vector suites (gnu++17, host)"
+echo "== [1/5] C++ vector suites (gnu++17, host)"
 for f in test/*_vectors.cpp; do
   [ -e "$f" ] || continue
   name="$(basename "$f" .cpp)"
@@ -51,7 +53,7 @@ for f in test/*_vectors.cpp; do
 done
 [ "$ran" -gt 0 ] || { echo "  FAIL no test/*_vectors.cpp found - wrong directory?"; failed=$((failed + 1)); }
 
-echo "== [2/4] AddressSanitizer pass (only suites that parse stored bytes)"
+echo "== [2/5] AddressSanitizer pass (only suites that parse stored bytes)"
 # The crank-record migration reads a struct from flash bytes; an out-of-bounds
 # read there is invisible to a plain build. Skipped until that suite exists.
 if [ -e test/crankmigrate_vectors.cpp ]; then
@@ -67,7 +69,7 @@ else
   echo "  skipped: test/crankmigrate_vectors.cpp does not exist"
 fi
 
-echo "== [3/4] Python script tests (run as scripts, from the repo root)"
+echo "== [3/5] Python script tests (run as scripts, from the repo root)"
 for t in scripts/test_*.py; do
   [ -e "$t" ] || continue
   if python3 "$t" >"$OUT/py.out" 2>&1; then
@@ -77,7 +79,7 @@ for t in scripts/test_*.py; do
   fi
 done
 
-echo "== [4/4] pure headers compile as gnu++11 (the board's standard)"
+echo "== [4/5] pure headers compile as gnu++11 (the board's standard)"
 # Each header is included by a one-line translation unit rather than compiled
 # directly, because g++ warns about #pragma once in a main file. Headers that do
 # not exist yet are skipped, so this list can run ahead of the code.
@@ -87,6 +89,7 @@ for h in src/Estimate.h src/OcvWindows.h src/RestWindow.h src/VoltScale.h \
          src/CrankRecord.h src/CrankGate.h src/CrankAnalysis.h \
          src/StorePolicy.h src/ClockMath.h src/OtaPolicy.h src/Crc32.h \
          src/LogSample.h src/LogCodec.h src/CrankLayouts.h src/CrashReport.h src/SocStore.h src/ZeroGuard.h \
+         src/FlashLayout.h \
          lib/Ble/src/BleWire.h lib/Ble/src/Opcodes.h lib/Ble/src/BulkStage.h; do
   [ -e "$h" ] || continue
   n11=$((n11 + 1))
@@ -98,6 +101,32 @@ for h in src/Estimate.h src/OcvWindows.h src/RestWindow.h src/VoltScale.h \
   fi
 done
 [ "$n11" -gt 0 ] || { echo "  FAIL no pure header found"; failed=$((failed + 1)); }
+
+echo "== [5/5] the storage harness: src/Store.cpp on the board's littlefs (test/littlefs)"
+# !! THE ONE TEST THAT RUNS A FILESYSTEM. Every other suite is pure; this builds
+# the real Store.cpp against host shims and the vendored littlefs v2.9.1 - the
+# version the board's core bundles, bug and all - on an emulated copy of the
+# 896 KB partition, and runs the board's own state, migration, months of use,
+# power cuts and a full partition. Running out of space there is the same
+# integer divide by zero that PANICked the board (FlashLayout.h), so a layout
+# change that can exhaust the flash fails here before it reaches a car.
+if [ -e test/littlefs/build.sh ]; then
+  if CXX="$CXX" CC="$CC" bash test/littlefs/build.sh "$OUT/storefs" >"$OUT/storefs.build" 2>&1; then
+    if grep -q 'warning:' "$OUT/storefs.build"; then
+      echo "  WARN storage harness build"; grep 'warning:' "$OUT/storefs.build" | head -5 | sed 's/^/    /'
+    fi
+    if "$OUT/storefs/store_harness" >"$OUT/storefs.run" 2>&1; then
+      echo "  PASS store_harness - $(tail -1 "$OUT/storefs.run")"
+      grep -E '^    [0-9]' "$OUT/storefs.run"
+    else
+      fail "store_harness"; tail -25 "$OUT/storefs.run" | sed 's/^/    /'
+    fi
+  else
+    fail "store_harness (build)"; sed -n '1,25p' "$OUT/storefs.build" | sed 's/^/    /'
+  fi
+else
+  echo "  skipped: test/littlefs/build.sh does not exist"
+fi
 
 echo
 if [ "$failed" -eq 0 ]; then

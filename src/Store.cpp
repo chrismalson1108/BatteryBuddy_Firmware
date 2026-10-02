@@ -1,9 +1,17 @@
 // Store - crank records and the slow log on LittleFS (see Store.h).
+//
+// ⚠️ THE LAYOUT IS FlashLayout.h's, AND SO IS THE REASON FOR IT. Read the note
+// at the top of that file before changing how anything here touches the flash:
+// on this core, LittleFS running out of free blocks is not an error Store gets
+// back, it is a PANIC (littlefs v2.9.1, lfs.c:689). Every write below that can
+// need a new block asks haveRoom() first, and none copies more than one small
+// file. test/littlefs/store_harness.cpp runs this file on the real littlefs.
 
 #include "Store.h"
 #include "Ota.h"
 #include "CrankSlots.h"
 #include "CrankLayouts.h"
+#include "FsOps.h"
 #include "LogCodec.h"
 #include "Clock.h"
 
@@ -19,54 +27,44 @@ StoreClass Store;
 
 namespace {
 
-const char *const kRule    = "----------------------------------------";
-const char *const kCrankFs = "/cranks.bin";
-const char *const kLogFs   = "/log.bin";
-// The crank HISTORY: summaries only, so months of them fit where a dozen
-// waveforms do. See the note on Store::metaCount().
-const char *const kMetaFs  = "/crankmeta.bin";
+const char *const kRule = "----------------------------------------";
 
-// Ring bounds. A log that can grow without limit fills the partition and then
-// fails silently at the worst possible moment, so both files wrap. The log's
-// bound lives in StorePolicy.h now, where the base-row latch helpers the
-// samples pump uses are vector-tested against the same number.
-constexpr uint32_t kMaxLogRows      = store::kMaxLogRows;
+// ---- the layout (FlashLayout.h) ---------------------------------------------
+const char *const kWaveDir = "/crank";      // /crank/00 .. /crank/11, one waveform each
+const char *const kWaveTmp = "/crank/tmp";  // a waveform being written; renamed over its slot
+const char *const kLogDir  = "/log";        // /log/00 .. /log/30
+const char *const kMetaDir = "/meta";       // /meta/00 .. /meta/13
+// A migration in progress: the ring's total before it began, so a reset part
+// way through is undone rather than appended twice (migrateLegacyRing).
+const char *const kLogMig  = "/log/mig";
+const char *const kMetaMig = "/meta/mig";
 
-// Both files are ring buffers with a tiny header so the wrap position survives
-// a reboot. Without the header, "which record is newest" would have to be
-// inferred from timestamps that are zero until the app syncs the clock.
-struct RingHeader {
+// ⚠️ EVERY MAGIC FOLDS IN ITS STRUCT'S SIZE. The files hold structs as raw
+// bytes, so ANY change to a layout makes what is on flash garbage that still
+// parses. Folding the size in makes a struct change invalidate the files
+// instead of relying on whoever edits the struct to bump a constant here.
+constexpr uint32_t kWaveMagic    = 0x57415645u ^ (uint32_t)sizeof(CrankRecord);   // "WAVE"
+constexpr uint32_t kLogSegMagic  = 0x4c4f4753u ^ (uint32_t)sizeof(LogSample);     // "LOGS"
+constexpr uint32_t kMetaSegMagic = 0x4d455453u ^ (uint32_t)sizeof(CrankMeta);     // "METS"
+
+// ---- the pre-0.30 layout, read once by the migration -------------------------
+// Three ring files, each a 12-byte header at offset 0 then fixed-size slots.
+const char *const kLegacyCrankFs  = "/cranks.bin";
+const char *const kLegacyCrankTmp = "/cranks.mig";   // left by a 0.2x migration whose rename failed
+const char *const kLegacyLogFs    = "/log.bin";
+const char *const kLegacyMetaFs   = "/crankmeta.bin";
+struct LegacyHeader {
   uint32_t magic;
   uint32_t head;      // next slot to write
   uint32_t used;      // how many slots hold data
 };
-// ⚠️ THE MAGIC CARRIES sizeof(CrankRecord) ON PURPOSE. The ring stores the
-// struct as raw bytes, so ANY change to its layout makes every record already
-// on flash garbage - and the failure is silent: the old bytes still parse, they
-// just mean something else. Folding the size in means a struct change
-// invalidates the ring automatically instead of relying on whoever edits
-// Sampler.h remembering to bump a constant here. Adding epoch_s is exactly that
-// change, and this is what stops the records written before it from being read
-// back with their fields shifted.
-constexpr uint32_t kCrankMagic =
-    (0x424243524e4bULL & 0xFFFFFFFF) ^ (uint32_t)sizeof(CrankRecord);
-// Same discipline as kCrankMagic: the magic carries the struct size, so any
-// change to CrankMeta's layout invalidates the ring rather than reinterpreting
-// old bytes under a new meaning.
-constexpr uint32_t kMetaMagic = 0x4d455441u ^ (uint32_t)sizeof(CrankMeta);
-// ⚠️ VALUE-IDENTICAL TO THE IMPLICIT TRUNCATION THIS REPLACES. "BBLOG" is five
-// bytes and does not fit a uint32_t; the compiler was silently keeping the low
-// four (0x424c4f47) and warning about it. Writing the masked value out changes
-// nothing on disk - existing log rings stay readable - and stops a real
-// overflow warning from being lost in the noise of an expected one.
-constexpr uint32_t kLogMagic   = 0x424c4f47;   // low 32 bits of "BBLOG"
+constexpr uint32_t kLegacyCrankMagic = (0x424243524e4bULL & 0xFFFFFFFF) ^ (uint32_t)sizeof(CrankRecord);
+constexpr uint32_t kLegacyMetaMagic  = 0x4d455441u ^ (uint32_t)sizeof(CrankMeta);
+constexpr uint32_t kLegacyLogMagic   = 0x424c4f47;   // low 32 bits of "BBLOG"
+// The v1-v4 crank layouts and their conversions live in CrankLayouts.h.
 
-// The old layouts, their magics and the per-record conversions live in
-// CrankLayouts.h, where the host can run them under AddressSanitizer - see the
-// note at the top of that file for the 31 KB over-read that lived here.
-const char *const kCrankTmp = "/cranks.mig";
-
-bool readHeader(const char *path, RingHeader *h, uint32_t magic) {
+bool readLegacyHeader(const char *path, LegacyHeader *h, uint32_t magic) {
+  if (!LittleFS.exists(path)) return false;
   File f = LittleFS.open(path, "r");
   if (!f) return false;
   const bool ok = (f.read((uint8_t *)h, sizeof(*h)) == sizeof(*h)) && h->magic == magic;
@@ -74,15 +72,237 @@ bool readHeader(const char *path, RingHeader *h, uint32_t magic) {
   return ok;
 }
 
-bool writeHeader(const char *path, const RingHeader &h) {
-  File f = LittleFS.open(path, "r+");
-  if (!f) f = LittleFS.open(path, "w+");
-  if (!f) return false;
-  f.seek(0);
-  const bool ok = f.write((const uint8_t *)&h, sizeof(h)) == sizeof(h);
-  f.close();
-  return ok;
+// ---- space -----------------------------------------------------------------------
+uint32_t fsFreeBlocks() {
+  const size_t total = LittleFS.totalBytes();
+  const size_t used  = LittleFS.usedBytes();
+  return used >= total ? 0 : (uint32_t)((total - used) / flash::kBlockBytes);
 }
+
+/**
+ * Is there room for a write that needs `blocks` new blocks, leaving the
+ * reserve littlefs itself needs? ⚠️ ASKED BEFORE EVERY WRITE THAT CAN GROW
+ * THE FILESYSTEM, BECAUSE THE ALTERNATIVE IS A PANIC: littlefs v2.9.1 divides by
+ * zero formatting "No more free space" (FlashLayout.h). A refusal costs a row or
+ * a waveform and says so; running out costs the board.
+ */
+bool haveRoom(uint32_t blocks) { return fsFreeBlocks() >= blocks + flash::kReserveBlocks; }
+
+void ensureDir(const char *path) {
+  if (!LittleFS.exists(path)) LittleFS.mkdir(path);
+}
+
+// ---- the segment rings: the summaries and the slow log -----------------------------
+/**
+ * A ring of fixed-size records kept as FlashLayout's segment files.
+ *
+ * ⚠️ NOTHING IS REWRITTEN TO RECORD WHERE THE RING STANDS. Each segment starts
+ * with {magic, absolute index of its first record}; at boot load() reads those
+ * headers and the file sizes, and the newest segment says how many records were
+ * ever appended. An append opens one segment and appends to it - one block's
+ * copy-on-write - and starting a segment truncates the one a lap ago, which
+ * frees what it takes. The old layout rewrote a 12-byte header at offset 0 of a
+ * 120 KB file for every row: 30 blocks of copy for 12 bytes of news.
+ *
+ * ⚠️ total_ MOVES ONLY AFTER THE BYTES ARE ON FLASH, so a reader on another
+ * task (the summary ring is written by the sampler and read by the BLE pump)
+ * never asks for a record that is not there yet. One aligned 32-bit store.
+ */
+class SegRing {
+ public:
+  SegRing(const char *dir, uint32_t magic, const flash::SegGeom &g) : dir_(dir), magic_(magic), g_(g) {}
+
+  void reset() { total_ = 0; floor_ = 0; }
+  void load();
+  uint32_t total() const { return total_; }
+  uint32_t used() const { return flash::usedOf(g_, total_, floor_); }
+  uint32_t head() const { return flash::headOf(g_, total_); }
+  const flash::SegGeom &geom() const { return g_; }
+
+  bool append(const void *rec) { return appendMany(rec, 1) == 1; }
+  /** Appends up to n records, a segment per write. Returns how many landed. */
+  uint32_t appendMany(const void *recs, uint32_t n);
+  /** Up to n records from absolute index `abs`, consecutive. Returns how many. */
+  uint32_t read(uint32_t abs, void *out, uint32_t n) const;
+  void clear();
+  /** Drop every record at or after `total` - undoing an interrupted migration. */
+  void truncateTo(uint32_t total);
+
+ private:
+  struct SegHeader {
+    uint32_t magic;
+    uint32_t base;
+  };
+  void segPath(uint32_t seg, char *out, size_t n) const {
+    snprintf(out, n, "%s/%02u", dir_, (unsigned)seg);
+  }
+  const char *dir_;
+  uint32_t magic_;
+  flash::SegGeom g_;
+  volatile uint32_t total_ = 0;
+  uint32_t floor_ = 0;   // the oldest record the segments still hold
+};
+
+static_assert(flash::kLogGeom.segs <= 32 && flash::kMetaGeom.segs <= 32, "load() sizes its table at 32");
+
+void SegRing::load() {
+  total_ = 0;
+  floor_ = 0;
+  uint32_t base[32], count[32];
+  bool ok[32];
+  bool any = false;
+  uint32_t newest = 0;
+  for (uint32_t i = 0; i < g_.segs; ++i) {
+    ok[i] = false;
+    char p[24];
+    segPath(i, p, sizeof(p));
+    if (!LittleFS.exists(p)) continue;
+    File f = LittleFS.open(p, "r");
+    if (!f) continue;
+    SegHeader h{};
+    const size_t sz = f.size();
+    const bool hdr = f.read((uint8_t *)&h, sizeof(h)) == sizeof(h);
+    f.close();
+    if (!hdr || h.magic != magic_ || sz < sizeof(h)) continue;
+    const uint32_t n = (uint32_t)((sz - sizeof(h)) / g_.recBytes);
+    // A segment that is not where its own header says it belongs is not ours.
+    if (h.base % g_.perSeg != 0 || flash::segOf(g_, h.base) != i || n > g_.perSeg) continue;
+    // ⚠️ A PART-RECORD TAIL IS CUT OFF HERE, OR THE RING WEDGES. Appends check
+    // that the file is exactly the size total_ implies; a tail that is not a
+    // whole record would fail that check on every append, for ever. Our own
+    // appends commit whole (one write, one close), so this is for a file we
+    // did not write that way - and it costs nothing to make it impossible.
+    if ((sz - sizeof(h)) % g_.recBytes != 0)
+      fsops::truncate(p, (uint32_t)(sizeof(h) + (size_t)n * g_.recBytes));
+    ok[i] = true;
+    base[i] = h.base;
+    count[i] = n;
+    if (!any || h.base > base[newest]) newest = i;
+    any = true;
+  }
+  if (!any) return;
+  total_ = base[newest] + count[newest];
+  // Walk back over full segments with the expected bases; the first gap is the floor.
+  uint32_t fl = base[newest];
+  for (uint32_t k = 1; k < g_.segs && fl >= g_.perSeg; ++k) {
+    const uint32_t b = fl - g_.perSeg;
+    const uint32_t i = flash::segOf(g_, b);
+    if (!ok[i] || base[i] != b || count[i] != g_.perSeg) break;
+    fl = b;
+  }
+  floor_ = fl;
+}
+
+uint32_t SegRing::appendMany(const void *recs, uint32_t n) {
+  const uint8_t *src = (const uint8_t *)recs;
+  uint32_t done = 0;
+  while (done < n) {
+    const uint32_t a = total_;
+    const uint32_t off = flash::offOf(g_, a);
+    uint32_t take = g_.perSeg - off;
+    if (take > n - done) take = n - done;
+    char p[24];
+    segPath(flash::segOf(g_, a), p, sizeof(p));
+    File f;
+    if (off == 0) {
+      // A segment's first record is the only append that can need a NEW block.
+      if (!haveRoom(flash::kSegmentStartBlocks)) break;
+      f = LittleFS.open(p, "w");           // truncates the lap this segment last held
+      if (!f) break;
+      const SegHeader h{magic_, a};
+      if (f.write((const uint8_t *)&h, sizeof(h)) != sizeof(h)) { f.close(); break; }
+    } else {
+      // Mid-segment, the file holds exactly `off` records of this lap - load()
+      // derived total_ from that size. Anything else is a ring we have lost
+      // track of: re-read it from flash rather than append into the wrong place.
+      if (LittleFS.exists(p)) f = LittleFS.open(p, "a");
+      if (!f || f.size() != flash::kSegHeaderBytes + (size_t)off * g_.recBytes) {
+        if (f) f.close();
+        LOG("Store: !!", dir_, "segment", p, "is not the size the ring expects - re-reading the ring");
+        load();
+        break;
+      }
+    }
+    const size_t bytes = (size_t)take * g_.recBytes;
+    const bool ok = f.write(src + (size_t)done * g_.recBytes, bytes) == bytes;
+    f.close();
+    if (!ok) break;
+    total_ = a + take;
+    floor_ = flash::floorAfter(g_, a + take, floor_);
+    done += take;
+  }
+  return done;
+}
+
+uint32_t SegRing::read(uint32_t abs, void *out, uint32_t n) const {
+  const uint32_t total = total_;
+  const uint32_t oldest = total - flash::usedOf(g_, total, floor_);
+  uint8_t *dst = (uint8_t *)out;
+  uint32_t got = 0;
+  while (got < n) {
+    const uint32_t a = abs + got;
+    if (a < oldest || a >= total) break;
+    const uint32_t off = flash::offOf(g_, a);
+    uint32_t take = g_.perSeg - off;
+    if (take > n - got) take = n - got;
+    if (take > total - a) take = total - a;
+    char p[24];
+    segPath(flash::segOf(g_, a), p, sizeof(p));
+    if (!LittleFS.exists(p)) break;
+    File f = LittleFS.open(p, "r");
+    if (!f) break;
+    SegHeader h{};
+    bool ok = f.read((uint8_t *)&h, sizeof(h)) == sizeof(h) && h.magic == magic_ && h.base == a - off;
+    ok = ok && f.seek(flash::kSegHeaderBytes + off * g_.recBytes);
+    const size_t bytes = (size_t)take * g_.recBytes;
+    ok = ok && f.read(dst + (size_t)got * g_.recBytes, bytes) == bytes;
+    f.close();
+    if (!ok) break;
+    got += take;
+  }
+  return got;
+}
+
+void SegRing::clear() {
+  for (uint32_t i = 0; i < g_.segs; ++i) {
+    char p[24];
+    segPath(i, p, sizeof(p));
+    if (LittleFS.exists(p)) LittleFS.remove(p);
+  }
+  total_ = 0;
+  floor_ = 0;
+}
+
+void SegRing::truncateTo(uint32_t t) {
+  if (t >= total_) return;
+  for (uint32_t i = 0; i < g_.segs; ++i) {
+    char p[24];
+    segPath(i, p, sizeof(p));
+    if (!LittleFS.exists(p)) continue;
+    File f = LittleFS.open(p, "r");
+    if (!f) continue;
+    SegHeader h{};
+    const bool hdr = f.read((uint8_t *)&h, sizeof(h)) == sizeof(h) && h.magic == magic_;
+    f.close();
+    if (!hdr) continue;
+    if (h.base >= t) LittleFS.remove(p);
+    else if (t - h.base < g_.perSeg)
+      fsops::truncate(p, flash::kSegHeaderBytes + (t - h.base) * g_.recBytes);
+  }
+  load();
+}
+
+SegRing g_log(kLogDir, kLogSegMagic, flash::kLogGeom);
+SegRing g_meta(kMetaDir, kMetaSegMagic, flash::kMetaGeom);
+
+// ---- the waveform slots ----------------------------------------------------------
+void slotPath(uint32_t slot, char *out, size_t n) { snprintf(out, n, "%s/%02u", kWaveDir, (unsigned)slot); }
+
+// esp_littlefs refuses a rename while either path is open (vfs_littlefs_rename
+// checks its fd table) - a BLE read of the slot being replaced. Reads are one
+// open-read-close inside a single call, so a short retry always outlasts one.
+constexpr int kRenameTries = 25;
+constexpr uint32_t kRenameRetryMs = 20;
 
 }  // namespace
 
@@ -102,133 +322,6 @@ bool clock_ns_open = false;
 void openClockNs() {
   if (!clock_ns_open) clock_ns_open = clock_prefs.begin(kClockNs, false);
 }
-// Rewrites a v1 crank ring in the current layout. Returns false when there is
-// nothing to migrate, which is the normal case on every boot after the first.
-bool migrateCrankRing() {
-  RingHeader old_h{};
-  uint8_t from = 0;
-  if      (readHeader(kCrankFs, &old_h, kCrankMagicV1)) from = 1;
-  else if (readHeader(kCrankFs, &old_h, kCrankMagicV2)) from = 2;
-  else if (readHeader(kCrankFs, &old_h, kCrankMagicV3)) from = 3;
-  else if (readHeader(kCrankFs, &old_h, kCrankMagicV4)) from = 4;
-  else return false;
-  if (old_h.used == 0) return false;
-
-  const size_t src_size = (from == 1) ? sizeof(CrankRecordV1)
-                        : (from == 2) ? sizeof(CrankRecordV2)
-                        : (from == 3) ? sizeof(CrankRecordV3)
-                                      : sizeof(CrankRecordV4);
-  LOG("Store: crank ring is layout v", from, "-", old_h.used,
-      "records. Migrating rather than discarding them.");
-
-  // Into a temp file, then swap. An in-place rewrite that loses power halfway
-  // leaves a ring that is neither layout, on a board whose defining event is a
-  // voltage collapse.
-  LittleFS.remove(kCrankTmp);
-  File out = LittleFS.open(kCrankTmp, "w+");
-  File in  = LittleFS.open(kCrankFs, "r");
-  if (!out || !in) {
-    LOG("Store: could not open files for migration - ring left untouched");
-    if (out) out.close();
-    if (in) in.close();
-    return false;
-  }
-
-  RingHeader nh{kCrankMagic, 0, 0};
-  out.write((const uint8_t *)&nh, sizeof(nh));
-
-  // One record at a time: a CrankRecordV1 is about 1 KB and two of them plus a
-  // CrankRecord will not sit on this task's stack, so they are heap.
-  CrankRecordV1 *v1  = (CrankRecordV1 *)malloc(sizeof(CrankRecordV1));
-  CrankRecordV2 *v2s = (CrankRecordV2 *)malloc(sizeof(CrankRecordV2));
-  CrankRecordV3 *v3s = (CrankRecordV3 *)malloc(sizeof(CrankRecordV3));
-  CrankRecordV4 *v4s = (CrankRecordV4 *)malloc(sizeof(CrankRecordV4));
-  CrankRecord   *v2  = (CrankRecord *)malloc(sizeof(CrankRecord));
-  uint32_t moved = 0;
-  if (v1 && v2s && v3s && v4s && v2) {
-    // ⚠️ WALK THE OLD RING IN ITS OWN ORDER, NOT SLOT ORDER, AND KEEP ONLY ITS
-    // NEWEST TWELVE. A ring that has wrapped holds its oldest record at
-    // (head - used), not at slot 0, so a linear 0..31 pass would compact them
-    // into the wrong sequence - and the result still reads as valid records,
-    // just with the history shuffled. And the old rings were 32 deep where the
-    // new one holds kMaxCranksOnDisk: the first version of this loop walked
-    // from the oldest and wrote every record it met, so a 30-record v3 ring
-    // came through as 24 records in a 12-slot file - the OLDEST twelve where
-    // the reader looks, the newest in slots it never visits, `used` above the
-    // ring's depth, and every later waveform save failing for lack of space
-    // (W2-026). slots::migrationOrder picks the newest `keep`, oldest first,
-    // and is pinned by the crankslots vectors.
-    // ⚠️ THE OLD RING'S CAPACITY, NOT TODAY'S. Every build that wrote a v1-v4
-    // ring had kMaxCranksOnDisk = 32; commit 7bb95dd cut it to 12 in the same
-    // change that grew the record, because 32 x 32.9 KB does not fit the
-    // partition. Using the CURRENT constant as the modulus reads a 32-slot ring
-    // as though it had 12 slots: the starting slot is wrong the moment head or
-    // used exceeds 12, and every file offset after it points at the middle of
-    // some other record.
-    uint32_t order[kMaxCranksOnDisk];
-    const uint32_t n = slots::migrationOrder(old_h.head, old_h.used, kOldCranksOnDisk,
-                                             kMaxCranksOnDisk, order);
-    if (old_h.used > n)
-      LOG("Store: the old ring holds", old_h.used, "records and the new one twelve -"
-          " the", old_h.used - n, "oldest are left behind, the newest", n, "carried forward");
-    for (uint32_t k = 0; k < n; ++k) {
-      const uint32_t slot = order[k];
-      const size_t off = sizeof(RingHeader) + (size_t)slot * src_size;
-      if (!in.seek(off)) break;
-      void *dst = (from == 1) ? (void *)v1 : (from == 2) ? (void *)v2s
-                : (from == 3) ? (void *)v3s : (void *)v4s;
-      if (in.read((uint8_t *)dst, src_size) != (int)src_size) break;
-
-      // ⚠️ THE CONVERSION IS PURE AND LIVES IN CrankLayouts.h, because the copy
-      // that used to be written out here read 31,744 bytes past a v1/v2 record
-      // (W1-016) and nothing on the board could ever have told us. A migrated
-      // record's summary fields stay at their zero/NaN defaults and the
-      // console prints them as "not recorded": they were taken at 3906 SPS by
-      // firmware that did not exist when these were captured.
-      bool converted;
-      if      (from == 1) converted = cranklayout::migrateV1(*v1, v2);
-      else if (from == 2) converted = cranklayout::migrateV2(*v2s, v2);
-      else                converted = cranklayout::migrateV34(
-                              (from == 3) ? v3s : (const CrankRecordV3 *)v4s,
-                              (from == 3) ? v3s->wave : v4s->wave,
-                              (from == 3) ? 256 : 1024, v2);
-      if (!converted) continue;                   // never-written slot
-
-      out.seek(sizeof(RingHeader) + (size_t)moved * sizeof(CrankRecord));
-      if (out.write((const uint8_t *)v2, sizeof(*v2)) != sizeof(*v2)) break;
-      ++moved;
-    }
-  } else {
-    LOG("Store: not enough heap to migrate the crank ring - left untouched");
-  }
-  free(v1); free(v2s); free(v3s); free(v4s); free(v2);
-  in.close();
-
-  if (!moved) { out.close(); LittleFS.remove(kCrankTmp); return false; }
-
-  // moved <= kMaxCranksOnDisk by construction of the order above; the min is
-  // the written-down guarantee that `used` can never again exceed the ring.
-  nh.head = moved % kMaxCranksOnDisk;
-  nh.used = moved < kMaxCranksOnDisk ? moved : kMaxCranksOnDisk;
-  out.seek(0);
-  out.write((const uint8_t *)&nh, sizeof(nh));
-  out.close();
-
-  LittleFS.remove(kCrankFs);
-  if (!LittleFS.rename(kCrankTmp, kCrankFs)) {
-    LOG("Store: migration rename FAILED - records are in", kCrankTmp);
-    return false;
-  }
-  LOG("Store: migrated", moved, "crank records from layout v", from,
-      "to the current one.");
-  if (from == 1)
-    LOG("       Their timestamps read 0 - captured before the clock fix.");
-  if (from < 3)
-    LOG("       Vmax/Imax and the phase times read 'not recorded' - the firmware"
-        " that captured them did not measure those.");
-  return true;
-}
-
 }  // namespace
 
 bool StoreClass::begin() {
@@ -242,54 +335,16 @@ bool StoreClass::begin() {
   }
   mounted_ = true;
 
-  RingHeader h{};
-  if (!readHeader(kCrankFs, &h, kCrankMagic)) {
-    // Before giving up and starting an empty ring, check whether what is there
-    // is the PREVIOUS layout and can be carried forward.
-    if (!migrateCrankRing()) {
-      h = {kCrankMagic, 0, 0};
-      writeHeader(kCrankFs, h);
-    } else {
-      readHeader(kCrankFs, &h, kCrankMagic);
-    }
-  }
-  // ⚠️ `used` IS REPAIRED FROM THE SLOTS, BECAUSE A TEAR LEAVES IT WRONG.
-  // saveCrank closes the record and then writes the header; a brownout
-  // between the two leaves a record under a header that does not count it.
-  // crankCount() is the phone's only "anything new?" signal and highestCrankSeq
-  // used to be bounded by it, so the crank was both invisible and about to have
-  // its seq reused (W2-025). Twelve 96-byte reads at mount settle it.
-  {
-    slots::Entry e[kMaxCranksOnDisk];
-    CrankMeta m;
-    for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i)
-      if (readSlotMeta(i, &m) && m.seq != 0) { e[i].seq = m.seq; e[i].valid = true; }
-    const uint32_t written = slots::countValid(e, kMaxCranksOnDisk);
-    if (written != h.used) {
-      LOG("Store: crank ring header said", h.used, "records but", written,
-          "slots hold one - repaired (a save was torn between record and header)");
-      h.used = written;
-      writeHeader(kCrankFs, h);
-    }
-    // ⚠️ THE REPAIR FIXES THE HEADER, NOT THE FILE. A ring migrated before
-    // W2-026's fix could hold more than twelve slots; the bytes past slot 11
-    // stay on the partition, LittleFS has that much less to write into, and a
-    // save keeps failing with ENOSPC. No live board has one; if the line ever
-    // prints, the remedy is the console's.
-    File rf = LittleFS.open(kCrankFs, "r");
-    if (rf) {
-      const size_t twelve = sizeof(RingHeader) + (size_t)kMaxCranksOnDisk * sizeof(CrankRecord);
-      if (rf.size() > twelve)
-        LOG("Store: !! the crank ring file is larger than twelve slots (", (uint32_t)rf.size(),
-            "B) - saves may fail for lack of space; `crank clear` recovers it");
-      rf.close();
-    }
-  }
-  RingHeader l{};
-  if (!readHeader(kLogFs, &l, kLogMagic)) {
-    l = {kLogMagic, 0, 0};
-    writeHeader(kLogFs, l);
-  }
+  ensureDir(kWaveDir);
+  ensureDir(kLogDir);
+  ensureDir(kMetaDir);
+  // A waveform whose save a reset cut short: never renamed, so never served.
+  if (LittleFS.exists(kWaveTmp)) LittleFS.remove(kWaveTmp);
+
+  // Where each ring stands is read back from the segments themselves.
+  g_meta.load();
+  g_log.load();
+  scanSlots();
   held_.reset();
 
   // ⚠️ THE CLOCK FLOOR IS clk::begin()'s, NOT STORE'S. Store used to restore
@@ -305,9 +360,8 @@ bool StoreClass::begin() {
     // defaulting to 0 means no waveform qualifies as durable, so the ring
     // falls back to overwriting the oldest - the behaviour it had before any
     // of this existed. Losing the watermarks costs capacity, never data.
-    // (Printed with the crank count at the end of begin().)
-    // The floor a clearCranks() left behind, so the sequence continues past the
-    // cranks it deleted rather than restarting at #1 (store::seqSeed).
+    // The floor a clearCranks() (or the 0.30 migration) left behind, so the
+    // sequence continues past it rather than restarting at #1 (store::seqSeed).
     seq_floor_ = clock_prefs.getUInt(kSeqFloorKey, 0);
   } else {
     // ⚠️ SAID LOUDLY, BECAUSE THE FAILURE IS SILENT DOWNSTREAM. Without this
@@ -319,35 +373,287 @@ bool StoreClass::begin() {
         "acked and durable watermarks are unavailable this boot, and a cleared board may reuse crank numbers");
   }
 
-  char v[80];
-  snprintf(v, sizeof(v), "LittleFS mounted - %lu of %lu KB used",
-           (unsigned long)(LittleFS.usedBytes() / 1024), (unsigned long)(LittleFS.totalBytes() / 1024));
+  migrateLegacy();
+
+  char v[96];
+  snprintf(v, sizeof(v), "LittleFS - %lu of %lu KB used, %lu blocks free",
+           (unsigned long)(LittleFS.usedBytes() / 1024), (unsigned long)(LittleFS.totalBytes() / 1024),
+           (unsigned long)freeBlocks());
   LOG.field("flash", v);
   if (durable_seq_)
-    snprintf(v, sizeof(v), "%lu on disk - durable to #%lu, acked to #%lu", (unsigned long)h.used,
-             (unsigned long)durable_seq_, (unsigned long)acked_seq_);
+    snprintf(v, sizeof(v), "%u waveforms, %u summaries - durable to #%lu, acked to #%lu",
+             (unsigned)crankCount(), (unsigned)metaCount(), (unsigned long)durable_seq_,
+             (unsigned long)acked_seq_);
   else
-    snprintf(v, sizeof(v), "%lu on disk", (unsigned long)h.used);
+    snprintf(v, sizeof(v), "%u waveforms, %u summaries", (unsigned)crankCount(), (unsigned)metaCount());
   LOG.field("cranks", v);
   if (seq_floor_)
-    LOG.field("", "numbering continues above #", seq_floor_, "(the floor a clear left)");
-  snprintf(v, sizeof(v), "%lu rows, one every %u s", (unsigned long)l.used, (unsigned)log_interval_s_);
+    LOG.field("", "numbering continues above #", seq_floor_, "(the floor kept in NVS)");
+  snprintf(v, sizeof(v), "%lu rows, one every %u s", (unsigned long)logRows(), (unsigned)log_interval_s_);
   LOG.field("log", v);
   return true;
+}
+
+uint32_t StoreClass::freeBlocks() const { return mounted_ ? fsFreeBlocks() : 0; }
+
+// ---------------------------------------------------------------------------
+//  the pre-0.30 layout, migrated once
+// ---------------------------------------------------------------------------
+
+/**
+ * Carry the three legacy ring files into the new layout, then delete them.
+ *
+ * ⚠️ IT HAS TO FIT WHERE THE OLD LAYOUT DID NOT. The board this was written for
+ * had 92 free blocks and a 97-block crank ring; copying the ring whole needs
+ * 108 more. So the summaries and the log go first (each about the size of the
+ * file it replaces, which is deleted straight after), and the waveforms move
+ * one at a time from the END of the old ring, each followed by cutting it off
+ * that file (fsops::truncate) - so the old and new copies never coexist beyond
+ * one waveform.
+ *
+ * ⚠️ AND A RESET ANYWHERE IN IT MUST NOT LOSE OR DUPLICATE ANYTHING. Waveforms:
+ * a slot that already holds a record's seq is skipped, and the old file is only
+ * cut after its record is safely renamed into place. Rings: a marker holds the
+ * ring's total before the copy began, and an interrupted copy is undone to it
+ * and redone. test/littlefs/store_harness.cpp cuts the power at a hundred points.
+ */
+void StoreClass::migrateLegacy() {
+  const bool meta = LittleFS.exists(kLegacyMetaFs);
+  const bool log  = LittleFS.exists(kLegacyLogFs);
+  const bool wave = LittleFS.exists(kLegacyCrankFs) || LittleFS.exists(kLegacyCrankTmp);
+  // A marker whose legacy file is already gone: the migration finished and a
+  // reset beat the marker's own deletion. Nothing to undo; just tidy it.
+  if (!meta && LittleFS.exists(kMetaMig)) LittleFS.remove(kMetaMig);
+  if (!log && LittleFS.exists(kLogMig)) LittleFS.remove(kLogMig);
+  if (!meta && !log && !wave) return;
+
+  const uint32_t t0 = millis();
+  LOG.field("migrating", "the pre-0.30 layout to per-slot waveforms and segment rings");
+  if (meta) migrateLegacyRing(kLegacyMetaFs, kLegacyMetaMagic, kMetaMig, &g_meta, true);
+  if (log)  migrateLegacyRing(kLegacyLogFs, kLegacyLogMagic, kLogMig, &g_log, false);
+  if (wave) migrateLegacyCranks();
+
+  // ⚠️ THE MIGRATION LEAVES A SEQ FLOOR, FOR THE FIRMWARE A ROLLBACK RETURNS TO.
+  // If this image fails its first boots, the bootloader reverts to 0.29.x, which
+  // finds none of its files and would number the next crank #1 - which the
+  // phone drops as a duplicate. 0.29.x seeds from this floor when its rings are
+  // empty (highestMetaSeq), so its next crank continues the sequence.
+  const uint32_t floor = store::seqSeed(highestCrankSeq(), highestMetaSeq(), seq_floor_);
+  if (floor > seq_floor_ && clock_ns_open &&
+      clock_prefs.putUInt(kSeqFloorKey, floor) == sizeof(uint32_t))
+    seq_floor_ = floor;
+  LOG.field("", "done in", millis() - t0, "ms");
+}
+
+void StoreClass::migrateLegacyRing(const char *path, uint32_t magic, const char *marker,
+                                   void *ringPtr, bool summaries) {
+  SegRing &ring = *static_cast<SegRing *>(ringPtr);
+  const flash::SegGeom &g = ring.geom();
+
+  // An earlier attempt that a reset interrupted: undo what it appended.
+  if (LittleFS.exists(marker)) {
+    File m = LittleFS.open(marker, "r");
+    uint32_t before = 0;
+    const bool ok = m && m.read((uint8_t *)&before, sizeof(before)) == sizeof(before);
+    if (m) m.close();
+    if (ok) ring.truncateTo(before);
+  } else {
+    const uint32_t before = ring.total();
+    File m = LittleFS.open(marker, "w");
+    if (m) {
+      m.write((const uint8_t *)&before, sizeof(before));
+      m.close();
+    }
+  }
+
+  LegacyHeader h{};
+  const bool readable = readLegacyHeader(path, &h, magic) && h.used <= g.cap && h.head < g.cap;
+  uint32_t moved = 0;
+  if (readable && h.used) {
+    uint8_t *buf = (uint8_t *)malloc(flash::kBlockBytes);
+    File f = LittleFS.open(path, "r");
+    if (buf && f) {
+      const uint32_t oldest = (h.head + g.cap - h.used) % g.cap;
+      uint32_t k = 0;
+      while (k < h.used) {
+        // A run that is contiguous in the old file and fits one new segment.
+        const uint32_t slot = (oldest + k) % g.cap;
+        uint32_t take = g.perSeg - flash::offOf(g, ring.total());
+        if (take > h.used - k) take = h.used - k;
+        if (take > g.cap - slot) take = g.cap - slot;
+        if (!f.seek(sizeof(LegacyHeader) + slot * g.recBytes)) break;
+        if (f.read(buf, (size_t)take * g.recBytes) != (size_t)take * g.recBytes) break;
+        uint32_t keep = take;
+        if (summaries) {
+          // The old reader refused a summary that fails crankMetaSane; carrying
+          // one forward would only move the refusal. Drop it here.
+          keep = 0;
+          for (uint32_t i = 0; i < take; ++i) {
+            const CrankMeta *m = (const CrankMeta *)(buf + i * g.recBytes);
+            if (!crankMetaSane(*m)) continue;
+            if (keep != i) memmove(buf + keep * g.recBytes, m, g.recBytes);
+            ++keep;
+          }
+        }
+        if (ring.appendMany(buf, keep) != keep) {
+          LOG("Store: !! migration ran out of room in", path, "- the oldest", h.used - k,
+              "records of it were not carried over");
+          break;
+        }
+        moved += take;
+        k += take;
+        esp_task_wdt_reset();
+      }
+    }
+    if (f) f.close();
+    free(buf);
+  } else if (!readable) {
+    LOG("Store:", path, "is not a ring this firmware can read - dropped");
+  }
+  LittleFS.remove(path);
+  LittleFS.remove(marker);
+  char v[96];
+  snprintf(v, sizeof(v), "%s: %lu %s carried over", path, (unsigned long)moved, summaries ? "summaries" : "log rows");
+  LOG.field("", v);
+}
+
+void StoreClass::migrateLegacyCranks() {
+  const char *src = LittleFS.exists(kLegacyCrankFs) ? kLegacyCrankFs : kLegacyCrankTmp;
+  CrankRecord *rec = scratch();
+  if (!rec) {
+    LOG("Store: !! no heap for the waveform migration - the old crank ring stays until next boot");
+    return;
+  }
+  LegacyHeader h{};
+  uint32_t moved = 0, seen = 0;
+  if (readLegacyHeader(src, &h, kLegacyCrankMagic)) {
+    // The current record layout: move each waveform from the END of the old
+    // file, then cut it off, so the copies never coexist beyond one record.
+    File f = LittleFS.open(src, "r");
+    uint32_t slots = 0;
+    if (f) {
+      const size_t sz = f.size();
+      f.close();
+      slots = sz > sizeof(LegacyHeader) ? (uint32_t)((sz - sizeof(LegacyHeader)) / sizeof(CrankRecord)) : 0;
+      if (slots > kMaxCranksOnDisk) slots = kMaxCranksOnDisk;
+    }
+    for (int32_t k = (int32_t)slots - 1; k >= 0; --k) {
+      const size_t off = sizeof(LegacyHeader) + (size_t)k * sizeof(CrankRecord);
+      File in = LittleFS.open(src, "r");
+      const bool ok = in && in.seek(off) && in.read((uint8_t *)rec, sizeof(*rec)) == sizeof(*rec);
+      if (in) in.close();
+      if (ok && crankMetaSane(*rec)) {
+        ++seen;
+        if (carryWaveform(*rec)) ++moved;
+      }
+      fsops::truncate(src, (uint32_t)off);
+      esp_task_wdt_reset();
+    }
+  } else {
+    // v1-v4: small records, a 32-slot ring. Convert the newest twelve, oldest
+    // first; the old file is at most 128 KB, so no cutting is needed.
+    LegacyHeader old_h{};
+    uint8_t from = 0;
+    if      (readLegacyHeader(src, &old_h, kCrankMagicV1)) from = 1;
+    else if (readLegacyHeader(src, &old_h, kCrankMagicV2)) from = 2;
+    else if (readLegacyHeader(src, &old_h, kCrankMagicV3)) from = 3;
+    else if (readLegacyHeader(src, &old_h, kCrankMagicV4)) from = 4;
+    if (from && old_h.used) {
+      const size_t src_size = (from == 1) ? sizeof(CrankRecordV1)
+                            : (from == 2) ? sizeof(CrankRecordV2)
+                            : (from == 3) ? sizeof(CrankRecordV3)
+                                          : sizeof(CrankRecordV4);
+      void *old = malloc(src_size);
+      File in = LittleFS.open(src, "r");
+      if (old && in) {
+        // ⚠️ THE OLD RING'S CAPACITY, NOT TODAY'S, AND ITS OWN ORDER. Every build
+        // that wrote a v1-v4 ring had 32 slots; slots::migrationOrder walks it
+        // from (head - used) and keeps the newest twelve, oldest first (W2-026).
+        uint32_t order[kMaxCranksOnDisk];
+        const uint32_t n = slots::migrationOrder(old_h.head, old_h.used, kOldCranksOnDisk,
+                                                 kMaxCranksOnDisk, order);
+        for (uint32_t k = 0; k < n; ++k) {
+          if (!in.seek(sizeof(LegacyHeader) + (size_t)order[k] * src_size)) break;
+          if (in.read((uint8_t *)old, src_size) != src_size) break;
+          // The conversions are pure and live in CrankLayouts.h (W1-016).
+          bool converted;
+          if      (from == 1) converted = cranklayout::migrateV1(*(const CrankRecordV1 *)old, rec);
+          else if (from == 2) converted = cranklayout::migrateV2(*(const CrankRecordV2 *)old, rec);
+          else if (from == 3) converted = cranklayout::migrateV34((const CrankRecordV3 *)old,
+                                              ((const CrankRecordV3 *)old)->wave, 256, rec);
+          else                converted = cranklayout::migrateV34((const CrankRecordV3 *)old,
+                                              ((const CrankRecordV4 *)old)->wave, 1024, rec);
+          if (!converted) continue;   // a never-written slot
+          ++seen;
+          if (carryWaveform(*rec)) ++moved;
+        }
+      }
+      if (in) in.close();
+      free(old);
+      if (from < 3)
+        LOG.field("", "v1/v2 waveforms read 'not recorded' for Vmax/Imax and the phase times");
+    } else if (!from) {
+      LOG("Store:", src, "is not a crank ring this firmware can read - dropped");
+    }
+  }
+  LittleFS.remove(src);
+  if (LittleFS.exists(kLegacyCrankTmp)) LittleFS.remove(kLegacyCrankTmp);
+  char v[96];
+  snprintf(v, sizeof(v), "%s: %lu of %lu waveforms carried over", src, (unsigned long)moved,
+           (unsigned long)seen);
+  LOG.field("", v);
+}
+
+/**
+ * One migrated waveform into the slots - unless it is already there (a reset
+ * part way through the migration) or older than every waveform kept (the new
+ * slots already hold twelve newer ones, after a rollback and a re-upgrade).
+ */
+bool StoreClass::carryWaveform(const CrankRecord &rec) {
+  if (findSlotBySeq(rec.seq) >= 0) return true;
+  if (crankCount() >= kMaxCranksOnDisk) {
+    uint32_t oldest = 0xFFFFFFFFu;
+    CrankMeta m;
+    for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i)
+      if (readSlotMeta(i, &m) && m.seq < oldest) oldest = m.seq;
+    if (rec.seq < oldest) return false;
+  }
+  return saveWaveform(rec, nullptr);
 }
 
 // ---------------------------------------------------------------------------
 //  cranks
 // ---------------------------------------------------------------------------
 
+void StoreClass::scanSlots() {
+  uint16_t bits = 0;
+  for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i) {
+    char p[20];
+    slotPath(i, p, sizeof(p));
+    if (!LittleFS.exists(p)) continue;
+    File f = LittleFS.open(p, "r");
+    if (!f) continue;
+    uint32_t magic = 0;
+    CrankMeta m{};
+    const bool ok = f.size() == flash::kSlotBytes && f.read((uint8_t *)&magic, 4) == 4 &&
+                    magic == kWaveMagic && f.read((uint8_t *)&m, sizeof(m)) == sizeof(m) && crankMetaSane(m);
+    f.close();
+    // A slot file that is not a valid waveform of this layout is left alone and
+    // treated as empty: the next save renames over it.
+    if (ok) bits |= (uint16_t)(1u << i);
+  }
+  slot_bits_ = bits;
+}
+
 bool StoreClass::readSlotMeta(uint32_t slot, CrankMeta *out) const {
-  if (!mounted_ || !out || slot >= kMaxCranksOnDisk) return false;
-  File f = LittleFS.open(kCrankFs, "r");
+  if (!mounted_ || !out || slot >= kMaxCranksOnDisk || !(slot_bits_ & (1u << slot))) return false;
+  char p[20];
+  slotPath(slot, p, sizeof(p));
+  File f = LittleFS.open(p, "r");
   if (!f) return false;
-  const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord);
-  if (f.size() < off + sizeof(CrankMeta)) { f.close(); return false; }
-  f.seek(off);
-  const bool ok = f.read((uint8_t *)out, sizeof(*out)) == (int)sizeof(*out);
+  uint32_t magic = 0;
+  const bool ok = f.read((uint8_t *)&magic, 4) == 4 && magic == kWaveMagic &&
+                  f.read((uint8_t *)out, sizeof(*out)) == sizeof(*out);
   f.close();
   return ok;
 }
@@ -355,7 +661,7 @@ bool StoreClass::readSlotMeta(uint32_t slot, CrankMeta *out) const {
 /**
  * Slot indices, newest crank first.
  *
- * ⚠️ DERIVED FROM seq, NOT FROM THE HEAD POINTER. Slot position stopped
+ * ⚠️ DERIVED FROM seq, NOT FROM A HEAD POINTER. Slot position stopped
  * meaning age the moment chooseWaveformSlot was allowed to pick a durable slot
  * out of the middle of the ring. Twelve 96-byte reads and an insertion sort is
  * nothing next to a 32 KB record read, and getting this wrong would present
@@ -450,135 +756,97 @@ uint32_t StoreClass::chooseWaveformSlot() const {
 }
 
 /**
- * Pad a ring file out to `off` so a record can be seeked to and written.
+ * Write one waveform into the slot chooseWaveformSlot picks.
  *
- * ⚠️ THIS WAS `while (f.size() < off) f.write((uint8_t)0);` IN THREE PLACES AND
- * IT COULD SPIN FOR EVER. Arduino's File::write(uint8_t) reaches
- * VFSFileImpl::write, which is `fwrite(buf, 1, size, _f)` - that returns 0 on
- * ENOSPC or any write error, and File::size() re-stats the file, so on a failed
- * write the size does not advance and the condition never becomes false.
- * Nothing checked the return and nothing bounded the iteration.
+ * ⚠️ THE RENAME IS THE COMMIT. The record goes to /crank/tmp in full, then one
+ * rename replaces the slot: a reset before it leaves the old waveform intact
+ * (and a tmp file begin() deletes), a reset after it leaves the new one. The
+ * old in-place write had a window where the slot was neither.
  *
- * ⚠️ AND ONE OF THE THREE RUNS ON THE SAMPLER TASK. saveCrank and appendMeta are
- * reached from finishCrank(), which is called from samplerTask's own for(;;) -
- * so a stuck pad does not merely fail to write, it starves the highest-priority
- * task on the core that also runs loop(). That is a board which still advertises
- * over BLE (Bluedroid is pinned to core 0 and keeps the radio up) while
- * answering nothing, needs a power cycle, and leaves no log behind. Luke's
- * 2026-09-29 outage has exactly that shape: logging stopped at his crank at
- * 00:51 and resumed at 01:04 after precisely one reboot, which was his own
- * manual restart.
- *
- * Bounded, checked, and ~130x faster for writing a block instead of a byte.
+ * ⚠️ AND IT COSTS ONE WAVEFORM OF SPACE, CHECKED FIRST. Nine new blocks beside
+ * the nine it replaces, freed by the rename. Without that room it refuses -
+ * the PANIC this file was rewritten to end is what happens otherwise.
  */
-static bool padTo(File &f, size_t off) {
-  static const uint8_t kZeros[256] = {0};
-  f.seek(f.size());
-  while (f.size() < off) {
-    const size_t want = off - f.size();
-    const size_t chunk = want < sizeof(kZeros) ? want : sizeof(kZeros);
-    if (f.write(kZeros, chunk) != chunk) {
-      // ⚠️ LOUD, BECAUSE THIS PATH SHOULD NEVER RUN. pickSlot fills slots
-      // contiguously, so a short file means the slot index and the file length
-      // have diverged - which is worth knowing about separately from the
-      // write having failed.
-      LOG("Store: pad write FAILED at", (unsigned long)f.size(), "of", (unsigned long)off);
-      return false;
-    }
+bool StoreClass::saveWaveform(const CrankRecord &c, uint32_t *slotOut) {
+  // Room first: choosing the slot announces which crank is about to be
+  // overwritten, and a refused save must not announce a loss that never happened.
+  if (!haveRoom(flash::kWaveformWriteBlocks)) {
+    ++waveform_refusals_;
+    LOG("Store: !! crank #", c.seq, "waveform NOT saved - only", fsFreeBlocks(),
+        "flash blocks free and a waveform needs", flash::kWaveformWriteBlocks + flash::kReserveBlocks,
+        "(the summary is kept)");
+    return false;
   }
+  const uint32_t slot = chooseWaveformSlot();
+  File f = LittleFS.open(kWaveTmp, "w");
+  if (!f) { LOG("Store: crank write FAILED - could not create", kWaveTmp); return false; }
+  const uint32_t magic = kWaveMagic;
+  bool ok = f.write((const uint8_t *)&magic, sizeof(magic)) == sizeof(magic);
+  ok = ok && f.write((const uint8_t *)&c, sizeof(c)) == sizeof(c);
+  f.close();
+  esp_task_wdt_reset();
+  if (ok) {
+    // The write is only committed by the close; read the size back to see it was.
+    File chk = LittleFS.open(kWaveTmp, "r");
+    ok = chk && chk.size() == flash::kSlotBytes;
+    if (chk) chk.close();
+  }
+  if (!ok) {
+    LittleFS.remove(kWaveTmp);
+    LOG("Store: crank write FAILED - the summary is on flash, the waveform is not");
+    return false;
+  }
+  char p[20];
+  slotPath(slot, p, sizeof(p));
+  bool moved = false;
+  for (int i = 0; i < kRenameTries && !(moved = LittleFS.rename(kWaveTmp, p)); ++i) {
+    delay(kRenameRetryMs);
+    esp_task_wdt_reset();
+  }
+  if (!moved) {
+    LittleFS.remove(kWaveTmp);
+    LOG("Store: crank write FAILED - slot", slot, "stayed open for",
+        (uint32_t)(kRenameTries * kRenameRetryMs), "ms; the summary is on flash, the waveform is not");
+    return false;
+  }
+  slot_bits_ = (uint16_t)(slot_bits_ | (1u << slot));
+  if (slotOut) *slotOut = slot;
   return true;
 }
 
 bool StoreClass::saveCrank(const CrankRecord &c) {
   if (!mounted_) return false;
-  RingHeader h{};
-  if (!readHeader(kCrankFs, &h, kCrankMagic)) return false;
-
-  // ⚠️ THIS RUNS ON THE SAMPLER TASK, AGAINST ITS 10 s PANIC WATCHDOG, AND IT
-  // IS O(RING), NOT O(RECORD). Three in-place writes - the summary, the 32.9 KB
-  // record, the header - and LittleFS rewrites every block from the written one
-  // to the end of the file for each: 60-190 erases, 3-10 s, during which the
-  // detector is blind and a re-crank after a failed start is simply missed
-  // (W2-012). The watchdog is fed between the writes so a slow or worn flash
-  // cannot turn a long save into a panic that also loses the crank, and the
-  // whole thing is timed and logged so the D4 redesign (per-slot files, an
-  // append-only log) gets a MEASUREMENT before anyone pulls it forward. The
-  // erase count beside it is store::estimatedEraseBlocks's model, labelled est.
+  // ⚠️ THIS RUNS ON THE SAMPLER TASK, AGAINST ITS 10 s PANIC WATCHDOG. It used
+  // to be O(ring): three in-place writes, each copying to the end of its file -
+  // 110 to 200 erases and 3-10 s, the detector blind throughout (W2-012). Now it
+  // is one summary append and one 9-block file: about a dozen erases.
   const uint32_t t0 = millis();
-  uint32_t erasesEst = 0;
 
   // ⚠️ THE SUMMARY GOES DOWN FIRST AND UNCONDITIONALLY. It is 96 bytes against
   // the waveform's 32 KB, it is what the history ring keeps for months, and if
-  // the big write fails - a full filesystem, a bad block - the knowledge that
-  // this crank happened must survive anyway.
-  appendMeta(c, &erasesEst);
+  // the big write fails - no room, a bad block - the knowledge that this crank
+  // happened must survive anyway.
+  appendMeta(c);
   esp_task_wdt_reset();
 
-  const uint32_t slot = chooseWaveformSlot();
-
-  File f = LittleFS.open(kCrankFs, "r+");
-  if (!f) return false;
-  const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord);
-  erasesEst += store::estimatedEraseBlocks((uint32_t)f.size(), (uint32_t)off, (uint32_t)sizeof(c));
-  // Pad out to the slot if the file is still short - LittleFS will not seek
-  // past EOF on a write.
-  if (f.size() < off && !padTo(f, off)) { f.close(); return false; }
-  f.seek(off);
-  const bool ok = f.write((const uint8_t *)&c, sizeof(c)) == sizeof(c);
-  const uint32_t ringBytes = (uint32_t)f.size();
-  f.close();
-  esp_task_wdt_reset();
-  if (!ok) { LOG("Store: crank write FAILED - the summary is on flash, the waveform is not"); return false; }
-
-  // head is kept moving for compatibility with anything still reading it, but
-  // ordering now comes from orderSlotsByAge - see the note there.
-  h.head = (slot + 1) % kMaxCranksOnDisk;
-  if (h.used < kMaxCranksOnDisk) ++h.used;
-  erasesEst += store::estimatedEraseBlocks(ringBytes, 0, (uint32_t)sizeof(h));
-  writeHeader(kCrankFs, h);
-  esp_task_wdt_reset();
-  LOG("Store: crank #", c.seq, "-> slot", slot, "(", h.used, "waveforms,",
-      metaCount(), "summaries )");
-  LOG("Store: crank #", c.seq, "saved in", millis() - t0, "ms (", erasesEst,
-      "erasures est. - the D4 measurement, see StorePolicy.h)");
+  uint32_t slot = 0;
+  if (!saveWaveform(c, &slot)) return false;
+  LOG("Store: crank #", c.seq, "-> slot", slot, "(", crankCount(), "waveforms,", metaCount(),
+      "summaries ) saved in", millis() - t0, "ms");
   return true;
 }
 
 /* ---------------------------------------------------------------------- *
  * The history ring: summaries only.
  * ---------------------------------------------------------------------- */
-bool StoreClass::appendMeta(const CrankMeta &m, uint32_t *erasesEst) {
+bool StoreClass::appendMeta(const CrankMeta &m) {
   if (!mounted_) return false;
-  RingHeader h{};
-  if (!readHeader(kMetaFs, &h, kMetaMagic)) {
-    h = RingHeader{ kMetaMagic, 0, 0 };
-    writeHeader(kMetaFs, h);
-  }
-  File f = LittleFS.open(kMetaFs, "r+");
-  if (!f) f = LittleFS.open(kMetaFs, "w+");
-  if (!f) return false;
-  const size_t off = sizeof(RingHeader) + (size_t)h.head * sizeof(CrankMeta);
-  if (erasesEst) {
-    const uint32_t bytes = (uint32_t)f.size();
-    *erasesEst += store::estimatedEraseBlocks(bytes, (uint32_t)off, (uint32_t)sizeof(m))
-                + store::estimatedEraseBlocks(bytes, 0, (uint32_t)sizeof(h));
-  }
-  if (f.size() < off && !padTo(f, off)) { f.close(); return false; }
-  f.seek(off);
-  const bool ok = f.write((const uint8_t *)&m, sizeof(m)) == sizeof(m);
-  f.close();
-  if (!ok) { LOG("Store: crank summary write FAILED"); return false; }
-  h.head = (h.head + 1) % kMaxCrankMetas;
-  if (h.used < kMaxCrankMetas) ++h.used;
-  writeHeader(kMetaFs, h);
-  return true;
+  if (g_meta.append(&m)) return true;
+  LOG("Store: crank summary write FAILED (", fsFreeBlocks(), "blocks free )");
+  return false;
 }
 
-uint16_t StoreClass::metaCount() const {
-  RingHeader h{};
-  if (!mounted_ || !readHeader(kMetaFs, &h, kMetaMagic)) return 0;
-  return (uint16_t)h.used;
-}
+uint16_t StoreClass::metaCount() const { return mounted_ ? (uint16_t)g_meta.used() : 0; }
 
 /**
  * ⚠️ REFUSE, DO NOT CLAMP. `points` sizes every copy and every transfer of the
@@ -593,7 +861,7 @@ uint16_t StoreClass::metaCount() const {
  * CrankMeta that fails crankMetaSane() is a torn or erased entry whichever
  * file it came from, and the seed of the crank counter reads this ring (see
  * highestMetaSeq). `ring` names the file in the log line, because a "slot 3"
- * means a waveform slot of twelve or a summary slot of 512.
+ * means a waveform slot of twelve or a summary of 512.
  */
 static bool refuseInsane(const CrankMeta &m, uint32_t slot, const char *ring = "waveform") {
   if (crankMetaSane(m)) return false;
@@ -603,42 +871,38 @@ static bool refuseInsane(const CrankMeta &m, uint32_t slot, const char *ring = "
 }
 
 bool StoreClass::loadMeta(uint16_t i, CrankMeta *out) const {
-  RingHeader h{};
-  if (!mounted_ || !out || !readHeader(kMetaFs, &h, kMetaMagic)) return false;
-  if (i >= h.used) return false;
-  // This ring IS append-only, so head-relative ordering is correct here - the
-  // caveat that applies to the waveform slots does not apply to it.
-  const uint32_t slot = (h.head + kMaxCrankMetas - 1 - i) % kMaxCrankMetas;
-  File f = LittleFS.open(kMetaFs, "r");
-  if (!f) return false;
-  f.seek(sizeof(RingHeader) + (size_t)slot * sizeof(CrankMeta));
-  const bool ok = f.read((uint8_t *)out, sizeof(*out)) == (int)sizeof(*out);
-  f.close();
-  if (!ok) return false;
+  if (!mounted_ || !out) return false;
+  // Newest first. The ring is append-only, so position is age.
+  const uint32_t total = g_meta.total();
+  if (i >= g_meta.used()) return false;
+  const uint32_t abs = total - 1u - i;
+  if (g_meta.read(abs, out, 1) != 1) return false;
   // ⚠️ THE SUMMARY RING USED TO BE SERVED UNCHECKED. An erased newest entry
   // reads seq 0xFFFFFFFF and points 0xFFFF; served as the seed of the crank
   // counter, the next crank became #0 - a record every loader refuses, so the
   // crank happened and nothing could show it. Refused here, the entry costs
   // one summary and a console line, not a crank.
-  return !refuseInsane(*out, slot, "summary");
+  return !refuseInsane(*out, abs % kMaxCrankMetas, "summary");
 }
 
 bool StoreClass::hasWaveform(uint32_t seq) const { return findSlotBySeq(seq) >= 0; }
 
 uint16_t StoreClass::crankCount() const {
-  RingHeader h{};
-  if (!mounted_ || !readHeader(kCrankFs, &h, kCrankMagic)) return 0;
-  return (uint16_t)h.used;
+  if (!mounted_) return 0;
+  uint16_t n = 0;
+  for (uint16_t b = slot_bits_; b; b &= (uint16_t)(b - 1)) ++n;
+  return n;
 }
 
 bool StoreClass::loadCrankBySlot(uint32_t slot, CrankRecord *out) const {
-  if (!mounted_ || !out || slot >= kMaxCranksOnDisk) return false;
-  File f = LittleFS.open(kCrankFs, "r");
+  if (!mounted_ || !out || slot >= kMaxCranksOnDisk || !(slot_bits_ & (1u << slot))) return false;
+  char p[20];
+  slotPath(slot, p, sizeof(p));
+  File f = LittleFS.open(p, "r");
   if (!f) return false;
-  const size_t off = sizeof(RingHeader) + (size_t)slot * sizeof(CrankRecord);
-  if (f.size() < off + sizeof(CrankRecord)) { f.close(); return false; }
-  f.seek(off);
-  const bool ok = f.read((uint8_t *)out, sizeof(*out)) == sizeof(*out);
+  uint32_t magic = 0;
+  const bool ok = f.size() == flash::kSlotBytes && f.read((uint8_t *)&magic, 4) == 4 &&
+                  magic == kWaveMagic && f.read((uint8_t *)out, sizeof(*out)) == sizeof(*out);
   f.close();
   if (!ok) return false;
   return !refuseInsane(*out, slot);
@@ -653,8 +917,8 @@ bool StoreClass::loadCrankMetaBySlot(uint32_t slot, CrankMeta *out) const {
 
 bool StoreClass::loadCrank(uint8_t i, CrankRecord *out) const {
   if (!mounted_ || !out) return false;
-  // ⚠️ BY seq, NOT BY HEAD. chooseWaveformSlot can now take a durable slot out
-  // of the middle of the ring, so slot position stopped meaning age.
+  // ⚠️ BY seq, NOT BY SLOT. chooseWaveformSlot can take a durable slot out of
+  // the middle of the ring, so slot position does not mean age.
   uint32_t order[kMaxCranksOnDisk];
   const uint8_t n = orderSlotsByAge(order);
   if (i >= n) return false;
@@ -684,9 +948,7 @@ CrankRecord *StoreClass::scratch() {
 
 uint32_t StoreClass::highestCrankSeq() const {
   if (!mounted_) return 0;
-  // Every slot, twelve 96-byte reads, no header bound - see the note in
-  // Store.h. (This used to call loadCrankMeta(i) for i < used, which re-sorted
-  // the ring on every call: 144 reads to find a maximum.)
+  // Every slot, twelve 96-byte reads - see the note in Store.h.
   slots::Entry e[kMaxCranksOnDisk];
   CrankMeta m;
   for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i)
@@ -699,38 +961,35 @@ uint32_t StoreClass::highestMetaSeq() const {
   // highest seq - WHEN IT PASSES VALIDATION. loadMeta refuses an entry that
   // does not, so walk newest-first to the first one it accepts; a seq that
   // reached this line always went through crankMetaSane(). A ring whose every
-  // entry is refused seeds nothing (0) unless a clear left a floor, and the
+  // entry is refused seeds nothing (0) unless a floor exists, and the
   // waveform ring's max still applies - see Sampler::begin.
   //
-  // ⚠️ FOLDED WITH THE CLEAR FLOOR, SO AN EMPTIED RING NEVER SEEDS 0. After
+  // ⚠️ FOLDED WITH THE NVS FLOOR, SO AN EMPTIED RING NEVER SEEDS 0. After
   // clearCranks() both rings are empty and the only record of how far the
   // numbering got is the floor it persisted (store::seqSeed, StorePolicy.h).
   // Returning max(ring, floor) here is what lets Sampler::begin's existing
-  // max over the two rings stay monotonic across a clear and a reboot. The
-  // three outcomes are spelled out rather than folded into one expression so
-  // the "nothing accepted, never cleared" case still visibly seeds 0.
+  // max over the two rings stay monotonic across a clear and a reboot.
   const uint16_t n = metaCount();
   CrankMeta m;
   for (uint16_t i = 0; i < n; ++i)
     if (loadMeta(i, &m)) return store::seqSeed(0, m.seq, seq_floor_);
-  if (seq_floor_) return seq_floor_;   // emptied (or all refused) after a clear: the floor alone
-  return 0;                            // nothing accepted and never cleared: seeds nothing
+  if (seq_floor_) return seq_floor_;   // emptied (or all refused): the floor alone
+  return 0;                            // nothing accepted and no floor: seeds nothing
 }
 
 // How long clearCranks waits for a crank in progress before refusing. The
-// capture window is about 2 s and the save after it 3-10 s on a full ring; a
-// clear that arrives inside that is rare, and the clear can be re-sent.
+// capture window is about 2 s and the save after it now well under one.
 constexpr uint32_t kClearCranksWaitMs = 3000;
 
 void StoreClass::clearCranks() {
   if (!mounted_) return;
   // ⚠️ WAIT, BOUNDED, FOR A CRANK THAT IS RECORDING - THEN REFUSE RATHER THAN
   // RACE. Sampler::clearCranks() is a request the sampler task honours between
-  // cranks; this side deletes the file that saveCrank, on that task, may be in
+  // cranks; this side deletes the files that saveCrank, on that task, may be in
   // the middle of writing. g_in_crank stays set until saveCrank has returned,
   // so waiting on it is waiting on the write. If the crank outlasts the bound
-  // the file is left alone and the console says so: a clear can be typed again,
-  // a record destroyed in flight cannot be re-measured.
+  // the files are left alone and the console says so: a clear can be typed
+  // again, a record destroyed in flight cannot be re-measured.
   uint32_t waited = 0;
   while (Sampler.inCrank() && waited < kClearCranksWaitMs) { delay(20); waited += 20; }
   if (Sampler.inCrank()) {
@@ -746,7 +1005,7 @@ void StoreClass::clearCranks() {
   // - would drop every new crank as a duplicate of one it already holds. That
   // is the 2026-09 seq-reset bug, silent and total. The floor is the highest
   // seq about to be deleted (store::seqSeed, which highestMetaSeq already
-  // folds the previous floor into), written before either file is touched so a
+  // folds the previous floor into), written before any file is touched so a
   // brownout mid-clear keeps it; a floor that will not write means the next
   // boot could not be trusted to number cranks, so nothing is deleted at all.
   const uint32_t newFloor = store::seqSeed(highestCrankSeq(), highestMetaSeq(), seq_floor_);
@@ -760,10 +1019,14 @@ void StoreClass::clearCranks() {
   // ⚠️ BOTH RINGS. BULK_LIST_CRANKS serves the 512-entry summary ring, so a
   // clear that removed only the twelve waveform slots left the phone listing
   // every crank afterwards, merely without their traces.
-  LittleFS.remove(kCrankFs);
-  writeHeader(kCrankFs, {kCrankMagic, 0, 0});
-  LittleFS.remove(kMetaFs);
-  writeHeader(kMetaFs, {kMetaMagic, 0, 0});
+  slot_bits_ = 0;
+  for (uint32_t i = 0; i < kMaxCranksOnDisk; ++i) {
+    char p[20];
+    slotPath(i, p, sizeof(p));
+    if (LittleFS.exists(p)) LittleFS.remove(p);
+  }
+  if (LittleFS.exists(kWaveTmp)) LittleFS.remove(kWaveTmp);
+  g_meta.clear();
   LOG("Store: crank records on flash cleared (waveforms and summaries); numbering continues above #",
       newFloor);
 }
@@ -806,11 +1069,10 @@ void StoreClass::poll() {
   // boot; nvs_set_u32 does not erase for an unchanged value), then every 600 s.
   // The gate is the clock, not a Store member: ask clk::synced().
   //
-  // ⚠️ AND NOT WHILE THE FLASH IS HELD. The floor is one 32 B NVS entry - far
-  // smaller than the row rewrite the hold exists for - but it is the same SPI
-  // flash, and when the NVS page fills it is a page erase, during KeyOn or the
-  // crank. "Never write flash while a crank is plausible" has no footnote; the
-  // save waits for the hold to lift, which is seconds.
+  // ⚠️ AND NOT WHILE THE FLASH IS HELD. The floor is one 32 B NVS entry, but it
+  // is the same SPI flash, and when the NVS page fills it is a page erase,
+  // during KeyOn or the crank. "Never write flash while a crank is plausible"
+  // has no footnote; the save waits for the hold to lift, which is seconds.
   if (!flash_hold_ && clk::synced() &&
       (!floor_saved_this_boot_ || (millis() - last_clock_save_ms_) > 600000u)) {
     floor_saved_this_boot_ = true;
@@ -834,8 +1096,7 @@ void StoreClass::poll() {
   // ⚠️ THE HOLD, AND ITS RELEASE, COME BEFORE THE CADENCE. While main.cpp says
   // a crank is plausible (store::flashHold, StorePolicy.h) a due row goes into
   // RAM and LittleFS is never opened. Once released, ONE held row is written
-  // per pass - a row write can be a 46-erase file rewrite, and draining 32 of
-  // them in one pass would stall loop() for a minute - and sampling resumes on
+  // per pass, so no single loop() pass grows long, and sampling resumes on
   // the next pass. The first-row-of-boot rule above still fires on the first
   // pass; if that pass is held, the row is the first one flushed.
   if (!flash_hold_ && held_.count) {
@@ -886,31 +1147,14 @@ bool StoreClass::buildRow(LogSample *out) const {
 }
 
 void StoreClass::writeRow(const LogSample &s) {
-  RingHeader l{};
-  if (!readHeader(kLogFs, &l, kLogMagic)) return;
-  File f = LittleFS.open(kLogFs, "r+");
-  if (!f) return;
-  const size_t off = sizeof(RingHeader) + (size_t)l.head * sizeof(LogSample);
-  if (f.size() < off && !padTo(f, off)) { f.close(); return; }
-  f.seek(off);
-  // ⚠️ CHECKED, AND A FAILED ROW DOES NOT MOVE THE RING (W2-100). The write
-  // used to be unchecked with head/used advanced regardless, so a full
-  // filesystem or a bad block left the ring claiming a row whose bytes were
-  // the slot's previous lap (or zero padding) - served later with a valid
-  // CRC. The saveCrank pattern: on a short write, leave head/used and the
-  // header alone; the next row retries the same slot. Logged once per boot,
-  // since poll() would otherwise repeat it every interval; `store` counts.
-  const bool ok = f.write((const uint8_t *)&s, sizeof(s)) == sizeof(s);
-  f.close();
-  if (!ok) {
-    if (log_row_fails_++ == 0)
-      LOG("Store: log row write FAILED - the ring did not advance; further failures are counted in `store`");
-    return;
-  }
-
-  l.head = (l.head + 1) % kMaxLogRows;
-  if (l.used < kMaxLogRows) ++l.used;
-  writeHeader(kLogFs, l);
+  // ⚠️ CHECKED, AND A FAILED ROW DOES NOT MOVE THE RING (W2-100). An append
+  // either lands whole or leaves the ring where it was; the next row tries
+  // again. Logged once per boot, since poll() would otherwise repeat it every
+  // interval; `store` counts.
+  if (g_log.append(&s)) return;
+  if (log_row_fails_++ == 0)
+    LOG("Store: log row write FAILED (", fsFreeBlocks(),
+        "blocks free ) - the ring did not advance; further failures are counted in `store`");
 }
 
 uint32_t StoreClass::epochNow() const { return clk::epochNow(); }
@@ -969,56 +1213,54 @@ void StoreClass::setLogInterval(uint16_t seconds) {
   base_log_interval_s_ = seconds;
 }
 
-uint32_t StoreClass::logRows() const {
-  RingHeader l{};
-  if (!mounted_ || !readHeader(kLogFs, &l, kLogMagic)) return 0;
-  return l.used;
-}
+uint32_t StoreClass::logRows() const { return mounted_ ? g_log.used() : 0; }
 
 void StoreClass::clearLog() {
   if (!mounted_) return;
-  LittleFS.remove(kLogFs);
-  writeHeader(kLogFs, {kLogMagic, 0, 0});
+  g_log.clear();
   LOG("Store: log cleared");
 }
 
 size_t StoreClass::readLogAt(uint32_t oldest, uint32_t used, uint32_t first_row,
                              LogSample *out, size_t max) const {
   if (first_row >= used) return 0;
-  File f = LittleFS.open(kLogFs, "r");
-  if (!f) return 0;
+  const uint32_t total = g_log.total();
+  const uint32_t have  = g_log.used();
   size_t n = 0;
-  // Oldest first: row k lives at slot (oldest + k) mod the ring.
+  // Oldest first: row k is logical slot (oldest + k) mod the ring. Consecutive
+  // slots are consecutive records, so each step reads a run, not a row.
   while (n < max && (first_row + n) < used) {
-    const uint32_t slot = (oldest + first_row + n) % kMaxLogRows;
-    f.seek(sizeof(RingHeader) + (size_t)slot * sizeof(LogSample));
-    if (f.read((uint8_t *)&out[n], sizeof(LogSample)) != sizeof(LogSample)) break;
-    ++n;
+    const uint32_t slot = (uint32_t)((oldest + first_row + n) % store::kMaxLogRows);
+    uint32_t abs;
+    if (!flash::absOfSlot(flash::kLogGeom, total, have, slot, &abs)) break;
+    uint32_t run = (uint32_t)(max - n);
+    if (run > used - (first_row + n)) run = used - (first_row + (uint32_t)n);
+    if (run > total - abs) run = total - abs;
+    const uint32_t got = g_log.read(abs, &out[n], run);
+    n += got;
+    if (got < run) break;
   }
-  f.close();
   return n;
 }
 
 uint16_t StoreClass::readLog(uint32_t first_row, LogSample *out, uint16_t max) const {
-  RingHeader l{};
-  if (!mounted_ || !out || !readHeader(kLogFs, &l, kLogMagic)) return 0;
+  if (!mounted_ || !out) return 0;
   // ⚠️ RE-DERIVES THE OLDEST SLOT ON EVERY CALL, so two calls across a
   // writeRow on a full ring do not agree on what row k is (W1-004). Right for
   // a one-shot reader like printCsv; a transfer that spans passes latches
   // logOldestRow() and reads through readLogFrom().
-  const uint32_t oldest = store::logOldestSlot(l.head, l.used, kMaxLogRows);
-  return (uint16_t)readLogAt(oldest, l.used, first_row, out, max);
+  const uint32_t oldest = store::logOldestSlot(g_log.head(), g_log.used(), store::kMaxLogRows);
+  return (uint16_t)readLogAt(oldest, g_log.used(), first_row, out, max);
 }
 
 uint32_t StoreClass::logOldestRow() const {
-  RingHeader l{};
-  if (!mounted_ || !readHeader(kLogFs, &l, kLogMagic)) return 0;
-  return store::logOldestSlot(l.head, l.used, kMaxLogRows);
+  if (!mounted_) return 0;
+  return store::logOldestSlot(g_log.head(), g_log.used(), store::kMaxLogRows);
 }
 
 size_t StoreClass::readLogFrom(uint32_t base, uint32_t first_row, LogSample *out, size_t max) const {
-  RingHeader l{};
-  if (!mounted_ || !out || !readHeader(kLogFs, &l, kLogMagic)) return 0;
+  if (!mounted_ || !out) return 0;
+  const uint32_t head = g_log.head(), used = g_log.used();
   // ⚠️ REFUSE RATHER THAN RE-DERIVE - BUT ONLY WHEN A ROW STILL TO BE READ
   // WAS OVERWRITTEN. Rows are always addressed under the LATCHED base, so k
   // appends since the latch destroy relative rows 0..k-1 and nothing else.
@@ -1029,13 +1271,13 @@ size_t StoreClass::readLogFrom(uint32_t base, uint32_t first_row, LogSample *out
   // (store::logRowsIntactFrom). Zero rows is still the signal the BLE pump
   // turns into FRAME_ERROR 4; the alternative is a transfer that silently
   // serves a NEW row under an old index with every CRC valid.
-  if (!store::logRowsIntactFrom(base, first_row, l.head, l.used, kMaxLogRows)) {
+  if (!store::logRowsIntactFrom(base, first_row, head, used, store::kMaxLogRows)) {
     LOG("Store: log ring overwrote row", first_row, "of a transfer latched at slot", base, "(",
-        store::logRowsOverwritten(base, l.head, l.used, kMaxLogRows),
+        store::logRowsOverwritten(base, head, used, store::kMaxLogRows),
         "rows overwritten) - refused, the phone retries");
     return 0;
   }
-  return readLogAt(base, l.used, first_row, out, max);
+  return readLogAt(base, used, first_row, out, max);
 }
 
 void StoreClass::printCsv(uint32_t max_rows) const {
@@ -1075,12 +1317,15 @@ void StoreClass::printStatus() const {
   LOG(kRule);
   if (!mounted_) { LOG("Store: NOT MOUNTED - nothing persists"); LOG(kRule); return; }
   LOG("Store: LittleFS", (uint32_t)(LittleFS.usedBytes() / 1024), "KB used of",
-      (uint32_t)(LittleFS.totalBytes() / 1024), "KB");
-  LOG("  cranks on flash", crankCount(), "of", kMaxCranksOnDisk, " summaries", metaCount(),
+      (uint32_t)(LittleFS.totalBytes() / 1024), "KB -", freeBlocks(), "blocks free (a waveform needs",
+      flash::kWaveformWriteBlocks + flash::kReserveBlocks, ")");
+  LOG("  waveforms", crankCount(), "of", kMaxCranksOnDisk, " summaries", metaCount(),
       "of", kMaxCrankMetas);
-  if (seq_floor_) LOG("  crank numbering floor #", seq_floor_, "(left by a clear)");
-  LOG("  log rows", logRows(), "of", kMaxLogRows, " every", log_interval_s_, "s");
+  if (seq_floor_) LOG("  crank numbering floor #", seq_floor_, "(kept in NVS)");
+  LOG("  log rows", logRows(), "of", store::kMaxLogRows, " every", log_interval_s_, "s");
   if (log_row_fails_) LOG("  !! log row writes FAILED this boot:", log_row_fails_, "(those rows were not kept)");
+  if (waveform_refusals_)
+    LOG("  !! waveforms REFUSED for lack of space this boot:", waveform_refusals_);
   if (flash_hold_ || held_.count)
     LOG("  flash", flash_hold_ ? "HELD (crank plausible)" : "released,",
         (uint32_t)held_.count, "rows waiting in RAM");

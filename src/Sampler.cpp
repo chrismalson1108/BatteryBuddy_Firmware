@@ -378,6 +378,10 @@ void finishCrank() {
   crash::samplerPhase(crash::SP_SaveCrank);
   Store.saveCrank(g_live);
   crash::samplerPhase(crash::SP_FinishCrank);
+  // The deepest this task's 4 KB stack goes is that save - LittleFS through the
+  // VFS and newlib's stdio. Say what was left, so the margin is measured on the
+  // board rather than estimated (ESP-IDF reports the high-water mark in bytes).
+  LOG("Sampler: stack headroom after the save", (uint32_t)uxTaskGetStackHighWaterMark(nullptr), "bytes");
 
   // Posted whether or not the flash write succeeded: the crank happened, and
   // its summary is complete in g_live either way. A second crank finishing
