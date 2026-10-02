@@ -492,6 +492,11 @@ session - yet a ListCranks was in flight: a stale transfer surviving a reconnect
 field. Each crank is followed by a phone connect (advertising speeds up at KeyOn) and an immediate sync, so
 the two always overlap. Full backtrace still wanted: USB `crash` on Luke's board.
 
+**FD1 ROOT CAUSE (supersedes the concurrency reading above): the filesystem runs out of space during
+saveCrank, and this SDK's littlefs panics (divide by zero in its "No more free space" message) instead of
+returning LFS_ERR_NOSPC.** Proven from the release ELF and the core dump; full write-up and fix in
+docs/CRASH_2026-10-01_LFS_NOSPC.md. The ListCranks overlap was coincidence.
+
 **FD2. Every 0.29.x crank is SAMPLES_LOST and has no waveform.** CONFIRMED, HIGH. flags 68/76 = TEMP_VALID |
 SAMPLES_LOST (| REST_UNCERTAIN), WAVEFORM_STORED clear; cranks up to 9-30 were 6 (WAVEFORM_STORED |
 TEMP_VALID) with a trace in the cloud. SAMPLES_LOST makes every crank fail isMeasurementGrade, so health
