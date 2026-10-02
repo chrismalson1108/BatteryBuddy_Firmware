@@ -528,6 +528,24 @@ board, applied even when the row names a different one. Fix: stamp firmware only
 before): the 0.29.1 zero took. Luke's alternator charges to 14.1 V while driving. The problem log worked on
 both phones on its first night (7 rows).
 
+## Part 8 - Field data after 0.30.x, 2026-10-02 (cloud, read-only)
+
+Full write-up: docs/FIELD_2026-10-02_0.30.md. In short:
+
+- **FD1 - FIXED in 0.30.0, confirmed in the field.** Cranks #19 (0.30.0) and #20 (0.30.1) on Lukesmobile
+  both saved with their waveforms uploaded, and the restart counter did not move after either.
+- **FD2 - STILL OPEN, and now the top item.** Both 0.30.x cranks are flags 70 = WAVEFORM_STORED |
+  TEMP_VALID | SAMPLES_LOST, so they are still rejected for state of health (kSohRejectCflags). The lost
+  count (CrankRecord::lost_samples) is not on the BLE wire, so read it from the serial console
+  (`crank list`) before choosing between F6 (a stall during capture) and a tolerance.
+- **FD5 - FIXED in 0.30.1 (+ app build 43), confirmed.** The history Probe read the whole log before its
+  first frame; it now decides whole segments from their epoch bounds (docs/PLAN_0.30.1_HISTORY_PROBE.md).
+  No history timeout on either board since.
+- **FD7 - FIXED in app build 41.** Problem-log rows carry a firmware version only for the board they name.
+- **New, watch:** free heap bottoms out at ~23-25 KB once the 33 KB waveform scratch is allocated.
+- **New, app:** the "keeps restarting" alert counts USB flashing (POWERON boots); iOS's speed -1
+  ("unknown") is stored as a speed in location_points. App repo OPEN_WORK.md section Y.
+
 ## Closed
 
 - B3 / B4 (app side) - app event log and the Problems & events timeline: JS build 40, BatteryBuddy
