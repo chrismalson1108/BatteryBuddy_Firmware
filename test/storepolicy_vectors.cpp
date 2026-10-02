@@ -205,6 +205,50 @@ int main() {
           logBaseHolds(4000, 4001, cap, cap) == (logRowsOverwritten(4000, 4001, cap, cap) == 0), true);
   }
 
+  {
+    // 0.30.1: a run of log rows decided from its segment's epoch bounds alone.
+    // The verdict must agree with filtering EVERY key the bounds allow - "all
+    // in" only if each one passes, "all out" only if none does - or a history
+    // transfer would count or skip a row differently from reading it.
+    std::puts("-- windowVerdict(lo, hi, since, until) vs every key in [lo, hi] ---");
+    long bad = 0, in = 0, out = 0, straddle = 0;
+    for (uint32_t lo = 0; lo <= 12; ++lo)
+      for (uint32_t hi = lo; hi <= 12; ++hi)
+        for (uint32_t since = 0; since <= 13; ++since)
+          for (uint32_t until = 0; until <= 13; ++until) {
+            bool any = false, every = true;
+            for (uint32_t k = lo; k <= hi; ++k) {
+              const bool hit = k >= since && k <= until;
+              any = any || hit;
+              every = every && hit;
+            }
+            const RunVerdict v = windowVerdict(lo, hi, since, until);
+            if (v == RunVerdict::AllIn)  { ++in;  if (!every) ++bad; }
+            if (v == RunVerdict::AllOut) { ++out; if (any) ++bad; }
+            if (v == RunVerdict::Straddles) {
+              ++straddle;
+              // Straddles is only ever "read them": it must never be chosen
+              // where the answer was decidable AND the window is not empty.
+              if (since <= until && (every || !any)) ++bad;
+            }
+          }
+    eq("verdicts that contradict a key the bounds allow", bad, 0);
+    boolv("all three verdicts occur", in > 0 && out > 0 && straddle > 0, true);
+    using RV = RunVerdict;
+    boolv("incremental sync: segment wholly older than since -> AllOut",
+          windowVerdict(1790000000u, 1790020399u, 1790030000u, 0xFFFFFFFFu) == RV::AllOut, true);
+    boolv("incremental sync: segment wholly newer -> AllIn",
+          windowVerdict(1790030001u, 1790050000u, 1790030000u, 0xFFFFFFFFu) == RV::AllIn, true);
+    boolv("a clock step back inside the segment straddles since -> read it",
+          windowVerdict(1790029000u, 1790031000u, 1790030000u, 0xFFFFFFFFu) == RV::Straddles, true);
+    boolv("unsynced rows (epoch 0) beside synced ones -> read it",
+          windowVerdict(0u, 1790031000u, 1790030000u, 0xFFFFFFFFu) == RV::Straddles, true);
+    boolv("since == 0 takes every row, epoch 0 included -> AllIn",
+          windowVerdict(0u, 1790031000u, 0u, 0xFFFFFFFFu) == RV::AllIn, true);
+    boolv("an empty window (since > until) -> AllOut",
+          windowVerdict(5u, 9u, 10u, 3u) == RV::AllOut, true);
+  }
+
   std::puts("\n-- Store.cpp is Arduino-bound; pin what poll() must do -------------");
   {
     const std::string poll = functionBody("src/Store.cpp", "void StoreClass::poll()");

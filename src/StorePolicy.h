@@ -187,6 +187,30 @@ inline bool logRowsIntactFrom(uint32_t base, uint32_t firstRow,
   return logRowsOverwritten(base, head, used, cap) <= firstRow;
 }
 
+/* ---- deciding a run of log rows without reading them (0.30.1) ------------- *
+ * A history request cannot announce its size until it knows how many rows fall
+ * in [since, until], and it used to read all 10,000 rows to find out - 157
+ * reads before the first frame, which timed the phone out (2026-10-02). Store
+ * now keeps each log segment's lowest and highest epoch_s (SegRing::keyBounds),
+ * and a run of rows inside one segment is decided from those alone when it can
+ * be: every row in, or every row out. A run that straddles is read and filtered
+ * row by row, as before, so this never decides a row differently from reading
+ * it - it only skips reads whose answer is already known.
+ *
+ * ⚠️ NOT A SEARCH ON EPOCH ORDER. The rows are in write order, and the clock
+ * can step BACK (a phone sync correcting a fast RC oscillator) or read 0 (no
+ * sync since power-on), so epochs are not monotonic and a binary search would
+ * drop rows exactly where the app's reboot lookback looks.
+ * ------------------------------------------------------------------------- */
+enum class RunVerdict : uint8_t { AllOut, AllIn, Straddles };
+
+/** What keys bounded by [lo, hi] say about every one of them against [since, until]. */
+constexpr RunVerdict windowVerdict(uint32_t lo, uint32_t hi, uint32_t since, uint32_t until) {
+  return (since > until || hi < since || lo > until) ? RunVerdict::AllOut
+       : (lo >= since && hi <= until)                ? RunVerdict::AllIn
+       :                                               RunVerdict::Straddles;
+}
+
 /* ---- the crank sequence across a clear ------------------------------------ *
  * ⚠️ A CLEAR THAT EMPTIES BOTH RINGS RESEEDS THE SEQUENCE AT 0. Sampler::begin
  * continues crank numbering from the highest seq on flash; the app keys cranks

@@ -86,6 +86,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.28.0 (CI-published bin, `firmware_releases.size_bytes`) | 1,356,144 B | 86.2 % |
 | 0.29.0 (local build, espressif32 6.9.0; CI's 7.1.3 bin differs by a few hundred bytes) | 1,367,488 B | 86.9 % |
 | 0.30.0 (local build, espressif32 7.1.3) | 1,370,669 B | 87.1 % |
+| 0.30.1 (local build, espressif32 7.1.3) | 1,372,437 B | 87.3 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -216,8 +217,11 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.30.0** (the D4 storage layout, which ends the crash after
-every crank, on top of 0.29.2's boot report and 0.29.1's zero guard). The first
+Current version: **0.30.1** (a history download decides whole log segments
+from their epoch bounds instead of reading all 10,000 rows before its first
+frame - docs/PLAN_0.30.1_HISTORY_PROBE.md - on top of 0.30.0's D4 storage
+layout, which ends the crash after every crank, 0.29.2's boot report and
+0.29.1's zero guard). The first
 0.30 boot migrates the pre-0.30 files once (STORAGE_POLICY.md). 0.28.0 was
 published to `stable` on 2026-10-01 at 20:22 UTC (release run 23, git 5f6b6f4);
 0.29.1 was on stable by 23:20 UTC. Verify against `src/Version.h` and

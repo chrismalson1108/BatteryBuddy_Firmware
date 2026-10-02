@@ -1116,6 +1116,9 @@ static void sendBulkError(uint8_t code) {
  * latch (bleTransport.ts). Sent on the CURRENT xferId so the app ties the
  * error to the transfer it is assembling, then the transfer ends.
  */
+/** A 64-row read, or fewer when fewer latched rows remain (0.30.1). */
+static inline size_t batchUpTo(uint32_t remaining) { return remaining < 64u ? (size_t)remaining : 64u; }
+
 static bool logStillAt(uint32_t row) {
   if (row >= g_xfer.rows_total) return true;           // simply the end
   LOG("BLE: bulk samples - the log ring moved under the transfer at row", row,
@@ -1243,6 +1246,24 @@ static bool pumpBulk() {
           if (loadListEntry(i, &m) && m.seq > g_xfer.since) ++g_xfer.in_window;
           break;
         }
+        if (g_xfer.row < g_xfer.rows_total) {
+          // 0.30.1: a run whose segment's epoch bounds already answer is counted
+          // without being read (Store::logRunDecided). Before this the Probe read
+          // every row of the log - 157 reads, ~all of the first-frame budget on
+          // 0.30's segmented log, for a phone that wanted the last minute.
+          bool all = false;
+          const uint32_t run = Store.logRunDecided(g_xfer.base, g_xfer.row,
+                                                   g_xfer.rows_total - g_xfer.row,
+                                                   g_xfer.since, g_xfer.until, &all);
+          if (run) {
+            if (all) {
+              if (!g_xfer.in_window) g_xfer.first_in_window = g_xfer.row;
+              g_xfer.in_window += run;
+            }
+            g_xfer.row += run;
+            break;
+          }
+        }
         LogSample probe[64];
         if (g_xfer.row >= g_xfer.rows_total) {
           g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * sizeof(LogSample));
@@ -1254,7 +1275,10 @@ static bool pumpBulk() {
           g_xfer.phase  = BulkXfer::Phase::Header;
           break;
         }
-        const size_t got = Store.readLogFrom(g_xfer.base, g_xfer.row, probe, 64);
+        // Never past the latched count: the decided runs above stop exactly at
+        // rows_total, and the Send pass must cover the very rows this counted.
+        const size_t got = Store.readLogFrom(g_xfer.base, g_xfer.row, probe,
+                                             batchUpTo(g_xfer.rows_total - g_xfer.row));
         if (!got) {
           if (!logStillAt(g_xfer.row)) return false;   // the ring moved: refused, transfer over
           g_xfer.row = g_xfer.rows_total;              // the end of the log
@@ -1312,8 +1336,19 @@ static bool pumpBulk() {
             if (!appendMetas()) return true;        // read budget spent: next pass
             break;
           }
+          if (g_xfer.row < g_xfer.rows_total) {
+            // 0.30.1: rows the bounds say are all outside the window are skipped
+            // unread - the same rows the Probe counted as none - so a stretch of
+            // out-of-window rows cannot hold the stream silent until it stalls.
+            bool all = false;
+            const uint32_t run = Store.logRunDecided(g_xfer.base, g_xfer.row,
+                                                     g_xfer.rows_total - g_xfer.row,
+                                                     g_xfer.since, g_xfer.until, &all);
+            if (run && !all) { g_xfer.row += run; break; }
+          }
           LogSample rows[64];
-          const size_t got = Store.readLogFrom(g_xfer.base, g_xfer.row, rows, 64);
+          const size_t got = Store.readLogFrom(g_xfer.base, g_xfer.row, rows,
+                                               batchUpTo(g_xfer.rows_total - g_xfer.row));
           if (!got) {
             if (!logStillAt(g_xfer.row)) return false;
             g_xfer.row = g_xfer.rows_total;
