@@ -72,7 +72,7 @@ void banner() {
   snprintf(ver, sizeof(ver), "firmware %u.%u.%u", fwver::kMajor, fwver::kMinor, fwver::kPatch);
   b.text("%s", "");
   b.text("  %s", kRule);
-  b.text("    %-46s%16s", "B A T T E R Y   B U D D Y", ver);
+  b.text("    %-48s%16s", "B A T T E R Y   B U D D Y", ver);   // 4 + 48 + 16 = the rule's 68
   b.text("    %s", "Impulse Engineering  |  Senior Design 2336");
   b.text("  %s", kRule);
   b.print();
