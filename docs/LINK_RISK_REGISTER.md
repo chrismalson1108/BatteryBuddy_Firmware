@@ -481,6 +481,17 @@ exception. The crash report was NOT captured: those 'up' rows carry no crash col
 no "crash=" part, so the phone that recorded them ran a build before 39. The core dump is on the board.
 Next: USB `crash` on that board, or reconnect it with a build-40 phone and read Diagnostics -> Last reset.
 
+**FD1 update, 20:08 CDT - the crash report arrived (Luke's phone on build 40).** Two PANICs, both with
+crash_flags 0x87 (PRESENT, CORE_SUMMARY_OK, CRUMBS_VALID, WAS_CONNECTED), loop phase BleBulk, sampler phase
+SaveCrank, bulk op ListCranks, and the SAME exception PC 0x4010550a, which the 0.29.1 release ELF (CI run
+36939912426) resolves to lfs_alloc (esp_littlefs littlefs/lfs.c:689) - LittleFS's block allocator, at an
+assert/argument-setup site. So: the sampler task was writing the crank to flash while loopTask was serving
+the phone's crank-list download, and the board died inside the filesystem's allocator. Store has no lock of
+its own (F2). The first PANIC (boot 20:01:49) had ds_since_bulk saturated - no bulk request in that
+session - yet a ListCranks was in flight: a stale transfer surviving a reconnect, which is F3 seen in the
+field. Each crank is followed by a phone connect (advertising speeds up at KeyOn) and an immediate sync, so
+the two always overlap. Full backtrace still wanted: USB `crash` on Luke's board.
+
 **FD2. Every 0.29.x crank is SAMPLES_LOST and has no waveform.** CONFIRMED, HIGH. flags 68/76 = TEMP_VALID |
 SAMPLES_LOST (| REST_UNCERTAIN), WAVEFORM_STORED clear; cranks up to 9-30 were 6 (WAVEFORM_STORED |
 TEMP_VALID) with a trace in the cloud. SAMPLES_LOST makes every crank fail isMeasurementGrade, so health
