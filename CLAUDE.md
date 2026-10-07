@@ -116,12 +116,14 @@ is not physically a relaxation curve rather than publishing it. A fit whose
 result sits above every window it was built from is not an estimate, it is a
 wrong number that looks right. Do not loosen that guard.
 
-WARNING: **the current channel has never been zeroed on real hardware.** The
-MAX40056's worst-case offset through the 100 microhm shunt is +/-200 mA -
-larger than the parasitic draw the board exists to measure - and the coulomb
-counter integrates it into about 8 % of a 64 Ah battery per day of pure drift.
-Every current and amp-hour figure carries that until `zero` is run with the
-vehicle cable off the busbar.
+WARNING: **Luke's installed current-channel zero remains unverified.** The
+bench board was documented as zeroed on 2026-10-01; that does not calibrate
+Lukesmobile. The MAX40056's worst-case amplifier offset through the 100 microhm
+shunt is +/-200 mA, before ADC offset, and can integrate to about 8 % of a
+64 Ah battery per day. Engine-off is not zero current. Follow the physical
+isolation, safe power and verification checklist in
+`docs/DATA_REVIEW_2026-10-07.md` before normal `zero`; never use `zero force`
+to bypass a refusal on the installed car. Zero does not calibrate shunt gain.
 
 ## Known, accepted risk: the BLE GATT server is unauthenticated
 

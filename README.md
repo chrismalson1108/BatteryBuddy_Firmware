@@ -10,6 +10,13 @@ The measurement is the point. A **TI ADS131M02** samples voltage and current
 timing error, and every figure the board publishes carries a qualifier. Read
 [`CLAUDE.md`](CLAUDE.md) before changing anything that produces a number.
 
+## Field diagnostics and current zero
+
+See [the 2026-10-07 source audit and field checklist](docs/DATA_REVIEW_2026-10-07.md)
+for sample-loss counts, reset/history evidence, and Luke's physical current-zero
+procedure. `crank list` does not print `lost_samples`; use `crank csv` or
+`crank dump N`. A parked vehicle is not a zero-current calibration fixture.
+
 ## Repo layout
 
 ```
