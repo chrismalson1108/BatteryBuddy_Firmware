@@ -94,6 +94,14 @@ suspect for the ~11 s resets (RESET_INVESTIGATION ranks this mechanism first).
   connection parameters after connect).
 
 **F6. The flash hold covers only the slow log.** CONFIRMED path, MEDIUM.
+
+> Current-source correction, 2026-10-07: `SocStore::poll` now checks
+> `Store.flashHeld()`; the historical list below is not a current call-site
+> inventory. BLE pending NVS writes still bypass the hold, but their role in
+> field loss is not proven. Also, FD2's `crank list` instruction does not
+> expose the count: use `crank csv`/`crank dump N`. See
+> [the source audit and blocked diagnostics](DATA_REVIEW_2026-10-07.md).
+
 - Not held: SetTime NVS writes (Clock.cpp:119/150), commissioning/acked/durable
   writes (Ble.cpp:1385-1396), socstore::poll (SocStore.cpp:175-199), bulk flash
   reads, OTA erases. The phone often connects AT KeyOn (advertising speeds up then,
