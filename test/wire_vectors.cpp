@@ -292,6 +292,23 @@ int main() {
     emit("rawStateStoreHealth", h);
   }
   {
+    // 0.31.0: kRawRinJump is byte 2 bit 3 and moves nothing else. The app's
+    // contract.ts RawFlag must add RIN_JUMP: 1 << 3 to read it.
+    eq("kRawRinJump is 0x08", live::kRawRinJump, 0x08);
+    eq("...and collides with no earlier bit",
+       live::kRawRinJump & (live::kRawEstimatorsRan | live::kRawParkRestIsNet | live::kRawStoreHealth), 0);
+    live::RawState r;
+    r.flags = live::kRawParkRestIsNet | live::kRawRinJump;
+    uint8_t b[SIZE_RAW_STATE];
+    packRawState(r, b);
+    eq("byte 2 carries kRawRinJump", b[2], 0x0A);
+    live::RawState base;
+    uint8_t c[SIZE_RAW_STATE];
+    packRawState(base, c);
+    c[2] = 0x0A;   // the only difference, and the CRC follows from it
+    yes("every byte but 2 and the CRC is unchanged", std::memcmp(b, c, SIZE_RAW_STATE - 2) == 0);
+  }
+  {
     // The initialiser Live.h gives the struct: byte 2 is never 0 on 0.28.
     live::RawState r;
     uint8_t b[SIZE_RAW_STATE];

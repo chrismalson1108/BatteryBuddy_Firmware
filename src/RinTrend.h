@@ -1,0 +1,124 @@
+// RinTrend - a sharp rise in internal resistance between cranks (audit item 17).
+//
+// PURE, NO ARDUINO: test/rintrend_vectors.cpp runs it on a host, and
+// scripts/run_host_tests.sh compiles it as gnu++11.
+//
+// Luke's first priority: an early warning that a battery is dying. A lead-acid
+// battery's resistance creeps up over seasons; a cell that shorts, a plate
+// that sheds or a connection that corrodes moves it in one step. SOH smooths
+// that step away on purpose (est::smoothR0, 0.25 new / 0.75 old), so the
+// number the app shows moves a quarter of the way and nobody is told why.
+// This compares each qualifying crank against the running baseline BEFORE the
+// smoothing absorbs it, and says so when the step is large.
+//
+// ⚠️ ITS OWN BASELINE, NOT g_r0_smoothed. The SOH smoother is RAM-only and
+// re-seeds from whichever crank it sees first after a boot - and this board
+// resets about once per app sync (RESET_INVESTIGATION_2026-10-01) - so a
+// comparison against it would usually be a comparison against nothing. This
+// baseline is the same CDR filter, persisted in NVS by SocStore, and it never
+// feeds SOH: moving SOH onto a persisted filter is a separate decision.
+//
+// ⚠️ INPUT IS THE TEMPERATURE-NORMALISED R25, AND ONLY FROM A CRANK THAT
+// PASSED est::sohGate. A cold morning raises raw r_int by up to 55 %
+// (tempFactor), which is weather, not a dying battery; a re-crank or a loaded
+// rest is refused by the gate before it can get here.
+
+#pragma once
+#include <math.h>
+#include <stdint.h>
+#include "Estimate.h"
+
+namespace rintrend {
+
+/**
+ * A rise of more than this, in percent of the baseline, is "sharp".
+ *
+ * ⚠️ PROVISIONAL - SET FROM THE SCATTER WE HAVE, NOT FROM A FAILURE WE HAVE
+ * SEEN. Three consecutive gated cranks on one car spread 5.06-5.37 mOhm, about
+ * +/-3 % (audit item 1), and the temperature normalisation is a published
+ * curve rather than one fitted to this battery, worth perhaps another 5-10 %
+ * at the edges of its range. 20 % is clear of both and is about 20 points of
+ * SOH on the CDR's scale (SOH 0 at 2 x R_new). Revisit once field data has a
+ * real failure in it.
+ */
+constexpr float kJumpPct = 20.0f;
+
+/** The persisted filter. r25 NaN = no baseline yet. */
+struct Baseline {
+  float    r25 = NAN;       // ohms, the CDR-smoothed R25 over gated cranks
+  uint32_t seq = 0;         // the crank last folded in: seq AND epoch, so the
+  uint32_t epoch = 0;       //   boot-time re-evaluation of the same record is
+                            //   recognised, and a cleared ring's seq 1 is not
+  float    cca = 0.0f;      // the rating it was built under; a new one rebases
+  bool     jumped = false;  // the last folded crank rose more than kJumpPct
+  float    jumpPct = NAN;   // and by how much (signed; NaN when seeded)
+};
+
+enum class Verdict : uint8_t {
+  Seeded,      // first crank (or first since a re-commission): nothing to compare
+  Steady,      // within kJumpPct either way
+  Jump,        // rose more than kJumpPct - the alert
+  Drop,        // fell more than kJumpPct - logged, not alerted (a new battery
+               //   fitted without re-commissioning reads like this)
+  Duplicate,   // this crank was already folded in; nothing changed
+};
+
+inline const char* verdictName(Verdict v) {
+  switch (v) {
+    case Verdict::Seeded:    return "baseline seeded";
+    case Verdict::Steady:    return "steady";
+    case Verdict::Jump:      return "SHARP RISE";
+    case Verdict::Drop:      return "sharp drop";
+    case Verdict::Duplicate: return "already counted";
+  }
+  return "?";
+}
+
+struct Result {
+  Verdict  v = Verdict::Duplicate;
+  float    deltaPct = NAN;   // r25 vs the PREVIOUS baseline, signed
+  float    prevR25  = NAN;   // the baseline before this crank
+  float    perDay   = NAN;   // est::dR0PerDay of the baseline, ohms/day; NaN
+                             //   without two clocked cranks an hour apart
+};
+
+/**
+ * Fold one gated crank's R25 into the baseline and judge the step.
+ *
+ * Every verdict except Duplicate changed `b` and wants persisting. A
+ * non-finite or non-positive r25 comes back Duplicate with `b` untouched - it
+ * cannot be judged and must not poison the filter.
+ */
+inline Result fold(Baseline& b, float r25, uint32_t seq, uint32_t epoch, float cca) {
+  Result r;
+  if (!isfinite(r25) || !(r25 > 0.0f)) return r;
+  if (isfinite(b.r25) && seq == b.seq && epoch == b.epoch) return r;
+
+  // A different battery rating means a different battery, or a corrected
+  // one: either way the old baseline describes something else.
+  const bool rebase = !isfinite(b.r25) || !(b.r25 > 0.0f)
+                   || (cca > 0.0f && b.cca > 0.0f && cca != b.cca);
+  if (rebase) {
+    b.r25 = r25; b.seq = seq; b.epoch = epoch; b.cca = cca;
+    b.jumped = false; b.jumpPct = NAN;
+    r.v = Verdict::Seeded;
+    return r;
+  }
+
+  r.prevR25  = b.r25;
+  r.deltaPct = (r25 - b.r25) / b.r25 * 100.0f;
+  const float next = est::smoothR0(r25, b.r25);
+  if (epoch && b.epoch && epoch > b.epoch)
+    r.perDay = est::dR0PerDay(next, b.r25, (float)(epoch - b.epoch));
+  r.v = r.deltaPct >  kJumpPct ? Verdict::Jump
+      : r.deltaPct < -kJumpPct ? Verdict::Drop
+      : Verdict::Steady;
+
+  b.r25 = next; b.seq = seq; b.epoch = epoch;
+  if (cca > 0.0f) b.cca = cca;
+  b.jumped  = (r.v == Verdict::Jump);
+  b.jumpPct = r.deltaPct;
+  return r;
+}
+
+}  // namespace rintrend

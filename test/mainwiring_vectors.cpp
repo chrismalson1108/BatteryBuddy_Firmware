@@ -351,6 +351,32 @@ int main() {
         has(functionBody(sampler, "void SamplerClass::chargeInterval("), "g_soc_as = 0.0; g_soc_s = 0.0;")
         && !has(functionBody(sampler, "void SamplerClass::chargeInterval("), "g_net_as"));
 
+  /* --------------------------------------------------------------------------
+   * Audit item 17 (2026-10-09): every gated crank is compared with the
+   * persisted Rin baseline, and the verdict reaches RawState byte 2.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- item 17: a sharp Rin rise is detected per gated crank and published --");
+  {
+    const std::string soh = functionBody(mainCpp, "static void evaluateCrankForSoh(");
+    const std::string trend = functionBody(mainCpp, "static void noteRinTrend(");
+    boolv("evaluateCrankForSoh calls noteRinTrend on the normalised R25, after the gate",
+          before(soh, "if (gate != est::SohGate::Ok)", "noteRinTrend(m, r25, rNew);")
+          && before(soh, "est::normaliseR0(m.r_int, m.temp_c)", "noteRinTrend(m, r25, rNew);"));
+    boolv("noteRinTrend folds into the PERSISTED baseline and queues it for NVS",
+          has(trend, "socstore::rinBaseline()") && has(trend, "rintrend::fold(")
+          && has(trend, "socstore::noteRinBaseline(b);"));
+    boolv("noteRinTrend uses est::daysToEol (dR0PerDay comes from rintrend::fold)",
+          has(trend, "est::daysToEol("));
+    boolv("pollEstimators publishes live::kRawRinJump from the persisted baseline",
+          before(pollB, "rs.flags = live::kRawParkRestIsNet", "if (socstore::rinBaseline().jumped) rs.flags |= live::kRawRinJump;"));
+    const std::string poll = functionBody(socCpp, "void poll(");
+    const std::string pollRin = functionBody(socCpp, "static void pollRin(");
+    boolv("pollRin writes the queued baseline only outside the flash hold",
+          before(pollRin, "if (!rin_dirty_ || Store.flashHeld()) return;", "saveRin()"));
+    boolv("SocStore::poll calls pollRin BEFORE the unanchored-over-anchored early return",
+          before(poll, "pollRin(now);", "if (!t.anchored() && restored_ && snap_.anchored) return;"));
+  }
+
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }
