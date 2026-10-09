@@ -41,6 +41,7 @@ constexpr const char *kRinSeq  = "rinseq";
 constexpr const char *kRinAt   = "rinat";
 constexpr const char *kRinCca  = "rincca";
 constexpr const char *kRinJump = "rinjump";   // float pct; NaN = not jumped
+constexpr const char *kRinInst = "rininst";   // u32, 0.31.1: install date it was built under
 
 constexpr uint32_t kMagicV1 = 0x534F4301;    // 'SOC\1'
 
@@ -61,12 +62,18 @@ uint32_t rin_try_ms_ = 0;
 
 bool saveRin() {
   // r25 last: it is what restore keys on, so a brownout part-way leaves the
-  // previous r25 standing beside at most one newer field.
-  bool ok = prefs.putUInt(kRinSeq, rin_.seq) > 0;
+  // previous r25 standing beside at most one newer field. ⚠️ EXCEPT A CLEARED
+  // BASELINE (rintrend::recommission), whose NaN goes FIRST: a brownout
+  // part-way must lose the old battery's baseline, not restore it under the
+  // new battery's date with the latch half-cleared.
+  bool ok = true;
+  if (!isfinite(rin_.r25)) ok &= prefs.putFloat(kRinR, NAN) > 0;
+  ok &= prefs.putUInt(kRinSeq, rin_.seq) > 0;
   ok &= prefs.putUInt(kRinAt, rin_.epoch) > 0;
+  ok &= prefs.putUInt(kRinInst, rin_.installedAt) > 0;
   ok &= prefs.putFloat(kRinCca, rin_.cca) > 0;
   ok &= prefs.putFloat(kRinJump, rin_.jumped ? rin_.jumpPct : NAN) > 0;
-  ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
+  if (isfinite(rin_.r25)) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
   if (!ok) LOG("SocStore: Rin baseline save FAILED - will retry");
   return ok;
 }
@@ -84,12 +91,18 @@ void begin() {
   prefs.putUInt(kBoots, snap_.reboots);
 
   // The Rin baseline is independent of the SOC snapshot's magic - see kRinR.
+  // ⚠️ seq, epoch and the install date come back WITHOUT an r25 too. A
+  // baseline recommission() cleared is "no baseline, but the last crank folded
+  // was #seq" - and this board resets about once per sync, so dropping that
+  // on the first reboot would let the boot-time re-evaluation seed the new
+  // battery from the OLD battery's newest crank. Absent keys read 0: nothing.
   {
+    rin_.seq         = prefs.getUInt(kRinSeq, 0);
+    rin_.epoch       = prefs.getUInt(kRinAt, 0);
+    rin_.installedAt = prefs.getUInt(kRinInst, 0);
     const float r = prefs.getFloat(kRinR, NAN);
     if (isfinite(r) && r > 0.0f && r < 1.0f) {
       rin_.r25     = r;
-      rin_.seq     = prefs.getUInt(kRinSeq, 0);
-      rin_.epoch   = prefs.getUInt(kRinAt, 0);
       rin_.cca     = prefs.getFloat(kRinCca, 0.0f);
       rin_.jumpPct = prefs.getFloat(kRinJump, NAN);
       rin_.jumped  = isfinite(rin_.jumpPct);

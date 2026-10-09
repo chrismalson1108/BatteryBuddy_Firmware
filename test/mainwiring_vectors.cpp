@@ -377,6 +377,35 @@ int main() {
           before(poll, "pollRin(now);", "if (!t.anchored() && restored_ && snap_.anchored) return;"));
   }
 
+  /* --------------------------------------------------------------------------
+   * 0.31.1: a re-commission clears the Rin baseline and kRawRinJump AT ONCE,
+   * not at the next gated crank - and a same-rating swap clears it at all.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- 0.31.1: a re-commissioned battery drops the old battery's Rin verdict --");
+  {
+    const std::string rc = functionBody(mainCpp, "static void refreshRinCommissioning() {");
+    boolv("refreshRinCommissioning runs rintrend::recommission on the commissioned rating AND date",
+          has(rc, "rintrend::recommission(b, (float)BLE.ratedCca(), BLE.installedAt())"));
+    boolv("...and queues the changed baseline for NVS",
+          before(rc, "if (c == rintrend::Recommission::Same) return;", "socstore::noteRinBaseline(b);"));
+    boolv("setup() calls it after socstore::begin and BLE.begin (both halves loaded)",
+          before(setupB, "socstore::begin();", "refreshRinCommissioning();")
+          && before(setupB, "BLE.begin();", "refreshRinCommissioning();"));
+    boolv("pollEstimators calls it before publishing kRawRinJump, so the flag clears on the same pass",
+          before(pollB, "refreshRinCommissioning();",
+                 "if (socstore::rinBaseline().jumped) rs.flags |= live::kRawRinJump;"));
+    const std::string save = functionBody(socCpp, "bool saveRin() {");
+    const std::string begin = functionBody(socCpp, "void begin() {");
+    boolv("saveRin persists the install date (rininst)", has(save, "prefs.putUInt(kRinInst, rin_.installedAt)"));
+    boolv("saveRin writes a CLEARED baseline's NaN first, a real r25 last",
+          before(save, "if (!isfinite(rin_.r25)) ok &= prefs.putFloat(kRinR, NAN) > 0;", "prefs.putUInt(kRinSeq,")
+          && before(save, "prefs.putFloat(kRinJump,", "if (isfinite(rin_.r25)) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;"));
+    boolv("begin restores seq, epoch and the date even with no r25 (the old crank stays a duplicate)",
+          before(begin, "rin_.seq         = prefs.getUInt(kRinSeq, 0);", "if (isfinite(r) && r > 0.0f && r < 1.0f)")
+          && before(begin, "rin_.epoch       = prefs.getUInt(kRinAt, 0);", "if (isfinite(r) && r > 0.0f && r < 1.0f)")
+          && before(begin, "rin_.installedAt = prefs.getUInt(kRinInst, 0);", "if (isfinite(r) && r > 0.0f && r < 1.0f)"));
+  }
+
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }

@@ -242,6 +242,29 @@ static void refreshCapacity() {
 }
 
 /**
+ * Clear the Rin trend baseline the moment the app commissions a different
+ * battery - called beside refreshCapacity(), so from setup() and every pass.
+ *
+ * ⚠️ AT ONCE, NOT AT THE NEXT GATED CRANK. Until 0.31.0 a swap reached the
+ * baseline only through fold()'s CCA rebase, so kRawRinJump - the old
+ * battery's "sharp rise" - kept warning about a battery already replaced, and
+ * a swap to the same rating never rebased at all. rintrend::recommission takes
+ * the install date as the swap signal. See RinTrend.h.
+ */
+static void refreshRinCommissioning() {
+  rintrend::Baseline b = socstore::rinBaseline();
+  const bool wasJumped = b.jumped;
+  const bool hadBaseline = isfinite(b.r25);
+  const rintrend::Recommission c = rintrend::recommission(b, (float)BLE.ratedCca(), BLE.installedAt());
+  if (c == rintrend::Recommission::Same) return;
+  socstore::noteRinBaseline(b);
+  if (c != rintrend::Recommission::Cleared || !(hadBaseline || wasJumped)) return;
+  LOG(wasJumped ? "Rin trend: battery re-commissioned - baseline and sharp-rise flag cleared;"
+                : "Rin trend: battery re-commissioned - baseline cleared;",
+      "the next gated crank seeds a new one");
+}
+
+/**
  * The commissioned chemistry byte, for the OCV curve and the SOH gate.
  *
  * ⚠️ est::socFromOcv FALLS BACK TO FLOODED ON A BYTE IT DOES NOT KNOW, AND
@@ -433,6 +456,7 @@ void setup() {
    * rating from NVS; a phone cannot connect and read inside that gap.
    * ----------------------------------------------------------------------- */
   refreshCapacity();   // the commissioned rating is in NVS; the tracker needs it before its first window
+  refreshRinCommissioning();   // after socstore::begin and BLE.begin: both halves are loaded
   {
     live::RawState& rs = live::raw();
     const soc::Gains& g = g_soc.gains();
@@ -702,6 +726,7 @@ static void pollEstimators() {
   // - re-read every pass, finite reading or not, because a re-commission is a
   // configuration event rather than a measurement. See refreshCapacity().
   refreshCapacity();
+  refreshRinCommissioning();
 
   /* ---- anchor and learn, on a true rest --------------------------------- *
    * Resting is the only state where terminal voltage is open-circuit voltage,

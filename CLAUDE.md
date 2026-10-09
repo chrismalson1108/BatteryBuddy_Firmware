@@ -89,6 +89,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.30.1 (local build, espressif32 7.1.3) | 1,372,437 B | 87.3 % |
 | 0.30.2 (local build, espressif32 7.1.3) | 1,372,421 B | 87.3 % |
 | 0.31.0 (local build, espressif32 7.1.3) | 1,374,649 B | 87.4 % |
+| 0.31.1 (local build, espressif32 7.1.3) | 1,375,345 B | 87.4 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -221,7 +222,11 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.31.0** (Luke-feedback audit fixes, 2026-10-09: the SOC
+Current version: **0.31.1** (2026-10-09: a re-commission - a new install date
+or rating from the app - clears the Rin baseline and `kRawRinJump` at once, so a
+battery swap no longer carries the old battery's "sharp rise" over, and the old
+battery's last crank cannot re-seed it at the next boot; `rintrend::recommission`).
+0.31.0 (Luke-feedback audit fixes, 2026-10-09: the SOC
 counter integrates the sampler's full-rate mean rather than one conversion per
 loop pass; r_int's dI is measured from the pre-crank current; a sharp Rin rise
 between gated cranks sets RawState byte 2 bit 3, `kRawRinJump`, from a

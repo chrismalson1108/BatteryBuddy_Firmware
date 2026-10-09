@@ -115,6 +115,57 @@ int main() {
     near("...and keeps the rating it had", b.cca, 700.0, 1e-6);
   }
 
+  std::puts("\n-- 0.31.1: recommission() clears a swapped battery's verdict at once --");
+  {
+    const uint32_t inst0 = 1700000000u, inst1 = 1790000000u;
+    rintrend::Baseline b;
+    rintrend::fold(b, R, 1, t0, 625.0f);
+    rintrend::fold(b, 0.0065f, 2, t0 + day, 625.0f);   // +30 %: latched
+    yes("the old battery's jump is latched", b.jumped, true);
+    yes("a 0.31.0 baseline has no date: the first pass ADOPTS it",
+        rintrend::recommission(b, 625.0f, inst0) == rintrend::Recommission::Adopted, true);
+    yes("...and adopting clears nothing", b.jumped && std::isfinite(b.r25), true);
+    yes("the same rating and date again is Same",
+        rintrend::recommission(b, 625.0f, inst0) == rintrend::Recommission::Same, true);
+    yes("an uncommissioned pass (0, 0) is Same - it never wipes a baseline",
+        rintrend::recommission(b, 0.0f, 0) == rintrend::Recommission::Same, true);
+    yes("...and the latch survives it", b.jumped, true);
+
+    // The swap: same 625 CCA, a new install date. 0.31.0 kept the latch.
+    yes("a SAME-RATING swap (new date) is Cleared",
+        rintrend::recommission(b, 625.0f, inst1) == rintrend::Recommission::Cleared, true);
+    yes("...the jump latch is gone at once", b.jumped, false);
+    yes("...and so is the baseline", std::isnan(b.r25), true);
+    yes("...but it still names the last folded crank (#2)", b.seq == 2 && b.epoch == t0 + day, true);
+    yes("...and the date is adopted on the next pass, not taken mid-write",
+        b.installedAt == 0 && rintrend::recommission(b, 625.0f, inst1) == rintrend::Recommission::Adopted
+        && b.installedAt == inst1, true);
+
+    // The reboot after the swap re-evaluates the OLD battery's newest crank.
+    verdict("the old battery's crank #2, re-evaluated at boot, is a duplicate",
+            rintrend::fold(b, 0.0065f, 2, t0 + day, 625.0f).v, rintrend::Verdict::Duplicate);
+    yes("...so it does not seed the new battery", std::isnan(b.r25), true);
+    const rintrend::Result s = rintrend::fold(b, 0.0042f, 3, t0 + 2 * day, 625.0f);
+    verdict("the new battery's first gated crank seeds", s.v, rintrend::Verdict::Seeded);
+    near("...at its own R25 (mOhm)", b.r25 * 1000.0, 4.2, 1e-6);
+    yes("...keeping the adopted date", b.installedAt == inst1, true);
+    yes("...so the next pass is Same", rintrend::recommission(b, 625.0f, inst1) == rintrend::Recommission::Same, true);
+  }
+  {
+    // A new rating clears at once too - 0.31.0 waited for the next gated crank.
+    rintrend::Baseline b;
+    rintrend::fold(b, R, 1, t0, 625.0f);
+    rintrend::fold(b, 0.0065f, 2, t0 + day, 625.0f);
+    yes("a new CCA with the date unknown is Cleared",
+        rintrend::recommission(b, 700.0f, 0) == rintrend::Recommission::Cleared && !b.jumped, true);
+    yes("...and the date that arrives after it is adopted, not a second clear",
+        rintrend::recommission(b, 700.0f, 1700000000u) == rintrend::Recommission::Adopted, true);
+    // A virgin baseline names no crank: its first crank is never a duplicate.
+    rintrend::Baseline v;
+    verdict("a virgin baseline seeds crank #1 at epoch 0",
+            rintrend::fold(v, R, 1, 0, 625.0f).v, rintrend::Verdict::Seeded);
+  }
+
   std::puts("\n-- refusals --");
   {
     rintrend::Baseline b;

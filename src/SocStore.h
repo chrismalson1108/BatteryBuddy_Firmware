@@ -122,8 +122,8 @@ const rintrend::Baseline& rinBaseline();
  * Queue the baseline for NVS. ⚠️ QUEUED, NOT WRITTEN: this is called from the
  * crank evaluation, seconds after the starter let go and with a re-crank
  * plausible, so the write waits in poll() for Store.flashHeld() to release -
- * the same hold the SOC save honours. Five small keys, once per gated crank:
- * nothing against the wear budget above.
+ * the same hold the SOC save honours. Six small keys, once per gated crank
+ * and once per re-commission: nothing against the wear budget above.
  */
 void noteRinBaseline(const rintrend::Baseline &b);
 

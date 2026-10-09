@@ -820,6 +820,7 @@ static void publishStatus() {
 
 uint16_t Ble::ratedCca()  const { return g_comm.rated_cca; }
 uint16_t Ble::ratedAh()   const { return g_comm.rated_ah; }
+uint32_t Ble::installedAt() const { return g_comm.installed_at; }
 uint8_t  Ble::chemistry() const { return g_comm.chemistry; }
 bool     Ble::commissioned() const { return g_comm.rated_cca > 0; }
 
