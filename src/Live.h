@@ -45,6 +45,13 @@ constexpr uint8_t kRawParkRestIsNet = 0x02;   // parkRestAs is a signed net inte
 // 0.30.0: RawState bytes 75, 93-95 and 121 carry the board's storage health
 // (Store::health). Clear = older firmware, or Store not mounted - the app shows nothing.
 constexpr uint8_t kRawStoreHealth   = 0x04;
+// 0.31.0 (audit item 17): the most recent crank that passed the SOH gate read a
+// temperature-normalised R25 more than rintrend::kJumpPct ABOVE the board's
+// persisted Rin baseline - a sharp internal-resistance rise, the early sign of
+// a failing cell or connection. Latched until the next gated crank, persisted
+// across reboots (SocStore). Clear = no jump, or firmware before 0.31. The
+// size of the step is on the console only: RawState has no spare byte left.
+constexpr uint8_t kRawRinJump       = 0x08;
 
 /* ------------------------------------------------------------------ *
  * The RAW inputs those estimates were computed from.

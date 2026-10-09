@@ -32,6 +32,15 @@ constexpr const char *kTripC   = "tripc";
 constexpr const char *kTripD   = "tripd";
 constexpr const char *kAt      = "at";
 constexpr const char *kBoots   = "boots";
+// The Rin trend baseline (0.31.0). Its own keys, outside the SOC magic: a
+// board upgraded from 0.30 has none and starts from a seeded baseline, and a
+// missing one costs one crank of comparison rather than anything the SOC
+// restore depends on. rinr NaN or absent = no baseline.
+constexpr const char *kRinR    = "rinr";
+constexpr const char *kRinSeq  = "rinseq";
+constexpr const char *kRinAt   = "rinat";
+constexpr const char *kRinCca  = "rincca";
+constexpr const char *kRinJump = "rinjump";   // float pct; NaN = not jumped
 
 constexpr uint32_t kMagicV1 = 0x534F4301;    // 'SOC\1'
 
@@ -46,6 +55,22 @@ float    last_saved_soc_ = NAN;
 // field of snap_ - see lastSaveEpoch() in the header.
 uint32_t last_save_epoch_ = 0;
 
+rintrend::Baseline rin_;
+bool rin_dirty_ = false;
+uint32_t rin_try_ms_ = 0;
+
+bool saveRin() {
+  // r25 last: it is what restore keys on, so a brownout part-way leaves the
+  // previous r25 standing beside at most one newer field.
+  bool ok = prefs.putUInt(kRinSeq, rin_.seq) > 0;
+  ok &= prefs.putUInt(kRinAt, rin_.epoch) > 0;
+  ok &= prefs.putFloat(kRinCca, rin_.cca) > 0;
+  ok &= prefs.putFloat(kRinJump, rin_.jumped ? rin_.jumpPct : NAN) > 0;
+  ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
+  if (!ok) LOG("SocStore: Rin baseline save FAILED - will retry");
+  return ok;
+}
+
 }  // namespace
 
 void begin() {
@@ -57,6 +82,19 @@ void begin() {
 
   snap_.reboots = prefs.getUInt(kBoots, 0) + 1;
   prefs.putUInt(kBoots, snap_.reboots);
+
+  // The Rin baseline is independent of the SOC snapshot's magic - see kRinR.
+  {
+    const float r = prefs.getFloat(kRinR, NAN);
+    if (isfinite(r) && r > 0.0f && r < 1.0f) {
+      rin_.r25     = r;
+      rin_.seq     = prefs.getUInt(kRinSeq, 0);
+      rin_.epoch   = prefs.getUInt(kRinAt, 0);
+      rin_.cca     = prefs.getFloat(kRinCca, 0.0f);
+      rin_.jumpPct = prefs.getFloat(kRinJump, NAN);
+      rin_.jumped  = isfinite(rin_.jumpPct);
+    }
+  }
 
   if (prefs.getUInt(kMagic, 0) != kMagicV1) {
     LOG.field("saved state", "none yet - this is boot", snap_.reboots);
@@ -99,6 +137,8 @@ void begin() {
 }
 
 bool restored() { return restored_; }
+const rintrend::Baseline& rinBaseline() { return rin_; }
+void noteRinBaseline(const rintrend::Baseline &b) { rin_ = b; rin_dirty_ = true; rin_try_ms_ = 0; }
 const Snapshot& snapshot() { return snap_; }
 uint32_t lastSaveEpoch() { return last_save_epoch_; }
 
@@ -177,9 +217,24 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
   return ok;
 }
 
+/**
+ * The Rin baseline on its own clock: whenever one is queued, once Store's
+ * flash hold has lifted. A failed save stays dirty and is retried at most once
+ * a minute, so a refusing NVS logs a line a minute, not one per 50 ms pass.
+ */
+static void pollRin(uint32_t now) {
+  if (!rin_dirty_ || Store.flashHeld()) return;
+  if (rin_try_ms_ && (now - rin_try_ms_) < 60000u) return;
+  rin_try_ms_ = now;
+  if (saveRin()) { rin_dirty_ = false; rin_try_ms_ = 0; }
+}
+
 void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   if (!open_) return;
   const uint32_t now = millis();
+
+  // Ahead of the SOC guards below: the Rin baseline does not depend on the anchor.
+  pollRin(now);
 
   // WARNING: NEVER WRITE AN UNANCHORED STATE OVER AN ANCHORED SNAPSHOT.
   // On a fresh boot last_save_ms_ is 0 and last_saved_soc_ is NAN, so BOTH
@@ -218,6 +273,9 @@ bool clear() {
   const bool ok = prefs.clear();
   restored_ = false;
   snap_ = Snapshot{};
+  rin_ = rintrend::Baseline{};
+  rin_dirty_ = false;
+  rin_try_ms_ = 0;
   last_saved_soc_ = NAN;
   last_save_epoch_ = 0;
   return ok;

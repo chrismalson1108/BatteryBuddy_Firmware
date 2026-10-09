@@ -43,6 +43,7 @@
 #include "Estimate.h"
 #include "Soc.h"
 #include "SocStore.h"
+#include "RinTrend.h"         // a sharp Rin rise between cranks (audit item 17)
 #include "OcvWindows.h"
 #include "Store.h"          // LittleFS persistence for cranks and the slow log
 #include "StorePolicy.h"    // store::flashHold - when the slow log may touch the flash
@@ -290,6 +291,41 @@ static uint16_t capacityAhForWire() {
 }
 
 /**
+ * Compare a gated crank's R25 with the persisted Rin baseline, fold it in, and
+ * say what the step was (audit item 17). The verdict reaches the app as
+ * live::kRawRinJump in RawState byte 2; the numbers, and the est::dR0PerDay /
+ * est::daysToEol trend, are on the console. See RinTrend.h.
+ *
+ * Called with the boot-time re-evaluation of the newest crank too: fold()
+ * recognises a record it already holds (seq + epoch) and changes nothing.
+ */
+static void noteRinTrend(const CrankMeta& m, float r25, float rNew) {
+  rintrend::Baseline b = socstore::rinBaseline();
+  const rintrend::Result r = rintrend::fold(b, r25, m.seq, m.epoch_s, g_battery_cca);
+  if (r.v == rintrend::Verdict::Duplicate) return;
+  socstore::noteRinBaseline(b);
+  char v[112];
+  if (r.v == rintrend::Verdict::Seeded) {
+    snprintf(v, sizeof(v), "crank #%lu: R25 %.2f mOhm - baseline seeded",
+             (unsigned long)m.seq, r25 * 1000.0f);
+  } else {
+    snprintf(v, sizeof(v), "crank #%lu: R25 %.2f mOhm vs baseline %.2f (%+.1f %%) - %s",
+             (unsigned long)m.seq, r25 * 1000.0f, r.prevR25 * 1000.0f, r.deltaPct,
+             rintrend::verdictName(r.v));
+  }
+  LOG.field("Rin trend", v);
+  if (isfinite(r.perDay)) {
+    const float eol = est::daysToEol(b.r25, rNew, r.perDay);
+    if (isfinite(eol))
+      snprintf(v, sizeof(v), "dR0 %+.4f mOhm/day; SOH 0 in ~%.0f days at that rate",
+               r.perDay * 1000.0f, eol);
+    else
+      snprintf(v, sizeof(v), "dR0 %+.4f mOhm/day - not degrading", r.perDay * 1000.0f);
+    LOG.field("", v);
+  }
+}
+
+/**
  * Run one crank record through the SOH gate and, when it passes, publish SOH.
  *
  * ⚠️ FAIL CLOSED, ON THE RECORD'S OWN CONDITIONS (cross:X-02). The gate this
@@ -325,6 +361,7 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
   const float r25  = est::normaliseR0(m.r_int, m.temp_c);
   const float rNew = est::rNewRuleOfThumb(cca);
   g_r0_smoothed    = est::smoothR0(r25, g_r0_smoothed);
+  noteRinTrend(m, r25, rNew);
   live::Estimates& est = live::get();
   est.sohPct = est::sohRatioPct(g_r0_smoothed, rNew);
   char v[96];
@@ -575,7 +612,11 @@ static void applyFlashHold() {
 
 static void pollEstimators() {
   const uint32_t now = millis();
-  if (!g_last_estimate_ms) { g_last_estimate_ms = g_window_started_ms = now; return; }
+  if (!g_last_estimate_ms) {
+    g_last_estimate_ms = g_window_started_ms = now;
+    Sampler.chargeInterval(nullptr, nullptr);   // boot-time charge belongs to no pass
+    return;
+  }
   const float dt = (now - g_last_estimate_ms) / 1000.0f;
   if (dt < 0.05f) return;
 
@@ -643,7 +684,12 @@ static void pollEstimators() {
     // as Resting, which is exactly where it needs to be counted.
     g_soc.setQuiescent(st == car::State::Resting);
 
-    g_soc.sample(a.amps, g_temp_c, dt);
+    // ⚠️ THE FULL-RATE MEAN OVER THIS PASS, NOT a.amps (audit item 18). a.amps
+    // is one 256 us conversion; the sampler integrated every conversion since
+    // the last pass into its own accumulator. See soc::intervalAmps.
+    double passAs = 0.0, passSeconds = 0.0;
+    Sampler.chargeInterval(&passAs, &passSeconds);
+    g_soc.sample(soc::intervalAmps(passAs, passSeconds, a.amps), g_temp_c, dt);
 
     // The CDR reports SOC every minute; the window close is what applies it.
     if (now - g_window_started_ms >= 60000u) {
@@ -812,6 +858,7 @@ static void pollEstimators() {
     // Both bits stated explicitly: bit 1 is the parkRestAs semantics this
     // firmware uses (Live.h), bit 0 is whether a finite reading has been seen.
     rs.flags = live::kRawParkRestIsNet | (g_estimators_ran ? live::kRawEstimatorsRan : 0);
+    if (socstore::rinBaseline().jumped) rs.flags |= live::kRawRinJump;   // audit item 17
     rs.tripChgAs = (float)g_soc.tripChargeAs();
     rs.tripDsgAs = (float)g_soc.tripDischargeAs();
     rs.parkAs           = (float)g_soc.parkAs();

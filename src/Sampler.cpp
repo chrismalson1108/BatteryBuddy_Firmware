@@ -34,6 +34,9 @@ volatile double g_vsum = 0.0;
 volatile double g_isum_t = 0.0, g_vsum_t = 0.0;
 volatile uint32_t g_n_t = 0;
 volatile double g_net_as = 0.0;          // amp-seconds
+// The SOC counter's full-rate accumulator, drained by chargeInterval(). See
+// Sampler.h: separate from g_net_as so neither consumer steals the other's.
+volatile double g_soc_as = 0.0, g_soc_s = 0.0;
 volatile uint32_t g_samples = 0, g_dropped = 0;
 
 // ---- crank capture ---------------------------------------------------------
@@ -345,9 +348,11 @@ void finishCrank() {
   // biggest draw was at some OTHER instant. Dividing this dip's voltage by that
   // instant's current is not a dV/dI of anything. i_at_vmin is the conversion
   // that produced v_min - the pairing the simultaneous ADC is for.
-  const float dv = g_live.v_rest - g_live.v_min;
-  const float di = fabsf(g_live.i_at_vmin);
-  g_live.r_int = (di > 1.0f && dv > 0.0f) ? (dv / di) : NAN;
+  // ⚠️ dI FROM THE PRE-CRANK CURRENT, NOT FROM ZERO (audit item 12): v_rest was
+  // measured while g_pre_rest_amps was already flowing. See
+  // crank::dipResistance.
+  g_live.r_int = crank::dipResistance(g_live.v_rest, g_live.v_min,
+                                      g_live.i_at_vmin, g_pre_rest_amps);
 
   // CCA estimate. Deliberately crude: the app recomputes it and prefers its
   // own (contract: "The app recomputes this too and prefers its own").
@@ -464,7 +469,12 @@ static void samplerTask(void *) {
     // one. A dropped frame or a stalled task makes the two differ, and a
     // counter that assumes a fixed period silently under-reports charge
     // whenever the system is busy - which is exactly when current is largest.
-    if (dt_us > 0 && dt_us < 100000u) g_net_as += (double)a * (dt_us * 1e-6);
+    if (dt_us > 0 && dt_us < 100000u) {
+      const double dt_s = dt_us * 1e-6;
+      g_net_as += (double)a * dt_s;
+      g_soc_as += (double)a * dt_s;
+      g_soc_s  += dt_s;
+    }
     ++g_samples;
     portEXIT_CRITICAL(&g_mux);
 
@@ -830,6 +840,15 @@ void SamplerClass::intervalMean(float *volts, float *amps, uint32_t *n) {
   // would look like a reading of nothing rather than an absence of readings.
   if (volts) *volts = c ? (float)(sv / c) : g_volts;
   if (amps)  *amps  = c ? (float)(si / c) : g_amps;
+}
+
+void SamplerClass::chargeInterval(double *amp_seconds, double *seconds) {
+  portENTER_CRITICAL(&g_mux);
+  const double as = g_soc_as, sec = g_soc_s;
+  g_soc_as = 0.0; g_soc_s = 0.0;
+  portEXIT_CRITICAL(&g_mux);
+  if (amp_seconds) *amp_seconds = as;
+  if (seconds)     *seconds     = sec;
 }
 
 float SamplerClass::deepestDipV() const { return g_deepest_dip; }

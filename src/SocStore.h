@@ -34,6 +34,7 @@
 #pragma once
 #include <stdint.h>
 #include "Soc.h"
+#include "RinTrend.h"
 
 namespace socstore {
 
@@ -110,6 +111,21 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch);
 
 /** Write immediately - after learn(), and before a deliberate reboot. */
 bool saveNow(const soc::Tracker &t, uint32_t nowEpoch);
+
+/**
+ * The internal-resistance trend baseline (RinTrend.h, audit item 17), restored
+ * at begin(). r25 NaN when there is none - a virgin board, or one cleared.
+ */
+const rintrend::Baseline& rinBaseline();
+
+/**
+ * Queue the baseline for NVS. ⚠️ QUEUED, NOT WRITTEN: this is called from the
+ * crank evaluation, seconds after the starter let go and with a re-crank
+ * plausible, so the write waits in poll() for Store.flashHeld() to release -
+ * the same hold the SOC save honours. Five small keys, once per gated crank:
+ * nothing against the wear budget above.
+ */
+void noteRinBaseline(const rintrend::Baseline &b);
 
 /** Forget everything. `cal reset`-style, for the bench. */
 bool clear();

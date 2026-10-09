@@ -147,6 +147,44 @@ int main() {
     else std::puts("an all-NaN window averages NaN                            ok");
   }
 
+  std::puts("\n-- audit item 18: the counter integrates the full-rate mean, not one conversion --");
+  {
+    // A load that pulses -20 A for 10 ms of every 50 ms over a -1 A base: a
+    // true mean of -4.8 A. The loop runs every 50 ms, so one conversion per
+    // pass always lands at the SAME phase of the pulse - here the quiet part -
+    // and the old path integrated -1 A for an hour: 3.8 A low, every second.
+    const double convS = 256e-6;
+    const int perPass = 195;                       // 50 ms / 256 us
+    Tracker full, one;
+    full.setCapacity(600.0f); full.setSoc(80.0f);
+    one.setCapacity(600.0f);  one.setSoc(80.0f);
+    double trueAs = 0.0;
+    for (int pass = 0; pass < 72000; pass++) {     // one hour at 20 Hz
+      double as = 0.0, sec = 0.0;
+      float last = 0.0f;
+      for (int k = 0; k < perPass; k++) {
+        const float amps = (k < 39) ? -20.0f : -1.0f;   // 39 x 256 us = 10 ms
+        as += amps * convS; sec += convS; last = amps;
+      }
+      trueAs += as * (0.05 / sec);
+      full.sample(intervalAmps(as, sec, last), 25.0f, 0.05f);
+      one.sample(last, 25.0f, 0.05f);
+      if (pass % 1200 == 1199) { full.closeWindow(); one.closeWindow(); }
+    }
+    const float wantPct = (float)(trueAs / (3600.0 * 60.0)) * 100.0f;   // 60 Ah, dsg gain 1.0
+    near("full-rate mean: the hour's SOC drop matches the true charge",
+         full.soc() - 80.0f, wantPct, 0.02f);
+    if (!(std::fabs((one.soc() - 80.0f) - wantPct) > 1.0f)) {
+      fails++; std::puts("   FAIL: the single-conversion path should alias this load by > 1 % SOC");
+    } else std::puts("the single-conversion path aliases it by > 1 % SOC (the defect)   ok");
+    near("intervalAmps: amp-seconds over the seconds they cover",
+         intervalAmps(-0.5, 0.25, 99.0f), -2.0f, 1e-6f);
+    near("intervalAmps: a sampler that did not run falls back to the last reading",
+         intervalAmps(0.0, 0.0, -3.5f), -3.5f, 1e-6f);
+    near("intervalAmps: a non-finite sum falls back too",
+         intervalAmps(NAN, 0.05, -3.5f), -3.5f, 1e-6f);
+  }
+
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }

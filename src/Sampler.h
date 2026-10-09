@@ -83,6 +83,18 @@ class SamplerClass {
   // to 0.12 mA rms. The samples are already being taken; throwing 1952 of them
   // away and sending the last one is the whole of the problem.
   void intervalMean(float *volts, float *amps, uint32_t *n);
+  // Amp-seconds and the seconds they cover, integrated at the FULL conversion
+  // rate since the LAST call, then reset - the state-of-charge counter's own
+  // accumulator (audit item 18, 2026-10-09). Either pointer may be null.
+  //
+  // ⚠️ ITS OWN ACCUMULATOR, NOT g_net_as AND NOT intervalMean(). intervalMean
+  // is drained by telemetry and g_net_as is the cumulative figure telemetry
+  // and the console report; a second consumer of either would steal samples
+  // from the first. Seconds come back separately so the caller divides by the
+  // time the sampler actually covered - gaps of 100 ms or more are left out of
+  // both, exactly as g_net_as leaves them out - and an interval the sampler
+  // did not run at all reads seconds == 0 rather than "zero amps".
+  void chargeInterval(double *amp_seconds, double *seconds);
   void resetWindow();          // clears min/max/mean, keeps the coulomb counter
   void anchorCoulomb(double amp_seconds = 0.0);
 

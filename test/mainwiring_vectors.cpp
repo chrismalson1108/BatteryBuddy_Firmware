@@ -331,6 +331,52 @@ int main() {
         !has(console, "crash::loopPhase") && !has(console, "crash::loopFed") && !has(console, "crash::connected")
         && !has(console, "crash::bulkReq") && !has(console, "crash::blePhaseSwap"));
 
+  /* --------------------------------------------------------------------------
+   * Audit item 18 (2026-10-09): the SOC counter is fed the sampler's full-rate
+   * mean over the pass, from its OWN accumulator - never a.amps, and never by
+   * draining intervalMean() or rewriting g_net_as, which telemetry owns.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- item 18: g_soc.sample() integrates the full-rate interval, not one conversion --");
+  boolv("pollEstimators drains Sampler.chargeInterval before g_soc.sample",
+        before(pollB, "Sampler.chargeInterval(&passAs, &passSeconds);", "g_soc.sample(soc::intervalAmps(passAs, passSeconds, a.amps)"));
+  boolv("pollEstimators no longer integrates the single conversion `g_soc.sample(a.amps`",
+        !has(pollB, "g_soc.sample(a.amps"));
+  boolv("pollEstimators never drains intervalMean (telemetry's) or re-anchors g_net_as",
+        !has(pollB, "intervalMean") && !has(pollB, "anchorCoulomb"));
+  boolv("the sampler task adds every conversion to g_soc_as and g_soc_s beside g_net_as",
+        has(functionBody(sampler, "static void samplerTask(void *) {"), "g_soc_as += (double)a * dt_s;")
+        && has(functionBody(sampler, "static void samplerTask(void *) {"), "g_soc_s  += dt_s;")
+        && has(functionBody(sampler, "static void samplerTask(void *) {"), "g_net_as += (double)a * dt_s;"));
+  boolv("chargeInterval resets only the SOC accumulator, never g_net_as",
+        has(functionBody(sampler, "void SamplerClass::chargeInterval("), "g_soc_as = 0.0; g_soc_s = 0.0;")
+        && !has(functionBody(sampler, "void SamplerClass::chargeInterval("), "g_net_as"));
+
+  /* --------------------------------------------------------------------------
+   * Audit item 17 (2026-10-09): every gated crank is compared with the
+   * persisted Rin baseline, and the verdict reaches RawState byte 2.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- item 17: a sharp Rin rise is detected per gated crank and published --");
+  {
+    const std::string soh = functionBody(mainCpp, "static void evaluateCrankForSoh(");
+    const std::string trend = functionBody(mainCpp, "static void noteRinTrend(");
+    boolv("evaluateCrankForSoh calls noteRinTrend on the normalised R25, after the gate",
+          before(soh, "if (gate != est::SohGate::Ok)", "noteRinTrend(m, r25, rNew);")
+          && before(soh, "est::normaliseR0(m.r_int, m.temp_c)", "noteRinTrend(m, r25, rNew);"));
+    boolv("noteRinTrend folds into the PERSISTED baseline and queues it for NVS",
+          has(trend, "socstore::rinBaseline()") && has(trend, "rintrend::fold(")
+          && has(trend, "socstore::noteRinBaseline(b);"));
+    boolv("noteRinTrend uses est::daysToEol (dR0PerDay comes from rintrend::fold)",
+          has(trend, "est::daysToEol("));
+    boolv("pollEstimators publishes live::kRawRinJump from the persisted baseline",
+          before(pollB, "rs.flags = live::kRawParkRestIsNet", "if (socstore::rinBaseline().jumped) rs.flags |= live::kRawRinJump;"));
+    const std::string poll = functionBody(socCpp, "void poll(");
+    const std::string pollRin = functionBody(socCpp, "static void pollRin(");
+    boolv("pollRin writes the queued baseline only outside the flash hold",
+          before(pollRin, "if (!rin_dirty_ || Store.flashHeld()) return;", "saveRin()"));
+    boolv("SocStore::poll calls pollRin BEFORE the unanchored-over-anchored early return",
+          before(poll, "pollRin(now);", "if (!t.anchored() && restored_ && snap_.anchored) return;"));
+  }
+
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }
