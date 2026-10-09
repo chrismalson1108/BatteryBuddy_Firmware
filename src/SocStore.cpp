@@ -62,7 +62,8 @@ uint32_t rin_try_ms_ = 0;
 
 bool saveRin() {
   // r25 last: it is what restore keys on, so a brownout part-way leaves the
-  // previous r25 standing beside at most one newer field. ⚠️ EXCEPT A CLEARED
+  // previous r25 standing beside newer seq/epoch - that crank then reads as
+  // already counted and its verdict is lost, one crank. ⚠️ EXCEPT A CLEARED
   // BASELINE (rintrend::recommission), whose NaN goes FIRST: a brownout
   // part-way must lose the old battery's baseline, not restore it under the
   // new battery's date with the latch half-cleared.

@@ -123,7 +123,8 @@ const rintrend::Baseline& rinBaseline();
  * crank evaluation, seconds after the starter let go and with a re-crank
  * plausible, so the write waits in poll() for Store.flashHeld() to release -
  * the same hold the SOC save honours. Six small keys, once per gated crank
- * and once per re-commission: nothing against the wear budget above.
+ * and twice per re-commission (the clear, then the date adopted on the next
+ * pass): nothing against the wear budget above.
  */
 void noteRinBaseline(const rintrend::Baseline &b);
 

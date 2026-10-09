@@ -251,11 +251,27 @@ static void refreshCapacity() {
  * a swap to the same rating never rebased at all. rintrend::recommission takes
  * the install date as the swap signal. See RinTrend.h.
  */
+static uint32_t g_rin_inst_seen = 0;    // the date the last pass read
+static bool     g_rin_inst_valid = false;
+
 static void refreshRinCommissioning() {
+  // ⚠️ ONLY A DATE TWO PASSES HAVE READ ALIKE. ConfigCallbacks writes it byte by
+  // byte on the BLE host task (core 0) while this runs on loopTask, so one read
+  // can catch it half-written - and a torn 0 -> D would adopt a garbage date
+  // and clear a good baseline on the next pass. A write is microseconds; two
+  // passes are tens of milliseconds apart. The first call (setup) only records.
+  const uint32_t installedAt = BLE.installedAt();
+  const bool settled = g_rin_inst_valid && installedAt == g_rin_inst_seen;
+  g_rin_inst_seen = installedAt;
+  g_rin_inst_valid = true;
+  if (!settled) return;
   rintrend::Baseline b = socstore::rinBaseline();
   const bool wasJumped = b.jumped;
   const bool hadBaseline = isfinite(b.r25);
-  const rintrend::Recommission c = rintrend::recommission(b, (float)BLE.ratedCca(), BLE.installedAt());
+  // g_battery_cca, not BLE.ratedCca(): the rating refreshCapacity() latched for
+  // this pass is the one fold() seeds with, so a write landing between the two
+  // cannot seed under one rating and clear under the other.
+  const rintrend::Recommission c = rintrend::recommission(b, g_battery_cca, installedAt, Store.epochNow());
   if (c == rintrend::Recommission::Same) return;
   socstore::noteRinBaseline(b);
   if (c != rintrend::Recommission::Cleared || !(hadBaseline || wasJumped)) return;
@@ -456,7 +472,7 @@ void setup() {
    * rating from NVS; a phone cannot connect and read inside that gap.
    * ----------------------------------------------------------------------- */
   refreshCapacity();   // the commissioned rating is in NVS; the tracker needs it before its first window
-  refreshRinCommissioning();   // after socstore::begin and BLE.begin: both halves are loaded
+  refreshRinCommissioning();   // after socstore::begin and BLE.begin; records the date, acts from the next pass
   {
     live::RawState& rs = live::raw();
     const soc::Gains& g = g_soc.gains();
