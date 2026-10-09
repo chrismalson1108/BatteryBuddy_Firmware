@@ -88,6 +88,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.30.0 (local build, espressif32 7.1.3) | 1,370,669 B | 87.1 % |
 | 0.30.1 (local build, espressif32 7.1.3) | 1,372,437 B | 87.3 % |
 | 0.30.2 (local build, espressif32 7.1.3) | 1,372,421 B | 87.3 % |
+| 0.31.0 (local build, espressif32 7.1.3) | 1,374,649 B | 87.4 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -186,7 +187,7 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
 src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store Ota
           Console Monitor StatusLed LEDInterface CrashReport BootLog FsOps main
           PURE (host-tested, gnu++11-checked): Estimate OcvWindows RestWindow
-          VoltScale Soc CarState CrankRecord CrankGate CrankAnalysis CrankSlots
+          VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
@@ -220,7 +221,11 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.30.2** (keeps 0.30.1's bounds buffer off the summary
+Current version: **0.31.0** (Luke-feedback audit fixes, 2026-10-09: the SOC
+counter integrates the sampler's full-rate mean rather than one conversion per
+loop pass; r_int's dI is measured from the pre-crank current; a sharp Rin rise
+between gated cranks sets RawState byte 2 bit 3, `kRawRinJump`, from a
+baseline persisted in NVS - src/RinTrend.h). 0.30.2 keeps 0.30.1's bounds buffer off the summary
 ring's load() frame, which can run on the sampler task's 4 KB stack during a
 crank save; 0.30.1 made a history download decide whole log segments from
 their epoch bounds instead of reading all 10,000 rows before its first frame -
