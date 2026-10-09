@@ -200,6 +200,20 @@ int main() {
     yes("a LIVE baseline is never renumbered", !rintrend::renumbered(b, 0) && b.seq == 3, true);
   }
 
+  std::puts("\n-- the first date a live baseline sees is ADOPTED, whatever its age --");
+  {
+    // Deliberately no "older than the battery" rule: the newest folded crank can
+    // predate the install date on the SAME battery (a pre-commission crank folded
+    // by a boot re-evaluation, a lagging clock), and wiping a valid baseline to
+    // catch a same-rating swap made during 0.31.0's hours on stable is a bad trade.
+    rintrend::Baseline b;
+    rintrend::fold(b, R, 1, t0, 625.0f);
+    rintrend::fold(b, 0.0065f, 2, t0 + day, 625.0f);
+    yes("a first date after the baseline's newest crank is Adopted, baseline and latch kept",
+        rintrend::recommission(b, 625.0f, t0 + 2 * day, 2) == rintrend::Recommission::Adopted
+        && std::isfinite(b.r25) && b.jumped, true);
+  }
+
   std::puts("\n-- refusals --");
   {
     rintrend::Baseline b;

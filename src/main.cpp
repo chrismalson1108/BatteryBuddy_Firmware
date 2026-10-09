@@ -285,6 +285,15 @@ static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq =
   const rintrend::Recommission c = rintrend::recommission(b, g_battery_cca, installedAt, newestSeq);
   if (c == rintrend::Recommission::Same) return;
   socstore::noteRinBaseline(b);
+  if (c == rintrend::Recommission::Cleared) {
+    // ⚠️ THE SOH ESTIMATE DESCRIBED THE OLD BATTERY TOO. g_r0_smoothed carried
+    // its R0 at 0.75 weight into the new battery's first figure, and the
+    // published sohPct went on reporting the battery in the bin - a wrong
+    // number that looks right. NaN is "not valid" on the wire (TF_SOH_VALID
+    // clear) until this battery's first gated crank.
+    g_r0_smoothed = NAN;
+    live::get().sohPct = NAN;
+  }
   if (c != rintrend::Recommission::Cleared || !(hadBaseline || wasJumped)) return;
   LOG(wasJumped ? "Rin trend: battery re-commissioned - baseline and sharp-rise flag cleared;"
                 : "Rin trend: battery re-commissioned - baseline cleared;",
@@ -395,6 +404,21 @@ static void noteRinTrend(const CrankMeta& m, float r25, float rNew) {
  * CDR's 0.25/0.75 smoothed R25.
  */
 static void evaluateCrankForSoh(const CrankMeta& m) {
+  // ⚠️ NOT A CRANK THE PREVIOUS BATTERY TOOK. After a re-commission the Rin
+  // baseline names the newest crank of the old battery (rintrend::recommission)
+  // until this battery's first gated crank seeds it. The boot-time evaluation
+  // used to publish SOH from the old battery's last crank against the new
+  // rating, on every reboot until the new battery cranked.
+  {
+    const rintrend::Baseline& rb = socstore::rinBaseline();
+    if (!isfinite(rb.r25) && rb.seq && m.seq <= rb.seq) {
+      char v[96];
+      snprintf(v, sizeof(v), "crank #%lu was the previous battery's - this battery's first start sets SOH",
+               (unsigned long)m.seq);
+      LOG.field("SOH", v);
+      return;
+    }
+  }
   const float   cca       = g_battery_cca;   // refreshCapacity() keeps it current
   const uint8_t chem      = commissionedChemistry();
   const bool    tempValid = (m.flags & kCflagTempValid) != 0;
@@ -512,12 +536,18 @@ void setup() {
       LOG.field("current zero", "NEVER zeroed - run 'zero' with no current flowing"
                 " before trusting an amp reading");
 
-    // Take over the ADC and start consuming EVERY conversion. Until this
-    // existed, poll() read one frame a second and binned the other 3905 - and
-    // a crank dip bottoms out in 15-20 ms, so the event this product is for
-    // would simply never appear in the data.
-    Sampler.begin();
   }
+  // Take over the ADC and start consuming EVERY conversion. Until this
+  // existed, poll() read one frame a second and binned the other 3905 - and
+  // a crank dip bottoms out in 15-20 ms, so the event this product is for
+  // would simply never appear in the data.
+  // ⚠️ OUTSIDE THE isOnline() BLOCK. Sampler.begin() seeds the crank counter
+  // from flash BEFORE its own ADC gate, so a board booted without the analog
+  // PCB still reports the cranks it holds (crankCount is the app's only "is
+  // there anything to fetch" signal) - but only if it is called. Inside this
+  // block it was not, and that board reported 0. It refuses to start the
+  // task itself when the ADC is offline.
+  Sampler.begin();
 
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
 

@@ -309,6 +309,67 @@ int main(int argc, char **argv) {
     expectSwappedAndRecovered("no write at all");
   }
 
+  printf("\n-- 0.31.2: the new battery's FIRST seed, cut by a power loss after each NVS key --\n");
+  for (uint32_t k = 1; k <= 6; k++) {
+    seed031();
+    expectOk(boot("0.31.1 adopts the old date", [] { refreshRinCommissioning(kCca, kOld); pollStore(); }));
+    expectOk(boot("swap", [] { refreshRinCommissioning(kCca, kNew); pollStore(); }));
+    expectOk(boot("reboot: the new date adopted", [] { refreshRinCommissioning(kCca, kNew); pollStore(); }));
+    char t[64];
+    snprintf(t, sizeof t, "new crank #4 seeds, power cut after write %u", k);
+    const int st = boot(t, [] {
+      refreshRinCommissioning(kCca, kNew);
+      noteRinTrend(4, kT0, 0.0042f, kCca);
+      pollStore();
+    }, k);
+    if (st != 77) { failures++; printf("    ^ expected a power cut, boot exited %d\n", st); continue; }
+    cuts++;
+    snprintf(t, sizeof t, "seed cut %u: recovery boot", k);
+    expectOk(boot(t, [] {
+      refreshRinCommissioning(kCca, kNew);
+      noteRinTrend(4, kT0, 0.0042f, kCca);   // the boot-time evaluation of the newest crank, #4
+      pollStore();
+      const rintrend::Baseline &b = socstore::rinBaseline();
+      check("the new battery's crank #4 is not lost: 4.2 mOhm baseline", fabsf(b.r25 - 0.0042f) < 1e-7f);
+      check("...not latched, under the new date", !b.jumped && b.installedAt == kNew);
+    }));
+    snprintf(t, sizeof t, "seed cut %u: the reboot after it", k);
+    expectOk(boot(t, [] {
+      const rintrend::Baseline &b = socstore::rinBaseline();
+      check("the seed survived the reboot, naming crank #4", fabsf(b.r25 - 0.0042f) < 1e-7f && b.seq == 4);
+      check("and the commissioning check is Same", refreshRinCommissioning(kCca, kNew) == rintrend::Recommission::Same);
+    }));
+  }
+
+  printf("\n-- 0.31.2: the clear AND the first seed in one save (one flash hold), cut after each key --\n");
+  for (uint32_t k = 1; k <= 7; k++) {
+    seed031();
+    expectOk(boot("0.31.1 adopts the old date", [] { refreshRinCommissioning(kCca, kOld); pollStore(); }));
+    char t[72];
+    snprintf(t, sizeof t, "key on: swap, date, new crank #4 - one save, cut after write %u", k);
+    const int st = boot(t, [] {
+      Store.held = true;                       // the whole sequence lands during the hold
+      refreshRinCommissioning(kCca, kNew);     // Cleared
+      refreshRinCommissioning(kCca, kNew);     // Adopted
+      noteRinTrend(4, kT0, 0.0042f, kCca);     // the new battery's first gated crank seeds
+      pollStore();                             // held: nothing written
+      Store.held = false;
+      pollStore();                             // one save: cleared + seeded, over the OLD r25
+    }, k);
+    if (st != 77) { failures++; printf("    ^ expected a power cut, boot exited %d\n", st); continue; }
+    cuts++;
+    snprintf(t, sizeof t, "coalesced cut %u: recovery boot", k);
+    expectOk(boot(t, [] {
+      refreshRinCommissioning(kCca, kNew);
+      noteRinTrend(4, kT0, 0.0042f, kCca);   // the boot-time evaluation of the newest crank
+      pollStore();
+      const rintrend::Baseline &b = socstore::rinBaseline();
+      check("NEVER the old battery's 5.0 mOhm baseline", !(fabsf(b.r25 - 0.005f) < 1e-7f));
+      check("NEVER the old battery's latch on the new one", !b.jumped);
+      check("either the new seed (4.2 mOhm) or none yet", std::isnan(b.r25) || fabsf(b.r25 - 0.0042f) < 1e-7f);
+    }));
+  }
+
   printf("\n%s (%d failing boots, %d power cuts exercised)\n",
          failures ? "SOCSTORE RIN HARNESS: FAIL" : "SOCSTORE RIN HARNESS: PASS", failures, cuts);
   return failures ? 1 : 0;
