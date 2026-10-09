@@ -179,6 +179,20 @@ inline Recommission recommission(Baseline& b, float cca, uint32_t installedAt, u
     return Recommission::Cleared;
   }
   if (installedAt != 0 && b.installedAt == 0) {
+    // ⚠️ A LIVE BASELINE OLDER THAN THIS BATTERY IS THE PREVIOUS ONE'S. The
+    // first date a baseline sees (a 0.31.0 baseline, or a board commissioned
+    // before the app sent dates) cannot be compared with a stored one - but its
+    // newest folded crank can: a crank only folds once the board is commissioned,
+    // so one stamped BEFORE this battery's install date was taken on the battery
+    // before it (a same-rating swap made while the board ran 0.31.0). Coarse on
+    // purpose - a picked install date is the 1st of a month - so it can miss a
+    // swap, never invent one.
+    if (isfinite(b.r25) && b.epoch != 0 && b.epoch < installedAt) {
+      const uint32_t seq = newestSeq > b.seq ? newestSeq : b.seq, epoch = b.epoch;
+      b = Baseline{};
+      b.seq = seq; b.epoch = epoch;
+      return Recommission::Cleared;
+    }
     b.installedAt = installedAt;
     return Recommission::Adopted;
   }

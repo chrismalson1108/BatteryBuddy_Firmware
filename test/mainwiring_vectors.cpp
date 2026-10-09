@@ -405,15 +405,30 @@ int main() {
           && before(setupB, "refreshRinCommissioning(true, haveCrank ? m.seq : 0);", "if (haveCrank) evaluateCrankForSoh(m);"));
     boolv("refreshCapacity() latches g_battery_cca before it in pollEstimators",
           before(pollB, "refreshCapacity();", "refreshRinCommissioning();"));
+    boolv("0.31.2: a clear also drops the SOH smoother and the published SOH (the old battery's)",
+          before(rc, "if (c == rintrend::Recommission::Cleared) {", "g_r0_smoothed = NAN;")
+          && has(rc, "live::get().sohPct = NAN;"));
+    const std::string sohB = functionBody(mainCpp, "static void evaluateCrankForSoh(");
+    boolv("0.31.2: evaluateCrankForSoh refuses a crank the previous battery took, BEFORE the gate",
+          before(sohB, "if (!isfinite(rb.r25) && rb.seq && m.seq <= rb.seq) {", "est::sohGate(")
+          && before(sohB, "if (!isfinite(rb.r25) && rb.seq && m.seq <= rb.seq) {", "est.sohPct ="));
+    boolv("0.31.2: Sampler.begin() runs whether or not the ADC is online (it seeds crankCount first)",
+          before(setupB, "if (AdcSense.isOnline()) {", "\n  Sampler.begin();")
+          && !has(setupB, "\n    Sampler.begin();"));
     boolv("pollEstimators calls it before publishing kRawRinJump, so the flag clears on the same pass",
           before(pollB, "refreshRinCommissioning();",
                  "if (socstore::rinBaseline().jumped) rs.flags |= live::kRawRinJump;"));
     const std::string save = functionBody(socCpp, "bool saveRin() {");
     const std::string begin = functionBody(socCpp, "void begin() {");
     boolv("saveRin persists the install date (rininst)", has(save, "prefs.putUInt(kRinInst, rin_.installedAt)"));
-    boolv("saveRin writes a CLEARED baseline's NaN first, a real r25 last",
-          before(save, "if (!isfinite(rin_.r25)) ok &= prefs.putFloat(kRinR, NAN) > 0;", "prefs.putUInt(kRinSeq,")
-          && before(save, "prefs.putFloat(kRinJump,", "if (isfinite(rin_.r25)) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;"));
+    boolv("saveRin writes r25 FIRST when the baseline or NVS has none, LAST otherwise",
+          has(save, "const bool rFirst = !isfinite(rin_.r25) || !rin_stored_finite_;")
+          && before(save, "if (rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;", "prefs.putUInt(kRinSeq,")
+          && before(save, "prefs.putFloat(kRinJump,", "if (!rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;")
+          && has(save, "if (ok) rin_stored_finite_ = isfinite(rin_.r25);"));
+    boolv("...and begin()/clear() keep rin_stored_finite_ in step with NVS",
+          before(begin, "if (isfinite(r) && r > 0.0f && r < 1.0f) {", "rin_stored_finite_ = true;")
+          && has(functionBody(socCpp, "bool clear() {"), "rin_stored_finite_ = false;"));
     boolv("begin restores seq, epoch and the date even with no r25 (the old crank stays a duplicate)",
           before(begin, "rin_.seq         = prefs.getUInt(kRinSeq, 0);", "if (isfinite(r) && r > 0.0f && r < 1.0f)")
           && before(begin, "rin_.epoch       = prefs.getUInt(kRinAt, 0);", "if (isfinite(r) && r > 0.0f && r < 1.0f)")

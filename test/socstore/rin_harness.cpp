@@ -309,6 +309,52 @@ int main(int argc, char **argv) {
     expectSwappedAndRecovered("no write at all");
   }
 
+  printf("\n-- 0.31.2: the new battery's FIRST seed, cut by a power loss after each NVS key --\n");
+  for (uint32_t k = 1; k <= 6; k++) {
+    seed031();
+    expectOk(boot("0.31.1 adopts the old date", [] { refreshRinCommissioning(kCca, kOld); pollStore(); }));
+    expectOk(boot("swap", [] { refreshRinCommissioning(kCca, kNew); pollStore(); }));
+    expectOk(boot("reboot: the new date adopted", [] { refreshRinCommissioning(kCca, kNew); pollStore(); }));
+    char t[64];
+    snprintf(t, sizeof t, "new crank #4 seeds, power cut after write %u", k);
+    const int st = boot(t, [] {
+      refreshRinCommissioning(kCca, kNew);
+      noteRinTrend(4, kT0, 0.0042f, kCca);
+      pollStore();
+    }, k);
+    if (st != 77) { failures++; printf("    ^ expected a power cut, boot exited %d\n", st); continue; }
+    cuts++;
+    snprintf(t, sizeof t, "seed cut %u: recovery boot", k);
+    expectOk(boot(t, [] {
+      refreshRinCommissioning(kCca, kNew);
+      noteRinTrend(4, kT0, 0.0042f, kCca);   // the boot-time evaluation of the newest crank, #4
+      pollStore();
+      const rintrend::Baseline &b = socstore::rinBaseline();
+      check("the new battery's crank #4 is not lost: 4.2 mOhm baseline", fabsf(b.r25 - 0.0042f) < 1e-7f);
+      check("...not latched, under the new date", !b.jumped && b.installedAt == kNew);
+    }));
+    snprintf(t, sizeof t, "seed cut %u: the reboot after it", k);
+    expectOk(boot(t, [] {
+      const rintrend::Baseline &b = socstore::rinBaseline();
+      check("the seed survived the reboot, naming crank #4", fabsf(b.r25 - 0.0042f) < 1e-7f && b.seq == 4);
+      check("and the commissioning check is Same", refreshRinCommissioning(kCca, kNew) == rintrend::Recommission::Same);
+    }));
+  }
+
+  printf("\n-- 0.31.2: a same-rating swap made while the board ran 0.31.0, then the upgrade --\n");
+  seed031();   // the OLD battery's baseline; the board's date is already the new battery's
+  expectOk(boot("first 0.31.2 boot: the board's date is newer than the baseline's newest crank", [] {
+    check("the first date is a swap after all: Cleared, not Adopted",
+          refreshRinCommissioning(kCca, kT0 + 2 * kDay) == rintrend::Recommission::Cleared);
+    check("the old battery's latch is gone", !socstore::rinBaseline().jumped && std::isnan(socstore::rinBaseline().r25));
+    pollStore();
+  }));
+  expectOk(boot("reboot", [] {
+    check("the date is adopted, no clear loop", refreshRinCommissioning(kCca, kT0 + 2 * kDay) == rintrend::Recommission::Adopted);
+    pollStore();
+    check("the old crank #2 is not judged", noteRinTrend(2, kT0 + kDay, 0.0065f, kCca) == rintrend::Verdict::Duplicate);
+  }));
+
   printf("\n%s (%d failing boots, %d power cuts exercised)\n",
          failures ? "SOCSTORE RIN HARNESS: FAIL" : "SOCSTORE RIN HARNESS: PASS", failures, cuts);
   return failures ? 1 : 0;

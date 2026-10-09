@@ -200,6 +200,37 @@ int main() {
     yes("a LIVE baseline is never renumbered", !rintrend::renumbered(b, 0) && b.seq == 3, true);
   }
 
+  std::puts("\n-- 0.31.2: the first date a live baseline sees, and the baseline is older than the battery --");
+  {
+    // A same-rating swap made while the board ran 0.31.0: the baseline is the
+    // old battery's (cranks up to t0+day), the board's date is the new battery's.
+    rintrend::Baseline b;
+    rintrend::fold(b, R, 1, t0, 625.0f);
+    rintrend::fold(b, 0.0065f, 2, t0 + day, 625.0f);   // latched
+    yes("first date AFTER the baseline's newest crank: Cleared (it was the previous battery's)",
+        rintrend::recommission(b, 625.0f, t0 + 2 * day, 2) == rintrend::Recommission::Cleared
+        && std::isnan(b.r25) && !b.jumped && b.seq == 2, true);
+    yes("...and the next pass adopts the date - no clear loop",
+        rintrend::recommission(b, 625.0f, t0 + 2 * day, 2) == rintrend::Recommission::Adopted
+        && rintrend::recommission(b, 625.0f, t0 + 2 * day, 2) == rintrend::Recommission::Same, true);
+  }
+  {
+    rintrend::Baseline b;
+    rintrend::fold(b, R, 1, t0, 625.0f);
+    rintrend::fold(b, 0.0065f, 2, t0 + day, 625.0f);
+    yes("first date BEFORE the baseline's newest crank: Adopted, baseline and latch kept",
+        rintrend::recommission(b, 625.0f, t0 - 300 * day, 2) == rintrend::Recommission::Adopted
+        && std::isfinite(b.r25) && b.jumped, true);
+    yes("...and equal to it: Adopted too (strictly older is the rule)",
+        [&] { rintrend::Baseline c; rintrend::fold(c, R, 1, t0, 625.0f);
+              return rintrend::recommission(c, 625.0f, t0, 1) == rintrend::Recommission::Adopted; }(), true);
+    yes("an unclocked baseline (epoch 0) is never judged by date",
+        [&] { rintrend::Baseline c; rintrend::fold(c, R, 1, 0, 625.0f);
+              return rintrend::recommission(c, 625.0f, t0, 1) == rintrend::Recommission::Adopted && std::isfinite(c.r25); }(), true);
+    yes("a baseline with a date already is judged only by date change, not age",
+        rintrend::recommission(b, 625.0f, t0 - 300 * day, 2) == rintrend::Recommission::Same, true);
+  }
+
   std::puts("\n-- refusals --");
   {
     rintrend::Baseline b;

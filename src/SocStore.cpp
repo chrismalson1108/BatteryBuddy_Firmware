@@ -57,25 +57,34 @@ float    last_saved_soc_ = NAN;
 uint32_t last_save_epoch_ = 0;
 
 rintrend::Baseline rin_;
+bool rin_stored_finite_ = false;   // does NVS hold a finite r25 (see saveRin)
 bool rin_dirty_ = false;
 uint32_t rin_try_ms_ = 0;
 
 bool saveRin() {
   // r25 last: it is what restore keys on, so a brownout part-way leaves the
   // previous r25 standing beside newer seq/epoch - that crank then reads as
-  // already counted and its verdict is lost, one crank. ⚠️ EXCEPT A CLEARED
-  // BASELINE (rintrend::recommission), whose NaN goes FIRST: a brownout
-  // part-way must lose the old battery's baseline, not restore it under the
-  // new battery's date with the latch half-cleared.
+  // already counted and its verdict is lost, one crank. ⚠️ r25 FIRST WHEN THE
+  // BASELINE OR NVS HAS NONE:
+  //  - a cleared baseline (rintrend::recommission): its NaN first, so a cut
+  //    loses the old battery's baseline rather than restoring it under the new
+  //    battery's date with the latch half-cleared;
+  //  - the first seed after one: written last, a cut left NaN beside the new
+  //    crank's seq, and that crank was refused at boot as the old battery's -
+  //    the new battery's first seed lost. Written first, a cut leaves the seed
+  //    beside the clear's seq, and the boot re-evaluation folds the same crank
+  //    into itself: steady, no change.
+  const bool rFirst = !isfinite(rin_.r25) || !rin_stored_finite_;
   bool ok = true;
-  if (!isfinite(rin_.r25)) ok &= prefs.putFloat(kRinR, NAN) > 0;
+  if (rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
   ok &= prefs.putUInt(kRinSeq, rin_.seq) > 0;
   ok &= prefs.putUInt(kRinAt, rin_.epoch) > 0;
   ok &= prefs.putUInt(kRinInst, rin_.installedAt) > 0;
   ok &= prefs.putFloat(kRinCca, rin_.cca) > 0;
   ok &= prefs.putFloat(kRinJump, rin_.jumped ? rin_.jumpPct : NAN) > 0;
-  if (isfinite(rin_.r25)) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
-  if (!ok) LOG("SocStore: Rin baseline save FAILED - will retry");
+  if (!rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
+  if (ok) rin_stored_finite_ = isfinite(rin_.r25);
+  else LOG("SocStore: Rin baseline save FAILED - will retry");
   return ok;
 }
 
@@ -103,6 +112,7 @@ void begin() {
     rin_.installedAt = prefs.getUInt(kRinInst, 0);
     const float r = prefs.getFloat(kRinR, NAN);
     if (isfinite(r) && r > 0.0f && r < 1.0f) {
+      rin_stored_finite_ = true;
       rin_.r25     = r;
       rin_.cca     = prefs.getFloat(kRinCca, 0.0f);
       rin_.jumpPct = prefs.getFloat(kRinJump, NAN);
@@ -288,6 +298,7 @@ bool clear() {
   restored_ = false;
   snap_ = Snapshot{};
   rin_ = rintrend::Baseline{};
+  rin_stored_finite_ = false;
   rin_dirty_ = false;
   rin_try_ms_ = 0;
   last_saved_soc_ = NAN;
