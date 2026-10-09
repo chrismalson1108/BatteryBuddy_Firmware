@@ -126,6 +126,22 @@ int main() {
         crank::plateauResistance(w.data(), (uint16_t)w.size(), 977, 256, 12.69f, nullptr, nullptr), true);
   }
 
+  std::printf("\n-- dipResistance: dI from the pre-crank current (audit item 12) --\n");
+  {
+    // 12.69 V at -2 A before the trigger, 8.25 V at -887 A at the trough:
+    // the step is 885 A, so 4.44 / 885 = 5.0169 mOhm, not 4.44 / 887.
+    near("r_int subtracts the pre-crank draw (mOhm)",
+         crank::dipResistance(12.69f, 8.25f, -887.0f, -2.0f) * 1000.0, 4.44 / 885.0 * 1000.0, 1e-4);
+    near("no pre-window (NaN) keeps the zero reference (mOhm)",
+         crank::dipResistance(12.69f, 8.25f, -887.0f, NAN) * 1000.0, 4.44 / 887.0 * 1000.0, 1e-4);
+    near("a pre-crank CHARGE (maintainer) widens the step (mOhm)",
+         crank::dipResistance(12.69f, 8.25f, -887.0f, 1.5f) * 1000.0, 4.44 / 888.5 * 1000.0, 1e-4);
+    yes("a step under 1 A is refused",
+        std::isnan(crank::dipResistance(12.69f, 12.0f, -2.5f, -2.0f)), true);
+    yes("a dip at or above rest is refused",
+        std::isnan(crank::dipResistance(12.0f, 12.0f, -300.0f, -1.0f)), true);
+  }
+
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }

@@ -348,9 +348,11 @@ void finishCrank() {
   // biggest draw was at some OTHER instant. Dividing this dip's voltage by that
   // instant's current is not a dV/dI of anything. i_at_vmin is the conversion
   // that produced v_min - the pairing the simultaneous ADC is for.
-  const float dv = g_live.v_rest - g_live.v_min;
-  const float di = fabsf(g_live.i_at_vmin);
-  g_live.r_int = (di > 1.0f && dv > 0.0f) ? (dv / di) : NAN;
+  // ⚠️ dI FROM THE PRE-CRANK CURRENT, NOT FROM ZERO (audit item 12): v_rest was
+  // measured while g_pre_rest_amps was already flowing. See
+  // crank::dipResistance.
+  g_live.r_int = crank::dipResistance(g_live.v_rest, g_live.v_min,
+                                      g_live.i_at_vmin, g_pre_rest_amps);
 
   // CCA estimate. Deliberately crude: the app recomputes it and prefers its
   // own (contract: "The app recomputes this too and prefers its own").

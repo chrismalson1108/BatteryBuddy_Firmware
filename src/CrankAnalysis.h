@@ -59,6 +59,30 @@ constexpr uint16_t kPlateauMinPoints = 50;
  * one that caught almost at once), or a plateau voltage at or above rest,
  * which is not a resistance of anything.
  */
+/**
+ * r_int: the dip's dV/dI, (vRest - vMin) / |iAtVmin - preAmps|, or NAN.
+ *
+ * ⚠️ dI IS MEASURED FROM THE PRE-CRANK CURRENT, NOT FROM ZERO (audit item 12,
+ * 2026-10-09). vRest is the mean terminal voltage over the pre-trigger window
+ * while the car was already drawing preAmps (key-on modules, a fuel pump
+ * priming - typically -0.5 to -3 A), so it is the voltage AT that current,
+ * not an open-circuit voltage. The step the dip measures is therefore from
+ * preAmps to iAtVmin; dividing by |iAtVmin| alone credited the battery with
+ * the pre-existing draw it had already dropped voltage for, and read r_int
+ * about 0.25-1 % LOW. The fix belongs here, in dI - NOT in swapping vRest for
+ * a "truer" OCV, which would fold relaxation and surface charge into the
+ * resistance.
+ *
+ * preAmps NaN (no pre-trigger window: the record fell back to the filter's
+ * rest) keeps the old zero reference, since there is nothing to subtract.
+ * Refuses a step under 1 A or a non-positive dip, as finishCrank always has.
+ */
+inline float dipResistance(float vRest, float vMin, float iAtVmin, float preAmps) {
+  const float dv = vRest - vMin;
+  const float di = fabsf(iAtVmin - (isfinite(preAmps) ? preAmps : 0.0f));
+  return (di > 1.0f && dv > 0.0f) ? (dv / di) : NAN;
+}
+
 inline bool plateauResistance(const WaveformPoint *w, uint16_t n, uint16_t prePoints,
                               uint32_t bucketUs, float vRest,
                               float *rOut, uint16_t *nUsed) {
