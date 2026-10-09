@@ -392,8 +392,10 @@ int main() {
     boolv("...it acts only on a date two passes read alike, or at boot (no phone yet)",
           before(rc, "const bool settled = atBoot || (g_rin_inst_valid && installedAt == g_rin_inst_seen);", "if (!settled) return;")
           && before(rc, "if (!settled) return;", "rintrend::recommission("));
-    boolv("...and queues the changed baseline for NVS",
-          before(rc, "if (c == rintrend::Recommission::Same) return;", "socstore::noteRinBaseline(b);"));
+    boolv("...and queues the changed baseline for NVS (straight after the Same early return)",
+          has(rc, "if (c == rintrend::Recommission::Same) return;\n  socstore::noteRinBaseline(b);"));
+    boolv("...at boot, a cleared mark above a restarted crank numbering comes down first",
+          before(rc, "if (atBoot && rintrend::renumbered(b, newestSeq)) {", "rintrend::recommission("));
     boolv("setup() calls it after socstore::begin, BLE.begin and Sampler.begin (seq seeded)",
           before(setupB, "socstore::begin();", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);")
           && before(setupB, "BLE.begin();", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);")

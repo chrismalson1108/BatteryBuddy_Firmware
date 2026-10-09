@@ -187,6 +187,19 @@ int main() {
     verdict("...and #6 seeds, clocked or not", rintrend::fold(b, R, 6, 0, 625.0f).v, rintrend::Verdict::Seeded);
   }
 
+  {
+    // Boot: numbering restarted below a cleared baseline's mark (reformat).
+    rintrend::Baseline b;
+    rintrend::fold(b, R, 40, t0, 625.0f);
+    rintrend::recommission(b, 625.0f, 1700000000u, 40);
+    rintrend::recommission(b, 625.0f, 1790000000u, 41);
+    yes("a cleared baseline waits past #41", b.seq == 41, true);
+    yes("numbering intact (newest #41 or above): untouched", !rintrend::renumbered(b, 41) && !rintrend::renumbered(b, 90) && b.seq == 41, true);
+    yes("numbering restarted (newest on the board #2): lowered to #2", rintrend::renumbered(b, 2) && b.seq == 2, true);
+    verdict("...so the next crank (#3) seeds instead of waiting weeks", rintrend::fold(b, R, 3, t0, 625.0f).v, rintrend::Verdict::Seeded);
+    yes("a LIVE baseline is never renumbered", !rintrend::renumbered(b, 0) && b.seq == 3, true);
+  }
+
   std::puts("\n-- refusals --");
   {
     rintrend::Baseline b;

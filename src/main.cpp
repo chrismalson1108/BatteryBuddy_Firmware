@@ -273,6 +273,10 @@ static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq =
   if (g_last_soh_seq > newestSeq) newestSeq = g_last_soh_seq;
   if (bootCrankSeq > newestSeq) newestSeq = bootCrankSeq;
   rintrend::Baseline b = socstore::rinBaseline();
+  if (atBoot && rintrend::renumbered(b, newestSeq)) {
+    socstore::noteRinBaseline(b);
+    LOG("Rin trend: crank numbering restarted below the cleared baseline's mark - lowered to", newestSeq);
+  }
   const bool wasJumped = b.jumped;
   const bool hadBaseline = isfinite(b.r25);
   // g_battery_cca, not BLE.ratedCca(): the rating refreshCapacity() latched for

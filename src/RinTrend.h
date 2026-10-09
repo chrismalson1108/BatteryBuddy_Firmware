@@ -185,4 +185,18 @@ inline Recommission recommission(Baseline& b, float cca, uint32_t installedAt, u
   return Recommission::Same;
 }
 
+/**
+ * Boot only: the board's crank numbering has restarted BELOW what a cleared
+ * baseline is waiting past - LittleFS reformatted a corrupt partition, or the
+ * NVS seq floor would not open - so fold() would refuse every new crank until
+ * the count climbed back, weeks at a few starts a day. There is then no older
+ * crank on the board to protect against, so the marker comes down to the
+ * newest crank that exists. Returns true when `b` changed (persist it).
+ */
+inline bool renumbered(Baseline& b, uint32_t newestSeq) {
+  if (isfinite(b.r25) || b.seq <= newestSeq) return false;
+  b.seq = newestSeq;
+  return true;
+}
+
 }  // namespace rintrend
