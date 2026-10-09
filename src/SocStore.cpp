@@ -58,6 +58,7 @@ uint32_t last_save_epoch_ = 0;
 
 rintrend::Baseline rin_;
 bool rin_stored_finite_ = false;   // does NVS hold a finite r25 (see saveRin)
+bool rin_clear_pending_ = false;   // a cleared baseline was noted and not yet saved
 bool rin_dirty_ = false;
 uint32_t rin_try_ms_ = 0;
 
@@ -74,16 +75,23 @@ bool saveRin() {
   //    the new battery's first seed lost. Written first, a cut leaves the seed
   //    beside the clear's seq, and the boot re-evaluation folds the same crank
   //    into itself: steady, no change.
+  //  - a clear and the first seed saved TOGETHER (the re-commission and the
+  //    new battery's first crank both landed during one flash hold): NVS still
+  //    holds the OLD finite r25, so writing it last would let a cut restore the
+  //    old baseline - and its latch - under the new battery's date. NaN first,
+  //    the seed last: a cut can lose the seed, never restore the old battery.
   const bool rFirst = !isfinite(rin_.r25) || !rin_stored_finite_;
+  const bool wipeFirst = !rFirst && rin_clear_pending_;
   bool ok = true;
   if (rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
+  if (wipeFirst) ok &= prefs.putFloat(kRinR, NAN) > 0;
   ok &= prefs.putUInt(kRinSeq, rin_.seq) > 0;
   ok &= prefs.putUInt(kRinAt, rin_.epoch) > 0;
   ok &= prefs.putUInt(kRinInst, rin_.installedAt) > 0;
   ok &= prefs.putFloat(kRinCca, rin_.cca) > 0;
   ok &= prefs.putFloat(kRinJump, rin_.jumped ? rin_.jumpPct : NAN) > 0;
   if (!rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
-  if (ok) rin_stored_finite_ = isfinite(rin_.r25);
+  if (ok) { rin_stored_finite_ = isfinite(rin_.r25); rin_clear_pending_ = false; }
   else LOG("SocStore: Rin baseline save FAILED - will retry");
   return ok;
 }
@@ -162,7 +170,10 @@ void begin() {
 
 bool restored() { return restored_; }
 const rintrend::Baseline& rinBaseline() { return rin_; }
-void noteRinBaseline(const rintrend::Baseline &b) { rin_ = b; rin_dirty_ = true; rin_try_ms_ = 0; }
+void noteRinBaseline(const rintrend::Baseline &b) {
+  if (!isfinite(b.r25)) rin_clear_pending_ = true;   // see saveRin: a later seed must not overwrite it last
+  rin_ = b; rin_dirty_ = true; rin_try_ms_ = 0;
+}
 const Snapshot& snapshot() { return snap_; }
 uint32_t lastSaveEpoch() { return last_save_epoch_; }
 
@@ -299,6 +310,7 @@ bool clear() {
   snap_ = Snapshot{};
   rin_ = rintrend::Baseline{};
   rin_stored_finite_ = false;
+  rin_clear_pending_ = false;
   rin_dirty_ = false;
   rin_try_ms_ = 0;
   last_saved_soc_ = NAN;

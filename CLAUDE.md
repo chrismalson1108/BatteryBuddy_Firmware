@@ -90,7 +90,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.30.2 (local build, espressif32 7.1.3) | 1,372,421 B | 87.3 % |
 | 0.31.0 (local build, espressif32 7.1.3) | 1,374,649 B | 87.4 % |
 | 0.31.1 (local build, espressif32 7.1.3) | 1,375,617 B | 87.5 % |
-| 0.31.2 (local build, espressif32 7.1.3) | 1,375,837 B | 87.5 % |
+| 0.31.2 (local build, espressif32 7.1.3) | 1,375,893 B | 87.5 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -226,9 +226,9 @@ partitions_ota.csv   platformio.ini
 Current version: **0.31.2** (2026-10-09: a battery swap also clears the board's SOH
 estimate - the smoother and the published figure were the old battery's - and the
 boot-time SOH no longer comes from the old battery's last crank; the new battery's
-first Rin seed survives a power cut; a 0.31.0 baseline older than the battery's
-install date is cleared on upgrade; Sampler.begin() runs with the ADC offline again,
-so crankCount reports the cranks on flash). 0.31.1 (2026-10-09: a re-commission - a new install date
+first Rin seed survives a power cut, including a clear and a seed saved together;
+Sampler.begin() runs with the ADC offline again, so crankCount reports the cranks on
+flash). 0.31.1 (2026-10-09: a re-commission - a new install date
 or rating from the app - clears the Rin baseline and `kRawRinJump` at once, so a
 battery swap no longer carries the old battery's "sharp rise" over, and no crank
 the old battery took (by crank seq, not clock) can re-seed it at the next boot;

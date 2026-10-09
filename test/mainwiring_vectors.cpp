@@ -425,7 +425,11 @@ int main() {
           has(save, "const bool rFirst = !isfinite(rin_.r25) || !rin_stored_finite_;")
           && before(save, "if (rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;", "prefs.putUInt(kRinSeq,")
           && before(save, "prefs.putFloat(kRinJump,", "if (!rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;")
-          && has(save, "if (ok) rin_stored_finite_ = isfinite(rin_.r25);"));
+          && has(save, "if (ok) { rin_stored_finite_ = isfinite(rin_.r25); rin_clear_pending_ = false; }"));
+    boolv("...and a clear + first seed saved together write NaN first, the seed last",
+          has(save, "const bool wipeFirst = !rFirst && rin_clear_pending_;")
+          && before(save, "if (wipeFirst) ok &= prefs.putFloat(kRinR, NAN) > 0;", "prefs.putUInt(kRinSeq,")
+          && has(functionBody(socCpp, "void noteRinBaseline("), "if (!isfinite(b.r25)) rin_clear_pending_ = true;"));
     boolv("...and begin()/clear() keep rin_stored_finite_ in step with NVS",
           before(begin, "if (isfinite(r) && r > 0.0f && r < 1.0f) {", "rin_stored_finite_ = true;")
           && has(functionBody(socCpp, "bool clear() {"), "rin_stored_finite_ = false;"));
