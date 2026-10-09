@@ -242,6 +242,56 @@ static void refreshCapacity() {
 }
 
 /**
+ * Clear the Rin trend baseline the moment the app commissions a different
+ * battery - called beside refreshCapacity(), so from setup() and every pass.
+ *
+ * ⚠️ AT ONCE, NOT AT THE NEXT GATED CRANK. Until 0.31.0 a swap reached the
+ * baseline only through fold()'s CCA rebase, so kRawRinJump - the old
+ * battery's "sharp rise" - kept warning about a battery already replaced, and
+ * a swap to the same rating never rebased at all. rintrend::recommission takes
+ * the install date as the swap signal. See RinTrend.h.
+ */
+static uint32_t g_rin_inst_seen = 0;    // the date the last pass read
+static bool     g_rin_inst_valid = false;
+
+static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq = 0) {
+  // ⚠️ ONLY A DATE TWO PASSES HAVE READ ALIKE. ConfigCallbacks writes it byte by
+  // byte on the BLE host task (core 0) while this runs on loopTask, so one read
+  // can catch it half-written - and a torn 0 -> D would adopt a garbage date
+  // and clear a good baseline on the next pass. A write is microseconds; two
+  // passes are tens of milliseconds apart. At boot no phone can have connected
+  // yet, so setup's call acts on its one read.
+  const uint32_t installedAt = BLE.installedAt();
+  const bool settled = atBoot || (g_rin_inst_valid && installedAt == g_rin_inst_seen);
+  g_rin_inst_seen = installedAt;
+  g_rin_inst_valid = true;
+  if (!settled) return;
+  // The newest crank the board has taken: the sampler's counter, the last one
+  // the estimator saw, and at boot the newest on flash (the sampler may not
+  // have started - no ADC - and the counter is seeded from the rings anyway).
+  uint32_t newestSeq = Sampler.lastSeq();
+  if (g_last_soh_seq > newestSeq) newestSeq = g_last_soh_seq;
+  if (bootCrankSeq > newestSeq) newestSeq = bootCrankSeq;
+  rintrend::Baseline b = socstore::rinBaseline();
+  if (atBoot && rintrend::renumbered(b, newestSeq)) {
+    socstore::noteRinBaseline(b);
+    LOG("Rin trend: crank numbering restarted below the cleared baseline's mark - lowered to", newestSeq);
+  }
+  const bool wasJumped = b.jumped;
+  const bool hadBaseline = isfinite(b.r25);
+  // g_battery_cca, not BLE.ratedCca(): the rating refreshCapacity() latched for
+  // this pass is the one fold() seeds with, so a write landing between the two
+  // cannot seed under one rating and clear under the other.
+  const rintrend::Recommission c = rintrend::recommission(b, g_battery_cca, installedAt, newestSeq);
+  if (c == rintrend::Recommission::Same) return;
+  socstore::noteRinBaseline(b);
+  if (c != rintrend::Recommission::Cleared || !(hadBaseline || wasJumped)) return;
+  LOG(wasJumped ? "Rin trend: battery re-commissioned - baseline and sharp-rise flag cleared;"
+                : "Rin trend: battery re-commissioned - baseline cleared;",
+      "the next gated crank seeds a new one");
+}
+
+/**
  * The commissioned chemistry byte, for the OCV curve and the SOH gate.
  *
  * ⚠️ est::socFromOcv FALLS BACK TO FLOODED ON A BYTE IT DOES NOT KNOW, AND
@@ -484,7 +534,12 @@ void setup() {
    * ----------------------------------------------------------------------- */
   {
     CrankMeta m{};
-    if (Store.loadCrankMeta(0, &m)) evaluateCrankForSoh(m);
+    const bool haveCrank = Store.loadCrankMeta(0, &m);
+    // The Rin commissioning check BEFORE this crank is judged: a re-commission
+    // still pending at boot (saved by BLE, not yet by SocStore) clears the old
+    // baseline first and names this crank, the old battery's, as already taken.
+    refreshRinCommissioning(true, haveCrank ? m.seq : 0);
+    if (haveCrank) evaluateCrankForSoh(m);
     else LOG.field("SOH", "no crank on flash yet - measured at the next engine start");
     g_last_soh_seq = Store.highestCrankSeq();
   }
@@ -702,6 +757,7 @@ static void pollEstimators() {
   // - re-read every pass, finite reading or not, because a re-commission is a
   // configuration event rather than a measurement. See refreshCapacity().
   refreshCapacity();
+  refreshRinCommissioning();
 
   /* ---- anchor and learn, on a true rest --------------------------------- *
    * Resting is the only state where terminal voltage is open-circuit voltage,

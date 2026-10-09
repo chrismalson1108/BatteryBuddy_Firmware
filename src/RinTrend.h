@@ -48,8 +48,12 @@ struct Baseline {
   float    r25 = NAN;       // ohms, the CDR-smoothed R25 over gated cranks
   uint32_t seq = 0;         // the crank last folded in: seq AND epoch, so the
   uint32_t epoch = 0;       //   boot-time re-evaluation of the same record is
-                            //   recognised, and a cleared ring's seq 1 is not
+                            //   recognised, and a cleared ring's seq 1 is not.
+                            //   After recommission() cleared it, seq is the
+                            //   newest crank then, and fold() judges none <= it
   float    cca = 0.0f;      // the rating it was built under; a new one rebases
+  uint32_t installedAt = 0; // 0.31.1: the install date it was built under (the
+                            //   app's commissioning write); 0 = not yet known
   bool     jumped = false;  // the last folded crank rose more than kJumpPct
   float    jumpPct = NAN;   // and by how much (signed; NaN when seeded)
 };
@@ -93,6 +97,17 @@ inline Result fold(Baseline& b, float r25, uint32_t seq, uint32_t epoch, float c
   Result r;
   if (!isfinite(r25) || !(r25 > 0.0f)) return r;
   if (isfinite(b.r25) && seq == b.seq && epoch == b.epoch) return r;
+  // ⚠️ A BASELINE recommission() EMPTIED JUDGES NO CRANK THE OLD BATTERY TOOK.
+  // Its seq is the newest crank on the board at the re-commission, and crank
+  // seq never repeats (Sampler seeds it from both rings and the NVS floor
+  // store::seqSeed, and a ClearCranks does not reset it), so the boot-time
+  // re-evaluation of the OLD battery's newest crank - folded or not: the SOH
+  // gate depends on the commissioned chemistry, so a crank the old settings
+  // refused can pass under the new ones - is not the new battery's seed. By
+  // seq, not time: the board's clock restarts from its NVS floor after the
+  // power cut a swap is, and a phone can set it wrong. A virgin baseline
+  // (seq 0) refuses nothing - crank seq starts at 1.
+  if (!isfinite(b.r25) && b.seq && seq <= b.seq) return r;
 
   // A different battery rating means a different battery, or a corrected
   // one: either way the old baseline describes something else.
@@ -119,6 +134,69 @@ inline Result fold(Baseline& b, float r25, uint32_t seq, uint32_t epoch, float c
   b.jumped  = (r.v == Verdict::Jump);
   b.jumpPct = r.deltaPct;
   return r;
+}
+
+/** What recommission() did to the baseline. */
+enum class Recommission : uint8_t {
+  Same,       // nothing changed
+  Adopted,    // first sight of the install date (a 0.31.0 baseline, or a fresh one): recorded, nothing cleared
+  Cleared,    // a different battery: the baseline and the jump latch are gone
+};
+
+/**
+ * The app's commissioning, compared with what the baseline was built under -
+ * called on every estimator pass, so a re-commission takes effect AT ONCE.
+ *
+ * ⚠️ fold()'s CCA rebase alone left the old battery's verdict standing until
+ * the next GATED crank: kRawRinJump stayed set across a battery swap, so the
+ * app warned about a battery that was already in the bin - and a swap to the
+ * SAME rating never rebased at all. The install date is the swap signal: the
+ * app's replace flow starts the new battery at today's date, while an edit of
+ * the same battery sends its stored date back unchanged. Correcting the date
+ * also clears it, as correcting the CCA always did - it costs one crank of
+ * comparison, and a baseline nobody can vouch for is not worth keeping.
+ *
+ * 0 on either side is "not known", never a difference: an uncommissioned pass
+ * (rating 0, date 0) must not wipe a baseline, and a 0.31.0 baseline has no
+ * date until this adopts one. A clear moves seq to `newestSeq` (the newest
+ * crank on the board) - see fold().
+ *
+ * Returns Same when `b` is untouched; anything else wants persisting.
+ */
+inline Recommission recommission(Baseline& b, float cca, uint32_t installedAt, uint32_t newestSeq) {
+  const bool otherCca  = cca > 0.0f && b.cca > 0.0f && cca != b.cca;
+  const bool otherDate = installedAt != 0 && b.installedAt != 0 && installedAt != b.installedAt;
+  if (otherCca || otherDate) {
+    // The clear remembers the newest crank the board had taken - the old
+    // battery's last - so fold() refuses every crank up to it. Never below the
+    // last crank folded.
+    const uint32_t seq = newestSeq > b.seq ? newestSeq : b.seq, epoch = b.epoch;
+    b = Baseline{};
+    b.seq = seq; b.epoch = epoch;
+    // installedAt stays 0 and is adopted on the next pass, so a pass that
+    // caught the commissioning write half-applied (new rating, old date)
+    // cannot record the old date against the new battery.
+    return Recommission::Cleared;
+  }
+  if (installedAt != 0 && b.installedAt == 0) {
+    b.installedAt = installedAt;
+    return Recommission::Adopted;
+  }
+  return Recommission::Same;
+}
+
+/**
+ * Boot only: the board's crank numbering has restarted BELOW what a cleared
+ * baseline is waiting past - LittleFS reformatted a corrupt partition, or the
+ * NVS seq floor would not open - so fold() would refuse every new crank until
+ * the count climbed back, weeks at a few starts a day. There is then no older
+ * crank on the board to protect against, so the marker comes down to the
+ * newest crank that exists. Returns true when `b` changed (persist it).
+ */
+inline bool renumbered(Baseline& b, uint32_t newestSeq) {
+  if (isfinite(b.r25) || b.seq <= newestSeq) return false;
+  b.seq = newestSeq;
+  return true;
 }
 
 }  // namespace rintrend

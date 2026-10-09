@@ -377,6 +377,49 @@ int main() {
           before(poll, "pollRin(now);", "if (!t.anchored() && restored_ && snap_.anchored) return;"));
   }
 
+  /* --------------------------------------------------------------------------
+   * 0.31.1: a re-commission clears the Rin baseline and kRawRinJump AT ONCE,
+   * not at the next gated crank - and a same-rating swap clears it at all.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- 0.31.1: a re-commissioned battery drops the old battery's Rin verdict --");
+  {
+    const std::string rc = functionBody(mainCpp, "static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq = 0) {");
+    boolv("refreshRinCommissioning runs rintrend::recommission on the latched rating, the date and the newest crank seq",
+          has(rc, "rintrend::recommission(b, g_battery_cca, installedAt, newestSeq)"));
+    boolv("...newestSeq is the max of the sampler, the estimator's last crank and the boot crank",
+          has(rc, "uint32_t newestSeq = Sampler.lastSeq();") && has(rc, "if (g_last_soh_seq > newestSeq) newestSeq = g_last_soh_seq;")
+          && has(rc, "if (bootCrankSeq > newestSeq) newestSeq = bootCrankSeq;"));
+    boolv("...it acts only on a date two passes read alike, or at boot (no phone yet)",
+          before(rc, "const bool settled = atBoot || (g_rin_inst_valid && installedAt == g_rin_inst_seen);", "if (!settled) return;")
+          && before(rc, "if (!settled) return;", "rintrend::recommission("));
+    boolv("...and queues the changed baseline for NVS (straight after the Same early return)",
+          has(rc, "if (c == rintrend::Recommission::Same) return;\n  socstore::noteRinBaseline(b);"));
+    boolv("...at boot, a cleared mark above a restarted crank numbering comes down first",
+          before(rc, "if (atBoot && rintrend::renumbered(b, newestSeq)) {", "rintrend::recommission("));
+    boolv("setup() calls it after socstore::begin, BLE.begin and Sampler.begin (seq seeded)",
+          before(setupB, "socstore::begin();", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);")
+          && before(setupB, "BLE.begin();", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);")
+          && before(setupB, "Sampler.begin();", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);"));
+    boolv("...ACTING, immediately before the boot-time evaluation of the newest crank",
+          before(setupB, "const bool haveCrank = Store.loadCrankMeta(0, &m);", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);")
+          && before(setupB, "refreshRinCommissioning(true, haveCrank ? m.seq : 0);", "if (haveCrank) evaluateCrankForSoh(m);"));
+    boolv("refreshCapacity() latches g_battery_cca before it in pollEstimators",
+          before(pollB, "refreshCapacity();", "refreshRinCommissioning();"));
+    boolv("pollEstimators calls it before publishing kRawRinJump, so the flag clears on the same pass",
+          before(pollB, "refreshRinCommissioning();",
+                 "if (socstore::rinBaseline().jumped) rs.flags |= live::kRawRinJump;"));
+    const std::string save = functionBody(socCpp, "bool saveRin() {");
+    const std::string begin = functionBody(socCpp, "void begin() {");
+    boolv("saveRin persists the install date (rininst)", has(save, "prefs.putUInt(kRinInst, rin_.installedAt)"));
+    boolv("saveRin writes a CLEARED baseline's NaN first, a real r25 last",
+          before(save, "if (!isfinite(rin_.r25)) ok &= prefs.putFloat(kRinR, NAN) > 0;", "prefs.putUInt(kRinSeq,")
+          && before(save, "prefs.putFloat(kRinJump,", "if (isfinite(rin_.r25)) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;"));
+    boolv("begin restores seq, epoch and the date even with no r25 (the old crank stays a duplicate)",
+          before(begin, "rin_.seq         = prefs.getUInt(kRinSeq, 0);", "if (isfinite(r) && r > 0.0f && r < 1.0f)")
+          && before(begin, "rin_.epoch       = prefs.getUInt(kRinAt, 0);", "if (isfinite(r) && r > 0.0f && r < 1.0f)")
+          && before(begin, "rin_.installedAt = prefs.getUInt(kRinInst, 0);", "if (isfinite(r) && r > 0.0f && r < 1.0f)"));
+  }
+
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }

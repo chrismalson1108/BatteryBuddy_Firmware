@@ -872,6 +872,7 @@ void SamplerClass::anchorCoulomb(double amp_seconds) {
 // returned 0 - telemetry told the app there had never been a crank, whatever
 // the board had actually recorded, and the app had no reason to fetch one.
 uint16_t SamplerClass::crankCount() const { return (uint16_t)g_seq; }
+uint32_t SamplerClass::lastSeq() const { return g_seq; }
 uint8_t  SamplerClass::cranksStored() const { return g_crank_used; }
 
 bool SamplerClass::takeFinishedCrank(CrankMeta *out) {

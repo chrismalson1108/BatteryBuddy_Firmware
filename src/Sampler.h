@@ -103,6 +103,7 @@ class SamplerClass {
   // against what it already holds to decide whether to fetch, so it has to keep
   // counting past the point the ring starts overwriting.
   uint16_t crankCount() const;
+  uint32_t lastSeq() const;        // the newest crank's seq, untruncated (rintrend::recommission)
   uint8_t  cranksStored() const;   // how many are actually retrievable
   // Newest first; index 0 is the most recent. Returns nullptr past the end.
   // ⚠️ SUMMARY ONLY - no waveform. Read a waveform through Store.loadCrank().
