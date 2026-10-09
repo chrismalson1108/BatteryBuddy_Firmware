@@ -119,13 +119,14 @@ const float    kCca = 625.0f;
 const uint32_t kOld = 1700000000u;   // the old battery's install date
 const uint32_t kNew = 1790000000u;   // the new battery's: the app's replace flow
 const uint32_t kT0  = 1790000000u, kDay = 86400u;
-const uint32_t kClear = kT0 + 3 * kDay;   // the crank clock when the app re-commissions
+const uint32_t kNewestOld = 3;            // the board's newest crank at the re-commission: the old
+                                          // battery's #3, which its SOH gate refused (never folded)
 soc::Tracker g_tracker;
 
 // main.cpp refreshRinCommissioning(), minus the two-pass date guard and the log line.
 rintrend::Recommission refreshRinCommissioning(float cca, uint32_t installedAt) {
   rintrend::Baseline b = socstore::rinBaseline();
-  const rintrend::Recommission c = rintrend::recommission(b, cca, installedAt, kClear);
+  const rintrend::Recommission c = rintrend::recommission(b, cca, installedAt, kNewestOld);
   if (c != rintrend::Recommission::Same) socstore::noteRinBaseline(b);
   return c;
 }
@@ -193,7 +194,7 @@ void expectSwappedAndRecovered(const char *tag) {
     const rintrend::Baseline &b = socstore::rinBaseline();
     check("no baseline (the old battery's is gone)", std::isnan(b.r25));
     check("no sharp-rise latch, so RawState byte 2 bit 3 is clear", !b.jumped);
-    check("its epoch is the moment of the clear, not the old crank's", b.seq == 2 && b.epoch == kClear);
+    check("it names the board's newest crank at the clear (#3), not the last folded (#2)", b.seq == kNewestOld);
   }));
   snprintf(t, sizeof t, "%s: the reboot after it", tag);
   expectOk(boot(t, [] {
@@ -205,7 +206,7 @@ void expectSwappedAndRecovered(const char *tag) {
     // The review's case: the old battery's NEWEST crank #3 was refused by the SOH
     // gate under the old commissioning and never folded; the new commissioning
     // lets it through. It was captured before the clear, so it is not judged.
-    check("nor its UNFOLDED newer crank #3, captured before the clear",
+    check("nor its UNFOLDED newer crank #3",
           noteRinTrend(3, kT0 + 2 * kDay, 0.0078f, kCca) == rintrend::Verdict::Duplicate);
     check("...so the new battery is not seeded from either", std::isnan(socstore::rinBaseline().r25));
   }));
@@ -248,8 +249,10 @@ int main(int argc, char **argv) {
   expectSwappedAndRecovered("swap");
   expectOk(boot("the new battery's first gated crank", [] {
     refreshRinCommissioning(kCca, kNew);
-    check("crank #4, after the clear, seeds the new baseline",
-          noteRinTrend(4, kClear + 600, 0.0042f, kCca) == rintrend::Verdict::Seeded);
+    // The swap cut the power: the clock restarts from its NVS floor, so this
+    // crank can be stamped EARLIER than the old ones. Its seq still rises.
+    check("crank #4 seeds the new baseline, even stamped before the old cranks",
+          noteRinTrend(4, kT0, 0.0042f, kCca) == rintrend::Verdict::Seeded);
     pollStore();
   }));
   expectOk(boot("reboot", [] {
@@ -271,7 +274,7 @@ int main(int argc, char **argv) {
     pollStore();
     check("no baseline, no latch", std::isnan(socstore::rinBaseline().r25) && !socstore::rinBaseline().jumped);
     check("the old crank #2 is not judged", noteRinTrend(2, kT0 + kDay, 0.0065f, 700.0f) == rintrend::Verdict::Duplicate);
-    check("a new crank seeds under 700 CCA", noteRinTrend(3, kClear + 60, 0.0040f, 700.0f) == rintrend::Verdict::Seeded
+    check("a new crank (#4) seeds under 700 CCA", noteRinTrend(4, kT0 + 5 * kDay, 0.0040f, 700.0f) == rintrend::Verdict::Seeded
           && socstore::rinBaseline().cca == 700.0f);
     pollStore();
   }));

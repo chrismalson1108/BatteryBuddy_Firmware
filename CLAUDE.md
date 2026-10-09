@@ -225,7 +225,7 @@ partitions_ota.csv   platformio.ini
 Current version: **0.31.1** (2026-10-09: a re-commission - a new install date
 or rating from the app - clears the Rin baseline and `kRawRinJump` at once, so a
 battery swap no longer carries the old battery's "sharp rise" over, and no crank
-captured before the re-commission can re-seed it at the next boot;
+the old battery took (by crank seq, not clock) can re-seed it at the next boot;
 `rintrend::recommission`, test/socstore harness).
 0.31.0 (Luke-feedback audit fixes, 2026-10-09: the SOC
 counter integrates the sampler's full-rate mean rather than one conversion per

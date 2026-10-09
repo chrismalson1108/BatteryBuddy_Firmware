@@ -118,28 +118,28 @@ int main() {
   std::puts("\n-- 0.31.1: recommission() clears a swapped battery's verdict at once --");
   {
     const uint32_t inst0 = 1700000000u, inst1 = 1790000000u;
-    const uint32_t now = t0 + 3 * day;   // the crank clock when the app re-commissions
     rintrend::Baseline b;
     rintrend::fold(b, R, 1, t0, 625.0f);
     rintrend::fold(b, 0.0065f, 2, t0 + day, 625.0f);   // +30 %: latched
     yes("the old battery's jump is latched", b.jumped, true);
     yes("a 0.31.0 baseline has no date: the first pass ADOPTS it",
-        rintrend::recommission(b, 625.0f, inst0, now) == rintrend::Recommission::Adopted, true);
+        rintrend::recommission(b, 625.0f, inst0, 2) == rintrend::Recommission::Adopted, true);
     yes("...and adopting clears nothing", b.jumped && std::isfinite(b.r25), true);
     yes("the same rating and date again is Same",
-        rintrend::recommission(b, 625.0f, inst0, now) == rintrend::Recommission::Same, true);
+        rintrend::recommission(b, 625.0f, inst0, 3) == rintrend::Recommission::Same, true);
     yes("an uncommissioned pass (0, 0) is Same - it never wipes a baseline",
-        rintrend::recommission(b, 0.0f, 0, now) == rintrend::Recommission::Same, true);
+        rintrend::recommission(b, 0.0f, 0, 3) == rintrend::Recommission::Same, true);
     yes("...and the latch survives it", b.jumped, true);
 
-    // The swap: same 625 CCA, a new install date. 0.31.0 kept the latch.
+    // The swap: same 625 CCA, a new install date; the board's newest crank is
+    // #3, which the SOH gate refused under the old commissioning.
     yes("a SAME-RATING swap (new date) is Cleared",
-        rintrend::recommission(b, 625.0f, inst1, now) == rintrend::Recommission::Cleared, true);
+        rintrend::recommission(b, 625.0f, inst1, 3) == rintrend::Recommission::Cleared, true);
     yes("...the jump latch is gone at once", b.jumped, false);
     yes("...and so is the baseline", std::isnan(b.r25), true);
-    yes("...its epoch is the moment of the clear", b.seq == 2 && b.epoch == now, true);
+    yes("...it names the newest crank on the board (#3), not the last folded (#2)", b.seq == 3, true);
     yes("...and the date is adopted on the next pass, not taken mid-write",
-        b.installedAt == 0 && rintrend::recommission(b, 625.0f, inst1, now) == rintrend::Recommission::Adopted
+        b.installedAt == 0 && rintrend::recommission(b, 625.0f, inst1, 3) == rintrend::Recommission::Adopted
         && b.installedAt == inst1, true);
 
     // The reboot after the swap re-evaluates the OLD battery's newest crank.
@@ -147,16 +147,18 @@ int main() {
             rintrend::fold(b, 0.0065f, 2, t0 + day, 625.0f).v, rintrend::Verdict::Duplicate);
     // The review's case: crank #3 was refused by the SOH gate under the OLD
     // commissioning (AGM), never folded, and passes under the new one (Flooded).
-    verdict("the old battery's UNFOLDED newer crank #3 (before the clear) is not judged either",
+    verdict("the old battery's UNFOLDED newer crank #3 is not judged either",
             rintrend::fold(b, 0.0078f, 3, t0 + 2 * day, 625.0f).v, rintrend::Verdict::Duplicate);
-    verdict("...nor a crank stamped exactly at the clear",
-            rintrend::fold(b, 0.0078f, 3, now, 625.0f).v, rintrend::Verdict::Duplicate);
+    verdict("...whatever its clock says (a fast RC clock stamped it late)",
+            rintrend::fold(b, 0.0078f, 3, t0 + 400 * day, 625.0f).v, rintrend::Verdict::Duplicate);
     yes("...so neither seeds the new battery", std::isnan(b.r25), true);
-    const rintrend::Result s = rintrend::fold(b, 0.0042f, 4, now + 600, 625.0f);
-    verdict("the new battery's first gated crank (after the clear) seeds", s.v, rintrend::Verdict::Seeded);
+    // The swap cut the power, so the new battery's first crank may be stamped
+    // EARLIER than the old ones (clock back to its NVS floor). Seq still rises.
+    const rintrend::Result s = rintrend::fold(b, 0.0042f, 4, t0, 625.0f);
+    verdict("the new battery's first gated crank (#4) seeds, even stamped earlier", s.v, rintrend::Verdict::Seeded);
     near("...at its own R25 (mOhm)", b.r25 * 1000.0, 4.2, 1e-6);
     yes("...keeping the adopted date", b.installedAt == inst1, true);
-    yes("...so the next pass is Same", rintrend::recommission(b, 625.0f, inst1, now) == rintrend::Recommission::Same, true);
+    yes("...so the next pass is Same", rintrend::recommission(b, 625.0f, inst1, 4) == rintrend::Recommission::Same, true);
   }
   {
     // A new rating clears at once too - 0.31.0 waited for the next gated crank.
@@ -164,34 +166,25 @@ int main() {
     rintrend::fold(b, R, 1, t0, 625.0f);
     rintrend::fold(b, 0.0065f, 2, t0 + day, 625.0f);
     yes("a new CCA with the date unknown is Cleared",
-        rintrend::recommission(b, 700.0f, 0, t0 + 2 * day) == rintrend::Recommission::Cleared && !b.jumped, true);
+        rintrend::recommission(b, 700.0f, 0, 2) == rintrend::Recommission::Cleared && !b.jumped, true);
     yes("...and the date that arrives after it is adopted, not a second clear",
-        rintrend::recommission(b, 700.0f, 1700000000u, t0 + 2 * day) == rintrend::Recommission::Adopted, true);
+        rintrend::recommission(b, 700.0f, 1700000000u, 2) == rintrend::Recommission::Adopted, true);
     // A virgin baseline names no crank: its first crank is never refused.
     rintrend::Baseline v;
     verdict("a virgin baseline seeds crank #1 at epoch 0",
             rintrend::fold(v, R, 1, 0, 625.0f).v, rintrend::Verdict::Seeded);
   }
   {
-    // No clock at the clear (now 0, or behind the last crank): the epoch stays
-    // the last folded crank's, so at least that crank is still refused.
+    // newestSeq unknown or behind (no sampler at boot): never below the last folded.
     rintrend::Baseline b;
     rintrend::fold(b, R, 1, t0, 625.0f);
-    rintrend::fold(b, R, 2, t0 + day, 625.0f);
+    rintrend::fold(b, R, 5, t0 + day, 625.0f);
     rintrend::recommission(b, 625.0f, 1700000000u, 0);
     rintrend::recommission(b, 625.0f, 1790000000u, 0);
-    yes("with no clock the cleared epoch is the last folded crank's", b.epoch == t0 + day, true);
-    verdict("...which is still refused", rintrend::fold(b, R, 2, t0 + day, 625.0f).v, rintrend::Verdict::Duplicate);
-    verdict("...and a later crank seeds", rintrend::fold(b, R, 3, t0 + 2 * day, 625.0f).v, rintrend::Verdict::Seeded);
-    // Unclocked cranks: the last folded one is refused by its seq, others are judged.
-    rintrend::Baseline u;
-    rintrend::fold(u, R, 1, 0, 625.0f);
-    rintrend::fold(u, R, 2, 0, 625.0f);
-    rintrend::recommission(u, 625.0f, 1700000000u, t0);
-    rintrend::recommission(u, 625.0f, 1790000000u, t0);
-    verdict("an unclocked crank that IS the last folded (#2) is refused after a clear",
-            rintrend::fold(u, R, 2, 0, 625.0f).v, rintrend::Verdict::Duplicate);
-    verdict("...an unclocked later crank (#3) seeds", rintrend::fold(u, R, 3, 0, 625.0f).v, rintrend::Verdict::Seeded);
+    yes("with newestSeq 0 the clear names the last folded crank (#5)", b.seq == 5, true);
+    verdict("...which is refused", rintrend::fold(b, R, 5, t0 + day, 625.0f).v, rintrend::Verdict::Duplicate);
+    verdict("...as is anything older (#4)", rintrend::fold(b, R, 4, t0, 625.0f).v, rintrend::Verdict::Duplicate);
+    verdict("...and #6 seeds, clocked or not", rintrend::fold(b, R, 6, 0, 625.0f).v, rintrend::Verdict::Seeded);
   }
 
   std::puts("\n-- refusals --");

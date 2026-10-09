@@ -383,19 +383,24 @@ int main() {
    * -------------------------------------------------------------------------- */
   std::puts("\n-- 0.31.1: a re-commissioned battery drops the old battery's Rin verdict --");
   {
-    const std::string rc = functionBody(mainCpp, "static void refreshRinCommissioning() {");
-    boolv("refreshRinCommissioning runs rintrend::recommission on the latched rating, the date and the crank clock",
-          has(rc, "rintrend::recommission(b, g_battery_cca, installedAt, Store.epochNow())"));
-    boolv("...only on a date two passes read alike (a BLE write is byte by byte on another core)",
-          before(rc, "const bool settled = g_rin_inst_valid && installedAt == g_rin_inst_seen;", "if (!settled) return;")
+    const std::string rc = functionBody(mainCpp, "static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq = 0) {");
+    boolv("refreshRinCommissioning runs rintrend::recommission on the latched rating, the date and the newest crank seq",
+          has(rc, "rintrend::recommission(b, g_battery_cca, installedAt, newestSeq)"));
+    boolv("...newestSeq is the max of the sampler, the estimator's last crank and the boot crank",
+          has(rc, "uint32_t newestSeq = Sampler.lastSeq();") && has(rc, "if (g_last_soh_seq > newestSeq) newestSeq = g_last_soh_seq;")
+          && has(rc, "if (bootCrankSeq > newestSeq) newestSeq = bootCrankSeq;"));
+    boolv("...it acts only on a date two passes read alike, or at boot (no phone yet)",
+          before(rc, "const bool settled = atBoot || (g_rin_inst_valid && installedAt == g_rin_inst_seen);", "if (!settled) return;")
           && before(rc, "if (!settled) return;", "rintrend::recommission("));
     boolv("...and queues the changed baseline for NVS",
           before(rc, "if (c == rintrend::Recommission::Same) return;", "socstore::noteRinBaseline(b);"));
-    boolv("setup() calls it after socstore::begin and BLE.begin (both halves loaded)",
-          before(setupB, "socstore::begin();", "refreshRinCommissioning();")
-          && before(setupB, "BLE.begin();", "refreshRinCommissioning();"));
-    boolv("...and before the boot-time evaluation of the newest crank",
-          before(setupB, "refreshRinCommissioning();", "if (Store.loadCrankMeta(0, &m)) evaluateCrankForSoh(m);"));
+    boolv("setup() calls it after socstore::begin, BLE.begin and Sampler.begin (seq seeded)",
+          before(setupB, "socstore::begin();", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);")
+          && before(setupB, "BLE.begin();", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);")
+          && before(setupB, "Sampler.begin();", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);"));
+    boolv("...ACTING, immediately before the boot-time evaluation of the newest crank",
+          before(setupB, "const bool haveCrank = Store.loadCrankMeta(0, &m);", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);")
+          && before(setupB, "refreshRinCommissioning(true, haveCrank ? m.seq : 0);", "if (haveCrank) evaluateCrankForSoh(m);"));
     boolv("refreshCapacity() latches g_battery_cca before it in pollEstimators",
           before(pollB, "refreshCapacity();", "refreshRinCommissioning();"));
     boolv("pollEstimators calls it before publishing kRawRinJump, so the flag clears on the same pass",
