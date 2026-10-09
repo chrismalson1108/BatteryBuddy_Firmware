@@ -331,6 +331,26 @@ int main() {
         !has(console, "crash::loopPhase") && !has(console, "crash::loopFed") && !has(console, "crash::connected")
         && !has(console, "crash::bulkReq") && !has(console, "crash::blePhaseSwap"));
 
+  /* --------------------------------------------------------------------------
+   * Audit item 18 (2026-10-09): the SOC counter is fed the sampler's full-rate
+   * mean over the pass, from its OWN accumulator - never a.amps, and never by
+   * draining intervalMean() or rewriting g_net_as, which telemetry owns.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- item 18: g_soc.sample() integrates the full-rate interval, not one conversion --");
+  boolv("pollEstimators drains Sampler.chargeInterval before g_soc.sample",
+        before(pollB, "Sampler.chargeInterval(&passAs, &passSeconds);", "g_soc.sample(soc::intervalAmps(passAs, passSeconds, a.amps)"));
+  boolv("pollEstimators no longer integrates the single conversion `g_soc.sample(a.amps`",
+        !has(pollB, "g_soc.sample(a.amps"));
+  boolv("pollEstimators never drains intervalMean (telemetry's) or re-anchors g_net_as",
+        !has(pollB, "intervalMean") && !has(pollB, "anchorCoulomb"));
+  boolv("the sampler task adds every conversion to g_soc_as and g_soc_s beside g_net_as",
+        has(functionBody(sampler, "static void samplerTask(void *) {"), "g_soc_as += (double)a * dt_s;")
+        && has(functionBody(sampler, "static void samplerTask(void *) {"), "g_soc_s  += dt_s;")
+        && has(functionBody(sampler, "static void samplerTask(void *) {"), "g_net_as += (double)a * dt_s;"));
+  boolv("chargeInterval resets only the SOC accumulator, never g_net_as",
+        has(functionBody(sampler, "void SamplerClass::chargeInterval("), "g_soc_as = 0.0; g_soc_s = 0.0;")
+        && !has(functionBody(sampler, "void SamplerClass::chargeInterval("), "g_net_as"));
+
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }

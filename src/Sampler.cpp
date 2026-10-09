@@ -34,6 +34,9 @@ volatile double g_vsum = 0.0;
 volatile double g_isum_t = 0.0, g_vsum_t = 0.0;
 volatile uint32_t g_n_t = 0;
 volatile double g_net_as = 0.0;          // amp-seconds
+// The SOC counter's full-rate accumulator, drained by chargeInterval(). See
+// Sampler.h: separate from g_net_as so neither consumer steals the other's.
+volatile double g_soc_as = 0.0, g_soc_s = 0.0;
 volatile uint32_t g_samples = 0, g_dropped = 0;
 
 // ---- crank capture ---------------------------------------------------------
@@ -464,7 +467,12 @@ static void samplerTask(void *) {
     // one. A dropped frame or a stalled task makes the two differ, and a
     // counter that assumes a fixed period silently under-reports charge
     // whenever the system is busy - which is exactly when current is largest.
-    if (dt_us > 0 && dt_us < 100000u) g_net_as += (double)a * (dt_us * 1e-6);
+    if (dt_us > 0 && dt_us < 100000u) {
+      const double dt_s = dt_us * 1e-6;
+      g_net_as += (double)a * dt_s;
+      g_soc_as += (double)a * dt_s;
+      g_soc_s  += dt_s;
+    }
     ++g_samples;
     portEXIT_CRITICAL(&g_mux);
 
@@ -830,6 +838,15 @@ void SamplerClass::intervalMean(float *volts, float *amps, uint32_t *n) {
   // would look like a reading of nothing rather than an absence of readings.
   if (volts) *volts = c ? (float)(sv / c) : g_volts;
   if (amps)  *amps  = c ? (float)(si / c) : g_amps;
+}
+
+void SamplerClass::chargeInterval(double *amp_seconds, double *seconds) {
+  portENTER_CRITICAL(&g_mux);
+  const double as = g_soc_as, sec = g_soc_s;
+  g_soc_as = 0.0; g_soc_s = 0.0;
+  portEXIT_CRITICAL(&g_mux);
+  if (amp_seconds) *amp_seconds = as;
+  if (seconds)     *seconds     = sec;
 }
 
 float SamplerClass::deepestDipV() const { return g_deepest_dip; }

@@ -575,7 +575,11 @@ static void applyFlashHold() {
 
 static void pollEstimators() {
   const uint32_t now = millis();
-  if (!g_last_estimate_ms) { g_last_estimate_ms = g_window_started_ms = now; return; }
+  if (!g_last_estimate_ms) {
+    g_last_estimate_ms = g_window_started_ms = now;
+    Sampler.chargeInterval(nullptr, nullptr);   // boot-time charge belongs to no pass
+    return;
+  }
   const float dt = (now - g_last_estimate_ms) / 1000.0f;
   if (dt < 0.05f) return;
 
@@ -643,7 +647,12 @@ static void pollEstimators() {
     // as Resting, which is exactly where it needs to be counted.
     g_soc.setQuiescent(st == car::State::Resting);
 
-    g_soc.sample(a.amps, g_temp_c, dt);
+    // ⚠️ THE FULL-RATE MEAN OVER THIS PASS, NOT a.amps (audit item 18). a.amps
+    // is one 256 us conversion; the sampler integrated every conversion since
+    // the last pass into its own accumulator. See soc::intervalAmps.
+    double passAs = 0.0, passSeconds = 0.0;
+    Sampler.chargeInterval(&passAs, &passSeconds);
+    g_soc.sample(soc::intervalAmps(passAs, passSeconds, a.amps), g_temp_c, dt);
 
     // The CDR reports SOC every minute; the window close is what applies it.
     if (now - g_window_started_ms >= 60000u) {
