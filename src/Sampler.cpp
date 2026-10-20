@@ -371,6 +371,9 @@ void finishCrank() {
                      : 0;
 
   crash::samplerPhase(crash::SP_CrankTemp);
+  // NaN - so no TEMP_VALID - for a failed read at either phase AND while the
+  // sensor is held stuck (TempStuck.h, 0.33.0): before that a frozen 19.625 C
+  // went out on every crank of a 55 h freeze flagged valid.
   const float t = TempSense.readCelsius();
   if (isfinite(t) && t > -45.0f && t < 130.0f) {
     g_live.temp_c = t;

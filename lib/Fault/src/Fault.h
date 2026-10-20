@@ -14,7 +14,8 @@
 
 // One bit each. Add an entry when a new module can fault; keep Count last.
 enum class FaultId : uint8_t {
-  TempSense,   // P3T1755 not responding on I2C
+  TempSense,   // P3T1755: no reading (address or data phase failed), or its
+               // reading held stuck by TempStuck.h (0.33.0)
   Ble,         // BLE stack failed to start
   Adc,         // ADS131M02: written from `online_` by AdcSense::configure() (boot, and
                // the sampler-task zero-frame reinit). poll() also raises it for a

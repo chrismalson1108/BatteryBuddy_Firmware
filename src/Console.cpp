@@ -226,7 +226,17 @@ void ConsoleClass::dispatch(char *line) {
     AdcSense.printCrc();
     return;
   }
-  if (is(line, "temp"))    { TempSense.printStatus();   return; }
+  // temp | temp conf | temp reinit
+  // `temp conf` is the bench answer to "is it shut down?": printConfig()
+  // existed and nothing called it, so the SD bit - one of the two candidate
+  // causes of the 2026-10-18 freeze - could not be read without a reflash.
+  if (is(line, "temp")) {
+    if (!arg || !*arg)     { TempSense.printStatus(); TempSense.printHealth(); return; }
+    if (is(arg, "conf"))   { TempSense.printConfig(); return; }
+    if (is(arg, "reinit")) { TempSense.reinit(); TempSense.printConfig(); return; }
+    LOG("usage: temp | temp conf | temp reinit");
+    return;
+  }
 
   // cal | cal volts <V> | cal shunt <ohms> | cal itc <counts/degC> | cal reset
   if (is(line, "cal")) {
@@ -482,7 +492,9 @@ void ConsoleClass::help() const {
   LOG("bridge         hunt solder bridges on U2 pins 12-17, and DOUT<->DIN");
   LOG("bitbang        clock one frame by hand, bypassing the SPI peripheral");
   LOG("probe          hold each SPI net high/low so you can meter it (48 s)");
-  LOG("temp           P3T1755 status block");
+  LOG("temp           P3T1755 status block, read counters, stuck-reading detector");
+  LOG("temp conf      decode its Conf register - SD=1 means it has stopped converting");
+  LOG("temp reinit    rewrite the power-on Conf (0x28: converting, 55 ms) and read it back");
   LOG("zero           re-zero current (no current flowing!) - saved to NVS");
   LOG("zero force     same, but stores an offset outside the normal band (bench only)");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");

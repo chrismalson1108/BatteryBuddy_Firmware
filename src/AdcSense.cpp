@@ -797,13 +797,13 @@ void AdcSenseClass::updateZeroForTempAt(float now) {
   const float   tc = Calib.currentTcCountsPerC();
   const float   t0 = Calib.currentZeroTempC();
   if (!zeroTempCorrectionOn()) { zeroNow_ = z; return; }   // correction disabled
-  // isnan() alone is not enough. TempSense::readCelsius() returns NAN only when
-  // the address-only ping fails; a sensor that ACKs and then returns rubbish on
-  // the data phase yields a finite, wrong number - which is the likelier
-  // in-car failure, and would extrapolate the zero somewhere absurd. Bound it
-  // to a range a car can actually be in and fall back to the uncorrected zero.
-  // The cached value from TempSense.poll() is the same reading, so the same
-  // bound applies to it; NAN there means no successful poll yet.
+  // isnan() alone is not enough. Since 0.33.0 TempSense returns NAN for a
+  // failed read at either phase and for a reading held stuck (TempStuck.h),
+  // but a sensor that completes the transfer with rubbish in it still yields
+  // a finite, wrong number, and would extrapolate the zero somewhere absurd.
+  // Bound it to a range a car can actually be in and fall back to the
+  // uncorrected zero. The cached value from TempSense.poll() is the same
+  // reading, so the same bound applies to it; NAN there means no live reading.
   if (!isfinite(now) || now < -45.0f || now > 130.0f) { zeroNow_ = z; return; }
   zeroNow_ = z + static_cast<int32_t>(lroundf((now - t0) * tc));
 }

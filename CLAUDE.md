@@ -92,6 +92,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.31.1 (local build, espressif32 7.1.3) | 1,375,617 B | 87.5 % |
 | 0.31.2 (local build, espressif32 7.1.3) | 1,375,893 B | 87.5 % |
 | 0.32.0 (local build, espressif32 7.1.3) | 1,375,929 B | 87.5 % |
+| 0.33.0 (local build, espressif32 7.1.3) | 1,382,053 B | 87.9 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -151,6 +152,16 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
   `{0,0}` always; the original is kept as `dutyForWhenProven()`. `AdcSense`
   carries a watchdog that reinits after `kZeroFramesBeforeReinit` polls of both
   channels reading exactly zero. **Diagnose from data before theorising.**
+- **A temperature that never changes is a stuck sensor, not a stable car.**
+  Board 441d644f733a read exactly 19.625 C (raw 0x13A0) for 55 h from
+  2026-10-18 11:08Z, through drives, every reading published valid. The
+  library's `read_r16()` returns an uninitialised buffer when the data phase
+  fails, and `ping()` only checks the address ACK - so all register access is
+  `src/I2cRegs.h` now, which reports failure, and `src/TempStuck.h` withholds
+  a raw value unchanged for 30 min of engine running or 3 h at any time
+  (natural max on that board: 16 min, 70 s charging) and re-writes Conf. The
+  cause of that freeze is NOT proven: `temp conf` shows the SD bit, and a
+  `TempSense: re-init` log line says what Conf held when it tripped.
 - **Seven of eight cranks were false.** `finishCrank()` gates at the top, before
   `++g_seq`: `kMinCrankAmps`, `kMaxCrankRestV`, `kMinCrankVminV`.
 - `AdcSense::begin()` had to become `reinit()` - ADL resolves `begin()` to
@@ -192,7 +203,7 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           PURE (host-tested, gnu++11-checked): Estimate OcvWindows RestWindow
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
-          Live CrashReport.h Version FlashLayout
+          Live CrashReport.h Version FlashLayout I2cRegs TempStuck
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
           BulkStage.h (the resumable bulk stager)   Fault   Log
 test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
@@ -224,7 +235,13 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.32.0** (2026-10-20: a crank whose r_int is NaN - no usable dip dI or
+Current version: **0.33.0** (2026-10-20: a temperature that has not moved one
+LSB for 30 min of engine running or 3 h at any time is withheld - NaN to every
+consumer, no TEMP_VALID on cranks, INT16_MIN in telemetry and log rows - until
+it moves, and RawState byte 2 bit 4, `kRawTempStuck`, says why; the app must add
+`RawFlag.TEMP_STUCK = 1 << 4` to show it. A failed I2C data phase is NaN, not
+the library's uninitialised buffer. `temp conf` / `temp reinit` on the console).
+0.32.0 (2026-10-20: a crank whose r_int is NaN - no usable dip dI or
 dV, e.g. the current amp clipped at the 1200 A rail - goes out as 0xFFFFFFFF,
 `kRintNotMeasured`, on CrankRecord bytes 28-31 instead of 0 ohms; the app must decode it
 to null). 0.31.2 (2026-10-09: a battery swap also clears the board's SOH

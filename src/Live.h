@@ -52,6 +52,15 @@ constexpr uint8_t kRawStoreHealth   = 0x04;
 // across reboots (SocStore). Clear = no jump, or firmware before 0.31. The
 // size of the step is on the console only: RawState has no spare byte left.
 constexpr uint8_t kRawRinJump       = 0x08;
+// 0.33.0: the board's temperature sensor is held STUCK (src/TempStuck.h) - its
+// raw reading has not moved one LSB for 30 min of engine running or 3 h at any
+// time, so every temperature is withheld (telemetry and log rows carry the
+// INT16_MIN "no reading" value, crank records go out without TEMP_VALID) until
+// it moves. This bit is WHY the temperature is null; without it the app cannot
+// tell a frozen sensor from a disconnected one. Clear = live, or firmware
+// before 0.33. A spare bit: no byte moves, an older app ignores it, and the
+// app's contract.ts RawFlag must add TEMP_STUCK: 1 << 4 to read it.
+constexpr uint8_t kRawTempStuck     = 0x10;
 
 /* ------------------------------------------------------------------ *
  * The RAW inputs those estimates were computed from.

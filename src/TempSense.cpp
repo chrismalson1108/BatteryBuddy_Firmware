@@ -1,8 +1,11 @@
 // TempSense - NXP P3T1755DP board-temperature sensor (see TempSense.h).
 //
-// Thin wrapper over the TempSensors_NXP_Arduino `P3T1755` class (itself derived
-// from LM75B / I2C_device). The P3T1755 also speaks I3C; the ESP32 has no I3C
-// controller, so it runs as a plain I2C target on the Wire bus.
+// Built on the TempSensors_NXP_Arduino `P3T1755` class (itself derived from
+// LM75B / I2C_device) for its address probe, ping(). Every register access is
+// I2cRegs.h on `Wire` - the same bus the library object was built on - because
+// the library's reads cannot report a failure (see I2cRegs.h). The P3T1755
+// also speaks I3C; the ESP32 has no I3C controller, so it runs as a plain I2C
+// target on the Wire bus.
 //
 // Configuration register (Conf, pointer 0x01), POR = 0x28:
 //
@@ -26,14 +29,24 @@
 #include <Fault.h>
 #include <P3T1755.h>
 
+#include "I2cRegs.h"
+
 TempSenseClass TempSense;   // the shared instance declared in TempSense.h
 
 namespace {
+
+// Register pointers (datasheet Table 6).
+constexpr uint8_t REG_TEMP = 0x00;
+constexpr uint8_t REG_CONF = 0x01;
 
 // Conf register bit masks
 constexpr uint8_t CONF_SD = 0x01;
 constexpr uint8_t CONF_CR = 0x60;   // R1:R0, bits 6:5
 constexpr uint8_t CONF_OS = 0x80;
+// Power-on Conf: continuous conversion, 55 ms, fault queue 2, comparator,
+// ALERT active low (the ALERT bits do nothing here - the pin is not wired).
+// This firmware never configures anything else, so it is what reinit() restores.
+constexpr uint8_t CONF_POR = 0x28;
 
 const uint16_t kConvMs[4] = {28, 55, 110, 220};   // R1:R0 -> conversion time
 
@@ -46,6 +59,7 @@ constexpr uint32_t kPollIntervalMs = 1000;
 
 // Short "0x48" form for a byte (lib/Log's Hex always prints 8 digits).
 // OK to return the static buffer: LOG copies each arg before the next call.
+// NOT twice in one LOG(): both arguments would point at the same buffer.
 const char* hexByte(uint8_t v) {
   static char buf[5];
   snprintf(buf, sizeof(buf), "0x%02X", v);
@@ -59,7 +73,25 @@ uint8_t convTimeCode(uint16_t ms) {
   return 3;                  // 220 ms
 }
 
+uint32_t minutes(uint32_t ms) { return ms / 60000UL; }
+
 }  // namespace
+
+// ---------------------------------------------------------------------------
+//  checked register access - the only way this file touches a register
+// ---------------------------------------------------------------------------
+
+bool TempSenseClass::readTempReg(uint16_t* reg) {
+  return dev_ != nullptr && i2creg::read16(Wire, addr_, REG_TEMP, reg);
+}
+
+bool TempSenseClass::readConf(uint8_t* conf) {
+  return dev_ != nullptr && i2creg::read8(Wire, addr_, REG_CONF, conf);
+}
+
+bool TempSenseClass::writeConf(uint8_t conf) {
+  return dev_ != nullptr && i2creg::write8(Wire, addr_, REG_CONF, conf);
+}
 
 // ---------------------------------------------------------------------------
 //  one-time setup
@@ -74,31 +106,39 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
 
   Wire.begin(sda_pin, scl_pin, i2c_hz);
 
-  // No register writes: the P3T1755 powers up in continuous 12-bit mode, which
-  // is what we want. printStatus() does the probe and reports the result.
+  // The P3T1755 powers up in continuous 12-bit mode, which is what we want,
+  // and setup normally writes nothing. But the sensor is not reset with the
+  // ESP32: a part left shut down (SD=1) by anything at all keeps its last
+  // conversion in the Temp register and reads as a perfectly steady
+  // temperature for ever - the shape of the 2026-10-18 freeze. So look, and
+  // restart it if so.
+  uint8_t conf = 0;
+  if (readConf(&conf) && (conf & CONF_SD)) {
+    const bool wrote = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
+    LOG.field("temperature", "P3T1755 was SHUT DOWN at boot - Conf", hexByte(conf),
+              wrote ? "- conversions restarted" : "- restart write FAILED");
+    if (wrote) delay(convDelayMs());   // so the read below is a new conversion, not the frozen one
+  }
+
+  uint16_t reg = 0;
+  online_ = readTempReg(&reg);
   printStatus();
   Fault.set(FaultId::TempSense, !online_);
   return online_;
 }
 
 bool TempSenseClass::isPresent() {
-  online_ = (dev_ != nullptr) && dev_->ping();
-  return online_;
+  return (dev_ != nullptr) && dev_->ping();
 }
 
 bool TempSenseClass::isOnline() const {
   return online_;
 }
 
-bool TempSenseClass::ok() {
-  online_ = (dev_ != nullptr) && dev_->ping();
-  return online_;
-}
-
 uint16_t TempSenseClass::convDelayMs() {
-  if (dev_ == nullptr)
+  uint8_t conf = 0;
+  if (!readConf(&conf))
     return kConvMs[1] + 10;
-  const uint8_t conf = dev_->read_r8(P3T1755::Conf);
   return kConvMs[(conf & CONF_CR) >> 5] + 10;   // + margin
 }
 
@@ -107,9 +147,16 @@ uint16_t TempSenseClass::convDelayMs() {
 // ---------------------------------------------------------------------------
 
 float TempSenseClass::readCelsius() {
-  if (!ok())
+  // No separate ping: an address NACK fails the checked read just as surely,
+  // and it is one bus transaction instead of two. And no value while the
+  // detector holds the sensor stuck - a fresh read of a frozen register is
+  // the same frozen number.
+  if (stuck_)
     return NAN;
-  return dev_->temp();
+  uint16_t reg = 0;
+  if (!readTempReg(&reg))
+    return NAN;
+  return tempstuck::celsiusFromReg(reg);
 }
 
 float TempSenseClass::readFahrenheit() {
@@ -118,65 +165,99 @@ float TempSenseClass::readFahrenheit() {
 }
 
 int16_t TempSenseClass::readRaw() {
-  if (!ok())
-    return 0;
-  return static_cast<int16_t>(dev_->read_r16(P3T1755::Temp)) / 16;   // 12-bit count
+  uint16_t reg = 0;
+  if (!readTempReg(&reg))
+    return INT16_MIN;   // outside the 12-bit range, so it cannot be a count
+  return tempstuck::countFromReg(reg);
+}
+
+// ---------------------------------------------------------------------------
+//  stuck-reading recovery
+// ---------------------------------------------------------------------------
+
+bool TempSenseClass::reinit() {
+  if (dev_ == nullptr)
+    return false;
+  ++reinits_;
+  uint8_t before = 0, after = 0;
+  const bool readBefore = readConf(&before);
+  const bool wrote      = writeConf(CONF_POR);
+  const bool readAfter  = readConf(&after);
+  // OS is write-to-trigger and is not part of the verdict; SD must read 0.
+  const bool converting = wrote && readAfter && !(after & CONF_SD);
+
+  char was[24], now[24];
+  if (readBefore) snprintf(was, sizeof(was), "0x%02X (SD=%u)", before, (unsigned)(before & CONF_SD));
+  else            snprintf(was, sizeof(was), "unreadable");
+  if (readAfter)  snprintf(now, sizeof(now), "0x%02X (SD=%u)", after, (unsigned)(after & CONF_SD));
+  else            snprintf(now, sizeof(now), "unreadable");
+  LOG("TempSense: re-init #", reinits_, "- Conf was", was, "; wrote 0x28", wrote ? "ok" : "FAILED",
+      "; now", now, converting ? "- converting" : "- NOT confirmed converting");
+  if (readBefore && (before & CONF_SD))
+    LOG("TempSense:   the part WAS SHUT DOWN - its Temp register had stopped updating");
+  return converting;
 }
 
 // ---------------------------------------------------------------------------
 //  conversion / power
 // ---------------------------------------------------------------------------
 
-void TempSenseClass::setConversionTime(uint16_t ms) {
-  if (dev_ == nullptr)
-    return;
+bool TempSenseClass::setConversionTime(uint16_t ms) {
+  uint8_t conf = 0;
+  if (!readConf(&conf))
+    return false;
   const uint8_t code = convTimeCode(ms);
-  dev_->bit_op8(P3T1755::Conf, ~CONF_CR, code << 5);
-  LOG("TempSense: conversion time", kConvMs[code], "ms");
+  const bool ok = writeConf(static_cast<uint8_t>((conf & ~CONF_CR) | (code << 5)));
+  LOG("TempSense: conversion time", kConvMs[code], "ms", ok ? "" : "- write FAILED");
+  return ok;
 }
 
-void TempSenseClass::shutdown() {
-  if (dev_) dev_->bit_op8(P3T1755::Conf, ~CONF_SD, CONF_SD);
+bool TempSenseClass::shutdown() {
+  uint8_t conf = 0;
+  return readConf(&conf) && writeConf(static_cast<uint8_t>(conf | CONF_SD));
 }
 
-void TempSenseClass::startContinuous() {
-  if (dev_) dev_->bit_op8(P3T1755::Conf, ~CONF_SD, 0x00);
+bool TempSenseClass::startContinuous() {
+  uint8_t conf = 0;
+  return readConf(&conf) && writeConf(static_cast<uint8_t>(conf & ~CONF_SD));
 }
 
 float TempSenseClass::readOneShot() {
-  if (!ok())
+  uint8_t saved = 0;
+  if (!readConf(&saved))
     return NAN;
+  const uint8_t base = (saved & ~CONF_OS) | CONF_SD;   // force shutdown, OS clear
 
-  const uint8_t saved = dev_->read_r8(P3T1755::Conf);
-  const uint8_t base  = (saved & ~CONF_OS) | CONF_SD;   // force shutdown, OS clear
-
-  dev_->write_r8(P3T1755::Conf, base);
-  dev_->write_r8(P3T1755::Conf, base | CONF_OS);        // OS = 1 -> one conversion
+  if (!writeConf(base) || !writeConf(base | CONF_OS)) {   // OS = 1 -> one conversion
+    writeConf(saved & ~CONF_OS);
+    return NAN;
+  }
   delay(convDelayMs());
 
-  const float c = dev_->temp();
-  dev_->write_r8(P3T1755::Conf, saved & ~CONF_OS);      // restore original mode
-  return c;
+  uint16_t reg = 0;
+  const bool ok = readTempReg(&reg);
+  writeConf(saved & ~CONF_OS);                        // restore original mode
+  return ok ? tempstuck::celsiusFromReg(reg) : NAN;
 }
 
 // ---------------------------------------------------------------------------
 //  raw register access
 // ---------------------------------------------------------------------------
 
-uint8_t TempSenseClass::readConfigRegister() {
-  return dev_ ? dev_->read_r8(P3T1755::Conf) : 0;
+bool TempSenseClass::readConfigRegister(uint8_t* out) {
+  return readConf(out);
 }
 
-void TempSenseClass::writeConfigRegister(uint8_t value) {
-  if (dev_) dev_->write_r8(P3T1755::Conf, value);
+bool TempSenseClass::writeConfigRegister(uint8_t value) {
+  return writeConf(value);
 }
 
-uint16_t TempSenseClass::readRegister16(uint8_t pointer) {
-  return dev_ ? dev_->read_r16(pointer) : 0;
+bool TempSenseClass::readRegister16(uint8_t pointer, uint16_t* out) {
+  return dev_ != nullptr && i2creg::read16(Wire, addr_, pointer, out);
 }
 
-void TempSenseClass::writeRegister16(uint8_t pointer, uint16_t value) {
-  if (dev_) dev_->write_r16(pointer, value);
+bool TempSenseClass::writeRegister16(uint8_t pointer, uint16_t value) {
+  return dev_ != nullptr && i2creg::write16(Wire, addr_, pointer, value);
 }
 
 // ---------------------------------------------------------------------------
@@ -189,26 +270,57 @@ void TempSenseClass::printStatus() {
     return;
   }
 
-  online_ = dev_->ping();
-  if (!online_) {
+  // Reports only; online_ is poll()'s (and configure()'s) to set, so printing
+  // the block cannot make poll() see a transition that did not happen.
+  if (!dev_->ping()) {
     LOG.field("temperature", "OFFLINE - nothing answered at", hexByte(addr_),
               "(check the wiring and address straps)");
     lastLogC_ = NAN;
     return;
   }
 
-  const float    c    = dev_->temp();
-  const float    f    = c * 9.0f / 5.0f + 32.0f;
-  const int16_t  raw  = static_cast<int16_t>(dev_->read_r16(P3T1755::Temp)) / 16;
-  const uint8_t  conf = dev_->read_r8(P3T1755::Conf);
-  const uint16_t ct   = kConvMs[(conf & CONF_CR) >> 5];
+  uint16_t reg  = 0;
+  uint8_t  conf = 0;
+  const bool haveT = readTempReg(&reg);
+  const bool haveC = readConf(&conf);
+  if (!haveT) {
+    LOG.field("temperature", "P3T1755 answers at", hexByte(addr_),
+              "but the temperature read FAILED - no reading");
+    lastLogC_ = NAN;
+    return;
+  }
 
-  char v[40];
-  snprintf(v, sizeof(v), "%.2f C   %.2f F", c, f);
+  const float   c   = tempstuck::celsiusFromReg(reg);
+  const float   f   = c * 9.0f / 5.0f + 32.0f;
+  const int16_t raw = tempstuck::countFromReg(reg);
+
+  char v[48];
+  snprintf(v, sizeof(v), "%.2f C   %.2f F%s", c, f, stuck_ ? "   STUCK - withheld" : "");
   LOG.field("temperature", v);
-  LOG.field("", "P3T1755 at", hexByte(addr_), "- raw", raw, "counts, conversion", ct, "ms");
+  if (haveC)
+    LOG.field("", "P3T1755 at", hexByte(addr_), "- raw", raw, "counts, conversion",
+              kConvMs[(conf & CONF_CR) >> 5], "ms,", (conf & CONF_SD) ? "SHUT DOWN (SD=1)" : "converting");
+  else
+    LOG.field("", "P3T1755 at", hexByte(addr_), "- raw", raw, "counts, Conf read FAILED");
 
   lastLogC_ = c;
+}
+
+void TempSenseClass::printHealth() {
+  const tempstuck::Detector& d = det_;
+  LOG("TempSense: reads ok", readsOk_, " failed", readsFailed_,
+      " (a failed read is NaN, never the last value)");
+  if (d.have) {
+    char v[16];
+    snprintf(v, sizeof(v), "%.4f", d.count / 16.0f);
+    LOG("TempSense: raw", d.count, "(", v, "C ) unchanged for", minutes(d.runMs),
+        "min,", minutes(d.runEngineMs), "of it engine running; longest this boot",
+        minutes(d.longestRunMs), "min");
+  }
+  LOG("TempSense: stuck", stuck_ ? "YES - temperature withheld until the raw value moves" : "no",
+      " trips", d.trips, " recoveries", d.recoveries, " re-inits", reinits_);
+  LOG("TempSense: limits - no change for", minutes(tempstuck::kEngineStuckMs),
+      "min engine running, or", minutes(tempstuck::kAnyStuckMs), "min at any time");
 }
 
 void TempSenseClass::poll() {
@@ -217,20 +329,45 @@ void TempSenseClass::poll() {
     return;
   lastPollMs_ = now;
 
-  const bool up = (dev_ != nullptr) && dev_->ping();
+  // One checked transaction. An address NACK fails it as surely as the ping
+  // poll() used to make first, and a failed DATA phase - which the ping could
+  // not see - now fails it too instead of reading a stale stack buffer.
+  // tempstuck::sample() is that read plus the detector, the same code the host
+  // suite drives (test/tempstuck_vectors.cpp).
+  const tempstuck::Reading r = (dev_ != nullptr)
+      ? tempstuck::sample(Wire, addr_, det_, now, engineRunning_)
+      : tempstuck::Reading();
+  const bool              ok    = r.readOk;
+  const int16_t           count = r.count;
+  const tempstuck::Step&  s     = r.step;
+  if (ok) ++readsOk_; else ++readsFailed_;
+  stuck_ = det_.stuck;
 
-  if (up != online_) {          // report either transition once
-    online_ = up;
-    // printStatus() re-probes and leaves online_ authoritative; quiet, the
-    // ping above is the answer.
+  // Always logged, whatever `mon` says: these are rare and they are the
+  // evidence for which failure this was.
+  if (s.event == tempstuck::Event::Tripped) {
+    char v[16];
+    snprintf(v, sizeof(v), "%.4f", tempstuck::celsiusFromReg(r.reg));
+    LOG("TempSense: STUCK - raw", count, "(", v, "C ) has not changed by one LSB for",
+        minutes(det_.runMs), "min (", minutes(det_.runEngineMs),
+        "with the engine running). Temperature withheld until it moves; re-initialising.");
+  } else if (s.event == tempstuck::Event::Recovered) {
+    LOG("TempSense: reading moving again - raw", count, "- temperature valid");
+  }
+  if (s.reinit) reinit();
+
+  if (ok != online_) {          // report either transition once
+    online_ = ok;
     if (verbose_) printStatus();
   }
-  Fault.set(FaultId::TempSense, !online_);   // red status LED matches what we logged
+  // Red status LED matches what we logged: no reading, or a reading we will
+  // not publish.
+  Fault.set(FaultId::TempSense, !online_ || stuck_);
 
-  if (!online_) {               // offline - nothing to read
-    // ⚠️ AND NOTHING TO REMEMBER. cachedCelsius() is now what the current
+  if (!s.valid) {               // failed read, or stuck - nothing to publish
+    // WARNING: AND NOTHING TO REMEMBER. cachedCelsius() is now what the current
     // zero's drift correction is fed from loop(), in place of readCelsius() -
-    // which returns NAN on a failed ping and so falls back to the uncorrected
+    // which returns NAN on a failed read and so falls back to the uncorrected
     // zero. Holding the last good reading here instead would keep correcting
     // against a temperature from before the sensor died, for as long as it
     // stays dead. NAN keeps the cached path's fallback identical.
@@ -238,9 +375,9 @@ void TempSenseClass::poll() {
     return;
   }
 
-  const float c = dev_->temp();
+  const float c = r.celsius;
   // WARNING: KEEP IT. poll() read this and threw it away, so every consumer had
-  // to call readCelsius() - which is a ping() transaction plus a temp()
+  // to call readCelsius() - which was a ping() transaction plus a temp()
   // transaction - to get a number poll() had already fetched. loop() did that
   // on EVERY pass at ~50 Hz, roughly 100 I2C transactions a second to maintain
   // a value that moves over minutes, contending with finishCrank's own
@@ -258,9 +395,16 @@ void TempSenseClass::printConfig() {
     LOG("TempSense: not configured (call TempSense.configure() first)");
     return;
   }
-  const uint8_t c = dev_->read_r8(P3T1755::Conf);
-  LOG("TempSense: Conf", hexByte(c));
-  LOG("TempSense:   SD shutdown        ", static_cast<bool>(c & CONF_SD));
+  uint8_t c = 0;
+  if (!readConf(&c)) {
+    LOG("TempSense: Conf read FAILED - no answer in the data phase (address ACK:",
+        dev_->ping(), ")");
+    return;
+  }
+  LOG("TempSense: Conf", hexByte(c), c == CONF_POR ? "(power-on default)" : "(NOT the power-on 0x28)");
+  LOG("TempSense:   SD shutdown        ", static_cast<bool>(c & CONF_SD),
+      (c & CONF_SD) ? "<- NOT CONVERTING: the Temp register holds its last value. `temp reinit` restarts it"
+                    : "(converting continuously)");
   LOG("TempSense:   conversion time ms ", kConvMs[(c & CONF_CR) >> 5]);
   LOG("TempSense:   OS one-shot        ", static_cast<bool>(c & CONF_OS));
 }

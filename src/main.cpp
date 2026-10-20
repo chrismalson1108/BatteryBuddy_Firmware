@@ -945,6 +945,7 @@ static void pollEstimators() {
     // firmware uses (Live.h), bit 0 is whether a finite reading has been seen.
     rs.flags = live::kRawParkRestIsNet | (g_estimators_ran ? live::kRawEstimatorsRan : 0);
     if (socstore::rinBaseline().jumped) rs.flags |= live::kRawRinJump;   // audit item 17
+    if (TempSense.stuck()) rs.flags |= live::kRawTempStuck;   // 0.33.0: why the temperature is null
     rs.tripChgAs = (float)g_soc.tripChargeAs();
     rs.tripDsgAs = (float)g_soc.tripDischargeAs();
     rs.parkAs           = (float)g_soc.parkAs();
@@ -1094,15 +1095,26 @@ void loop() {
    * through setVerbose(); the fault is raised either way.
    * ----------------------------------------------------------------------- */
   TempSense.setVerbose(Console.monitorEnabled());
+  // The stuck-reading detector's 30-minute rule counts engine-running time
+  // only (TempStuck.h). live::get().carState is what pollEstimators() wrote
+  // above, this pass.
+  TempSense.setEngineRunning(tempstuck::engineRunning(static_cast<car::State>(live::get().carState)));
   TempSense.poll();      // ~1 Hz sensor read + fault reporting; prints only when verbose
   {
     // The value poll() just fetched, not a second bus round trip. See
     // TempSense::cachedCelsius. Kept at its last finite value rather than
-    // following a transient NaN: Soc.h's window averages count a NaN sample
-    // in the divisor, so one dropped I2C ping would bias a minute's
-    // temperature average toward zero.
+    // following a transient NaN: one dropped I2C read should not move the
+    // estimators' temperature.
+    //
+    // WARNING: BUT NOT THROUGH A STUCK SENSOR (0.33.0). Holding the last finite
+    // value there meant holding the FROZEN value - board 441d644f733a's
+    // 19.625 C would have stayed the estimators' temperature through a 55 h
+    // drive-and-park cycle. Once TempSense declares it stuck they get NaN,
+    // which each of them already treats as "use 25 C" (socFromOcv, the Soc.h
+    // window, the learn step), rather than a number known to be wrong.
     const float t = TempSense.cachedCelsius();
-    if (isfinite(t)) g_temp_c = t;   // cached for the estimators, see pollEstimators
+    if (isfinite(t))            g_temp_c = t;     // cached for the estimators, see pollEstimators
+    else if (TempSense.stuck()) g_temp_c = NAN;
   }
   // ⚠️ THE CURRENT ZERO'S TEMPERATURE CORRECTION, EVERY PASS, FROM THE CACHED
   // VALUE (W1-054, FW-06). This too lived under `mon`, and it is as

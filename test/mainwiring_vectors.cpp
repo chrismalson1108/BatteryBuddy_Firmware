@@ -439,6 +439,39 @@ int main() {
           && before(begin, "rin_.installedAt = prefs.getUInt(kRinInst, 0);", "if (isfinite(r) && r > 0.0f && r < 1.0f)"));
   }
 
+  /* --------------------------------------------------------------------------
+   * 0.33.0: the stuck temperature sensor (board 441d644f733a, 55 h at 19.625 C).
+   * TempStuck.h is host-tested on its own (tempstuck_vectors); these pin the
+   * three places main.cpp has to hand it what it needs and act on its verdict.
+   * ------------------------------------------------------------------------ */
+  std::puts("\n-- 0.33.0: stuck temperature sensor - engine state in, verdict out --");
+  {
+    boolv("loop() hands the engine-running state to TempSense BEFORE poll()",
+          before(loopB, "TempSense.setEngineRunning(tempstuck::engineRunning(", "TempSense.poll();"));
+    boolv("...from the classifier state pollEstimators() wrote this pass",
+          has(loopB, "tempstuck::engineRunning(static_cast<car::State>(live::get().carState))")
+          && before(loopB, "pollEstimators();", "TempSense.setEngineRunning("));
+    boolv("a stuck sensor drops g_temp_c to NaN instead of holding the frozen value",
+          has(loopB, "else if (TempSense.stuck()) g_temp_c = NAN;")
+          && before(loopB, "TempSense.poll();", "else if (TempSense.stuck()) g_temp_c = NAN;"));
+    boolv("pollEstimators publishes live::kRawTempStuck after the flags are reset",
+          before(pollB, "rs.flags = live::kRawParkRestIsNet", "if (TempSense.stuck()) rs.flags |= live::kRawTempStuck;"));
+    const std::string ts = readAll("src/TempSense.cpp");
+    boolv("src/TempSense.cpp readable", !ts.empty());
+    boolv("TempSense.cpp never calls the library's unchecked reads (read_r16/read_r8/temp()/bit_op8)",
+          !has(ts, "->read_r16(") && !has(ts, "->read_r8(") && !has(ts, "->temp()") && !has(ts, "->bit_op8("));
+    boolv("poll() reads through tempstuck::sample() (the host-tested path)",
+          has(functionBody(ts, "void TempSenseClass::poll() {"), "tempstuck::sample(Wire, addr_, det_, now, engineRunning_)"));
+    boolv("readCelsius() is NaN while stuck",
+          has(functionBody(ts, "float TempSenseClass::readCelsius() {"), "if (stuck_)"));
+    boolv("the fault follows a stuck reading as well as a missing one",
+          has(ts, "Fault.set(FaultId::TempSense, !online_ || stuck_);"));
+    const std::string con = readAll("src/Console.cpp");
+    boolv("`temp conf` reaches printConfig() and `temp reinit` reaches reinit()",
+          has(con, "if (is(arg, \"conf\"))   { TempSense.printConfig(); return; }")
+          && has(con, "if (is(arg, \"reinit\")) { TempSense.reinit();"));
+  }
+
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }

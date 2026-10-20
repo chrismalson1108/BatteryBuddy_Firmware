@@ -352,6 +352,26 @@ int main() {
     yes("every byte but 2 and the CRC is unchanged", std::memcmp(b, c, SIZE_RAW_STATE - 2) == 0);
   }
   {
+    // 0.33.0: kRawTempStuck is byte 2 bit 4 and moves nothing else - the same
+    // spare-bit pattern as kRawRinJump. The app's contract.ts RawFlag must add
+    // TEMP_STUCK: 1 << 4 to read it; an older app masks it away. No golden hex
+    // changes: no existing vector sets it.
+    eq("kRawTempStuck is 0x10", live::kRawTempStuck, 0x10);
+    eq("...and collides with no earlier bit",
+       live::kRawTempStuck & (live::kRawEstimatorsRan | live::kRawParkRestIsNet |
+                              live::kRawStoreHealth | live::kRawRinJump), 0);
+    live::RawState r;
+    r.flags = live::kRawParkRestIsNet | live::kRawTempStuck;
+    uint8_t b[SIZE_RAW_STATE];
+    packRawState(r, b);
+    eq("byte 2 carries kRawTempStuck", b[2], 0x12);
+    live::RawState base;
+    uint8_t c[SIZE_RAW_STATE];
+    packRawState(base, c);
+    c[2] = 0x12;   // the only difference, and the CRC follows from it
+    yes("every byte but 2 and the CRC is unchanged", std::memcmp(b, c, SIZE_RAW_STATE - 2) == 0);
+  }
+  {
     // The initialiser Live.h gives the struct: byte 2 is never 0 on 0.28.
     live::RawState r;
     uint8_t b[SIZE_RAW_STATE];
