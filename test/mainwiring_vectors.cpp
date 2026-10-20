@@ -558,7 +558,10 @@ int main() {
     std::vector<std::string> libs;
     listDirs("lib", libs);
     for (const std::string& l : libs) listSources((l + "/src").c_str(), scanned);
-    const char* freshReads[] = { "TempSense.readCelsius(", "TempSense.readFahrenheit(", "TempSense.readOneShot(" };
+    // readRaw / readRegister16 are fresh bus reads too, unfiltered and NOT
+    // gated by stuck_ (readRaw returns the frozen count while stuck).
+    const char* freshReads[] = { "TempSense.readCelsius(", "TempSense.readFahrenheit(", "TempSense.readOneShot(",
+                                 "TempSense.readRaw(", "TempSense.readRegister16(" };
     bool noneElse = true, sawMonitor = false, sawBle = false;
     for (const std::string& f : scanned) {
       if (f == "src/Console.cpp" || f == "src/TempSense.cpp" || f == "src/TempSense.h") continue;
@@ -571,7 +574,7 @@ int main() {
     std::printf("    scanned %zu source files under src/ and lib/*/src/\n", scanned.size());
     boolv("the walk found the tree (>= 30 files, Monitor.cpp and Ble.cpp among them)",
           scanned.size() >= 30 && sawMonitor && sawBle);
-    boolv("no readCelsius/readFahrenheit/readOneShot call outside Console and TempSense", noneElse);
+    boolv("no readCelsius/readFahrenheit/readOneShot/readRaw/readRegister16 call outside Console and TempSense", noneElse);
     boolv("poll() publishes the median with its stamp first, and only when finite and not stuck",
           before(functionBody(ts, "void TempSenseClass::poll() {"), "if (!s.valid || stuck_) {", "liveMs_ = now;")
           && before(functionBody(ts, "void TempSenseClass::poll() {"), "if (isnan(c)) { lastC_ = NAN; return; }", "liveMs_ = now;")

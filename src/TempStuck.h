@@ -167,10 +167,18 @@ inline void startRun(Detector& d, int16_t count, uint32_t nowMs) {
 /**
  * `glitch` (0.34.0, from Filter::isGlitch): this good read is more than
  * kSpikeC from both reads before it. It NEITHER EXTENDS NOR ENDS a run - no
- * time is credited, the run's value is kept, and while stuck it neither counts
- * towards recovery nor resets the streak. Without it, a frozen register that
- * glitched once every few minutes would restart its run each time and never
- * trip, and one spurious transfer would be a step out of a stuck latch.
+ * time is credited, the run's value is kept, and while stuck it never counts
+ * towards recovery. Without it, a frozen register that glitched once every few
+ * minutes would restart its run each time and never trip, and one spurious
+ * transfer would be a step out of a stuck latch.
+ *
+ * While stuck, a read EQUAL to the stuck value always resets the recovery
+ * streak, glitch-flagged or not - the 0.33.0 rule ("back on the stuck value:
+ * that was a glitch, not a recovery"). Otherwise pairs of identical garbage
+ * between single frozen reads (A, A, F, A, A, F...) would make every frozen
+ * read a glitch, the streak would climb on the garbage, and the latch would
+ * release onto a value 0.33.0 withheld. With this rule the set of sequences
+ * that recover is a subset of 0.33.0's.
  */
 inline Step update(Detector& d, bool readOk, int16_t count, uint32_t nowMs, bool engineRunning,
                    bool glitch = false) {
@@ -189,6 +197,7 @@ inline Step update(Detector& d, bool readOk, int16_t count, uint32_t nowMs, bool
   if (glitch) {
     ++d.glitches;
     d.lastOkMs = nowMs;      // the interval is consumed, not credited
+    if (d.stuck && count == d.count) d.recoverStreak = 0;   // back on the stuck value: never a recovery
     s.valid = !d.stuck;      // the sensor is live; the caller publishes its median, not this count
     return s;
   }
@@ -367,7 +376,11 @@ inline float estimatorTemp(float held, float live, bool stuck, uint32_t msSinceL
  * THE THRESHOLD, FROM THE DATA: over every valid 733a row 10-60 s apart, the
  * largest two-sided natural spike (a row above or below BOTH neighbours) is
  * 1.43 C, and at 1 Hz real changes are smaller still (the steepest heat soak,
- * +20.9 C in 18 min, is 0.02 C/s). The field's garbage transfer was +21.5 C.
+ * +20.9 C in 18 min, is a mean +0.02 C/s; the steepest 10-60 s slope in the
+ * four 10-17 soaks is about 0.066 C/s (3.38 C in 51 s), about 1 count per 1 Hz
+ * read, and the fastest change anywhere on 10-17 is -6.56 C in 52 s, about 2
+ * counts per read - all far under kSpikeCounts = 32). The field's garbage
+ * transfer was +21.5 C.
  * MEDIAN-OF-3 NEVER INVENTS A VALUE: what it publishes is one of the counts the
  * part delivered. It removes an isolated spike, lags a monotone ramp by one
  * poll (1 s), and passes a real step on its second reading. Two or more

@@ -652,6 +652,82 @@ int main() {
     yes("...publishing 25.0", r.celsius == 25.0f);
   }
   {
+    // Review round 2: a read EQUAL to the stuck value resets the recovery
+    // streak even when the window flags it a glitch (the 0.33.0 rule). The
+    // case: frozen at 19.625, and the bus delivering PAIRS of identical
+    // garbage between single frozen reads (A, A, F, ...). Before the fix the
+    // F reads were glitches that left the streak alone, so it climbed on the
+    // garbage, recovered on the 5th read and published 41.25 C from then on.
+    // The 0.33.0 path (d0, unfiltered) is driven in step as the reference.
+    FakeBus bus; Detector d0, d; Filter f;
+    uint32_t t = 0;
+    for (; t <= 31 * MIN; t += S) { bus.value = 0x13A0; sample(bus, 0x48, d0, t, true); sample(bus, 0x48, d, f, t, true); }
+    yes("both paths stuck at 19.625 after 31 engine-min", d0.stuck && d.stuck && d0.count == 314 && d.count == 314);
+    const float pat[3] = { 41.25f, 41.25f, 19.625f };
+    Reading r;
+    for (int i = 0; i < 3; ++i, t += S) { r = feed(bus, d, f, t, pat[i]); sample(bus, 0x48, d0, t, false); }
+    yes("A, A, F: the frozen read is a glitch to the window...", r.glitch);
+    eq("...and still resets the streak", d.recoverStreak, 0u);
+    bool everRecovered = false, everValid = false, refRecovered = false; unsigned nan = 0;
+    for (int i = 0; i < 60; ++i, t += S) {
+      r = feed(bus, d, f, t, pat[i % 3]);
+      everRecovered = everRecovered || r.step.event == Event::Recovered;
+      everValid = everValid || r.step.valid;
+      nan += std::isnan(r.celsius) ? 1u : 0u;
+      refRecovered = refRecovered || sample(bus, 0x48, d0, t, false).step.event == Event::Recovered;
+    }
+    yes("A, A, F repeated 60 reads: never recovered, never valid, still stuck", !everRecovered && !everValid && d.stuck);
+    eq("...every one of the 60 published as NaN", nan, 60u);
+    yes("...the same as the 0.33.0 path (never recovers either)", !refRecovered && d0.stuck);
+  }
+  {
+    // Parity, not endorsement: A, A, F, A, A, A recovers on the 6th read on
+    // BOTH paths - three equal moved reads in a row are a moved part as far
+    // as either can tell. The fix does not make 0.34.0 slower than 0.33.0 here.
+    FakeBus bus; Detector d0, d; Filter f;
+    uint32_t t = 0;
+    for (; t <= 31 * MIN; t += S) { bus.value = 0x13A0; sample(bus, 0x48, d0, t, true); sample(bus, 0x48, d, f, t, true); }
+    const float seq[6] = { 41.25f, 41.25f, 19.625f, 41.25f, 41.25f, 41.25f };
+    int at = 0, at0 = 0;
+    for (int i = 0; i < 6; ++i, t += S) {
+      if (feed(bus, d, f, t, seq[i]).step.event == Event::Recovered && !at) at = i + 1;
+      if (sample(bus, 0x48, d0, t, false).step.event == Event::Recovered && !at0) at0 = i + 1;
+    }
+    eq("A, A, F, A, A, A: 0.33.0 path recovers on read", at0, 6);
+    eq("...0.34.0 filtered path on the same read", at, 6);
+  }
+  {
+    // The property behind the fix, on 2,000 random post-trip sequences: the
+    // filtered path's recovery streak never exceeds the 0.33.0 path's (its
+    // increments are a subset - non-glitch moved reads only - and its resets a
+    // superset), so it never recovers EARLIER than 0.33.0 would have. Only up
+    // to the first recovery: after it the two runs start on different values.
+    // Alphabet: F, F +/- 1 count (natural), F +/- 40 counts (garbage, > kSpikeCounts).
+    const int16_t offs[5] = { 0, 1, -1, 40, -40 };
+    uint32_t lcg = 12345u;
+    bool streakNeverAhead = true, neverEarlier = true;
+    unsigned recovered = 0;
+    for (int trial = 0; trial < 2000; ++trial) {
+      FakeBus bus; Detector d0, d; Filter f;
+      uint32_t t = 0;
+      for (; t <= 31 * MIN; t += S) { bus.value = 0x13A0; sample(bus, 0x48, d0, t, true); sample(bus, 0x48, d, f, t, true); }
+      bool rec0 = false;
+      for (int i = 0; i < 40; ++i, t += S) {
+        lcg = lcg * 1103515245u + 12345u;
+        bus.value = static_cast<uint16_t>((314 + offs[(lcg >> 16) % 5]) * 16);
+        const bool r0 = sample(bus, 0x48, d0, t, false).step.event == Event::Recovered;
+        const bool r1 = sample(bus, 0x48, d, f, t, false).step.event == Event::Recovered;
+        if (r1 && !rec0 && !r0) neverEarlier = false;
+        rec0 = rec0 || r0;
+        if (r1) { ++recovered; break; }
+        if (!rec0 && d.recoverStreak > d0.recoverStreak) streakNeverAhead = false;
+      }
+    }
+    yes("2,000 random sequences: filtered streak never ahead of the 0.33.0 streak", streakNeverAhead);
+    yes("...and the filtered path never recovers before the 0.33.0 path", neverEarlier);
+    yes("...(non-vacuous: some sequences do recover)", recovered > 100);
+  }
+  {
     // The 0.33.0 timing, through the filtered path: a value that never moves
     // trips at exactly the same moment (no glitch, no change).
     FakeBus bus; Detector d; Filter f;
