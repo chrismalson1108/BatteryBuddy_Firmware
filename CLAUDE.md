@@ -91,7 +91,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.31.0 (local build, espressif32 7.1.3) | 1,374,649 B | 87.4 % |
 | 0.31.1 (local build, espressif32 7.1.3) | 1,375,617 B | 87.5 % |
 | 0.31.2 (local build, espressif32 7.1.3) | 1,375,893 B | 87.5 % |
-| 0.32.0 (local build, espressif32 7.1.3) | 1,375,889 B | 87.5 % |
+| 0.32.0 (local build, espressif32 7.1.3) | 1,375,929 B | 87.5 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 

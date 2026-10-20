@@ -163,6 +163,15 @@ inline int32_t micros_of(float v) {
   return (int32_t)llround(u);
 }
 
+// r_int (ohms) to CrankRecord bytes 28-31 (micro-ohms, unsigned). Non-finite
+// or <= 0 is kRintNotMeasured; a finite value never reaches it.
+inline uint32_t rint_micros(float r) {
+  if (!isfinite(r) || r <= 0.0f) return kRintNotMeasured;
+  const double u = (double)r * 1e6;
+  if (u >= (double)(kRintNotMeasured - 1u)) return kRintNotMeasured - 1u;
+  return (uint32_t)llround(u);
+}
+
 // ---------------------------------------------------------------------------
 //  CrankRecord, 64 bytes (codec.ts decodeCrankEvent).
 // ---------------------------------------------------------------------------
@@ -191,9 +200,12 @@ inline void packCrank(const CrankMeta &c, uint8_t *b) {
   // clipped at the 1200 A rail on both samples (kCflagCurrentClipped). This
   // packed 0, and 0 ohms reached the app and Supabase as a real-looking
   // measurement of a battery that cannot have one (device 441d644f733a, crank
-  // seq 80). 4294.97 ohms is not a value any 12 V battery can produce, so the
-  // sentinel cannot collide with a reading.
-  put_u32(b, 28, isfinite(c.r_int) ? (uint32_t)llround((double)c.r_int * 1e6) : kRintNotMeasured);
+  // seq 80). 4294.97 ohms is not a value any 12 V battery can produce, and a
+  // finite value is clamped below the sentinel so it cannot collide with one:
+  // <= 0 is not a resistance (and a cast of -1 would BE 0xFFFFFFFF), and
+  // anything past the field's range saturates at 0xFFFFFFFE instead of wrapping
+  // to a small plausible number.
+  put_u32(b, 28, rint_micros(c.r_int));
   put_u16(b, 32, c.cca_est);
   put_i16(b, 34, (c.flags & kCflagTempValid) ? (int16_t)lroundf(c.temp_c * 100.0f) : 0);
   put_u16(b, 36, c.sample_count);
