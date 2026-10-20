@@ -226,6 +226,33 @@ int main() {
     int16_t t; std::memcpy(&t, b + 34, 2);
     eq("temp without kCflagTempValid packs 0, whatever temp_c holds", t, 0);
   }
+  {
+    // ⚠️ A NaN r_int IS NOT 0 OHMS. dipResistance() returns NaN when the amp
+    // clips at the 1200 A rail on both samples (device 441d644f733a, crank seq
+    // 80: i_at_vmin 1200.000122 A, kCflagCurrentClipped). That packed 0, and 0
+    // ohms reached Supabase as a measurement.
+    CrankMeta c; std::memset(&c, 0, sizeof c);
+    c.seq = 80; c.v_rest = 12.6f; c.v_min = 9.8f;
+    c.i_peak = 1200.000122f; c.i_at_vmin = 1200.000122f;
+    c.r_int = NAN; c.flags = kCflagCurrentClipped;
+    uint8_t b[SIZE_CRANK_RECORD];
+    packCrank(c, b);
+    uint32_t r; std::memcpy(&r, b + 28, 4);
+    eq("NaN r_int travels as 0xFFFFFFFF, not 0", r, 0xFFFFFFFFu);
+    eq("... which is kRintNotMeasured", r, kRintNotMeasured);
+    yes("bytes 28-31 are ff ff ff ff", hex(b, sizeof b).substr(56, 8) == "ffffffff");
+    c.r_int = INFINITY; packCrank(c, b); std::memcpy(&r, b + 28, 4);
+    eq("+inf r_int is not measured either", r, kRintNotMeasured);
+    c.r_int = -INFINITY; packCrank(c, b); std::memcpy(&r, b + 28, 4);
+    eq("-inf r_int is not measured either", r, kRintNotMeasured);
+    // The neighbours are untouched by the sentinel.
+    uint32_t dur; uint16_t cca;
+    std::memcpy(&dur, b + 24, 4); std::memcpy(&cca, b + 32, 2);
+    yes("duration (24) and cca_est (32) stay 0 beside it", dur == 0 && cca == 0);
+    // A real reading still packs as micro-ohms.
+    c.r_int = 0.009043f; packCrank(c, b); std::memcpy(&r, b + 28, 4);
+    eq("finite r_int 0.009043 -> 9043 uOhm", r, 9043u);
+  }
 
   std::printf("\n-- DeviceInfo, 32 bytes, flashMb at byte 5 -------------------------\n");
   {

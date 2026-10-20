@@ -51,6 +51,9 @@ constexpr uint8_t  CONTRACT_VERSION = 2;
 // and a duration and nothing about the shape of the event. 64 bytes carries
 // them; bytes 40-41 keep the time axis they already had.
 constexpr size_t   SIZE_CRANK_RECORD = 64;
+// CrankRecord bytes 28-31 (r_int, micro-ohms): "not measured". Never 0 - see
+// packCrank. The app (codec.ts decodeCrankEvent) must read it as "no value".
+constexpr uint32_t kRintNotMeasured  = 0xFFFFFFFFu;
 constexpr uint16_t SIZE_DEVICE_INFO  = 32;
 constexpr uint16_t SIZE_TELEMETRY    = 28;
 constexpr uint16_t SIZE_CONFIG       = 40;
@@ -141,6 +144,11 @@ inline void seal(uint8_t *b, size_t len) {
 
 // Saturating conversion to the contract's micro-units. A NaN reading must not
 // become a large negative integer that the app renders as a real measurement.
+// It becomes 0 here, which is only safe on the fields where 0 is not a
+// believable reading of their own (a 0 V rest, a 0 V trough). Where 0 IS a
+// believable reading, the field carries a reserved "not measured" value
+// instead - INT32_MIN on the v2 tail, kRintNotMeasured on r_int - the same way
+// t_recover_ms / t_catch_ms = 0 means "never happened".
 inline int32_t micros_of(float v) {
   if (!isfinite(v)) return 0;
   const double u = (double)v * 1e6;
@@ -178,7 +186,14 @@ inline void packCrank(const CrankMeta &c, uint8_t *b) {
   put_u32(b, 24, c.duration_ms);
   // Same rounding as micros_of, for the same reason - this one is the headline
   // measurement, so a systematic downward bias is the worst place for it.
-  put_u32(b, 28, isfinite(c.r_int) ? (uint32_t)llround((double)c.r_int * 1e6) : 0);
+  // ⚠️ A NaN r_int IS 0xFFFFFFFF (kRintNotMeasured), NOT 0. dipResistance()
+  // returns NaN when the dip has no usable dI or dV - e.g. the current amp
+  // clipped at the 1200 A rail on both samples (kCflagCurrentClipped). This
+  // packed 0, and 0 ohms reached the app and Supabase as a real-looking
+  // measurement of a battery that cannot have one (device 441d644f733a, crank
+  // seq 80). 4294.97 ohms is not a value any 12 V battery can produce, so the
+  // sentinel cannot collide with a reading.
+  put_u32(b, 28, isfinite(c.r_int) ? (uint32_t)llround((double)c.r_int * 1e6) : kRintNotMeasured);
   put_u16(b, 32, c.cca_est);
   put_i16(b, 34, (c.flags & kCflagTempValid) ? (int16_t)lroundf(c.temp_c * 100.0f) : 0);
   put_u16(b, 36, c.sample_count);
