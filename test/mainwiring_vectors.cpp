@@ -16,6 +16,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
+#include <algorithm>
+#include <dirent.h>
 
 static int fails = 0;
 
@@ -43,6 +46,35 @@ static size_t count(const std::string& s, const char* needle) {
   return n;
 }
 static bool has(const std::string& s, const char* needle) { return s.find(needle) != std::string::npos; }
+static bool endsWith(const std::string& s, const char* tail) {
+  const size_t n = std::strlen(tail);
+  return s.size() >= n && s.compare(s.size() - n, n, tail) == 0;
+}
+/** dir/<name> for every .cpp/.h directly in dir, sorted (no recursion). */
+static void listSources(const char* dir, std::vector<std::string>& out) {
+  DIR* d = opendir(dir);
+  if (!d) return;
+  std::vector<std::string> found;
+  while (dirent* e = readdir(d)) {
+    const std::string name = e->d_name;
+    if (endsWith(name, ".cpp") || endsWith(name, ".h")) found.push_back(std::string(dir) + "/" + name);
+  }
+  closedir(d);
+  std::sort(found.begin(), found.end());
+  out.insert(out.end(), found.begin(), found.end());
+}
+/** dir/<name> for every subdirectory of dir. */
+static void listDirs(const char* dir, std::vector<std::string>& out) {
+  DIR* d = opendir(dir);
+  if (!d) return;
+  while (dirent* e = readdir(d)) {
+    if (e->d_name[0] == '.') continue;
+    const std::string path = std::string(dir) + "/" + e->d_name;
+    if (DIR* sub = opendir(path.c_str())) { closedir(sub); out.push_back(path); }
+  }
+  closedir(d);
+  std::sort(out.begin(), out.end());
+}
 /** a appears, b appears, and a appears before b. */
 static bool before(const std::string& s, const char* a, const char* b) {
   const size_t ia = s.find(a), ib = s.find(b);
@@ -517,13 +549,29 @@ int main() {
           && has(zero, "tempstuck::stampable(tc, TempSense.stuck(), TempSense.cachedAgeMs()) ? tc : NAN"));
     boolv("updateZeroForTemp (the drift correction) uses cachedCelsius, never readCelsius",
           has(drift, "TempSense.cachedCelsius()") && !has(drift, "TempSense.readCelsius("));
-    // The whole tree: readCelsius() is called only by the console's instant read.
-    const char* files[] = { "src/main.cpp", "src/Sampler.cpp", "src/Store.cpp", "src/AdcSense.cpp",
-                            "src/SocStore.cpp", "src/BootLog.cpp", "src/Calib.cpp", "lib/Ble/src/Ble.cpp" };
-    bool noneElse = true;
-    for (const char* f : files) noneElse = noneElse && !has(readAll(f), "TempSense.readCelsius(");
-    boolv("no readCelsius() call outside the console (main, Sampler, Store, AdcSense, SocStore, BootLog, Calib, Ble)",
-          noneElse);
+    // The whole tree: every src/*.cpp|.h and lib/*/src/*.cpp|.h, walked, not
+    // listed, so a file added later is scanned too. Only the console's instant
+    // read (and TempSense itself) may reach the bus for a temperature; every
+    // fresh-read entry point counts, not just readCelsius.
+    std::vector<std::string> scanned;
+    listSources("src", scanned);
+    std::vector<std::string> libs;
+    listDirs("lib", libs);
+    for (const std::string& l : libs) listSources((l + "/src").c_str(), scanned);
+    const char* freshReads[] = { "TempSense.readCelsius(", "TempSense.readFahrenheit(", "TempSense.readOneShot(" };
+    bool noneElse = true, sawMonitor = false, sawBle = false;
+    for (const std::string& f : scanned) {
+      if (f == "src/Console.cpp" || f == "src/TempSense.cpp" || f == "src/TempSense.h") continue;
+      sawMonitor = sawMonitor || f == "src/Monitor.cpp";
+      sawBle     = sawBle || f == "lib/Ble/src/Ble.cpp";
+      const std::string text = readAll(f.c_str());
+      for (const char* n : freshReads)
+        if (has(text, n)) { noneElse = false; std::printf("    fresh temperature read in %s: %s\n", f.c_str(), n); }
+    }
+    std::printf("    scanned %zu source files under src/ and lib/*/src/\n", scanned.size());
+    boolv("the walk found the tree (>= 30 files, Monitor.cpp and Ble.cpp among them)",
+          scanned.size() >= 30 && sawMonitor && sawBle);
+    boolv("no readCelsius/readFahrenheit/readOneShot call outside Console and TempSense", noneElse);
     boolv("poll() publishes the median with its stamp first, and only when finite and not stuck",
           before(functionBody(ts, "void TempSenseClass::poll() {"), "if (!s.valid || stuck_) {", "liveMs_ = now;")
           && before(functionBody(ts, "void TempSenseClass::poll() {"), "if (isnan(c)) { lastC_ = NAN; return; }", "liveMs_ = now;")

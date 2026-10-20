@@ -203,7 +203,7 @@ class AdcSenseClass {
   uint16_t zeroRunFast_ = 0;   // the same run, counted on the sampler path
   uint16_t reinits_ = 0;
   bool    haveData_ = false;
-  void    updateZeroForTemp();    // re-derive zeroNow_ from Calib + a sensor read
+  void    updateZeroForTemp();    // re-derive zeroNow_ from Calib + TempSense.cachedCelsius() (no bus traffic)
   void    updateZeroForTempAt(float celsius);   // ... from a temperature given
   bool    zeroTempCorrectionOn() const;         // tempco set AND a stamp recorded
 

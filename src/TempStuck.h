@@ -300,7 +300,11 @@ inline uint32_t savedCheck(const Saved& v) {
   return h;
 }
 
-/** What to keep. Nothing worth keeping before the first good reading. */
+/**
+ * What to keep. Nothing worth keeping before the first good reading - except a
+ * Conf latch (tripConf), which is kept with count = kNoCount and restore()
+ * accepts in exactly that shape.
+ */
 inline Saved save(const Detector& d) {
   Saved v;
   v.magic       = d.have ? kSavedMagic : 0u;
@@ -321,7 +325,13 @@ inline Saved save(const Detector& d) {
  */
 inline bool restore(Detector& d, const Saved& v, uint32_t nowMs) {
   if (v.magic != kSavedMagic || v.check != savedCheck(v)) return false;
-  if (v.stuck > 1 || v.count < -2048 || v.count > 2047) return false;   // 12-bit count
+  // A 12-bit count - or kNoCount, which only tripConf() before the boot's first
+  // good reading writes, and only as a stuck Conf latch with an empty run. Any
+  // other use of it is refused. 0.33.0 refuses this copy too (its range check),
+  // which costs that build the latch but never publishes anything.
+  const bool confLatchNoCount = v.count == kNoCount && v.stuck == 1
+      && v.reason == static_cast<uint8_t>(Reason::Conf) && v.runMs == 0 && v.runEngineMs == 0;
+  if (v.stuck > 1 || ((v.count < -2048 || v.count > 2047) && !confLatchNoCount)) return false;
   if (v.runEngineMs > v.runMs) return false;
   d = Detector();
   d.have         = true;

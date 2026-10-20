@@ -145,9 +145,12 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
   stuck_ = det_.stuck;
   if (resumed) {
     char v[96];
-    snprintf(v, sizeof(v), "%s raw %d, unchanged %lu min before the reset",
-             stuck_ ? "STUCK over a reset -" : "resumed:", (int)det_.count,
-             (unsigned long)minutes(det_.runMs));
+    if (det_.count == tempstuck::kNoCount)   // a Conf latch from before that boot's first reading
+      snprintf(v, sizeof(v), "STUCK over a reset - reason conf, no reading before the reset");
+    else
+      snprintf(v, sizeof(v), "%s raw %d, unchanged %lu min before the reset",
+               stuck_ ? "STUCK over a reset -" : "resumed:", (int)det_.count,
+               (unsigned long)minutes(det_.runMs));
     LOG.field("", "stuck detector", v);
   }
 

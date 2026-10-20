@@ -93,7 +93,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.31.2 (local build, espressif32 7.1.3) | 1,375,893 B | 87.5 % |
 | 0.32.0 (local build, espressif32 7.1.3) | 1,375,929 B | 87.5 % |
 | 0.33.0 (local build, espressif32 7.1.3) | 1,383,157 B | 87.9 % |
-| 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +2,612 B; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,385,769 B | 88.1 % |
+| 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +2,776 B over 0.33.0, incl. +164 B from the review fixes; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,385,933 B | 88.1 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -250,7 +250,14 @@ are capture revision 4; a read more than 2 C from both reads before it is a
 glitch that neither extends nor ends a stuck run; every 10 min Conf is read
 back, and SD = 1 or a Conf that is not the last value written holds the reading
 stuck at once (reason `conf`) and re-initialises the part; `temp` prints the
-reason. No wire change.)
+reason. No wire change. ACCEPTED TRADE-OFF: one Conf byte trips it, unconfirmed
+- this bus has delivered an ACKed garbage transfer (the 41.25 C read), so one
+corrupted Conf read also withholds the temperature until 3 moved reads, which
+at a steady parked temperature can take many minutes (natural one-count runs
+reached 16 min). That is the safe direction (a value withheld, never one
+published), so it was kept as specified rather than adding a confirming
+second read. A Conf latch taken before a boot's first good reading
+(count = `kNoCount`) survives a reset like any other.)
 0.33.0 (2026-10-20: a temperature that has not moved one
 LSB for 30 min of engine running or 3 h at any time is withheld - NaN to every
 consumer, no TEMP_VALID on cranks, INT16_MIN in telemetry and log rows - until

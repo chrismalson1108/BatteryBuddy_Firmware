@@ -777,17 +777,18 @@ int32_t AdcSenseClass::currentZeroCounts() const { return Calib.currentZeroCount
 // which is the entire signal when hunting a parasitic drain.
 //
 // Called from poll() and refreshZeroForTemperature(), NOT from amps(): amps()
-// is a const accessor that callers use freely, and reading the temperature
-// costs an I2C transaction. Putting it here also keeps zeroCurrent()'s
-// 256-frame loop from doing 256 I2C reads.
+// is a const accessor that callers use freely. Since 0.34.0 the temperature
+// is TempSense.cachedCelsius() - the median TempSense::poll() last published,
+// with no bus traffic - so this costs no I2C transaction; it stays out of
+// amps() and out of zeroCurrent()'s 256-frame loop because one correction per
+// pass is enough, not because the read is expensive.
 bool AdcSenseClass::zeroTempCorrectionOn() const {
   return Calib.currentTcCountsPerC() != 0.0f && !isnan(Calib.currentZeroTempC());
 }
 
 void AdcSenseClass::updateZeroForTemp() {
-  // No bus traffic unless the correction is actually on: with tempco 0 (the
-  // default) or no stamp, the answer is the stored zero whatever the sensor
-  // says.
+  // With tempco 0 (the default) or no stamp, the answer is the stored zero
+  // whatever the sensor says. (No bus traffic either way since 0.34.0.)
   if (!zeroTempCorrectionOn()) { zeroNow_ = Calib.currentZeroCounts(); return; }
   // The one published value (0.34.0), as loop()'s refreshZeroForTemperature()
   // already used: NaN falls back to the uncorrected zero.

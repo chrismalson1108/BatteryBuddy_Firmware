@@ -756,6 +756,41 @@ int main() {
         && !std::strcmp(reasonName(Reason::Any3h), "any-3h") && !std::strcmp(reasonName(Reason::Conf), "conf"));
     yes("Saved is still 20 bytes", sizeof(Saved) == 20);
   }
+  {
+    // A Conf trip BEFORE the boot's first good reading holds count = kNoCount.
+    // It survives a reset like any other Conf latch (B1.8 review), and only in
+    // exactly that shape.
+    FakeBus bus; Detector d; Filter f;
+    bus.value = 0x0029;
+    checkConf(bus, 0x48, 0x28, d, 0);
+    const Saved v = save(d);
+    yes("a Conf trip before any reading is kept (magic set, count kNoCount)", v.magic == kSavedMagic && v.count == kNoCount);
+    Detector back;
+    yes("...and restores as stuck, reason conf, count kNoCount",
+        restore(back, v, 0) && back.stuck && back.reason == Reason::Conf && back.count == kNoCount);
+    Reading r;
+    for (int i = 0; i < 2; ++i) r = feed(bus, back, f, (i + 1) * S, 20.0f);
+    yes("...after the reset the first 2 readings are withheld", std::isnan(r.celsius) && back.stuck);
+    r = feed(bus, back, f, 3 * S, 20.0f);
+    yes("...the 3rd recovers and publishes 20.0", r.step.event == Event::Recovered && r.celsius == 20.0f);
+    yes("0.33.0's 12-bit range check (-2048..2047) refuses this copy: no latch, nothing published",
+        v.count < -2048 || v.count > 2047);
+    Saved wrongReason = v; wrongReason.reason = static_cast<uint8_t>(Reason::Any3h);
+    Detector x1;
+    yes("kNoCount with reason any-3h: refused", !restore(x1, wrongReason, 0) && !x1.have);
+    Saved oldByte = v; oldByte.reason = 0;
+    Detector x2;
+    yes("kNoCount with reason byte 0 (a 0.33.0 writer): refused", !restore(x2, oldByte, 0) && !x2.have);
+    Saved notStuck = v; notStuck.stuck = 0; notStuck.reason = 0; notStuck.check = savedCheck(notStuck);
+    Detector x3;
+    yes("kNoCount not stuck: refused", !restore(x3, notStuck, 0) && !x3.have);
+    Saved withRun = v; withRun.runMs = 1000; withRun.check = savedCheck(withRun);
+    Detector x4;
+    yes("kNoCount with a run credited: refused", !restore(x4, withRun, 0) && !x4.have);
+    Saved otherBad = v; otherBad.count = -2049; otherBad.check = savedCheck(otherBad);
+    Detector x5;
+    yes("any other out-of-range count (-2049), even as a Conf latch: refused", !restore(x5, otherBad, 0) && !x5.have);
+  }
 
   std::puts("\n== 0.34.0: what a crank record or a zero may be stamped with ===================");
   yes("finite, live, fresh: stamped",               stampable(21.0f, false, 0));
@@ -765,6 +800,63 @@ int main() {
   yes("NaN: not",                                   !stampable(NAN, false, 0));
   yes("-45 / 130 C (outside the car range): not",   !stampable(-45.0f, false, 0) && !stampable(130.0f, false, 0));
   yes("-44.9 / 129.9 C: stamped",                   stampable(-44.9f, false, 0) && stampable(129.9f, false, 0));
+
+  std::puts("\n== 0.34.0: the new guard constants, pinned by VALUE ============================");
+  // Each of these could otherwise be loosened with every vector above still
+  // green (B1.8 review): a vector that passes the constant to itself checks
+  // nothing about its value. Literals only below - never the constant's name
+  // on both sides.
+  eq("kSpikeCounts = 32 (2.0 C on the 0.0625 C grid)", kSpikeCounts, 32);
+  yes("kSpikeC = 2.0 C", kSpikeC == 2.0f);
+  eq("kFilterMaxAgeMs = 5000 ms", kFilterMaxAgeMs, 5000u);
+  eq("kStampMaxAgeMs = 5000 ms", kStampMaxAgeMs, 5000u);
+  eq("kConfCheckMs = 600000 ms (10 min)", kConfCheckMs, 600000u);
+  {
+    // The glitch threshold at its boundary: 32 counts from BOTH previous reads
+    // is not a glitch, 33 is.
+    Filter f;
+    push(f, 320, 0); push(f, 320, 1000);
+    yes("a read exactly 32 counts (2.0 C) from both previous reads: NOT a glitch", !isGlitch(f, 352) && !isGlitch(f, 288));
+    yes("...33 counts (2.0625 C) from both: a glitch",                            isGlitch(f, 353) && isGlitch(f, 287));
+    // Each neighbour's comparison at its own boundary (the other far away).
+    Filter older; push(older, 320, 0); push(older, 288, 1000);   // 352 is 32 from the OLDER read, 64 from the newer
+    yes("exactly 32 counts from the older read, 64 from the newer: NOT a glitch", !isGlitch(older, 352));
+    yes("...33 from the older, 65 from the newer: a glitch",                      isGlitch(older, 353));
+    Filter newer; push(newer, 288, 0); push(newer, 320, 1000);   // 352 is 64 from the older read, 32 from the newer
+    yes("64 counts from the older read, exactly 32 from the newer: NOT a glitch", !isGlitch(newer, 352));
+    yes("...65 from the older, 33 from the newer: a glitch",                      isGlitch(newer, 353));
+    // The same boundary through the filtered poll path.
+    FakeBus bus; Detector d; Filter g;
+    for (uint32_t t = 0; t < 3 * S; t += S) { bus.value = static_cast<uint16_t>(320 * 16); sample(bus, 0x48, d, g, t, false); }
+    bus.value = static_cast<uint16_t>(352 * 16);
+    const Reading at = sample(bus, 0x48, d, g, 3 * S, false);
+    FakeBus bus2; Detector d2; Filter g2;
+    for (uint32_t t = 0; t < 3 * S; t += S) { bus2.value = static_cast<uint16_t>(320 * 16); sample(bus2, 0x48, d2, g2, t, false); }
+    bus2.value = static_cast<uint16_t>(353 * 16);
+    const Reading over = sample(bus2, 0x48, d2, g2, 3 * S, false);
+    yes("...via sample(): +32 counts is not a glitch, +33 is", !at.glitch && over.glitch && d.glitches == 0 && d2.glitches == 1);
+  }
+  {
+    // A window of 2 publishes its newer count only when they agree within
+    // 32 counts.
+    Filter f; int16_t m = 0;
+    push(f, 320, 0); push(f, 352, 1000);
+    yes("2 reads 32 counts apart: the newer one (352)", median(f, &m) && m == 352);
+    Filter g;
+    push(g, 320, 0); push(g, 353, 1000);
+    yes("2 reads 33 counts apart: nothing (NaN)", !median(g, &m));
+  }
+  {
+    // Filter age at its boundary: a count 5000 ms old stays, 5001 ms old leaves.
+    Filter f;
+    push(f, 320, 0);
+    expire(f, 5000);
+    eq("a count exactly 5000 ms old stays in the window", f.n, 1);
+    expire(f, 5001);
+    eq("...5001 ms old: dropped", f.n, 0);
+  }
+  yes("stampable at exactly 5000 ms old: yes", stampable(21.0f, false, 5000));
+  yes("stampable at 5001 ms old: no",          !stampable(21.0f, false, 5001));
 
   /* ======================================================================== *
    *  REAL DATA - regression pins on SYNTHETIC 1 Hz sequences FROM LOGGED ROWS
