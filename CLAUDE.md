@@ -93,7 +93,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.31.2 (local build, espressif32 7.1.3) | 1,375,893 B | 87.5 % |
 | 0.32.0 (local build, espressif32 7.1.3) | 1,375,929 B | 87.5 % |
 | 0.33.0 (local build, espressif32 7.1.3) | 1,383,157 B | 87.9 % |
-| 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +2,792 B over 0.33.0, incl. +180 B from the two review rounds; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,385,949 B | 88.1 % |
+| 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +3,164 B over 0.33.0, incl. +552 B from the three review rounds; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,386,321 B | 88.1 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -251,8 +251,13 @@ glitch that neither extends nor ends a stuck run (but while stuck, a read
 equal to the stuck value always resets the recovery streak, glitch or not -
 the 0.33.0 rule, so 0.34.0 never recovers earlier than 0.33.0 would); every 10 min Conf is read
 back, and SD = 1 or a Conf that is not the last value written holds the reading
-stuck at once (reason `conf`) and re-initialises the part; `temp` prints the
-reason. No wire change. ACCEPTED TRADE-OFF: one Conf byte trips it, unconfirmed
+stuck at once (reason `conf`) and re-initialises the part - including the boot
+look, where SD = 1 trips at once (`tempstuck::tripConfAtBoot`; if the restart
+write fails, the latch is held on the frozen Temp value read at boot) and the
+first poll() runs the periodic check rather than waiting 10 min; `temp` prints the
+reason. KNOWN LIMIT of the median: any two consecutive bad reads on the same
+side of the true value are published (the second is the median), identical or
+not, even when each is flagged a glitch. No wire change. ACCEPTED TRADE-OFF: one Conf byte trips it, unconfirmed
 - this bus has delivered an ACKed garbage transfer (the 41.25 C read), so one
 corrupted Conf read also withholds the temperature until 3 moved reads, which
 at a steady parked temperature can take many minutes (natural one-count runs

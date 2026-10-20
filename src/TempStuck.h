@@ -66,8 +66,9 @@
 // publishes the MEDIAN OF THE LAST 3 GOOD COUNTS (Filter, below), and every
 // consumer takes that one value. A count more than kSpikeC from both of the two
 // counts before it is a GLITCH for the detector: it neither extends nor ends a
-// run, and it is not a step towards recovery. And every kConfCheckMs poll()
-// reads Conf back; a part that has shut down (SD = 1) or lost the configuration
+// run, and it is not a step towards recovery. And poll() reads Conf back on its
+// first pass and every kConfCheckMs after (configure()'s boot look trips on
+// SD = 1 too: tripConfAtBoot); a part that has shut down (SD = 1) or lost the configuration
 // last written is held stuck at once (Reason::Conf), re-initialised, and must
 // then move off its value kRecoverReads times like any other stuck reading.
 
@@ -198,7 +199,9 @@ inline Step update(Detector& d, bool readOk, int16_t count, uint32_t nowMs, bool
     ++d.glitches;
     d.lastOkMs = nowMs;      // the interval is consumed, not credited
     if (d.stuck && count == d.count) d.recoverStreak = 0;   // back on the stuck value: never a recovery
-    s.valid = !d.stuck;      // the sensor is live; the caller publishes its median, not this count
+    s.valid = !d.stuck;      // the sensor is live; the caller publishes the window's median, which
+                             // IS this count when the read before it was bad on the same side
+                             // (the filter note below; pinned in test/tempstuck_vectors.cpp)
     return s;
   }
 
@@ -278,6 +281,35 @@ inline bool tripConf(Detector& d, uint32_t nowMs) {
   d.reason = Reason::Conf;
   ++d.trips;
   return true;
+}
+
+/**
+ * configure()'s boot look found Conf with SD = 1 (round-3 review). The boot
+ * read IS a Conf check, so the runtime rule applies at once: held stuck,
+ * reason Conf (tripConf), after restore() so a latch carried over a reset is
+ * kept and only its recovery streak restarts.
+ *
+ * And when the restart write FAILED (`restarted` false) the part is still not
+ * converting, so the Temp register it holds now is the frozen value. That
+ * becomes the value the latch must see moved off kRecoverReads times - not
+ * kNoCount, which a frozen register moves off on its first read, nor a value
+ * restored from before the reset, which the part may no longer hold. The run
+ * restarts at 0 because it is a new value. With no Temp read (`haveFrozen`
+ * false) the latch keeps whatever tripConf left. A restart that was ACKed
+ * leaves the count alone: the part is converting again, and requiring 3 reads
+ * off a live value could withhold a steady temperature for minutes.
+ * True for a new trip.
+ */
+inline bool tripConfAtBoot(Detector& d, uint32_t nowMs, bool restarted, bool haveFrozen,
+                           int16_t frozenCount) {
+  const bool tripped = tripConf(d, nowMs);
+  if (!restarted && haveFrozen && d.count != frozenCount) {
+    d.count       = frozenCount;
+    d.lastOkMs    = nowMs;
+    d.runMs       = 0;
+    d.runEngineMs = 0;
+  }
+  return tripped;
 }
 
 /* ---- across a reset ------------------------------------------------------ *
@@ -376,16 +408,20 @@ inline float estimatorTemp(float held, float live, bool stuck, uint32_t msSinceL
  * THE THRESHOLD, FROM THE DATA: over every valid 733a row 10-60 s apart, the
  * largest two-sided natural spike (a row above or below BOTH neighbours) is
  * 1.43 C, and at 1 Hz real changes are smaller still (the steepest heat soak,
- * +20.9 C in 18 min, is a mean +0.02 C/s; the steepest 10-60 s slope in the
- * four 10-17 soaks is about 0.066 C/s (3.38 C in 51 s), about 1 count per 1 Hz
- * read, and the fastest change anywhere on 10-17 is -6.56 C in 52 s, about 2
- * counts per read - all far under kSpikeCounts = 32). The field's garbage
- * transfer was +21.5 C.
+ * +20.9 C in 18 min, is a mean +0.02 C/s; between consecutive valid rows
+ * 10-60 s apart the steepest rate in the four 10-17 soaks is 0.069 C/s
+ * (0.69 C in 10 s), about 1.1 counts per 1 Hz read, and the steepest anywhere
+ * on 10-17 is -0.144 C/s (-1.44 C in 10 s), about 2.3 counts per read - all
+ * far under kSpikeCounts = 32). The field's garbage transfer was +21.5 C.
  * MEDIAN-OF-3 NEVER INVENTS A VALUE: what it publishes is one of the counts the
- * part delivered. It removes an isolated spike, lags a monotone ramp by one
- * poll (1 s), and passes a real step on its second reading. Two or more
- * consecutive identical bad reads DO get through (they are the median then) -
- * test/tempstuck_vectors.cpp pins exactly what a 3-read burst publishes.
+ * part delivered. It removes an isolated spike, and two bad reads on opposite
+ * sides of the true value; it lags a monotone ramp by one poll (1 s) and
+ * passes a real step on its second reading. BUT ANY TWO CONSECUTIVE BAD READS
+ * ON THE SAME SIDE OF THE TRUE VALUE ARE PUBLISHED - identical or not, and
+ * even when each is flagged a glitch: the second one is the median, on its
+ * own poll and, when the first real read back is a glitch against the pair,
+ * on the next poll too. test/tempstuck_vectors.cpp pins a 3-read identical
+ * burst and the distinct pair 41.25, 38.0 (38.0 published twice) exactly.
  * -------------------------------------------------------------------------- */
 constexpr float    kSpikeC         = 2.0f;
 constexpr int16_t  kSpikeCounts    = 32;      // kSpikeC on the 0.0625 C grid

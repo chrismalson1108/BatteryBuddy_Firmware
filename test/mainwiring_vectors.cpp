@@ -583,6 +583,22 @@ int main() {
           before(functionBody(ts, "void TempSenseClass::poll() {"), "now - lastConfCheckMs_ >= tempstuck::kConfCheckMs", "checkConf(now);")
           && before(functionBody(ts, "void TempSenseClass::poll() {"), "checkConf(now);", "g_saved = tempstuck::save(det_);")
           && before(functionBody(ts, "void TempSenseClass::poll() {"), "checkConf(now);", "Fault.set(FaultId::TempSense, !online_ || stuck_);"));
+    // Round-3 review: the boot look at Conf is a Conf check. SD = 1 there trips
+    // the latch (after restore(), before the boot report and the re-init), and
+    // the first poll() runs the periodic check instead of waiting 10 min.
+    const std::string cfg = functionBody(ts, "bool TempSenseClass::configure(");
+    boolv("configure: SD = 1 at boot trips via tempstuck::tripConfAtBoot, after restore(), before printStatus/reinit",
+          has(cfg, "const bool bootSawShutdown = readConf(&conf) && (conf & CONF_SD);")
+          && has(cfg, "if (bootSawShutdown) {\n    if (tempstuck::tripConfAtBoot(")
+          && before(cfg, "tempstuck::restore(det_, g_saved, millis())",
+                    "tempstuck::tripConfAtBoot(det_, millis(), bootRestarted, online_, tempstuck::countFromReg(reg))")
+          && before(cfg, "online_ = readTempReg(&reg);", "tempstuck::tripConfAtBoot(")
+          && before(cfg, "tempstuck::tripConfAtBoot(", "stuck_ = det_.stuck;\n    LOG.field(\"\", \"stuck detector\", \"STUCK - reason conf")
+          && before(cfg, "tempstuck::tripConfAtBoot(", "printStatus();")
+          && before(cfg, "tempstuck::tripConfAtBoot(", "if (stuck_) reinit();"));
+    boolv("configure: the first poll() runs the Conf check (lastConfCheckMs_ one period back), never 'now'",
+          has(cfg, "lastConfCheckMs_ = millis() - tempstuck::kConfCheckMs;")
+          && !has(cfg, "lastConfCheckMs_ = millis();"));
     const std::string cc = functionBody(ts, "void TempSenseClass::checkConf(uint32_t now) {");
     boolv("checkConf: the host-tested tempstuck::checkConf decides, against expectedConf_",
           has(cc, "tempstuck::checkConf(Wire, addr_, expectedConf_, det_, now)"));

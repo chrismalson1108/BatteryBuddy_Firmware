@@ -535,6 +535,43 @@ int main() {
     yes("...the 2nd good read is 19.75 again", p[4] == 19.75f && p[5] == 19.75f);
   }
   {
+    // Round-3 review: the burst need not be IDENTICAL. Two consecutive bad
+    // reads on the same side of the true value - here 41.25 then 38.0, 3.25 C
+    // apart, so each is flagged a glitch - still publish the second one: it is
+    // the median of [19.75, 41.25, 38.0], and again of [41.25, 38.0, 19.75]
+    // on the next poll, where the first real read back is itself a glitch
+    // against the two garbage reads. The glitch flag does not stop it. Pinned
+    // exactly, so the documented limitation cannot read narrower than this.
+    FakeBus bus; Detector d; Filter f;
+    uint32_t t = 0;
+    for (; t < 5 * S; t += S) feed(bus, d, f, t, 19.75f);
+    float p[4]; bool g[4];
+    const float seq[4] = { 41.25f, 38.0f, 19.75f, 19.75f };
+    for (int i = 0; i < 4; ++i, t += S) {
+      const Reading r = feed(bus, d, f, t, seq[i]);
+      p[i] = r.celsius; g[i] = r.glitch;
+    }
+    std::printf("    19.75 x5, 41.25, 38.0, 19.75, 19.75 publishes %.2f %.2f %.2f %.2f (glitch %d %d %d %d)\n",
+                p[0], p[1], p[2], p[3], g[0], g[1], g[2], g[3]);
+    yes("distinct 2-read burst: publishes 19.75, 38.0, 38.0, 19.75",
+        p[0] == 19.75f && p[1] == 38.0f && p[2] == 38.0f && p[3] == 19.75f);
+    yes("...both garbage reads AND the 1st real read after them are glitch = true; the 2nd is not",
+        g[0] && g[1] && g[2] && !g[3]);
+    yes("...the sensor stays live throughout (glitches never latch it)", !d.stuck);
+  }
+  {
+    // Contrast: two bad reads on OPPOSITE sides of the true value never become
+    // the median - 19.75 is published at every step.
+    FakeBus bus; Detector d; Filter f;
+    uint32_t t = 0;
+    for (; t < 5 * S; t += S) feed(bus, d, f, t, 19.75f);
+    float p[4];
+    const float seq[4] = { 41.25f, -5.0f, 19.75f, 19.75f };
+    for (int i = 0; i < 4; ++i, t += S) p[i] = feed(bus, d, f, t, seq[i]).celsius;
+    yes("2 bad reads on opposite sides (41.25, -5.0): 19.75 published at every step",
+        p[0] == 19.75f && p[1] == 19.75f && p[2] == 19.75f && p[3] == 19.75f);
+  }
+  {
     // Fewer than 3 in the window: a lone reading is not a median.
     FakeBus bus; Detector d; Filter f;
     const Reading r0 = feed(bus, d, f, 0, 20.0f);
@@ -812,6 +849,79 @@ int main() {
     yes("...first 2 readings withheld", std::isnan(r.celsius));
     r = feed(bus, d, f, 3 * S, 20.0f);
     yes("...3rd recovers and publishes 20.0", r.step.event == Event::Recovered && r.celsius == 20.0f);
+  }
+
+  std::puts("\n== 0.34.0 round 3: SD = 1 at boot trips at once (tripConfAtBoot) ==============");
+  {
+    // Fresh boot (nothing restored), Conf read SD = 1, the restart write
+    // NACKed, the Temp register read back 19.625 (count 314): the frozen value.
+    FakeBus bus; Detector d; Filter f;
+    const bool tripped = tripConfAtBoot(d, 0, /*restarted=*/false, /*haveFrozen=*/true, 314);
+    yes("SD = 1 at boot, restart FAILED: a new trip, stuck, reason conf", tripped && d.stuck && d.reason == Reason::Conf);
+    yes("...held on the frozen value read at boot (314), not kNoCount", d.count == 314);
+    bool anyPublished = false, anyRecovered = false;
+    for (uint32_t i = 1; i <= 60; ++i) {
+      const Reading r = feed(bus, d, f, i * S, 19.625f);
+      anyPublished = anyPublished || !std::isnan(r.celsius);
+      anyRecovered = anyRecovered || r.step.event == Event::Recovered;
+    }
+    yes("...60 reads of the frozen register: none published, never recovers", !anyPublished && !anyRecovered && d.stuck);
+    // Why the seed: tripConf alone leaves kNoCount, which the frozen register
+    // moves off on its first read - it would be published from the 3rd read.
+    FakeBus bus2; Detector d2; Filter f2;
+    tripConf(d2, 0);
+    Reading r2;
+    for (uint32_t i = 1; i <= 3; ++i) r2 = feed(bus2, d2, f2, i * S, 19.625f);
+    yes("(contrast: tripConf alone recovers onto the frozen 19.625 on the 3rd read)",
+        r2.step.event == Event::Recovered && r2.celsius == 19.625f);
+    const Saved v = save(d);
+    Detector back;
+    yes("...the boot latch survives a further reset (count 314, conf, the 60 s watched on it)",
+        restore(back, v, 0) && back.stuck && back.reason == Reason::Conf && back.count == 314 && back.runMs == 60 * S);
+  }
+  {
+    // The restart write was ACKed: the part converts again, so the count is
+    // not seeded - 3 live reads release it, as at runtime.
+    FakeBus bus; Detector d; Filter f;
+    const bool tripped = tripConfAtBoot(d, 0, /*restarted=*/true, /*haveFrozen=*/true, 314);
+    yes("SD = 1 at boot, restart ACKed: stuck, reason conf, count kNoCount (no seed)",
+        tripped && d.stuck && d.reason == Reason::Conf && d.count == kNoCount);
+    Reading r;
+    for (uint32_t i = 1; i <= 2; ++i) r = feed(bus, d, f, i * S, 20.0f);
+    yes("...first 2 live reads withheld", std::isnan(r.celsius) && d.stuck);
+    r = feed(bus, d, f, 3 * S, 20.0f);
+    yes("...the 3rd recovers and publishes 20.0", r.step.event == Event::Recovered && r.celsius == 20.0f);
+  }
+  {
+    // A latch restored from before the reset (Engine30 on 21.0 C = 336), then
+    // SD = 1 at boot with a failed restart and the register now holding 314.
+    FakeBus bus; Detector d; Filter f;
+    d.have = true; d.count = 336; d.stuck = true; d.reason = Reason::Engine30;
+    d.runMs = 40 * 60 * S; d.runEngineMs = 31 * 60 * S; d.recoverStreak = 2;
+    const bool tripped = tripConfAtBoot(d, 0, /*restarted=*/false, /*haveFrozen=*/true, 314);
+    yes("restored latch + SD = 1 + restart FAILED: not a new trip, original reason kept",
+        !tripped && d.stuck && d.reason == Reason::Engine30);
+    yes("...streak restarted, held on the frozen 314 with a fresh run",
+        d.recoverStreak == 0 && d.count == 314 && d.runMs == 0 && d.runEngineMs == 0);
+    bool anyPublished = false;
+    for (uint32_t i = 1; i <= 30; ++i) anyPublished = anyPublished || !std::isnan(feed(bus, d, f, i * S, 19.625f).celsius);
+    yes("...30 frozen reads: none published", !anyPublished && d.stuck);
+  }
+  {
+    // A LIVE detector restored from before the reset, then SD = 1 + failed restart.
+    Detector d;
+    d.have = true; d.count = 336; d.runMs = 5 * 60 * S;
+    const bool tripped = tripConfAtBoot(d, 0, false, true, 314);
+    yes("restored live run + SD = 1 + restart FAILED: a new trip, reason conf, held on 314",
+        tripped && d.stuck && d.reason == Reason::Conf && d.count == 314 && d.runMs == 0);
+  }
+  {
+    // No Temp read at boot either: nothing to seed with; the latch keeps
+    // tripConf's kNoCount and the first poll's Conf check is the next look.
+    Detector d;
+    const bool tripped = tripConfAtBoot(d, 0, false, /*haveFrozen=*/false, 314);
+    yes("SD = 1, restart FAILED, Temp read FAILED: stuck, reason conf, count kNoCount",
+        tripped && d.stuck && d.reason == Reason::Conf && d.count == kNoCount);
   }
 
   std::puts("\n== 0.34.0: the reason survives a reset ==========================================");

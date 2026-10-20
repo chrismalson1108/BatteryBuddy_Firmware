@@ -132,11 +132,13 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
   // temperature for ever - the shape of the 2026-10-18 freeze. So look, and
   // restart it if so.
   uint8_t conf = 0;
-  if (readConf(&conf) && (conf & CONF_SD)) {
-    const bool wrote = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
+  const bool bootSawShutdown = readConf(&conf) && (conf & CONF_SD);
+  bool bootRestarted = false;
+  if (bootSawShutdown) {
+    bootRestarted = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
     LOG.field("temperature", "P3T1755 was SHUT DOWN at boot - Conf", hexByte(conf),
-              wrote ? "- conversions restarted" : "- restart write FAILED");
-    if (wrote) delay(convDelayMs());   // so the read below is a new conversion, not the frozen one
+              bootRestarted ? "- conversions restarted" : "- restart write FAILED");
+    if (bootRestarted) delay(convDelayMs());   // so the read below is a new conversion, not the frozen one
   }
 
   // Pick up where the last boot left off: a freeze that outlives an ESP32
@@ -156,9 +158,29 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
 
   uint16_t reg = 0;
   online_ = readTempReg(&reg);
+
+  // The boot look at Conf is a Conf check, so SD = 1 trips the latch here
+  // exactly as checkConf() would (B1.8 review round 3): until then a part
+  // seen shut down at boot whose restart write NACKed was published live
+  // until the first periodic check, 10 min later - the 2026-10-18 freeze shape
+  // on a part the firmware had positively seen not converting. If the restart
+  // failed, the Temp value just read is the frozen one and the latch is held
+  // on it (tempstuck::tripConfAtBoot, host-tested).
+  if (bootSawShutdown) {
+    if (tempstuck::tripConfAtBoot(det_, millis(), bootRestarted, online_, tempstuck::countFromReg(reg)))
+      ++confTrips_;
+    stuck_ = det_.stuck;
+    LOG.field("", "stuck detector", "STUCK - reason conf (SD = 1 at boot): temperature withheld"
+              " until 3 readings in a row move off it");
+  }
+
   printStatus();
   if (stuck_) reinit();   // still frozen after a reset that did not power it down: kick it now
-  lastConfCheckMs_ = millis();   // the boot check above was the first look; next in kConfCheckMs
+  // The FIRST poll() runs a Conf check (unsigned arithmetic: now - this is
+  // already >= kConfCheckMs), then every kConfCheckMs. The boot look above
+  // can fail to read, and a boot restart or re-init that NACKed has not been
+  // confirmed by any read-back; neither may wait 10 min.
+  lastConfCheckMs_ = millis() - tempstuck::kConfCheckMs;
   Fault.set(FaultId::TempSense, !online_ || stuck_);
   return online_;
 }
