@@ -451,9 +451,12 @@ int main() {
     boolv("...from the classifier state pollEstimators() wrote this pass",
           has(loopB, "tempstuck::engineRunning(static_cast<car::State>(live::get().carState))")
           && before(loopB, "pollEstimators();", "TempSense.setEngineRunning("));
-    boolv("a stuck sensor drops g_temp_c to NaN instead of holding the frozen value",
-          has(loopB, "else if (TempSense.stuck()) g_temp_c = NAN;")
-          && before(loopB, "TempSense.poll();", "else if (TempSense.stuck()) g_temp_c = NAN;"));
+    boolv("g_temp_c comes from tempstuck::estimatorTemp (NaN when stuck, or after 60 s of failed reads)",
+          has(loopB, "g_temp_c = tempstuck::estimatorTemp(g_temp_c, t, TempSense.stuck(), nowMs - g_temp_live_ms);")
+          && before(loopB, "TempSense.poll();", "g_temp_c = tempstuck::estimatorTemp(")
+          && has(loopB, "if (isfinite(t)) g_temp_live_ms = nowMs;"));
+    boolv("...and the unlimited hold (`if (isfinite(t)) g_temp_c = t;`) is gone",
+          !has(mainCpp, "if (isfinite(t)) g_temp_c = t;"));
     boolv("pollEstimators publishes live::kRawTempStuck after the flags are reset",
           before(pollB, "rs.flags = live::kRawParkRestIsNet", "if (TempSense.stuck()) rs.flags |= live::kRawTempStuck;"));
     const std::string ts = readAll("src/TempSense.cpp");
@@ -464,8 +467,12 @@ int main() {
           has(functionBody(ts, "void TempSenseClass::poll() {"), "tempstuck::sample(Wire, addr_, det_, now, engineRunning_)"));
     boolv("readCelsius() is NaN while stuck",
           has(functionBody(ts, "float TempSenseClass::readCelsius() {"), "if (stuck_)"));
-    boolv("the fault follows a stuck reading as well as a missing one",
-          has(ts, "Fault.set(FaultId::TempSense, !online_ || stuck_);"));
+    boolv("the fault follows a stuck reading as well as a missing one (poll and boot)",
+          count(ts, "Fault.set(FaultId::TempSense, !online_ || stuck_);") == 2);
+    boolv("the detector is saved to RTC memory every poll and restored at boot",
+          has(ts, "RTC_NOINIT_ATTR tempstuck::Saved g_saved;")
+          && has(functionBody(ts, "void TempSenseClass::poll() {"), "g_saved = tempstuck::save(det_);")
+          && before(functionBody(ts, "bool TempSenseClass::configure("), "tempstuck::restore(det_, g_saved, millis())", "printStatus();"));
     const std::string con = readAll("src/Console.cpp");
     boolv("`temp conf` reaches printConfig() and `temp reinit` reaches reinit()",
           has(con, "if (is(arg, \"conf\"))   { TempSense.printConfig(); return; }")

@@ -74,7 +74,8 @@ class TempSenseClass {
   void setEngineRunning(bool on) { engineRunning_ = on; }
   // True while the raw reading is held stuck: readCelsius()/cachedCelsius()
   // are NaN, Fault(TempSense) is raised and RawState byte 2 carries
-  // live::kRawTempStuck. Written by poll() on the loop task only.
+  // live::kRawTempStuck. Written by poll() (and configure()) on the loop task
+  // only. The detector behind it survives an ESP32 reset in RTC memory.
   bool stuck() const { return stuck_; }
   // Rewrite the power-on Conf (0x28: continuous, 55 ms, SD = 0, OS = 0) and
   // read it back. poll() calls it on a trip and every 10 min while stuck;
@@ -125,7 +126,7 @@ class TempSenseClass {
   uint32_t lastPollMs_ = 0;   // poll() rate-limit clock
   bool     verbose_ = true;   // print on change - see setVerbose()
 
-  tempstuck::Detector det_;   // poll() only (loop task)
+  tempstuck::Detector det_;   // poll() and configure() only (loop task)
   // WARNING: A SEPARATE FLAG, NOT det_.stuck, BECAUSE readCelsius() RUNS ON OTHER
   // TASKS (the sampler's finishCrank, BLE telemetry, Store). One byte, written
   // only by poll(), read in one load - atomic on Xtensa, like Live.h's words.

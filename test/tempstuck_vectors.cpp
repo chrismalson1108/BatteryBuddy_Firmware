@@ -8,8 +8,10 @@
 //   - I2cRegs.h: a short or failed transfer is a FAILURE that leaves the
 //     caller's buffer untouched - never the library's uninitialised stack bytes;
 //   - TempStuck.h: natural variation passes; one value held > 30 min of engine
-//     running, or > 3 h at any time, is withheld; a value that moves is live
-//     again at once; a failed read is NaN, not the last good value.
+//     running, or > 3 h at any time, is withheld; a value that moves off it for
+//     3 readings in a row is live again, a single glitch is not; a failed read
+//     is NaN, not the last good value; the detector survives a reset; the
+//     estimators do not hold a dead sensor's last value for ever.
 // tempstuck::sample() is the exact function TempSense::poll() calls, driven
 // here with a fake bus in place of Arduino's Wire.
 
@@ -17,6 +19,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 using namespace tempstuck;
@@ -255,7 +258,7 @@ int main() {
     eq("...credited 60 s of the gap, not 5 h", d.runMs, kMaxCreditGapMs);
   }
 
-  std::puts("\n-- recovery: a value that moves is live again at once ---------------------");
+  std::puts("\n-- recovery: three readings in a row off the stuck value ------------------");
   {
     FakeBus bus; Detector d;
     uint32_t t = 0;
@@ -265,15 +268,52 @@ int main() {
     yes("same value: still withheld", !r.step.valid && std::isnan(r.celsius));
     bus.value = regFor(19.6875f);   // one LSB up, as a re-initialised part would read
     r = sample(bus, 0x48, d, t, true); t += S;
-    yes("one LSB change: valid again, 19.6875 C", r.step.valid && r.celsius == 19.6875f);
+    yes("1st moved reading: still withheld (could be a glitch)", !r.step.valid && std::isnan(r.celsius));
+    r = sample(bus, 0x48, d, t, true); t += S;
+    yes("2nd moved reading: still withheld", !r.step.valid);
+    r = sample(bus, 0x48, d, t, true); t += S;
+    yes("3rd in a row: valid again, 19.6875 C", r.step.valid && r.celsius == 19.6875f);
     yes("...Recovered event", r.step.event == Event::Recovered);
     yes("...latch cleared and the run restarted", !d.stuck && d.runMs == 0 && d.runEngineMs == 0);
     eq("...recoveries", d.recoveries, 1u);
     r = sample(bus, 0x48, d, t, true);
     yes("the next reading (same new value) is valid", r.step.valid);
     // And it can trip again on a fresh freeze.
-    for (t += S; t <= 31 * MIN + 31 * MIN + 10 * S; t += S) sample(bus, 0x48, d, t, true);
+    const uint32_t from = t;
+    for (t += S; t <= from + 31 * MIN; t += S) sample(bus, 0x48, d, t, true);
     eq("a second freeze trips again", d.trips, 2u);
+  }
+  {
+    // Moved readings that are not the same value still count: a real part
+    // converting again wanders.
+    FakeBus bus; Detector d;
+    uint32_t t = 0;
+    for (; t <= 31 * MIN; t += S) sample(bus, 0x48, d, t, true);
+    const float walk[3] = { 19.6875f, 19.75f, 19.6875f };
+    Reading r;
+    for (int i = 0; i < 3; ++i, t += S) { bus.value = regFor(walk[i]); r = sample(bus, 0x48, d, t, true); }
+    yes("three different moved values in a row: recovered", r.step.valid && r.step.event == Event::Recovered);
+  }
+
+  std::puts("\n-- a glitch is not a recovery --------------------------------------------");
+  {
+    // Frozen at 0x13A0, tripped; the bus completes one corrupted transfer
+    // (the field lead-up's 41.25 C) every 5 minutes for 2 h.
+    FakeBus bus; Detector d;
+    uint32_t t = 0;
+    for (; t <= 31 * MIN; t += S) sample(bus, 0x48, d, t, true);
+    bool everValid = false, everRecovered = false;
+    for (uint32_t end = t + 2 * HR; t < end; t += S) {
+      bus.value = (t % (5 * MIN) == 0) ? regFor(41.25f) : 0x13A0;
+      const Reading r = sample(bus, 0x48, d, t, false);
+      everValid = everValid || r.step.valid;
+      everRecovered = everRecovered || r.step.event == Event::Recovered;
+    }
+    yes("24 single glitches over 2 h: never published, never recovered", !everValid && !everRecovered && d.stuck);
+    bus.value = regFor(41.25f); sample(bus, 0x48, d, t, false); t += S;
+    sample(bus, 0x48, d, t, false); t += S;
+    bus.value = 0x13A0; sample(bus, 0x48, d, t, false); t += S;
+    yes("two glitch reads then back: the streak resets", d.stuck && d.recoverStreak == 0);
   }
 
   std::puts("\n-- re-init cadence while stuck --------------------------------------------");
@@ -314,6 +354,75 @@ int main() {
     yes("caught 30 min into the drive", trippedAt == driveStart + 30 * MIN);
     yes("withheld for the rest of it", d.stuck);
   }
+
+  std::puts("\n-- the detector survives a reset (RTC memory on the board) ----------------");
+  {
+    // A run in progress is resumed; the reboot gap is not credited.
+    FakeBus bus; Detector d;
+    uint32_t t = 0;
+    for (; t <= 20 * MIN; t += S) sample(bus, 0x48, d, t, true);
+    const Saved v = save(d);
+    Detector fresh;
+    yes("an intact copy restores", restore(fresh, v, 500));
+    yes("...same count, run and engine time", fresh.have && fresh.count == d.count
+        && fresh.runMs == d.runMs && fresh.runEngineMs == d.runEngineMs && !fresh.stuck);
+    yes("...the clock restarts at the boot's millis()", fresh.lastOkMs == 500);
+    sample(bus, 0x48, fresh, 1500, true);
+    eq("...first poll after the boot credits 1 s, not the gap", fresh.runMs, d.runMs + 1000);
+  }
+  {
+    // A board that resets every 5 minutes, engine running, frozen value:
+    // without persistence it would never reach 30 min.
+    FakeBus bus;
+    Saved rtc{};
+    unsigned boots = 0; bool tripped = false;
+    for (; boots < 12 && !tripped; ++boots) {
+      Detector d;
+      restore(d, rtc, 0);
+      for (uint32_t t = 0; t < 5 * MIN; t += S) {
+        if (sample(bus, 0x48, d, t, true).step.event == Event::Tripped) { tripped = true; break; }
+        rtc = save(d);
+      }
+    }
+    yes("resetting every 5 min, it still trips", tripped);
+    eq("...in the 7th boot (30 engine-min watched)", boots, 7u);
+  }
+  {
+    // A stuck verdict outlives the reset, and the first reading after it is withheld.
+    FakeBus bus; Detector d;
+    uint32_t t = 0;
+    for (; t <= 31 * MIN; t += S) sample(bus, 0x48, d, t, true);
+    const Saved v = save(d);
+    Detector fresh;
+    yes("stuck copy restores as stuck", restore(fresh, v, 0) && fresh.stuck);
+    yes("...first reading after the reset withheld", std::isnan(sample(bus, 0x48, fresh, 1000, false).celsius));
+  }
+  {
+    // Power-on garbage, a torn copy, a copy from before the first reading.
+    Saved junk;
+    std::memset(&junk, 0xA5, sizeof(junk));
+    Detector d;
+    yes("random RTC memory is refused", !restore(d, junk, 0) && !d.have);
+    FakeBus bus; Detector live;
+    sample(bus, 0x48, live, 0, false);
+    sample(bus, 0x48, live, 1000, false);
+    Saved v = save(live);
+    v.runMs += 1;   // one field changed after the check was taken
+    yes("a copy whose check does not match is refused", !restore(d, v, 0) && !d.have);
+    Saved m = save(live);
+    m.magic ^= 1u;
+    yes("a wrong magic is refused", !restore(d, m, 0));
+    Detector none;
+    yes("nothing to keep before the first good reading", !restore(d, save(none), 0));
+  }
+
+  std::puts("\n-- what the estimators get -------------------------------------------------");
+  yes("live value wins",                         estimatorTemp(18.0f, 21.0f, false, 0) == 21.0f);
+  yes("failed reads: last live value for 60 s",  estimatorTemp(18.0f, NAN, false, 60 * S) == 18.0f);
+  yes("...NaN after 60 s (a dead sensor is not 18 C for ever)",
+      std::isnan(estimatorTemp(18.0f, NAN, false, 60 * S + 1)));
+  yes("stuck: NaN at once",                      std::isnan(estimatorTemp(19.625f, NAN, true, 0)));
+  yes("nothing live yet: NaN stays NaN",         std::isnan(estimatorTemp(NAN, NAN, false, 0)));
 
   std::puts("\n-- engine-running is the wire's ENGINE_RUNNING ----------------------------");
   yes("Cranking -> running",            engineRunning(car::State::Cranking));

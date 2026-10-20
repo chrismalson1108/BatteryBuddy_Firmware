@@ -35,8 +35,8 @@ TempSenseClass TempSense;   // the shared instance declared in TempSense.h
 
 namespace {
 
-// Register pointers (datasheet Table 6).
-constexpr uint8_t REG_TEMP = 0x00;
+// Register pointers (datasheet Table 6). Temp is tempstuck::kRegTemp, the one
+// tempstuck::sample() reads, so there is exactly one definition of it.
 constexpr uint8_t REG_CONF = 0x01;
 
 // Conf register bit masks
@@ -75,6 +75,14 @@ uint8_t convTimeCode(uint16_t ms) {
 
 uint32_t minutes(uint32_t ms) { return ms / 60000UL; }
 
+/* ---- the detector across a reset (TempStuck.h, "IT SURVIVES A RESET") ----- *
+ * RTC SLOW MEMORY, NOT .bss, like CrashReport's crumbs: a panic, a watchdog or
+ * a brownout reset leave it as it was; a power-on randomises it, and
+ * tempstuck::restore() refuses anything whose magic and check do not match.
+ * Written by poll() on the loop task once a second, read once by configure().
+ * -------------------------------------------------------------------------- */
+RTC_NOINIT_ATTR tempstuck::Saved g_saved;
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -82,7 +90,7 @@ uint32_t minutes(uint32_t ms) { return ms / 60000UL; }
 // ---------------------------------------------------------------------------
 
 bool TempSenseClass::readTempReg(uint16_t* reg) {
-  return dev_ != nullptr && i2creg::read16(Wire, addr_, REG_TEMP, reg);
+  return readRegister16(tempstuck::kRegTemp, reg);
 }
 
 bool TempSenseClass::readConf(uint8_t* conf) {
@@ -120,10 +128,23 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
     if (wrote) delay(convDelayMs());   // so the read below is a new conversion, not the frozen one
   }
 
+  // Pick up where the last boot left off: a freeze that outlives an ESP32
+  // reset is still a freeze. Before printStatus(), so the boot report says so.
+  const bool resumed = tempstuck::restore(det_, g_saved, millis());
+  stuck_ = det_.stuck;
+  if (resumed) {
+    char v[96];
+    snprintf(v, sizeof(v), "%s raw %d, unchanged %lu min before the reset",
+             stuck_ ? "STUCK over a reset -" : "resumed:", (int)det_.count,
+             (unsigned long)minutes(det_.runMs));
+    LOG.field("", "stuck detector", v);
+  }
+
   uint16_t reg = 0;
   online_ = readTempReg(&reg);
   printStatus();
-  Fault.set(FaultId::TempSense, !online_);
+  if (stuck_) reinit();   // still frozen after a reset that did not power it down: kick it now
+  Fault.set(FaultId::TempSense, !online_ || stuck_);
   return online_;
 }
 
@@ -252,7 +273,7 @@ bool TempSenseClass::writeConfigRegister(uint8_t value) {
   return writeConf(value);
 }
 
-bool TempSenseClass::readRegister16(uint8_t pointer, uint16_t* out) {
+bool TempSenseClass::readRegister16(uint8_t pointer, uint16_t* out) {   // also readTempReg()
   return dev_ != nullptr && i2creg::read16(Wire, addr_, pointer, out);
 }
 
@@ -317,7 +338,7 @@ void TempSenseClass::printHealth() {
         "min,", minutes(d.runEngineMs), "of it engine running; longest this boot",
         minutes(d.longestRunMs), "min");
   }
-  LOG("TempSense: stuck", stuck_ ? "YES - temperature withheld until the raw value moves" : "no",
+  LOG("TempSense: stuck", stuck_ ? "YES - withheld until 3 readings in a row move off it" : "no",
       " trips", d.trips, " recoveries", d.recoveries, " re-inits", reinits_);
   LOG("TempSense: limits - no change for", minutes(tempstuck::kEngineStuckMs),
       "min engine running, or", minutes(tempstuck::kAnyStuckMs), "min at any time");
@@ -342,6 +363,7 @@ void TempSenseClass::poll() {
   const tempstuck::Step&  s     = r.step;
   if (ok) ++readsOk_; else ++readsFailed_;
   stuck_ = det_.stuck;
+  g_saved = tempstuck::save(det_);   // a plain RAM store; survives a reset, not a power-on
 
   // Always logged, whatever `mon` says: these are rare and they are the
   // evidence for which failure this was.

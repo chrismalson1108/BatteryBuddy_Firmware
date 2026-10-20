@@ -48,7 +48,12 @@ bool readBytes(Bus& bus, uint8_t addr, uint8_t reg, uint8_t* out, size_t n) {
     bus.endTransmission(true);   // release the bus; the transfer is abandoned
     return false;
   }
-  if (bus.endTransmission(false) != 0) return false;   // NACK where the core reports it here
+  // A core that sends the pointer here (AVR-style, no bus mutex) reports its
+  // NACK here. arduino-esp32 2.0.17 defers the write to requestFrom() and
+  // returns non-zero only in slave mode or with no TX buffer (Wire never
+  // begun) - framework states its own early returns already mishandle, which
+  // no call from out here can repair. Unreachable on this board as wired.
+  if (bus.endTransmission(false) != 0) return false;
   const size_t got = bus.requestFrom(static_cast<uint16_t>(addr), n, true);
   if (got != n) {
     while (bus.available() > 0) bus.read();   // leave nothing for the next transfer to misread

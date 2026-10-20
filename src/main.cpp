@@ -160,6 +160,7 @@ static uint32_t        g_last_estimate_ms = 0;
 static uint32_t        g_window_started_ms = 0;
 static car::State      g_last_state = car::State::Unknown;
 static float           g_temp_c = NAN;       // refreshed ~1 Hz by the monitor poll
+static uint32_t        g_temp_live_ms = 0;   // when TempSense last gave a live value (tempstuck::estimatorTemp)
 static uint32_t        g_duty_mark_ms = 0;
 static bool            g_adc_parked = false;
 // The newest crank seq SOH has been evaluated for - see evaluateCrankForSoh.
@@ -1102,19 +1103,22 @@ void loop() {
   TempSense.poll();      // ~1 Hz sensor read + fault reporting; prints only when verbose
   {
     // The value poll() just fetched, not a second bus round trip. See
-    // TempSense::cachedCelsius. Kept at its last finite value rather than
-    // following a transient NaN: one dropped I2C read should not move the
+    // TempSense::cachedCelsius. Kept at its last live value through a short
+    // run of failed reads: one dropped I2C read should not move the
     // estimators' temperature.
     //
-    // WARNING: BUT NOT THROUGH A STUCK SENSOR (0.33.0). Holding the last finite
-    // value there meant holding the FROZEN value - board 441d644f733a's
-    // 19.625 C would have stayed the estimators' temperature through a 55 h
-    // drive-and-park cycle. Once TempSense declares it stuck they get NaN,
-    // which each of them already treats as "use 25 C" (socFromOcv, the Soc.h
-    // window, the learn step), rather than a number known to be wrong.
-    const float t = TempSense.cachedCelsius();
-    if (isfinite(t))            g_temp_c = t;     // cached for the estimators, see pollEstimators
-    else if (TempSense.stuck()) g_temp_c = NAN;
+    // WARNING: BUT NOT FOR EVER, AND NOT THROUGH A STUCK SENSOR (0.33.0). This
+    // used to hold the last finite value with no limit, which kept a FROZEN
+    // value - board 441d644f733a's 19.625 C would have stayed the estimators'
+    // temperature through a 55 h drive-and-park cycle, whether the freeze
+    // showed as a stuck reading or (after the I2cRegs.h fix) as reads that
+    // fail every time. Stuck: NaN at once. Failing: NaN after 60 s.
+    // tempstuck::estimatorTemp (host-tested); each estimator already treats NaN
+    // as "use 25 C" (socFromOcv, the Soc.h window, the learn step).
+    const float    t     = TempSense.cachedCelsius();
+    const uint32_t nowMs = millis();
+    if (isfinite(t)) g_temp_live_ms = nowMs;
+    g_temp_c = tempstuck::estimatorTemp(g_temp_c, t, TempSense.stuck(), nowMs - g_temp_live_ms);
   }
   // ⚠️ THE CURRENT ZERO'S TEMPERATURE CORRECTION, EVERY PASS, FROM THE CACHED
   // VALUE (W1-054, FW-06). This too lived under `mon`, and it is as

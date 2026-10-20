@@ -839,7 +839,11 @@ bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
   }
   zeroNow_ = Calib.currentZeroCounts();
 
-  if (isnan(Calib.currentZeroTempC()))
+  if (isnan(Calib.currentZeroTempC()) && TempSense.stuck())
+    LOG("  saved, but with no board temperature: the sensor ANSWERS but its reading",
+        "is held STUCK (`temp`, `temp conf`), so drift cannot be corrected later.",
+        "Re-zero once `temp` says stuck: no.");
+  else if (isnan(Calib.currentZeroTempC()))
     LOG("  saved, but with no usable board temperature - drift cannot be",
         "corrected later. Re-zero once the temp sensor is answering.");
   else
