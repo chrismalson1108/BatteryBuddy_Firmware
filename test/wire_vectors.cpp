@@ -226,6 +226,49 @@ int main() {
     int16_t t; std::memcpy(&t, b + 34, 2);
     eq("temp without kCflagTempValid packs 0, whatever temp_c holds", t, 0);
   }
+  {
+    // ⚠️ A NaN r_int IS NOT 0 OHMS. dipResistance() returns NaN when the amp
+    // clips at the 1200 A rail on both samples (device 441d644f733a, crank seq
+    // 80: i_at_vmin 1200.000122 A, kCflagCurrentClipped). That packed 0, and 0
+    // ohms reached Supabase as a measurement.
+    CrankMeta c; std::memset(&c, 0, sizeof c);
+    c.seq = 80; c.v_rest = 12.6f; c.v_min = 9.8f;
+    c.i_peak = 1200.000122f; c.i_at_vmin = 1200.000122f;
+    c.r_int = NAN; c.flags = kCflagCurrentClipped;
+    uint8_t b[SIZE_CRANK_RECORD];
+    packCrank(c, b);
+    uint32_t r; std::memcpy(&r, b + 28, 4);
+    eq("NaN r_int travels as 0xFFFFFFFF, not 0", r, 0xFFFFFFFFu);
+    eq("... which is kRintNotMeasured", r, kRintNotMeasured);
+    yes("bytes 28-31 are ff ff ff ff", hex(b, sizeof b).substr(56, 8) == "ffffffff");
+    c.r_int = INFINITY; packCrank(c, b); std::memcpy(&r, b + 28, 4);
+    eq("+inf r_int is not measured either", r, kRintNotMeasured);
+    c.r_int = -INFINITY; packCrank(c, b); std::memcpy(&r, b + 28, 4);
+    eq("-inf r_int is not measured either", r, kRintNotMeasured);
+    // The neighbours are untouched by the sentinel.
+    uint32_t dur; uint16_t cca;
+    std::memcpy(&dur, b + 24, 4); std::memcpy(&cca, b + 32, 2);
+    yes("duration (24) and cca_est (32) stay 0 beside it", dur == 0 && cca == 0);
+    // A real reading still packs as micro-ohms.
+    c.r_int = 0.009043f; packCrank(c, b); std::memcpy(&r, b + 28, 4);
+    eq("finite r_int 0.009043 -> 9043 uOhm", r, 9043u);
+    // A finite value can never land on (or wrap past) the sentinel.
+    c.r_int = -1e-6f; packCrank(c, b); std::memcpy(&r, b + 28, 4);
+    eq("-1e-6 ohm (a cast would give 0xFFFFFFFF) is not measured", r, kRintNotMeasured);
+    c.r_int = -0.001f; packCrank(c, b); std::memcpy(&r, b + 28, 4);
+    eq("negative r_int is not measured, not 4294.966 ohm", r, kRintNotMeasured);
+    c.r_int = 0.0f; packCrank(c, b); std::memcpy(&r, b + 28, 4);
+    eq("0 ohm is not measured", r, kRintNotMeasured);
+    c.r_int = 5000.0f; packCrank(c, b); std::memcpy(&r, b + 28, 4);
+    eq("5000 ohm saturates at 0xFFFFFFFE, does not wrap", r, 0xFFFFFFFEu);
+    // The sentinel is written before seal(): the frame's CRC still holds.
+    c.r_int = NAN; c.duration_ms = 0x11223344u; c.cca_est = 0x5566;
+    packCrank(c, b);
+    uint16_t crc; std::memcpy(&crc, b + SIZE_CRANK_RECORD - 2, 2);
+    eq("NaN-r_int frame's CRC is valid", crc, crc16_ccitt(b, SIZE_CRANK_RECORD - 2));
+    std::memcpy(&r, b + 28, 4); std::memcpy(&dur, b + 24, 4); std::memcpy(&cca, b + 32, 2);
+    yes("non-zero neighbours survive the sentinel", r == kRintNotMeasured && dur == 0x11223344u && cca == 0x5566);
+  }
 
   std::printf("\n-- DeviceInfo, 32 bytes, flashMb at byte 5 -------------------------\n");
   {

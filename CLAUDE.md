@@ -91,6 +91,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.31.0 (local build, espressif32 7.1.3) | 1,374,649 B | 87.4 % |
 | 0.31.1 (local build, espressif32 7.1.3) | 1,375,617 B | 87.5 % |
 | 0.31.2 (local build, espressif32 7.1.3) | 1,375,893 B | 87.5 % |
+| 0.32.0 (local build, espressif32 7.1.3) | 1,375,929 B | 87.5 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -223,7 +224,10 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.31.2** (2026-10-09: a battery swap also clears the board's SOH
+Current version: **0.32.0** (2026-10-20: a crank whose r_int is NaN - no usable dip dI or
+dV, e.g. the current amp clipped at the 1200 A rail - goes out as 0xFFFFFFFF,
+`kRintNotMeasured`, on CrankRecord bytes 28-31 instead of 0 ohms; the app must decode it
+to null). 0.31.2 (2026-10-09: a battery swap also clears the board's SOH
 estimate - the smoother and the published figure were the old battery's - and the
 boot-time SOH no longer comes from the old battery's last crank; the new battery's
 first Rin seed survives a power cut, including a clear and a seed saved together;
