@@ -1014,7 +1014,9 @@ void Ble::notifyTelemetry() {
   // through a 100 uOhm shunt. See Sampler::intervalMean.
   float mv = a.volts, ma = a.amps; uint32_t mn = 0;
   Sampler.intervalMean(&mv, &ma, &mn);
-  const float t = TempSense.readCelsius();
+  // The one published value (0.34.0): poll()'s median - no bus traffic, and the
+  // same number the log row and the crank record carry.
+  const float t = TempSense.cachedCelsius();
 
   // ⚠️ THE FLAGS COME FROM THE CAR CLASSIFIER, NOT FROM `volts > 13.2`. Both
   // ENGINE_RUNNING and CHARGING used to be derived from that one threshold, so

@@ -93,6 +93,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.31.2 (local build, espressif32 7.1.3) | 1,375,893 B | 87.5 % |
 | 0.32.0 (local build, espressif32 7.1.3) | 1,375,929 B | 87.5 % |
 | 0.33.0 (local build, espressif32 7.1.3) | 1,383,157 B | 87.9 % |
+| 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +2,612 B; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,385,769 B | 88.1 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -239,7 +240,18 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.33.0** (2026-10-20: a temperature that has not moved one
+Current version: **0.34.0** (in progress on `feat/accuracy-0.34`, one commit per
+accuracy-plan package; B1.8 FW-TEMP, 2026-10-20: one reader, one value - poll()
+publishes the median of the last 3 good counts as `cachedCelsius()`, and the
+crank record, log rows, telemetry and the zero stamp all take it instead of
+reading the sensor themselves; a crank gets TEMP_VALID only for a finite,
+not-stuck value at most 5 s old (`tempstuck::stampable`), so cranks from 0.34.0
+are capture revision 4; a read more than 2 C from both reads before it is a
+glitch that neither extends nor ends a stuck run; every 10 min Conf is read
+back, and SD = 1 or a Conf that is not the last value written holds the reading
+stuck at once (reason `conf`) and re-initialises the part; `temp` prints the
+reason. No wire change.)
+0.33.0 (2026-10-20: a temperature that has not moved one
 LSB for 30 min of engine running or 3 h at any time is withheld - NaN to every
 consumer, no TEMP_VALID on cranks, INT16_MIN in telemetry and log rows - until
 3 readings in a row move off it (held across resets in RTC memory), and

@@ -35,18 +35,20 @@ TempSenseClass TempSense;   // the shared instance declared in TempSense.h
 
 namespace {
 
-// Register pointers (datasheet Table 6). Temp is tempstuck::kRegTemp, the one
-// tempstuck::sample() reads, so there is exactly one definition of it.
-constexpr uint8_t REG_CONF = 0x01;
+// Register pointers (datasheet Table 6). Temp and Conf are tempstuck::kRegTemp
+// and kRegConf, the ones tempstuck::sample() / checkConf() read, so there is
+// exactly one definition of each.
+constexpr uint8_t REG_CONF = tempstuck::kRegConf;
 
-// Conf register bit masks
-constexpr uint8_t CONF_SD = 0x01;
-constexpr uint8_t CONF_CR = 0x60;   // R1:R0, bits 6:5
-constexpr uint8_t CONF_OS = 0x80;
+// Conf register bit masks - one definition, in TempStuck.h's p3t1755 block,
+// which the host suite tests (configOk).
+constexpr uint8_t CONF_SD = tempstuck::p3t1755::kConfSD;
+constexpr uint8_t CONF_CR = tempstuck::p3t1755::kConfCR;   // R1:R0, bits 6:5
+constexpr uint8_t CONF_OS = tempstuck::p3t1755::kConfOS;
 // Power-on Conf: continuous conversion, 55 ms, fault queue 2, comparator,
 // ALERT active low (the ALERT bits do nothing here - the pin is not wired).
 // This firmware never configures anything else, so it is what reinit() restores.
-constexpr uint8_t CONF_POR = 0x28;
+constexpr uint8_t CONF_POR = tempstuck::p3t1755::kConfPOR;
 
 const uint16_t kConvMs[4] = {28, 55, 110, 220};   // R1:R0 -> conversion time
 
@@ -98,7 +100,16 @@ bool TempSenseClass::readConf(uint8_t* conf) {
 }
 
 bool TempSenseClass::writeConf(uint8_t conf) {
-  return dev_ != nullptr && i2creg::write8(Wire, addr_, REG_CONF, conf);
+  const bool ok = dev_ != nullptr && i2creg::write8(Wire, addr_, REG_CONF, conf);
+  // What the Conf read-back compares against (plan C26). Only an ACKed write
+  // moves it: after a NACK nobody knows what the part holds, and the old
+  // expectation is the better guess.
+  if (ok) expectedConf_ = conf;
+  return ok;
+}
+
+bool TempSenseClass::configOk(uint8_t conf) const {
+  return tempstuck::p3t1755::configOk(conf, expectedConf_);
 }
 
 // ---------------------------------------------------------------------------
@@ -144,6 +155,7 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
   online_ = readTempReg(&reg);
   printStatus();
   if (stuck_) reinit();   // still frozen after a reset that did not power it down: kick it now
+  lastConfCheckMs_ = millis();   // the boot check above was the first look; next in kConfCheckMs
   Fault.set(FaultId::TempSense, !online_ || stuck_);
   return online_;
 }
@@ -331,7 +343,7 @@ void TempSenseClass::printHealth() {
   const tempstuck::Detector& d = det_;
   LOG("TempSense: reads ok", readsOk_, " failed", readsFailed_,
       " (a failed read is NaN, never the last value)");
-  if (d.have) {
+  if (d.have && d.count != tempstuck::kNoCount) {
     char v[16];
     snprintf(v, sizeof(v), "%.4f", d.count / 16.0f);
     LOG("TempSense: raw", d.count, "(", v, "C ) unchanged for", minutes(d.runMs),
@@ -339,9 +351,18 @@ void TempSenseClass::printHealth() {
         minutes(d.longestRunMs), "min");
   }
   LOG("TempSense: stuck", stuck_ ? "YES - withheld until 3 readings in a row move off it" : "no",
+      " reason", tempstuck::reasonName(stuck_ ? d.reason : tempstuck::Reason::None),
       " trips", d.trips, " recoveries", d.recoveries, " re-inits", reinits_);
   LOG("TempSense: limits - no change for", minutes(tempstuck::kEngineStuckMs),
       "min engine running, or", minutes(tempstuck::kAnyStuckMs), "min at any time");
+  LOG("TempSense: published value - median of the last 3 good reads; glitches ignored",
+      d.glitches, "(a read >", tempstuck::kSpikeC, "C from both reads before it)");
+  char seen[8];
+  if (lastConfSeen_ >= 0) snprintf(seen, sizeof(seen), "0x%02X", (unsigned)lastConfSeen_);
+  else                    snprintf(seen, sizeof(seen), "none");
+  LOG("TempSense: Conf check every", minutes(tempstuck::kConfCheckMs), "min - checks", confChecks_,
+      " read failed", confReadsFailed_, " tripped", confTrips_, " last seen", seen,
+      " expected", hexByte(expectedConf_));
 }
 
 void TempSenseClass::poll() {
@@ -355,28 +376,38 @@ void TempSenseClass::poll() {
   // not see - now fails it too instead of reading a stale stack buffer.
   // tempstuck::sample() is that read plus the detector, the same code the host
   // suite drives (test/tempstuck_vectors.cpp).
+  // 0.34.0: through the median filter (filt_), which also tells the detector
+  // which reads are glitches.
   const tempstuck::Reading r = (dev_ != nullptr)
-      ? tempstuck::sample(Wire, addr_, det_, now, engineRunning_)
+      ? tempstuck::sample(Wire, addr_, det_, filt_, now, engineRunning_)
       : tempstuck::Reading();
   const bool              ok    = r.readOk;
   const int16_t           count = r.count;
   const tempstuck::Step&  s     = r.step;
   if (ok) ++readsOk_; else ++readsFailed_;
   stuck_ = det_.stuck;
-  g_saved = tempstuck::save(det_);   // a plain RAM store; survives a reset, not a power-on
 
   // Always logged, whatever `mon` says: these are rare and they are the
   // evidence for which failure this was.
   if (s.event == tempstuck::Event::Tripped) {
     char v[16];
     snprintf(v, sizeof(v), "%.4f", tempstuck::celsiusFromReg(r.reg));
-    LOG("TempSense: STUCK - raw", count, "(", v, "C ) has not changed by one LSB for",
-        minutes(det_.runMs), "min (", minutes(det_.runEngineMs),
+    LOG("TempSense: STUCK (", tempstuck::reasonName(det_.reason), ") - raw", count, "(", v,
+        "C ) has not changed by one LSB for", minutes(det_.runMs), "min (", minutes(det_.runEngineMs),
         "with the engine running). Temperature withheld until it moves; re-initialising.");
   } else if (s.event == tempstuck::Event::Recovered) {
     LOG("TempSense: reading moving again - raw", count, "- temperature valid");
   }
   if (s.reinit) reinit();
+
+  // Conf read-back (0.34.0): a part that shut down, or lost its configuration,
+  // is caught within kConfCheckMs instead of after 30 min / 3 h of identical
+  // readings. Before the save and the publish, so a trip withholds THIS value.
+  if (dev_ != nullptr && now - lastConfCheckMs_ >= tempstuck::kConfCheckMs) {
+    lastConfCheckMs_ = now;
+    checkConf(now);
+  }
+  g_saved = tempstuck::save(det_);   // a plain RAM store; survives a reset, not a power-on
 
   if (ok != online_) {          // report either transition once
     online_ = ok;
@@ -386,7 +417,7 @@ void TempSenseClass::poll() {
   // not publish.
   Fault.set(FaultId::TempSense, !online_ || stuck_);
 
-  if (!s.valid) {               // failed read, or stuck - nothing to publish
+  if (!s.valid || stuck_) {     // failed read, or stuck - nothing to publish
     // WARNING: AND NOTHING TO REMEMBER. cachedCelsius() is now what the current
     // zero's drift correction is fed from loop(), in place of readCelsius() -
     // which returns NAN on a failed read and so falls back to the uncorrected
@@ -397,7 +428,10 @@ void TempSenseClass::poll() {
     return;
   }
 
+  // The window's median (0.34.0), NaN while it cannot say - a lone reading, or
+  // two that disagree by more than kSpikeC. Published like a failed read then.
   const float c = r.celsius;
+  if (isnan(c)) { lastC_ = NAN; return; }
   // WARNING: KEEP IT. poll() read this and threw it away, so every consumer had
   // to call readCelsius() - which was a ping() transaction plus a temp()
   // transaction - to get a number poll() had already fetched. loop() did that
@@ -407,7 +441,8 @@ void TempSenseClass::poll() {
   // portMAX_DELAY and each transaction has a ~50 ms timeout, so a wedged bus
   // blocks whichever task asks next - which can be the sampler, inside
   // finishCrank, under the watchdog.
-  lastC_ = c;
+  liveMs_ = now;   // the stamp first: see cachedAgeMs()
+  lastC_  = c;
   if (verbose_ && (isnan(lastLogC_) || fabsf(c - lastLogC_) >= kLogDeadbandC))
     printStatus();
 }
@@ -424,9 +459,41 @@ void TempSenseClass::printConfig() {
     return;
   }
   LOG("TempSense: Conf", hexByte(c), c == CONF_POR ? "(power-on default)" : "(NOT the power-on 0x28)");
+  LOG("TempSense:   last written        ", hexByte(expectedConf_), configOk(c)
+      ? "- read-back OK" : "- read-back FAILS the check (SD set, or not what was written)");
   LOG("TempSense:   SD shutdown        ", static_cast<bool>(c & CONF_SD),
       (c & CONF_SD) ? "<- NOT CONVERTING: the Temp register holds its last value. `temp reinit` restarts it"
                     : "(converting continuously)");
   LOG("TempSense:   conversion time ms ", kConvMs[(c & CONF_CR) >> 5]);
   LOG("TempSense:   OS one-shot        ", static_cast<bool>(c & CONF_OS));
+}
+
+// ---------------------------------------------------------------------------
+//  Conf read-back (0.34.0)
+// ---------------------------------------------------------------------------
+
+void TempSenseClass::checkConf(uint32_t now) {
+  ++confChecks_;
+  // tempstuck::checkConf is the host-tested decision (test/tempstuck_vectors.cpp).
+  const tempstuck::ConfCheck c = tempstuck::checkConf(Wire, addr_, expectedConf_, det_, now);
+  if (!c.readOk) {   // counted, and decides nothing: a failed read is not a verdict
+    ++confReadsFailed_;
+    return;
+  }
+  lastConfSeen_ = c.conf;
+  if (c.ok) return;
+
+  ++confTrips_;
+  stuck_ = true;
+  char was[8], want[8];
+  snprintf(was, sizeof(was), "0x%02X", c.conf);
+  snprintf(want, sizeof(want), "0x%02X", expectedConf_);
+  LOG("TempSense: STUCK ( conf ) - Conf read back", was, "( SD =", (unsigned)(c.conf & CONF_SD),
+      ") but", want, "was last written.", c.tripped
+      ? "Temperature withheld until 3 readings in a row move off it; re-initialising."
+      : "Already withheld; re-initialising, and the 3 moved readings start again.");
+  if (c.reinit) {
+    reinit();
+    delay(convDelayMs());   // so the next Temp read is a new conversion, not the frozen one
+  }
 }

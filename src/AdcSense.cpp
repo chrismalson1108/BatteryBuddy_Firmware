@@ -216,7 +216,7 @@ constexpr float kCsaGainVperV = 10.0f;
 //    Cranking and charging are therefore easy - 0.05% of 400 A is 0.2 A. What
 //    is hard is parasitic draw, because a 10 degC change since the last zero
 //    is 50 mA, which is the whole signal. ⚠️ THE FIX IS ON THIS BOARD ALREADY:
-//    record TempSense.readCelsius() when zeroCurrent() runs and correct by
+//    record TempSense.cachedCelsius() when zeroCurrent() runs and correct by
 //    5 mA/degC as the board drifts away from it. Without that, a parasitic
 //    reading is only trustworthy within a few degrees of the zero.
 //
@@ -789,7 +789,9 @@ void AdcSenseClass::updateZeroForTemp() {
   // default) or no stamp, the answer is the stored zero whatever the sensor
   // says.
   if (!zeroTempCorrectionOn()) { zeroNow_ = Calib.currentZeroCounts(); return; }
-  updateZeroForTempAt(TempSense.readCelsius());
+  // The one published value (0.34.0), as loop()'s refreshZeroForTemperature()
+  // already used: NaN falls back to the uncorrected zero.
+  updateZeroForTempAt(TempSense.cachedCelsius());
 }
 
 void AdcSenseClass::updateZeroForTempAt(float now) {
@@ -825,7 +827,11 @@ bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
     return false;
   }
   const int32_t zero = static_cast<int32_t>(sum / got);
-  const float   t    = TempSense.readCelsius();   // stamp it: the zero drifts
+  // Stamp it: the zero drifts. The one published value (0.34.0), and only a
+  // stampable one - finite, in range, not held stuck, at most 5 s old - else
+  // the zero is stored UNSTAMPED and no drift correction is ever made from it.
+  const float   tc   = TempSense.cachedCelsius();
+  const float   t    = tempstuck::stampable(tc, TempSense.stuck(), TempSense.cachedAgeMs()) ? tc : NAN;
 
   // Report what was measured BEFORE deciding whether to keep it, so a refusal
   // still tells the operator the number that caused it.

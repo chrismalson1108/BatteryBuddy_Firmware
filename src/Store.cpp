@@ -1260,7 +1260,9 @@ void StoreClass::setFlashHold(bool held) {
 bool StoreClass::buildRow(LogSample *out) const {
   const Aggregates a = Sampler.snapshot();
   if (!isfinite(a.volts)) return false;
-  const float t = TempSense.readCelsius();
+  // The one published value (0.34.0): poll()'s median, NaN on a failed read,
+  // while stuck, or while the window cannot say - never a fresh bus read here.
+  const float t = TempSense.cachedCelsius();
 
   LogSample &s = *out;
   s.epoch_s = epochNow();

@@ -23,6 +23,14 @@
 // A reading is published only while TempStuck.h says the sensor is still
 // measuring: a raw value that has not moved one LSB for 30 min of engine
 // running, or 3 h at any time, is withheld as NaN until it moves (0.33.0).
+//
+// ⚠️ ONE READER, ONE VALUE (0.34.0, TEM-3). poll() is the only code that reads
+// the Temp register for a consumer; it publishes the median of the last 3 good
+// counts as cachedCelsius(), and the crank record, every log row, every
+// telemetry push and the current zero's stamp all take that value. Before, each
+// read the sensor itself at its own moment, so one garbage transfer (the
+// field's 41.25 C) landed in whichever consumer happened to read it.
+// readCelsius() remains for the console's instant `read` only.
 
 #pragma once
 #include <Arduino.h>
@@ -49,7 +57,8 @@ class TempSenseClass {
   // ---- temperature -------------------------------------------------------
   // NAN if not configured, if the read fails at ANY phase (address or data),
   // or while the stuck-reading detector holds the sensor stuck - never a
-  // value the bus did not just deliver.
+  // value the bus did not just deliver. UNFILTERED, and a bus transaction:
+  // the console's instant read only. Every consumer uses cachedCelsius().
   float readCelsius();
 
   /**
@@ -63,8 +72,20 @@ class TempSenseClass {
    * NAN before the first successful poll, whenever the most recent poll's
    * read failed, and while the reading is held stuck - never a stale reading
    * from before it dropped.
+   *
+   * Since 0.34.0 it is the MEDIAN of the last 3 good counts
+   * (tempstuck::Filter), and NAN too while the window cannot say (a lone
+   * reading, or two that disagree by more than kSpikeC).
    */
   float cachedCelsius() const { return lastC_; }
+  /**
+   * How long ago poll() published the current cachedCelsius(), in ms.
+   * Meaningful only while cachedCelsius() is finite. Read on other tasks: the
+   * stamp is stored BEFORE the value, so a reader that races poll() can see an
+   * older value with a newer stamp (at most one poll period off), never a new
+   * value with an old stamp.
+   */
+  uint32_t cachedAgeMs() const { return millis() - liveMs_; }
   float readFahrenheit();    // NAN likewise
   int16_t readRaw();         // sign-extended 12-bit count, 1 LSB = 0.0625 C; INT16_MIN on a failed read
 
@@ -77,11 +98,16 @@ class TempSenseClass {
   // live::kRawTempStuck. Written by poll() (and configure()) on the loop task
   // only. The detector behind it survives an ESP32 reset in RTC memory.
   bool stuck() const { return stuck_; }
+  // Why stuck() is true: none / engine-30min / any-3h / conf (`temp` prints it).
+  tempstuck::Reason stuckReason() const { return det_.reason; }
   // Rewrite the power-on Conf (0x28: continuous, 55 ms, SD = 0, OS = 0) and
   // read it back. poll() calls it on a trip and every 10 min while stuck;
   // `temp reinit` on the console calls it by hand. True when the write landed
   // and the read-back shows the part converting.
   bool reinit();
+  // Does this Conf byte say the part is configured as last written? Per part
+  // (tempstuck::p3t1755::configOk) - a TMP1075 lays its Conf out differently.
+  bool configOk(uint8_t conf) const;
 
   // ---- conversion / power (Conf register bits R1:R0, SD, OS) ------------
   // Each returns false, and writes nothing, if its read of Conf failed.
@@ -116,17 +142,30 @@ class TempSenseClass {
   void printStatus();        // the ---- separated debug block, unconditional
   void printHealth();        // read counters + the stuck detector (`temp`)
   void printConfig();        // decode the Conf register, SD bit first (`temp conf`)
+                             // and whether it passes configOk()
 
  private:
   P3T1755* dev_    = nullptr;
   uint8_t  addr_   = 0;
   bool     online_ = false;
   float    lastLogC_ = NAN;   // last temperature printStatus() reported
-  float    lastC_    = NAN;   // last value poll() fetched - see cachedCelsius()
+  // Both read by other tasks (finishCrank, BLE, Store, AdcSense); one 32-bit
+  // store each, written only by poll() - see cachedAgeMs() for the order.
+  volatile float    lastC_  = NAN;   // what poll() published - see cachedCelsius()
+  volatile uint32_t liveMs_ = 0;     // when it did - see cachedAgeMs()
   uint32_t lastPollMs_ = 0;   // poll() rate-limit clock
   bool     verbose_ = true;   // print on change - see setVerbose()
 
   tempstuck::Detector det_;   // poll() and configure() only (loop task)
+  tempstuck::Filter   filt_;  // poll() only: the last 3 good counts
+  // Conf read-back (0.34.0). expectedConf_ follows every ACKed write, so a
+  // deliberate setConversionTime() is not mistaken for a fault (plan C26).
+  uint8_t  expectedConf_    = tempstuck::p3t1755::kConfPOR;
+  uint32_t lastConfCheckMs_ = 0;
+  uint32_t confChecks_      = 0;   // read-backs attempted
+  uint32_t confReadsFailed_ = 0;   // ...whose read failed (counted; decides nothing)
+  uint32_t confTrips_       = 0;   // ...that found SD = 1 or a changed Conf
+  int16_t  lastConfSeen_    = -1;  // the last Conf read back, -1 before the first
   // WARNING: A SEPARATE FLAG, NOT det_.stuck, BECAUSE readCelsius() RUNS ON OTHER
   // TASKS (the sampler's finishCrank, BLE telemetry, Store). One byte, written
   // only by poll(), read in one load - atomic on Xtensa, like Live.h's words.
@@ -138,8 +177,9 @@ class TempSenseClass {
 
   bool readTempReg(uint16_t* reg);   // checked: pointer 0, two bytes
   bool readConf(uint8_t* conf);      // checked: pointer 1, one byte
-  bool writeConf(uint8_t conf);      // true when ACKed
+  bool writeConf(uint8_t conf);      // true when ACKed; then expectedConf_ = conf
   uint16_t convDelayMs();            // wait for one conversion, from the R1:R0 bits
+  void checkConf(uint32_t now);      // poll(), every tempstuck::kConfCheckMs
 };
 
 extern TempSenseClass TempSense;   // the one shared instance

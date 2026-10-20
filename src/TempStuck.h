@@ -57,6 +57,19 @@
 // out a few failed reads on the last live value, but not a sensor whose reads
 // keep failing (mechanism (b) after the I2cRegs.h fix) - that goes to NaN
 // after kEstimatorHoldMs, as a stuck one does at once.
+//
+// 0.34.0 (TEM-3): ONE GARBAGE TRANSFER NO LONGER REACHES WHOEVER READ IT.
+// Five consumers used to read the temperature at five different moments (the
+// cached 1 Hz value, a fresh blocking read in the crank, each log row, each
+// telemetry push, the zero stamp), so the field's single 41.25 C landed in
+// whichever one happened to read then. Now poll() is the only reader and
+// publishes the MEDIAN OF THE LAST 3 GOOD COUNTS (Filter, below), and every
+// consumer takes that one value. A count more than kSpikeC from both of the two
+// counts before it is a GLITCH for the detector: it neither extends nor ends a
+// run, and it is not a step towards recovery. And every kConfCheckMs poll()
+// reads Conf back; a part that has shut down (SD = 1) or lost the configuration
+// last written is held stuck at once (Reason::Conf), re-initialised, and must
+// then move off its value kRecoverReads times like any other stuck reading.
 
 #pragma once
 #include <math.h>
@@ -89,6 +102,25 @@ inline float celsiusFromReg(uint16_t reg) { return static_cast<int16_t>(reg) / 2
 
 enum class Event : uint8_t { None = 0, Tripped = 1, Recovered = 2 };
 
+/**
+ * Why the reading is held stuck - the console's `temp` prints it. The values
+ * are stored in Saved::reason across a reset: append only.
+ */
+enum class Reason : uint8_t {
+  None      = 0,   // not stuck
+  Engine30  = 1,   // one value for > kEngineStuckMs of engine running
+  Any3h     = 2,   // one value for > kAnyStuckMs at any time
+  Conf      = 3,   // Conf read back with SD = 1, or not what was last written
+};
+inline const char* reasonName(Reason r) {
+  switch (r) {
+    case Reason::Engine30: return "engine-30min";
+    case Reason::Any3h:    return "any-3h";
+    case Reason::Conf:     return "conf";
+    default:               return "none";
+  }
+}
+
 struct Step {
   bool  valid  = false;         // the reading may be published
   Event event  = Event::None;   // an edge, for the log
@@ -104,7 +136,9 @@ struct Detector {
   bool     stuck         = false;   // latched until kRecoverReads readings move off `count`
   uint8_t  recoverStreak = 0;       // consecutive good readings != count while stuck
   uint32_t sinceReinitMs = 0;       // watched time since the last re-init request
+  Reason   reason        = Reason::None;   // why `stuck` (None while live)
   // For the console only; nothing decides on these.
+  uint32_t glitches      = 0;       // counts ignored as glitches (0.34.0)
   uint32_t trips         = 0;
   uint32_t recoveries    = 0;
   uint32_t longestRunMs  = 0;
@@ -127,9 +161,19 @@ inline void startRun(Detector& d, int16_t count, uint32_t nowMs) {
   d.stuck         = false;
   d.recoverStreak = 0;
   d.sinceReinitMs = 0;
+  d.reason        = Reason::None;
 }
 
-inline Step update(Detector& d, bool readOk, int16_t count, uint32_t nowMs, bool engineRunning) {
+/**
+ * `glitch` (0.34.0, from Filter::isGlitch): this good read is more than
+ * kSpikeC from both reads before it. It NEITHER EXTENDS NOR ENDS a run - no
+ * time is credited, the run's value is kept, and while stuck it neither counts
+ * towards recovery nor resets the streak. Without it, a frozen register that
+ * glitched once every few minutes would restart its run each time and never
+ * trip, and one spurious transfer would be a step out of a stuck latch.
+ */
+inline Step update(Detector& d, bool readOk, int16_t count, uint32_t nowMs, bool engineRunning,
+                   bool glitch = false) {
   Step s;
   if (!readOk) return s;   // valid = false
 
@@ -141,6 +185,13 @@ inline Step update(Detector& d, bool readOk, int16_t count, uint32_t nowMs, bool
 
   uint32_t dt = nowMs - d.lastOkMs;   // wrap-safe for any gap under 49 days
   if (dt > kMaxCreditGapMs) dt = kMaxCreditGapMs;
+
+  if (glitch) {
+    ++d.glitches;
+    d.lastOkMs = nowMs;      // the interval is consumed, not credited
+    s.valid = !d.stuck;      // the sensor is live; the caller publishes its median, not this count
+    return s;
+  }
 
   if (d.stuck) {
     if (count != d.count) {
@@ -179,6 +230,7 @@ inline Step update(Detector& d, bool readOk, int16_t count, uint32_t nowMs, bool
 
   if (d.runMs > kAnyStuckMs || d.runEngineMs > kEngineStuckMs) {
     d.stuck = true;
+    d.reason = (d.runEngineMs > kEngineStuckMs) ? Reason::Engine30 : Reason::Any3h;
     d.recoverStreak = 0;
     d.sinceReinitMs = 0;
     ++d.trips;
@@ -188,6 +240,35 @@ inline Step update(Detector& d, bool readOk, int16_t count, uint32_t nowMs, bool
   }
   s.valid = true;
   return s;
+}
+
+/** A count no 12-bit P3T1755 reading can be: "no value to move off yet". */
+constexpr int16_t kNoCount = INT16_MIN;
+
+/**
+ * The part failed its Conf check (p3t1755::configOk, every kConfCheckMs): held
+ * stuck AT ONCE, reason Conf, and - like any stuck reading - live again only
+ * after kRecoverReads consecutive non-glitch reads that differ from the value
+ * it was holding. With no reading yet this boot there is no value to hold, so
+ * the run is kNoCount, which every real count moves off. Already stuck: the
+ * streak restarts (the moved reads must come after this re-init) and the
+ * original reason is kept. True for a new trip.
+ */
+inline bool tripConf(Detector& d, uint32_t nowMs) {
+  d.recoverStreak = 0;
+  d.sinceReinitMs = 0;
+  if (d.stuck) return false;
+  if (!d.have) {
+    d.have        = true;
+    d.count       = kNoCount;
+    d.lastOkMs    = nowMs;
+    d.runMs       = 0;
+    d.runEngineMs = 0;
+  }
+  d.stuck  = true;
+  d.reason = Reason::Conf;
+  ++d.trips;
+  return true;
 }
 
 /* ---- across a reset ------------------------------------------------------ *
@@ -202,7 +283,8 @@ struct Saved {
   uint32_t magic;
   int16_t  count;
   uint8_t  stuck;
-  uint8_t  pad;
+  uint8_t  reason;   // Reason, 0.34.0 (was `pad`, always 0). NOT in savedCheck, so
+                     // a 0.33.0 copy still restores and 0.33.0 reads a 0.34.0 one
   uint32_t runMs;
   uint32_t runEngineMs;
   uint32_t check;
@@ -224,7 +306,7 @@ inline Saved save(const Detector& d) {
   v.magic       = d.have ? kSavedMagic : 0u;
   v.count       = d.count;
   v.stuck       = d.stuck ? 1 : 0;
-  v.pad         = 0;
+  v.reason      = d.stuck ? static_cast<uint8_t>(d.reason) : 0;
   v.runMs       = d.runMs;
   v.runEngineMs = d.runEngineMs;
   v.check       = savedCheck(v);
@@ -249,6 +331,11 @@ inline bool restore(Detector& d, const Saved& v, uint32_t nowMs) {
   d.runEngineMs  = v.runEngineMs;
   d.stuck        = v.stuck != 0;
   d.longestRunMs = v.runMs;
+  if (d.stuck) {
+    // A 0.33.0 copy has 0 here (it was padding); say which rule it must have been.
+    d.reason = (v.reason >= 1 && v.reason <= 3) ? static_cast<Reason>(v.reason)
+             : (v.runEngineMs > kEngineStuckMs) ? Reason::Engine30 : Reason::Any3h;
+  }
   return true;
 }
 
@@ -266,6 +353,131 @@ inline float estimatorTemp(float held, float live, bool stuck, uint32_t msSinceL
   return held;
 }
 
+/* ---- one temperature for every consumer (0.34.0, TEM-3) ------------------- *
+ * THE THRESHOLD, FROM THE DATA: over every valid 733a row 10-60 s apart, the
+ * largest two-sided natural spike (a row above or below BOTH neighbours) is
+ * 1.43 C, and at 1 Hz real changes are smaller still (the steepest heat soak,
+ * +20.9 C in 18 min, is 0.02 C/s). The field's garbage transfer was +21.5 C.
+ * MEDIAN-OF-3 NEVER INVENTS A VALUE: what it publishes is one of the counts the
+ * part delivered. It removes an isolated spike, lags a monotone ramp by one
+ * poll (1 s), and passes a real step on its second reading. Two or more
+ * consecutive identical bad reads DO get through (they are the median then) -
+ * test/tempstuck_vectors.cpp pins exactly what a 3-read burst publishes.
+ * -------------------------------------------------------------------------- */
+constexpr float    kSpikeC         = 2.0f;
+constexpr int16_t  kSpikeCounts    = 32;      // kSpikeC on the 0.0625 C grid
+static_assert(kSpikeCounts == static_cast<int16_t>(kSpikeC * 16.0f), "kSpikeCounts is kSpikeC in counts");
+constexpr uint32_t kFilterMaxAgeMs = 5000UL;  // a count older than 5 poll periods leaves the window
+constexpr uint32_t kStampMaxAgeMs  = 5000UL;  // a crank or a zero takes a cached value at most this old
+constexpr uint32_t kConfCheckMs    = kReinitRetryMs;   // Conf read-back cadence: 10 min
+
+inline float celsiusFromCount(int16_t count) { return count / 16.0f; }
+
+/** The last 3 good counts, oldest first, with when each arrived. */
+struct Filter {
+  int16_t  count[3] = {0, 0, 0};
+  uint32_t ms[3]    = {0, 0, 0};
+  uint8_t  n        = 0;
+};
+
+inline int absDiff(int16_t a, int16_t b) {
+  const int d = static_cast<int>(a) - static_cast<int>(b);
+  return d < 0 ? -d : d;
+}
+
+/**
+ * Drop counts older than kFilterMaxAgeMs: after an outage the first reading
+ * back is not a median with values from minutes ago.
+ */
+inline void expire(Filter& f, uint32_t nowMs) {
+  uint8_t drop = 0;
+  while (drop < f.n && nowMs - f.ms[drop] > kFilterMaxAgeMs) ++drop;
+  if (drop == 0) return;
+  for (uint8_t i = drop; i < f.n; ++i) { f.count[i - drop] = f.count[i]; f.ms[i - drop] = f.ms[i]; }
+  f.n = static_cast<uint8_t>(f.n - drop);
+}
+
+/**
+ * More than kSpikeC from BOTH of the two counts before it - the only
+ * neighbours known when it arrives. Never with fewer than two to compare.
+ */
+inline bool isGlitch(const Filter& f, int16_t count) {
+  if (f.n < 2) return false;
+  return absDiff(count, f.count[f.n - 2]) > kSpikeCounts
+      && absDiff(count, f.count[f.n - 1]) > kSpikeCounts;
+}
+
+inline void push(Filter& f, int16_t count, uint32_t nowMs) {
+  if (f.n == 3) {
+    f.count[0] = f.count[1]; f.ms[0] = f.ms[1];
+    f.count[1] = f.count[2]; f.ms[1] = f.ms[2];
+    f.n = 2;
+  }
+  f.count[f.n] = count;
+  f.ms[f.n]    = nowMs;
+  ++f.n;
+}
+
+/**
+ * What the window publishes: the median of 3; of 2, the newer only when they
+ * agree within kSpikeC (either could be the spike otherwise); of 1, nothing -
+ * a lone reading is not a median. False means publish NaN.
+ */
+inline bool median(const Filter& f, int16_t* out) {
+  if (f.n == 3) {
+    const int16_t a = f.count[0], b = f.count[1], c = f.count[2];
+    *out = (a < b) ? ((b < c) ? b : (a < c ? c : a))
+                   : ((a < c) ? a : (b < c ? c : b));
+    return true;
+  }
+  if (f.n == 2 && absDiff(f.count[0], f.count[1]) <= kSpikeCounts) {
+    *out = f.count[1];
+    return true;
+  }
+  return false;
+}
+
+/**
+ * May a crank record or a current zero be stamped with this cached value?
+ * Finite, not held stuck, in a range a car can be in, and no older than
+ * kStampMaxAgeMs - poll() runs on the loop task, and a loop held up for
+ * seconds leaves cachedCelsius() holding what it last fetched.
+ */
+inline bool stampable(float c, bool stuck, uint32_t ageMs) {
+  return isfinite(c) && !stuck && ageMs <= kStampMaxAgeMs && c > -45.0f && c < 130.0f;
+}
+
+/* ---- per part: is the sensor configured as it was told to be? ------------ *
+ * Behind a per-part function because a TMP1075 swap is planned (hardware repo
+ * V2-CHANGE-LIST.md:91) and its Conf register is laid out differently.
+ * P3T1755 datasheet Rev 1.3, section 7.5: Conf (pointer 0x01), POR 0x28 =
+ * continuous, 55 ms, fault queue 2, comparator, ALERT active low.
+ *   bit 7  6  5  4  3  2   1  0
+ *       OS R1 R0 F1 F0 POL TM SD
+ * -------------------------------------------------------------------------- */
+namespace p3t1755 {
+constexpr uint8_t kConfSD   = 0x01;
+constexpr uint8_t kConfTM   = 0x02;
+constexpr uint8_t kConfPOL  = 0x04;
+constexpr uint8_t kConfF    = 0x18;
+constexpr uint8_t kConfCR   = 0x60;
+constexpr uint8_t kConfOS   = 0x80;
+constexpr uint8_t kConfPOR  = 0x28;
+// OS is write-to-trigger, not configuration, so it is not compared.
+constexpr uint8_t kConfCheckMask = kConfSD | kConfTM | kConfPOL | kConfF | kConfCR;
+
+/**
+ * Conf as read back, against the last value written (plan amendment C26: not
+ * against 0x28, so a deliberate setConversionTime() is not a fault). SD = 1
+ * ALONE fails it, even if SD was written: a part that is not converting holds
+ * its last Temp for ever, which is exactly what a stuck reading is.
+ */
+inline bool configOk(uint8_t readBack, uint8_t expected) {
+  if (readBack & kConfSD) return false;
+  return ((readBack ^ expected) & kConfCheckMask) == 0;
+}
+}  // namespace p3t1755
+
 constexpr uint8_t kRegTemp = 0x00;   // P3T1755 Temp register pointer
 
 /** One poll's worth: what the bus said, and what may be published. */
@@ -273,7 +485,9 @@ struct Reading {
   bool     readOk  = false;   // both bytes arrived
   uint16_t reg     = 0;       // the Temp register - meaningful only if readOk
   int16_t  count   = 0;       // its 12-bit count
-  float    celsius = NAN;     // PUBLISHABLE value: NaN unless readOk and live
+  bool     glitch  = false;   // Filter::isGlitch (filtered sample() only)
+  float    celsius = NAN;     // PUBLISHABLE value: NaN unless readOk and live; the
+                              // window's median in the filtered sample()
   Step     step;
 };
 
@@ -291,6 +505,59 @@ Reading sample(Bus& bus, uint8_t addr, Detector& d, uint32_t nowMs, bool engineR
   r.step    = update(d, r.readOk, r.count, nowMs, engineRunning);
   r.celsius = r.step.valid ? celsiusFromReg(r.reg) : NAN;
   return r;
+}
+
+/**
+ * THE path TempSense::poll() takes since 0.34.0: the same checked read and
+ * detector, with the median filter between them. A good count is judged
+ * against the window (glitch or not) and then joins it; a failed read joins
+ * nothing. The published value is the window's median, and only while the
+ * detector says the sensor is live. The 0.33.0 overload above is the same
+ * path without the filter; its vectors still pin the detector on its own.
+ */
+template <class Bus>
+Reading sample(Bus& bus, uint8_t addr, Detector& d, Filter& f, uint32_t nowMs, bool engineRunning) {
+  Reading r;
+  r.readOk = i2creg::read16(bus, addr, kRegTemp, &r.reg);
+  r.count  = countFromReg(r.reg);
+  expire(f, nowMs);
+  if (r.readOk) {
+    r.glitch = isGlitch(f, r.count);
+    push(f, r.count, nowMs);
+  }
+  r.step = update(d, r.readOk, r.count, nowMs, engineRunning, r.glitch);
+  int16_t m = 0;
+  r.celsius = (r.step.valid && median(f, &m)) ? celsiusFromCount(m) : NAN;
+  return r;
+}
+
+constexpr uint8_t kRegConf = 0x01;   // P3T1755 Conf register pointer
+
+/** One Conf read-back: what the bus said and what to do about it. */
+struct ConfCheck {
+  bool    readOk  = false;   // the byte arrived; false = counted by the caller, decides nothing
+  uint8_t conf    = 0;       // meaningful only if readOk
+  bool    ok      = true;    // p3t1755::configOk(conf, expected)
+  bool    tripped = false;   // a NEW stuck latch (tripConf), reason Conf
+  bool    reinit  = false;   // re-initialise the part now (write 0x28, wait a conversion)
+};
+
+/**
+ * THE Conf read-back TempSense::poll() runs every kConfCheckMs, templated over
+ * the bus like sample(). A failed read decides nothing. A Conf with SD = 1, or
+ * not what was last written, holds the reading stuck at once and asks for a
+ * re-init; the moved reads that end it must come after.
+ */
+template <class Bus>
+ConfCheck checkConf(Bus& bus, uint8_t addr, uint8_t expected, Detector& d, uint32_t nowMs) {
+  ConfCheck c;
+  c.readOk = i2creg::read8(bus, addr, kRegConf, &c.conf);
+  if (!c.readOk) return c;
+  c.ok = p3t1755::configOk(c.conf, expected);
+  if (c.ok) return c;
+  c.tripped = tripConf(d, nowMs);
+  c.reinit  = true;
+  return c;
 }
 
 }  // namespace tempstuck

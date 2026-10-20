@@ -371,11 +371,18 @@ void finishCrank() {
                      : 0;
 
   crash::samplerPhase(crash::SP_CrankTemp);
-  // NaN - so no TEMP_VALID - for a failed read at either phase AND while the
-  // sensor is held stuck (TempStuck.h, 0.33.0): before that a frozen 19.625 C
-  // went out on every crank of a 55 h freeze flagged valid.
-  const float t = TempSense.readCelsius();
-  if (isfinite(t) && t > -45.0f && t < 130.0f) {
+  // ⚠️ THE CACHED MEDIAN, NOT A FRESH READ (0.34.0, TEM-3). This was a blocking
+  // readCelsius() on the sampler task, so one garbage transfer - the field's
+  // 41.25 C - went straight into whichever crank read it, and a wedged bus
+  // blocked the sampler under the watchdog. Now it is the value poll() publishes
+  // to every consumer (median of the last 3 good reads), and TEMP_VALID needs
+  // it finite, in range, not held stuck (0.33.0: a frozen 19.625 C went out on
+  // every crank of a 55 h freeze flagged valid) and no more than
+  // tempstuck::kStampMaxAgeMs (5 s) old. This changes the crank temperature
+  // source, so cranks from 0.34.0 on are capture revision 4 (plan section 4.3).
+  const float    t     = TempSense.cachedCelsius();
+  const uint32_t t_age = TempSense.cachedAgeMs();
+  if (tempstuck::stampable(t, TempSense.stuck(), t_age)) {
     g_live.temp_c = t;
     g_live.flags |= kCflagTempValid;
   }

@@ -262,9 +262,12 @@ int main() {
   boolv("SP_Accumulate after it, before the arithmetic",         before(task, "AdcSense.sampleNoWait()", "crash::samplerPhase(crash::SP_Accumulate);")
         && before(task, "crash::samplerPhase(crash::SP_Accumulate);", "portENTER_CRITICAL(&g_mux);"));
   boolv("SP_Top at the head of the pass",                        before(task, "crash::samplerPhase(crash::SP_Top);", "if (!g_want_run)"));
-  boolv("finishCrank: SP_FinishCrank first, SP_CrankTemp before readCelsius, SP_SaveCrank before Store.saveCrank",
+  // 0.34.0 (TEM-3) replaces "SP_CrankTemp before readCelsius": the crank no
+  // longer reads the sensor at all - it takes the cached median, gated by
+  // tempstuck::stampable (finite, in range, not stuck, <= 5 s old).
+  boolv("finishCrank: SP_FinishCrank first, SP_CrankTemp before cachedCelsius, SP_SaveCrank before Store.saveCrank",
         fin.find("crash::samplerPhase(crash::SP_FinishCrank);") < fin.find("closeBucket();")
-        && before(fin, "crash::samplerPhase(crash::SP_CrankTemp);", "TempSense.readCelsius()")
+        && before(fin, "crash::samplerPhase(crash::SP_CrankTemp);", "TempSense.cachedCelsius()")
         && before(fin, "crash::samplerPhase(crash::SP_SaveCrank);", "Store.saveCrank("));
   // finishCrank ends on SP_FinishCrank (restored after SaveCrank) and returns
   // early from the gate, so the caller restores SP_Accumulate for the rest of
@@ -463,8 +466,9 @@ int main() {
     boolv("src/TempSense.cpp readable", !ts.empty());
     boolv("TempSense.cpp never calls the library's unchecked reads (read_r16/read_r8/temp()/bit_op8)",
           !has(ts, "->read_r16(") && !has(ts, "->read_r8(") && !has(ts, "->temp()") && !has(ts, "->bit_op8("));
-    boolv("poll() reads through tempstuck::sample() (the host-tested path)",
-          has(functionBody(ts, "void TempSenseClass::poll() {"), "tempstuck::sample(Wire, addr_, det_, now, engineRunning_)"));
+    // 0.34.0: the filtered overload (median of 3 + glitch-aware detector).
+    boolv("poll() reads through the filtered tempstuck::sample() (the host-tested path)",
+          has(functionBody(ts, "void TempSenseClass::poll() {"), "tempstuck::sample(Wire, addr_, det_, filt_, now, engineRunning_)"));
     boolv("readCelsius() is NaN while stuck",
           has(functionBody(ts, "float TempSenseClass::readCelsius() {"), "if (stuck_)"));
     boolv("the fault follows a stuck reading as well as a missing one (poll and boot)",
@@ -477,6 +481,73 @@ int main() {
     boolv("`temp conf` reaches printConfig() and `temp reinit` reaches reinit()",
           has(con, "if (is(arg, \"conf\"))   { TempSense.printConfig(); return; }")
           && has(con, "if (is(arg, \"reinit\")) { TempSense.reinit();"));
+  }
+
+  /* --------------------------------------------------------------------------
+   * 0.34.0 (TEM-3): one reader, one value. Every consumer takes poll()'s cached
+   * median; nothing but the console reads the sensor itself.
+   * ------------------------------------------------------------------------ */
+  std::puts("\n-- 0.34.0: every consumer takes TempSense.cachedCelsius(), none reads the sensor --");
+  {
+    const std::string store = readAll("src/Store.cpp");
+    const std::string ble   = readAll("lib/Ble/src/Ble.cpp");
+    const std::string adc   = readAll("src/AdcSense.cpp");
+    const std::string ts    = readAll("src/TempSense.cpp");
+    const std::string con   = readAll("src/Console.cpp");
+    boolv("src/Store.cpp, lib/Ble/src/Ble.cpp, src/AdcSense.cpp readable",
+          !store.empty() && !ble.empty() && !adc.empty());
+    const std::string row  = functionBody(store, "bool StoreClass::buildRow(LogSample *out) const {");
+    const std::string tele = functionBody(ble, "void Ble::notifyTelemetry() {");
+    const std::string zero = functionBody(adc, "bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {");
+    const std::string drift = functionBody(adc, "void AdcSenseClass::updateZeroForTemp() {");
+    boolv("finishCrank, buildRow, notifyTelemetry, zeroCurrent and updateZeroForTemp found",
+          !fin.empty() && !row.empty() && !tele.empty() && !zero.empty() && !drift.empty());
+    boolv("finishCrank calls cachedCelsius and never readCelsius",
+          has(fin, "TempSense.cachedCelsius()") && !has(fin, "TempSense.readCelsius("));
+    boolv("...TEMP_VALID only through tempstuck::stampable(t, TempSense.stuck(), t_age)",
+          has(fin, "const uint32_t t_age = TempSense.cachedAgeMs();")
+          && before(fin, "if (tempstuck::stampable(t, TempSense.stuck(), t_age)) {", "g_live.flags |= kCflagTempValid;")
+          && count(fin, "kCflagTempValid") == 1);
+    boolv("buildRow calls cachedCelsius and never readCelsius",
+          has(row, "TempSense.cachedCelsius()") && !has(row, "TempSense.readCelsius("));
+    boolv("notifyTelemetry calls cachedCelsius and never readCelsius",
+          has(tele, "TempSense.cachedCelsius()") && !has(tele, "TempSense.readCelsius("));
+    boolv("zeroCurrent stamps with cachedCelsius through stampable(), never readCelsius",
+          has(zero, "TempSense.cachedCelsius()") && !has(zero, "TempSense.readCelsius(")
+          && has(zero, "tempstuck::stampable(tc, TempSense.stuck(), TempSense.cachedAgeMs()) ? tc : NAN"));
+    boolv("updateZeroForTemp (the drift correction) uses cachedCelsius, never readCelsius",
+          has(drift, "TempSense.cachedCelsius()") && !has(drift, "TempSense.readCelsius("));
+    // The whole tree: readCelsius() is called only by the console's instant read.
+    const char* files[] = { "src/main.cpp", "src/Sampler.cpp", "src/Store.cpp", "src/AdcSense.cpp",
+                            "src/SocStore.cpp", "src/BootLog.cpp", "src/Calib.cpp", "lib/Ble/src/Ble.cpp" };
+    bool noneElse = true;
+    for (const char* f : files) noneElse = noneElse && !has(readAll(f), "TempSense.readCelsius(");
+    boolv("no readCelsius() call outside the console (main, Sampler, Store, AdcSense, SocStore, BootLog, Calib, Ble)",
+          noneElse);
+    boolv("poll() publishes the median with its stamp first, and only when finite and not stuck",
+          before(functionBody(ts, "void TempSenseClass::poll() {"), "if (!s.valid || stuck_) {", "liveMs_ = now;")
+          && before(functionBody(ts, "void TempSenseClass::poll() {"), "if (isnan(c)) { lastC_ = NAN; return; }", "liveMs_ = now;")
+          && before(functionBody(ts, "void TempSenseClass::poll() {"), "liveMs_ = now;", "lastC_  = c;"));
+    boolv("the Conf read-back runs in poll() every kConfCheckMs, before the save and the publish",
+          before(functionBody(ts, "void TempSenseClass::poll() {"), "now - lastConfCheckMs_ >= tempstuck::kConfCheckMs", "checkConf(now);")
+          && before(functionBody(ts, "void TempSenseClass::poll() {"), "checkConf(now);", "g_saved = tempstuck::save(det_);")
+          && before(functionBody(ts, "void TempSenseClass::poll() {"), "checkConf(now);", "Fault.set(FaultId::TempSense, !online_ || stuck_);"));
+    const std::string cc = functionBody(ts, "void TempSenseClass::checkConf(uint32_t now) {");
+    boolv("checkConf: the host-tested tempstuck::checkConf decides, against expectedConf_",
+          has(cc, "tempstuck::checkConf(Wire, addr_, expectedConf_, det_, now)"));
+    boolv("checkConf: a failed read is counted and returns before any verdict",
+          before(cc, "if (!c.readOk) {", "++confReadsFailed_;")
+          && before(cc, "++confReadsFailed_;", "if (c.ok) return;"));
+    boolv("checkConf: a failed check withholds at once, re-initialises, then waits a conversion",
+          before(cc, "if (c.ok) return;", "stuck_ = true;")
+          && before(cc, "stuck_ = true;", "reinit();") && before(cc, "reinit();", "delay(convDelayMs());"));
+    boolv("configOk is the per-part p3t1755 rule against the last value written",
+          has(ts, "return tempstuck::p3t1755::configOk(conf, expectedConf_);")
+          && has(functionBody(ts, "bool TempSenseClass::writeConf(uint8_t conf) {"), "if (ok) expectedConf_ = conf;"));
+    boolv("`temp` prints the stuck reason",
+          has(functionBody(ts, "void TempSenseClass::printHealth() {"), "tempstuck::reasonName("));
+    boolv("the console's instant `read` is the only readCelsius caller left",
+          has(con, "TempSense.readCelsius()"));
   }
 
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);

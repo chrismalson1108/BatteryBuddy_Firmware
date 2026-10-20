@@ -14,12 +14,23 @@
 //     estimators do not hold a dead sensor's last value for ever.
 // tempstuck::sample() is the exact function TempSense::poll() calls, driven
 // here with a fake bus in place of Arduino's Wire.
+//
+// 0.34.0 (TEM-3) adds, after the 0.33.0 vectors (which still drive the
+// unfiltered sample() and pin the detector on its own, unchanged):
+//   - the median-of-3 filter poll() now publishes, and the glitch rule it hands
+//     the detector; the Conf read-back; the stamp rule the crank and the zero use;
+//   - real-data REGRESSION PINS on SYNTHETIC 1 Hz sequences FROM LOGGED ROWS
+//     (test/tempfilter_733a_fixture.h, scripts/gen_tempfilter_fixture.py): the
+//     board logs one row per ~10 s, so the true 1 Hz readings are unknown.
+//     They are not accuracy evidence.
 
 #include "../src/TempStuck.h"
+#include "tempfilter_733a_fixture.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <vector>
 
 using namespace tempstuck;
@@ -445,6 +456,400 @@ int main() {
     update(d, true, 314, 0x00000400UL + 30 * S, true);
     eq("runMs saturates", d.runMs, UINT32_MAX);
     yes("...and stays stuck", d.stuck);
+  }
+
+
+  /* ======================================================================== *
+   *  0.34.0 (TEM-3): one reader, one value - the median filter
+   * ======================================================================== */
+  std::puts("\n== 0.34.0: median of the last 3 good reads ====================================");
+  // Feed one reading through the filtered path; returns what poll() would publish.
+  auto feed = [](FakeBus& bus, Detector& d, Filter& f, uint32_t t, float c, bool eng = false) {
+    bus.value = regFor(c);
+    return sample(bus, 0x48, d, f, t, eng);
+  };
+  {
+    FakeBus bus; Detector d; Filter f;
+    feed(bus, d, f, 0, 19.75f); feed(bus, d, f, S, 19.75f); feed(bus, d, f, 2 * S, 19.75f);
+    const Reading a = feed(bus, d, f, 3 * S, 19.75f);
+    const Reading b = feed(bus, d, f, 4 * S, 41.25f);
+    const Reading c = feed(bus, d, f, 5 * S, 19.75f);
+    yes("19.75, 41.25, 19.75 publishes 19.75 at every step",
+        a.celsius == 19.75f && b.celsius == 19.75f && c.celsius == 19.75f);
+    yes("...the 41.25 read is a glitch, the 19.75 after it is not", b.glitch && !c.glitch);
+    eq("...the detector counted one glitch", d.glitches, 1u);
+    yes("...and its run was neither ended nor restarted (count still 19.75)", d.count == 316 && !d.stuck);
+  }
+  {
+    // A real 1.7 C step: the first reading after it still publishes the old
+    // value, the second publishes the new one.
+    FakeBus bus; Detector d; Filter f;
+    for (uint32_t t = 0; t < 5 * S; t += S) feed(bus, d, f, t, 20.0f);
+    const Reading r1 = feed(bus, d, f, 5 * S, 21.6875f);
+    const Reading r2 = feed(bus, d, f, 6 * S, 21.6875f);
+    yes("a real 1.7 C step: 1st read still 20.0 (could be a spike)", r1.celsius == 20.0f && !r1.glitch);
+    yes("...2nd read publishes 21.6875 - passes after 2 reads", r2.celsius == 21.6875f);
+  }
+  {
+    // A real 3 C step (beyond kSpikeC) is a glitch for ONE read only, and still
+    // passes on the second.
+    FakeBus bus; Detector d; Filter f;
+    for (uint32_t t = 0; t < 5 * S; t += S) feed(bus, d, f, t, 20.0f);
+    const Reading r1 = feed(bus, d, f, 5 * S, 23.0f);
+    const Reading r2 = feed(bus, d, f, 6 * S, 23.0f);
+    yes("a real 3 C step: 1st read is a glitch and publishes 20.0", r1.glitch && r1.celsius == 20.0f);
+    yes("...2nd read is not, and publishes 23.0", !r2.glitch && r2.celsius == 23.0f);
+  }
+  {
+    // 1 C/min ramp at 1 Hz on the 0.0625 C grid: the median of a monotone
+    // window is its middle element, the reading one poll ago.
+    FakeBus bus; Detector d; Filter f;
+    std::vector<int16_t> truth, pub;
+    for (uint32_t i = 0; i < 600; ++i) {
+      const float c = 15.0f + i / 60.0f;
+      const int16_t q = static_cast<int16_t>(std::lround(c * 16.0f));
+      const Reading r = feed(bus, d, f, i * S, c);
+      truth.push_back(q);
+      pub.push_back(std::isnan(r.celsius) ? INT16_MIN : static_cast<int16_t>(std::lround(r.celsius * 16.0f)));
+    }
+    bool lag1 = true;
+    for (size_t i = 2; i < pub.size(); ++i) lag1 = lag1 && pub[i] == truth[i - 1];
+    yes("1 C/min ramp: from the 3rd read on, published == the reading 1 s earlier (lag <= 1 s)", lag1);
+    yes("...and nothing before the window holds 2 agreeing reads", pub[0] == INT16_MIN && pub[1] == truth[1]);
+  }
+  {
+    // Plan amendment C26: what the median does with a BURST of 3 bad reads.
+    // It cannot remove a burst of 2 or more: the bad value IS the median then.
+    FakeBus bus; Detector d; Filter f;
+    uint32_t t = 0;
+    for (; t < 5 * S; t += S) feed(bus, d, f, t, 19.75f);
+    float p[6];
+    const float seq[6] = { 41.25f, 41.25f, 41.25f, 19.75f, 19.75f, 19.75f };
+    for (int i = 0; i < 6; ++i, t += S) p[i] = feed(bus, d, f, t, seq[i]).celsius;
+    std::printf("    burst 41.25 x3 then 19.75 x3 publishes %.2f %.2f %.2f %.2f %.2f %.2f\n",
+                p[0], p[1], p[2], p[3], p[4], p[5]);
+    yes("3-read garbage burst: 1st bad read removed (19.75)", p[0] == 19.75f);
+    yes("...2nd and 3rd bad reads ARE published (41.25): the median cannot stop a burst",
+        p[1] == 41.25f && p[2] == 41.25f);
+    yes("...the 1st good read after it is a glitch against the burst and still publishes 41.25", p[3] == 41.25f);
+    yes("...the 2nd good read is 19.75 again", p[4] == 19.75f && p[5] == 19.75f);
+  }
+  {
+    // Fewer than 3 in the window: a lone reading is not a median.
+    FakeBus bus; Detector d; Filter f;
+    const Reading r0 = feed(bus, d, f, 0, 20.0f);
+    const Reading r1 = feed(bus, d, f, S, 20.0625f);
+    yes("first read after boot: NaN (a lone reading is not a median)", std::isnan(r0.celsius) && r0.step.valid);
+    yes("second read agreeing within 2 C: the newer one (20.0625), not an average", r1.celsius == 20.0625f);
+    FakeBus bus2; Detector d2; Filter f2;
+    feed(bus2, d2, f2, 0, 20.0f);
+    const Reading q1 = feed(bus2, d2, f2, S, 41.25f);
+    const Reading q2 = feed(bus2, d2, f2, 2 * S, 20.0f);
+    yes("two disagreeing by > 2 C: NaN (either could be the spike)", std::isnan(q1.celsius));
+    yes("...the third decides: median 20.0", q2.celsius == 20.0f);
+  }
+  {
+    // A failed read is still NaN (0.33.0), and after > 5 s of them the window
+    // is emptied: the first reading back is not a median with old values.
+    FakeBus bus; Detector d; Filter f;
+    uint32_t t = 0;
+    for (; t < 3 * S; t += S) feed(bus, d, f, t, 30.0f);
+    bus.deliver = 0;
+    const Reading fail = sample(bus, 0x48, d, f, t, false); t += S;
+    yes("a failed read publishes NaN, not the median", std::isnan(fail.celsius));
+    bus.deliver = 99;
+    const Reading back = feed(bus, d, f, t, 30.0f); t += S;
+    yes("...one failed read later: the window still holds 3 fresh reads -> 30.0", back.celsius == 30.0f);
+    bus.deliver = 0;
+    for (uint32_t end = t + 6 * S; t < end; t += S) sample(bus, 0x48, d, f, t, false);
+    bus.deliver = 99;
+    const Reading after = feed(bus, d, f, t, 25.0f);
+    yes("6 s of failed reads: window emptied, first reading back is NaN (not 30.0)", std::isnan(after.celsius) && f.n == 1);
+  }
+  {
+    // Median-of-3 never invents a value: 20,000 reads of a wandering signal
+    // with random spikes and failed reads; whatever is published is one of the
+    // counts in the window at that moment.
+    FakeBus bus; Detector d; Filter f;
+    uint32_t rng = 12345u;
+    auto next = [&]() { rng = rng * 1103515245u + 12345u; return (rng >> 8) & 0xFFFFu; };
+    float c = 20.0f;
+    bool invented = false;
+    for (uint32_t i = 0; i < 20000; ++i) {
+      c += ((int)(next() % 3) - 1) * 0.0625f;
+      const unsigned roll = next() % 100;
+      bus.deliver = (roll < 3) ? 0 : 99;
+      bus.value = regFor(roll >= 97 ? c + 25.0f : c);
+      const Reading r = sample(bus, 0x48, d, f, i * S, false);
+      if (std::isnan(r.celsius)) continue;
+      const int16_t m = static_cast<int16_t>(std::lround(r.celsius * 16.0f));
+      bool inWin = false;
+      for (uint8_t k = 0; k < f.n; ++k) inWin = inWin || f.count[k] == m;
+      invented = invented || !inWin;
+    }
+    yes("20,000 reads with spikes and failures: every published value is a delivered count", !invented);
+  }
+
+  std::puts("\n== 0.34.0: glitches neither extend nor end a run ===============================");
+  {
+    // A frozen register that glitches once every 5 min. 0.33.0's unfiltered
+    // path restarted the run at every glitch AND at the return, so it never
+    // tripped; with the glitch rule it trips 30 engine-minutes in.
+    FakeBus bus; Detector d0, d1; Filter f1;
+    uint32_t trip0 = 0, trip1 = 0, glitchesAtTrip = 0;
+    for (uint32_t t = 0; t <= 2 * HR; t += S) {
+      bus.value = (t > 0 && t % (5 * MIN) == 0) ? regFor(41.25f) : 0x13A0;
+      if (sample(bus, 0x48, d0, t, true).step.event == Event::Tripped && !trip0) trip0 = t;
+      if (sample(bus, 0x48, d1, f1, t, true).step.event == Event::Tripped && !trip1) { trip1 = t; glitchesAtTrip = d1.glitches; }
+    }
+    yes("frozen + a glitch every 5 min, 2 h engine on: the 0.33.0 path never trips", trip0 == 0);
+    yes("...the 0.34.0 path trips, ~30 engine-min in (glitch seconds not credited)",
+        trip1 > 30 * MIN && trip1 <= 30 * MIN + 10 * S);
+    yes("...reason engine-30min", d1.reason == Reason::Engine30);
+    eq("...glitches counted before the trip (5, 10, 15, 20, 25, 30 min)", glitchesAtTrip, 6u);
+    eq("...and the 24 of the whole 2 h are all counted, none a recovery", d1.glitches, 24u);
+    yes("...still stuck at the end", d1.stuck && d1.recoveries == 0);
+  }
+  {
+    // A glitch's interval is consumed, not credited.
+    Detector d;
+    update(d, true, 314, 0, true);
+    update(d, true, 314, 1000, true);
+    update(d, true, 660, 2000, true, true);   // glitch
+    eq("[F, F, glitch]: 1 s credited, the glitch's second is not", d.runMs, 1000u);
+    update(d, true, 314, 3000, true);
+    eq("...the next F credits its own 1 s only", d.runMs, 2000u);
+    yes("...and the run's value is still F", d.count == 314 && d.have);
+  }
+  {
+    // While stuck, a glitch is not a step towards recovery, and three moved
+    // reads still recover - one more when the first moved read is a glitch.
+    FakeBus bus; Detector d; Filter f;
+    uint32_t t = 0;
+    for (; t <= 31 * MIN; t += S) feed(bus, d, f, t, 19.625f, true);
+    yes("stuck after 31 min engine-on, via the filtered path", d.stuck && d.reason == Reason::Engine30);
+    bool everValid = false;
+    for (uint32_t end = t + 2 * HR; t < end; t += S) {
+      const Reading r = feed(bus, d, f, t, (t % (5 * MIN) == 0) ? 41.25f : 19.625f, false);
+      everValid = everValid || r.step.valid;
+    }
+    yes("stuck + single glitches for 2 h: never published, never recovered", !everValid && d.stuck);
+    Reading r;
+    r = feed(bus, d, f, t, 19.6875f, false); t += S;
+    r = feed(bus, d, f, t, 19.6875f, false); t += S;
+    yes("2 moved reads: still withheld", !r.step.valid && std::isnan(r.celsius));
+    r = feed(bus, d, f, t, 19.6875f, false); t += S;
+    yes("3rd moved read: recovered, publishes 19.6875", r.step.event == Event::Recovered && r.celsius == 19.6875f);
+    yes("...reason back to none", d.reason == Reason::None);
+  }
+  {
+    FakeBus bus; Detector d; Filter f;
+    uint32_t t = 0;
+    for (; t <= 31 * MIN; t += S) feed(bus, d, f, t, 19.625f, true);
+    int reads = 0; Reading r;
+    do { r = feed(bus, d, f, t, 25.0f, false); t += S; ++reads; } while (!r.step.valid && reads < 10);
+    eq("stuck at 19.625, the part comes back 5.4 C away: recovers on the 4th read (1st is a glitch)", reads, 4);
+    yes("...publishing 25.0", r.celsius == 25.0f);
+  }
+  {
+    // The 0.33.0 timing, through the filtered path: a value that never moves
+    // trips at exactly the same moment (no glitch, no change).
+    FakeBus bus; Detector d; Filter f;
+    bool validAt30 = false, validAfter = true;
+    for (uint32_t t = 0; t <= 30 * MIN + 1 * S; t += S) {
+      const Reading r = sample(bus, 0x48, d, f, t, true);
+      if (t == 30 * MIN) validAt30 = r.step.valid && r.celsius == 19.625f;
+      if (t == 30 * MIN + 1 * S) validAfter = r.step.valid || !std::isnan(r.celsius);
+    }
+    yes("filtered path: valid at exactly 30 min engine-on, NaN at 30 min + 1 s", validAt30 && !validAfter);
+    FakeBus bus2; Detector d2; Filter f2;
+    uint32_t t = 0;
+    for (; t <= 3 * HR; t += S) sample(bus2, 0x48, d2, f2, t, false);
+    const Reading r = sample(bus2, 0x48, d2, f2, t, false);
+    yes("filtered path: parked, trips at 3 h + 1 s, reason any-3h",
+        r.step.event == Event::Tripped && d2.reason == Reason::Any3h && std::isnan(r.celsius));
+  }
+
+  std::puts("\n== 0.34.0: Conf read-back ======================================================");
+  yes("configOk(0x28, expected 0x28)",                          p3t1755::configOk(0x28, 0x28));
+  yes("Conf 0x29 (SD set) fails",                               !p3t1755::configOk(0x29, 0x28));
+  yes("OS is not compared (0xA8 vs 0x28 passes)",               p3t1755::configOk(0xA8, 0x28));
+  yes("a changed conversion time fails (0x48 vs 0x28)",         !p3t1755::configOk(0x48, 0x28));
+  yes("...unless it is what was last written (0x48 vs 0x48: C26)", p3t1755::configOk(0x48, 0x48));
+  yes("SD = 1 alone fails, even if SD was written (0x29 vs 0x29)", !p3t1755::configOk(0x29, 0x29));
+  yes("a changed fault queue / POL / TM fails",
+      !p3t1755::configOk(0x30, 0x28) && !p3t1755::configOk(0x2C, 0x28) && !p3t1755::configOk(0x2A, 0x28));
+  eq("the mask is SD|TM|POL|F|CR = 0x7F", p3t1755::kConfCheckMask, 0x7F);
+  {
+    // Conf 0x29 read back mid-run: stuck AT ONCE, re-init asked, and then
+    // three moved reads are needed even though the part converts again.
+    FakeBus bus; Detector d; Filter f;
+    uint32_t t = 0;
+    for (; t < 10 * MIN; t += S) feed(bus, d, f, t, 21.0f);
+    bus.value = 0x0029;   // the Conf byte the part sends
+    const ConfCheck c = checkConf(bus, 0x48, 0x28, d, t);
+    yes("Conf 0x29: read ok, fails the check, NEW trip, re-init asked",
+        c.readOk && c.conf == 0x29 && !c.ok && c.tripped && c.reinit);
+    yes("...stuck at once, reason conf, after only 10 min of readings", d.stuck && d.reason == Reason::Conf);
+    eq("...one trip", d.trips, 1u);
+    Reading r = feed(bus, d, f, t, 21.0f); t += S;
+    yes("...the next reading (same value) is withheld", !r.step.valid && std::isnan(r.celsius));
+    for (int i = 0; i < 2; ++i, t += S) r = feed(bus, d, f, t, 21.0625f);
+    yes("...2 moved reads: still withheld", std::isnan(r.celsius));
+    r = feed(bus, d, f, t, 21.0625f); t += S;
+    yes("...3rd moved read: recovered", r.step.event == Event::Recovered && r.celsius == 21.0625f);
+  }
+  {
+    FakeBus bus; Detector d; Filter f;
+    for (uint32_t t = 0; t < 3 * S; t += S) feed(bus, d, f, t, 21.0f);
+    bus.value = 0x0028;
+    const ConfCheck ok = checkConf(bus, 0x48, 0x28, d, 3 * S);
+    yes("Conf 0x28 read back: ok, nothing happens", ok.readOk && ok.ok && !ok.tripped && !ok.reinit && !d.stuck);
+    bus.deliver = 0;
+    const ConfCheck failed = checkConf(bus, 0x48, 0x28, d, 4 * S);
+    yes("a failed Conf read decides nothing", !failed.readOk && failed.ok && !failed.reinit && !d.stuck);
+  }
+  {
+    // Already stuck (engine rule) and Conf is bad: not a new trip, the reason
+    // is kept, and the recovery streak restarts.
+    FakeBus bus; Detector d; Filter f;
+    uint32_t t = 0;
+    for (; t <= 31 * MIN; t += S) feed(bus, d, f, t, 19.625f, true);
+    feed(bus, d, f, t, 19.6875f); t += S;
+    feed(bus, d, f, t, 19.6875f); t += S;
+    eq("stuck, 2 moved reads so far", d.recoverStreak, 2);
+    bus.value = 0x0029;
+    const ConfCheck c = checkConf(bus, 0x48, 0x28, d, t);
+    yes("Conf bad while already stuck: re-init, not a new trip, reason kept",
+        c.reinit && !c.tripped && d.reason == Reason::Engine30 && d.trips == 1);
+    eq("...the streak restarts (moved reads must follow the re-init)", d.recoverStreak, 0);
+  }
+  {
+    // No reading yet this boot: there is no value to hold, so any real count
+    // moves off the kNoCount run - and still only after 3 reads.
+    FakeBus bus; Detector d; Filter f;
+    bus.value = 0x0029;
+    const ConfCheck c = checkConf(bus, 0x48, 0x28, d, 0);
+    yes("Conf bad before any reading: stuck, reason conf", c.tripped && d.stuck && d.count == kNoCount);
+    Reading r;
+    for (int i = 0; i < 2; ++i) r = feed(bus, d, f, (i + 1) * S, 20.0f);
+    yes("...first 2 readings withheld", std::isnan(r.celsius));
+    r = feed(bus, d, f, 3 * S, 20.0f);
+    yes("...3rd recovers and publishes 20.0", r.step.event == Event::Recovered && r.celsius == 20.0f);
+  }
+
+  std::puts("\n== 0.34.0: the reason survives a reset ==========================================");
+  {
+    FakeBus bus; Detector d; Filter f;
+    for (uint32_t t = 0; t < 3 * S; t += S) feed(bus, d, f, t, 21.0f);
+    bus.value = 0x0029;
+    checkConf(bus, 0x48, 0x28, d, 3 * S);
+    Detector back;
+    yes("a Conf trip restores as stuck, reason conf", restore(back, save(d), 0) && back.stuck && back.reason == Reason::Conf);
+    Saved old = save(d);
+    old.reason = 0;   // what 0.33.0 wrote in that byte (padding)
+    Detector b2;
+    yes("a 0.33.0 copy (byte 0) still restores: reason derived from its runs",
+        restore(b2, old, 0) && b2.stuck && b2.reason == Reason::Any3h);
+    yes("reason names: none / engine-30min / any-3h / conf",
+        !std::strcmp(reasonName(Reason::None), "none") && !std::strcmp(reasonName(Reason::Engine30), "engine-30min")
+        && !std::strcmp(reasonName(Reason::Any3h), "any-3h") && !std::strcmp(reasonName(Reason::Conf), "conf"));
+    yes("Saved is still 20 bytes", sizeof(Saved) == 20);
+  }
+
+  std::puts("\n== 0.34.0: what a crank record or a zero may be stamped with ===================");
+  yes("finite, live, fresh: stamped",               stampable(21.0f, false, 0));
+  yes("5 s old: stamped",                           stampable(21.0f, false, kStampMaxAgeMs));
+  yes("5 s + 1 ms old: not",                        !stampable(21.0f, false, kStampMaxAgeMs + 1));
+  yes("held stuck: not, whatever the value",        !stampable(19.625f, true, 0));
+  yes("NaN: not",                                   !stampable(NAN, false, 0));
+  yes("-45 / 130 C (outside the car range): not",   !stampable(-45.0f, false, 0) && !stampable(130.0f, false, 0));
+  yes("-44.9 / 129.9 C: stamped",                   stampable(-44.9f, false, 0) && stampable(129.9f, false, 0));
+
+  /* ======================================================================== *
+   *  REAL DATA - regression pins on SYNTHETIC 1 Hz sequences FROM LOGGED ROWS
+   * ======================================================================== */
+  std::puts("\n== real data (synthetic 1 Hz from logged rows; regression pins, not evidence) ==");
+  using fixture733a::Row;
+  // Linear interpolation of the good logged counts to 1 Hz, on the 12-bit grid.
+  auto interp = [](const std::vector<Row>& good, uint32_t t) -> int16_t {
+    if (t <= good.front().t) return good.front().count;
+    for (size_t i = 1; i < good.size(); ++i)
+      if (t <= good[i].t) {
+        const double a = good[i - 1].count, b = good[i].count;
+        const double w = double(t - good[i - 1].t) / double(good[i].t - good[i - 1].t);
+        return static_cast<int16_t>(std::lround(a + (b - a) * w));
+      }
+    return good.back().count;
+  };
+  {
+    // 733a 10-18 10:50-11:15 (board clock): 19.75-19.875 C, 44 failed reads,
+    // the spurious 41.25 C at 11:06:56, then the frozen 19.625 C.
+    const size_t n = sizeof(fixture733a::kLeadUp1018) / sizeof(Row);
+    std::vector<Row> good;
+    uint32_t spikeT = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const Row& r = fixture733a::kLeadUp1018[i];
+      if (r.count == fixture733a::kNull) continue;
+      if (r.count == 660) { spikeT = r.t; continue; }   // 41.25 C * 16
+      good.push_back(r);
+    }
+    eq("fixture: the 41.25 C read is in the window (11:06:56 board = +1016 s)", spikeT, 1016u);
+    // Variant A: each null row is ONE failed read at its second; the seconds
+    // between rows are interpolated good reads; 41.25 at its own second.
+    // Variant B (worst case): every second from the first to the last null of
+    // the long null stretch is a failed read, so the 41.25 arrives alone.
+    for (int variant = 0; variant < 2; ++variant) {
+      FakeBus bus; Detector d; Filter f;
+      float maxPub = -99.0f; unsigned nanOut = 0, pubSpike = 0;
+      const uint32_t end = fixture733a::kLeadUp1018[n - 1].t;
+      for (uint32_t t = fixture733a::kLeadUp1018[0].t; t <= end; ++t) {
+        bool failed = false;
+        for (size_t i = 0; i < n; ++i)
+          if (fixture733a::kLeadUp1018[i].t == t && fixture733a::kLeadUp1018[i].count == fixture733a::kNull) failed = true;
+        if (variant == 1 && t >= 795 && t <= 1086 && t != spikeT) failed = true;
+        bus.deliver = failed ? 0 : 99;
+        bus.value = static_cast<uint16_t>(static_cast<int16_t>(t == spikeT ? 660 : interp(good, t)) * 16);
+        const Reading r = sample(bus, 0x48, d, f, t * S, false);
+        if (std::isnan(r.celsius)) { ++nanOut; continue; }
+        if (r.celsius > maxPub) maxPub = r.celsius;
+        if (r.celsius > 40.0f) ++pubSpike;
+      }
+      char what[128];
+      std::snprintf(what, sizeof(what), "10-18 lead-up, variant %c: never publishes above 20.0 C (max %.4f, %u NaN)",
+                    variant ? 'B' : 'A', maxPub, nanOut);
+      yes(what, maxPub <= 20.0f && pubSpike == 0);
+      yes(variant ? "...variant B: the lone 41.25 C after a 3.5-min outage is not published either"
+                  : "...variant A: the 41.25 C read is never published", pubSpike == 0);
+      if (variant == 0) yes("...and is not stuck yet (7 min of the freeze, parked)", !d.stuck);
+    }
+  }
+  {
+    // The four 10-17 heat soaks after engine-off, first 25 min each
+    // (+13.4 / +20.9 / +20.7 / +14.7 C in the first 18 min).
+    const Row* soaks[4] = { fixture733a::kSoak0, fixture733a::kSoak1, fixture733a::kSoak2, fixture733a::kSoak3 };
+    const size_t sizes[4] = { sizeof(fixture733a::kSoak0) / sizeof(Row), sizeof(fixture733a::kSoak1) / sizeof(Row),
+                              sizeof(fixture733a::kSoak2) / sizeof(Row), sizeof(fixture733a::kSoak3) / sizeof(Row) };
+    for (int k = 0; k < 4; ++k) {
+      std::vector<Row> good(soaks[k], soaks[k] + sizes[k]);
+      FakeBus bus; Detector d; Filter f;
+      double se = 0.0, maxErr = 0.0; unsigned m = 0, nanOut = 0;
+      const uint32_t end = good.back().t;
+      for (uint32_t t = 0; t <= end; ++t) {
+        const int16_t q = interp(good, t);
+        bus.value = static_cast<uint16_t>(q * 16);
+        const Reading r = sample(bus, 0x48, d, f, t * S, false);
+        if (std::isnan(r.celsius)) { ++nanOut; continue; }
+        const double e = r.celsius - q / 16.0;
+        se += e * e; ++m;
+        if (std::fabs(e) > maxErr) maxErr = std::fabs(e);
+      }
+      const double rms = std::sqrt(se / m);
+      char what[160];
+      std::snprintf(what, sizeof(what), "heat soak %d (%+.2f C in %u s): RMS %.4f C <= 0.1, max %.4f, %u NaN, %u glitches",
+                    k, (good.back().count - good.front().count) / 16.0, end, rms, maxErr, nanOut, d.glitches);
+      yes(what, rms <= 0.1 && nanOut == 1 && d.glitches == 0 && !d.stuck);
+    }
   }
 
   std::printf("\n%s\n", fails ? "FAILED" : "all ok");
