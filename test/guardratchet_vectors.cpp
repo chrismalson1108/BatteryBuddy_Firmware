@@ -18,6 +18,7 @@
 #include "../src/OcvWindows.h"
 #include "../src/CrankGate.h"
 #include "../src/Estimate.h"
+#include "../src/CalibPolicy.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -86,15 +87,21 @@ int main() {
     {"est.kSohMinRestV",           11.0,      "lower",      est::kSohMinRestV,          "soh.minRestV"},
     {"est.kSohMinSocPct",          70.0,      "lower",      est::kSohMinSocPct,         "soh.minSocForSoh*100"},
     {"est.kSohReplaceBelow",       0.65,      "lower",      est::kSohReplaceBelow,      ""},
+    {"calpol.kMinItcSpanC",        10.0,      "lower",      calpol::kMinItcSpanC,       ""},
+    {"calpol.kMaxSelfCurrentA",    0.2,       "higher",     calpol::kMaxSelfCurrentA,   ""},
+    {"calpol.kMinStampEpoch",      1577836800, "lower",     calpol::kMinStampEpoch,     ""},
   };
+  // B3.6 (CalibPolicy.h): `zero measure` implies an itc only across >= 10 degC (a narrower span divides the
+  // offset noise by less); `cal self` accepts at most 200 mA; calibratedAt is stamped only from 2020 on.
   // est.kSohReplaceBelow is mirrored by the app's SOH_REPLACE_BELOW (src/domain/sohEstimation.ts), which is
   // not in the app's guard lock, so the cross-repo check cannot compare it; lowering it lets a weaker battery
   // through without the replace advice.
-  const int kPinRows = 15;   // check_shared_vectors.py counts the rows it parsed against this too
+  const int kPinRows = 18;   // check_shared_vectors.py counts the rows it parsed against this too
   if ((int)(sizeof pins / sizeof pins[0]) != kPinRows) { fails++; std::printf("FAIL: pins[] has %d rows, kPinRows says %d\n", (int)(sizeof pins / sizeof pins[0]), kPinRows); }
   for (const Pin& p : pins) {
     if (std::strcmp(p.id, "crank.kMinCrankAmps") == 0) std::puts("\n-- CrankGate.h: is this a crank at all --------------------------------------------");
     if (std::strcmp(p.id, "est.kSohMinRestV") == 0) std::puts("\n-- Estimate.h: the SOH gate -------------------------------------------------------");
+    if (std::strcmp(p.id, "calpol.kMinItcSpanC") == 0) std::puts("\n-- CalibPolicy.h: calibration provenance (B3.6) ----------------------------------");
     check(p);
   }
 
