@@ -3,8 +3,19 @@
 //   c++ -std=c++17 -O1 -Wall -o /tmp/ocv test/ocvwindows_vectors.cpp && /tmp/ocv
 
 #include "../src/OcvWindows.h"
+#include "shared_vectors.h"
+#include "shared_util.h"
 #include <cstdio>
 #include <cmath>
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
+
+// The app repo's shared vectors (plan B2.4), checked by hash before use. scripts/check_shared_vectors.py
+// --app <app checkout> compares each hash with the app file it names; editing a row on either side fails.
+namespace stretch_ { static const char* kSharedSha = "e5663f8d4e176291e79d4321b5f665e309b2b1141fcc66b534f1ffa0883d9916"; }  // shared: ocvStretchVerdicts_733a.json
+namespace windows_ { static const char* kSharedSha = "49932983d400e2d3ad1db2cafb09691792542cccaa55caf24a05e424d8a63582"; }  // shared: ocvWindowVectors.json
 
 static int fails = 0;
 static void near(const char* what, float got, float want, float tol) {
@@ -60,6 +71,81 @@ static void feedWindows(ocvw::Windows& w, float v0, float v1, float v2,
     w.add(ocvw::kW1EndMs  + off, v2);
   }
   w.add((uint32_t)(endMinutes * 60000.0f), v2);
+}
+
+
+/**
+ * The board's 65-minute decision on three window means, walked in evaluate()'s own order IN FLOAT, only to
+ * NAME the branch: evaluate() itself answers None / Extrapolated / SettledTerminal and the shared-vector
+ * blocks below check that this walk and evaluate() agree on every input before comparing words with the app.
+ */
+static std::string fwWord(float v0, float v1, float v2) {
+  const float d1 = v1 - v0, d2 = v2 - v1;
+  if (std::fabs(d1) < ocvw::kMinFirstStepV && std::fabs(d2) < ocvw::kMinFirstStepV) {
+    const bool same = (d1 == 0.0f) || (d2 == 0.0f) || ((d1 > 0.0f) == (d2 > 0.0f));
+    if (same && std::fabs(d2) <= std::fabs(d1) + ocvw::kSettledGrowthV) return "settled";
+    return same ? "refused:speeding-up" : "refused:turned";
+  }
+  const float e = est::ocvExtrapolate(v0, v1, v2);
+  if (!(std::isfinite(e) && e > 10.0f && e < 14.0f)) return "refused:band";
+  if (std::fabs(d1) < ocvw::kMinFirstStepV) return "refused:first-step";
+  if ((d1 > 0.0f) != (d2 > 0.0f)) return "refused:turned";
+  if (!(std::fabs(d2) / std::fabs(d1) < ocvw::kMaxDecayRatio)) return "refused:not-slowing";
+  if (!((d1 > 0.0f) ? (e >= v2) : (e <= v2))) return "refused:wrong-side";
+  return "fitted";
+}
+static ocvw::Method methodFor(const std::string& word) {
+  if (word == "fitted") return ocvw::Method::Extrapolated;
+  if (word == "settled") return ocvw::Method::SettledTerminal;
+  return ocvw::Method::None;
+}
+/** A window mean exactly as the app files define it: integer millivolts over n, one division, then the float. */
+static float meanF(long long sumMv, long long n) { return (float)((double)sumMv / ((double)n * 1000.0)); }
+
+/**
+ * ⚠️ est::ocvExtrapolate IS FLOAT32, AND ON A NEARLY CONVERGED CURVE ITS WRONG-SIDE TEST IS DECIDED BY ROUNDING.
+ * v0*v2 - v1*v1 is about 160 V^2 (float ulp 1.5e-5) over a denominator of a few mV, so the fit carries ~1 mV
+ * of rounding - and whether the compiler fuses a multiply into the subtraction changes it. So each shared
+ * triple is also judged under the three float32 orders a compiler may emit for the numerator (plain; fused
+ * v0*v2 - (v1*v1); fused (v0*v2) - v1*v1), computed explicitly in double, where a product of two floats is
+ * exact and one rounding to float reproduces the float operation. A triple is
+ *   AGREE      every order gives the app's word - this build must give it too;
+ *   DISAGREE   every order agrees, but not with the app (double) - this build must give the float word;
+ *   UNDECIDABLE the orders disagree - float32 cannot decide it; this build's word is printed, not asserted.
+ * The sets are platform-independent and are pinned here and in the app's jest suites (computed there in JS).
+ */
+static float rf(double x) { volatile float y = (float)x; return y; }
+static float extModel(float v0, float v1, float v2, int mode) {
+  const float den = rf(rf((double)v0 - 2.0 * (double)v1) + (double)v2);
+  if (!std::isfinite(den) || std::fabs(den) < 1e-4f) return v2;
+  float num;
+  if (mode == 0)      num = rf((double)rf((double)v0 * v2) - (double)rf((double)v1 * v1));
+  else if (mode == 1) num = rf((double)v0 * v2 - (double)rf((double)v1 * v1));
+  else                num = rf((double)rf((double)v0 * v2) - (double)v1 * v1);
+  const float e = rf((double)num / (double)den);
+  if (!std::isfinite(e) || e < 10.5f || e > 13.5f) return v2;
+  return e;
+}
+static std::string wordWith(float v0, float v1, float v2, float e) {
+  const float d1 = v1 - v0, d2 = v2 - v1;
+  if (std::fabs(d1) < ocvw::kMinFirstStepV && std::fabs(d2) < ocvw::kMinFirstStepV) return fwWord(v0, v1, v2);
+  if (!(std::isfinite(e) && e > 10.0f && e < 14.0f)) return "refused:band";
+  if (std::fabs(d1) < ocvw::kMinFirstStepV) return "refused:first-step";
+  if ((d1 > 0.0f) != (d2 > 0.0f)) return "refused:turned";
+  if (!(std::fabs(d2) / std::fabs(d1) < ocvw::kMaxDecayRatio)) return "refused:not-slowing";
+  if (!((d1 > 0.0f) ? (e >= v2) : (e <= v2))) return "refused:wrong-side";
+  return "fitted";
+}
+enum class F32 { Agree, Disagree, Undecidable };
+struct F32Judge { F32 kind; std::string word; bool hostIsAModel; };
+static F32Judge judgeF32(float v0, float v1, float v2, const std::string& app) {
+  const std::string w0 = wordWith(v0, v1, v2, extModel(v0, v1, v2, 0));
+  const std::string w1 = wordWith(v0, v1, v2, extModel(v0, v1, v2, 1));
+  const std::string w2 = wordWith(v0, v1, v2, extModel(v0, v1, v2, 2));
+  const float host = est::ocvExtrapolate(v0, v1, v2);
+  const bool isModel = host == extModel(v0, v1, v2, 0) || host == extModel(v0, v1, v2, 1) || host == extModel(v0, v1, v2, 2);
+  if (w0 != w1 || w0 != w2) return {F32::Undecidable, fwWord(v0, v1, v2), isModel};
+  return {w0 == app ? F32::Agree : F32::Disagree, w0, isModel};
 }
 
 int main() {
@@ -365,6 +451,172 @@ int main() {
     const bool wrongSide = ocvw::Windows::looksLikeRelaxation(
         12.3151f, 12.2712f, 12.2550f, 12.2600f);
     ok("a fit above V2 on a falling curve is refused", !wrongSide);
+  }
+
+
+  std::printf("\n-- SHARED VECTORS: the 96 real 733a stretches (app ocvStretchVerdicts_733a.json) --\n");
+  // IN-SAMPLE REGRESSION PINS on one car, not accuracy evidence. The app's restReadings.boardVerdict must give
+  // the same word on every row (app __tests__/ocvStretchVerdicts.test.ts); any disagreement is printed, never
+  // absorbed into a tolerance.
+  {
+    const std::string got = sharedv::sha256Hex(shared::kCanon_ocvStretchVerdicts_733a);
+    ok("ocvStretchVerdicts_733a: the canonical text hashes to kSharedSha", got == stretch_::kSharedSha);
+    std::map<std::string, int> tally;
+    int rows = 0, mismatch = 0, methodDisagree = 0, llrDisagree = 0, robustDisagree = 0;
+    std::vector<long long> undecidable;
+    for (const std::string& ln : sharedv::lines(shared::kCanon_ocvStretchVerdicts_733a)) {
+      const auto f = sharedv::split(ln, ',');
+      if (f[0] != "S") continue;
+      ++rows;
+      const long long n[3] = {sharedv::num(f[3]), sharedv::num(f[4]), sharedv::num(f[5])};
+      const float v0 = meanF(sharedv::num(f[6]), n[0]), v1 = meanF(sharedv::num(f[7]), n[1]), v2 = meanF(sharedv::num(f[8]), n[2]);
+      const std::string app = f[9];
+      // The real evaluate(): n identical samples per window make the board's mean exactly this float.
+      ocvw::Windows w;
+      feedWindows(w, v0, v1, v2, (uint32_t)n[0], 66.0f);
+      const ocvw::Result r = w.evaluate(v2);
+      const std::string fw = fwWord(r.v0, r.v1, r.v2);
+      if (r.v0 != v0 || r.v1 != v1 || r.v2 != v2) { fails++; std::printf("   FAIL %s: windows not reproduced\n", f[1].c_str()); }
+      if (r.method != methodFor(fw)) { ++methodDisagree; std::printf("   evaluate() and the walk disagree at %s\n", f[1].c_str()); }
+      if (r.method == ocvw::Method::SettledTerminal && r.volts != v2) { fails++; std::printf("   FAIL settled is not V2 at %s\n", f[1].c_str()); }
+      const F32Judge j = judgeF32(v0, v1, v2, app);
+      if (!j.hostIsAModel) { fails++; std::printf("   FAIL %s: this build's ocvExtrapolate is none of the three float32 orders\n", f[1].c_str()); }
+      const bool llr = ocvw::Windows::looksLikeRelaxation(v0, v1, v2, est::ocvExtrapolate(v0, v1, v2));
+      if (j.kind == F32::Undecidable) {
+        undecidable.push_back(sharedv::num(f[1]));
+        std::printf("   UNDECIDABLE IN FLOAT32 at %s: app %s, this build %s (reported, not asserted)\n", f[1].c_str(), app.c_str(), fw.c_str());
+        continue;
+      }
+      if (j.kind == F32::Disagree) { ++robustDisagree; std::printf("   DISAGREEMENT at %s: app %s, firmware %s\n", f[1].c_str(), app.c_str(), j.word.c_str()); }
+      if (fw != j.word) { ++mismatch; std::printf("   MISMATCH at %s: this build %s, float32 %s, app %s\n", f[1].c_str(), fw.c_str(), j.word.c_str(), app.c_str()); }
+      if (llr != (app == "fitted")) { ++llrDisagree; std::printf("   looksLikeRelaxation disagrees at %s\n", f[1].c_str()); }
+      tally[fw]++;
+    }
+    eq("96 rows", rows, 96);
+    eq("rows where this build differs from what float32 must give", mismatch, 0);
+    eq("robust app/firmware disagreements (every float32 order differs from the app)", robustDisagree, 0);
+    eq("evaluate() vs the named walk disagreements", methodDisagree, 0);
+    eq("looksLikeRelaxation(V0,V1,V2, ocvExtrapolate) accepts exactly the fitted ones (decidable rows)", llrDisagree, 0);
+    // FOUND BY B2.4 (2026-10-20): ONE real triple float32 cannot decide. 10-02 04:50Z: d1 +17.76 mV, d2 +0.56 mV,
+    // so the exact asymptote is V2 + 0.018 mV - inside the ~1 mV rounding of a float32 Aitken. The app (double)
+    // fits it; this host build refuses it as wrong-side. Not loosened, not hidden: it is the one row the app and
+    // the firmware may decide differently, and the fix (compute the fit in a stable form or in double) is a
+    // decision recorded in the B2.4 notes, not a test change.
+    ok("exactly one undecidable real triple: 1790916617 (10-02 04:50Z)", undecidable.size() == 1 && undecidable[0] == 1790916617LL);
+    eq("refused:not-slowing", tally["refused:not-slowing"], 61);
+    eq("refused:first-step", tally["refused:first-step"], 12);
+    eq("refused:speeding-up", tally["refused:speeding-up"], 8);
+    eq("refused:turned", tally["refused:turned"], 3);
+    eq("settled (SettledTerminal)", tally["settled"], 10);
+    eq("fitted (Extrapolated), the decidable one", tally["fitted"], 1);
+  }
+
+  std::printf("\n-- SHARED VECTORS: the board's 12 readings, 20 refused triples, the drain grid (app ocvWindowVectors.json) --\n");
+  {
+    const std::string got = sharedv::sha256Hex(shared::kCanon_ocvWindowVectors);
+    ok("ocvWindowVectors: the canonical text hashes to kSharedSha", got == windows_::kSharedSha);
+    int nb = 0, nr = 0, nd = 0, mismatch = 0;
+    double vinf = 0, tauS = 0;
+    struct D { long long amp, sign, slope, ma, ah; std::string word; };
+    std::vector<D> grid;
+    for (const std::string& ln : sharedv::lines(shared::kCanon_ocvWindowVectors)) {
+      const auto f = sharedv::split(ln, ',');
+      if (f[0] == "B") {
+        // The board's OWN window means, as the float32 it computed: today's rule on them.
+        ++nb;
+        const float v0 = sharedv::f32(f[3]), v1 = sharedv::f32(f[4]), v2 = sharedv::f32(f[5]), pub = sharedv::f32(f[6]);
+        ocvw::Windows w;
+        feedWindows(w, v0, v1, v2, 120, 66.0f);
+        const ocvw::Result r = w.evaluate(v2);
+        const std::string fw = fwWord(v0, v1, v2);
+        const F32Judge j = judgeF32(v0, v1, v2, f[8]);
+        if (j.kind != F32::Agree || r.method != methodFor(fw) || fw != f[8]) {
+          ++mismatch; std::printf("   MISMATCH board reading %s: firmware %s, app %s\n", f[1].c_str(), fw.c_str(), f[8].c_str());
+        }
+        if (f[2] == "3" && r.method == ocvw::Method::SettledTerminal && r.volts != pub) {
+          fails++; std::printf("   FAIL %s: SettledTerminal is not the published V2\n", f[1].c_str());
+        }
+        if (f[2] == "1" && r.method == ocvw::Method::Extrapolated) {
+          // FOUND, NOT FIXED: the published fit vs this host's float32 ocvExtrapolate on the same floats. The
+          // board (xtensa) and the host round differently; the app's double differs by 0.90 mV.
+          const float d = std::fabs(r.volts - pub);
+          std::printf("   10-07 fitted reading: board published %.6f, host float32 %.6f (%.3f mV)\n", pub, r.volts, d * 1000.0f);
+          if (!(d < 0.003f)) { fails++; std::printf("   FAIL: more than 3 mV apart\n"); }
+        }
+      } else if (f[0] == "R") {
+        ++nr;
+        const float v0 = meanF(sharedv::num(f[5]), sharedv::num(f[2]));
+        const float v1 = meanF(sharedv::num(f[6]), sharedv::num(f[3]));
+        const float v2 = meanF(sharedv::num(f[7]), sharedv::num(f[4]));
+        ocvw::Windows w;
+        feedWindows(w, v0, v1, v2, (uint32_t)sharedv::num(f[2]), 66.0f);
+        const ocvw::Result r = w.evaluate(v2);
+        const std::string fw = fwWord(v0, v1, v2);
+        const F32Judge j = judgeF32(v0, v1, v2, f[8]);
+        if (j.kind != F32::Agree || r.method != ocvw::Method::None || fw != f[8]) {
+          ++mismatch; std::printf("   MISMATCH refused %s: firmware %s, app %s\n", f[1].c_str(), fw.c_str(), f[8].c_str());
+        }
+      } else if (f[0] == "DP") {
+        vinf = sharedv::num(f[1]) / 1e6; tauS = (double)sharedv::num(f[2]);
+      } else if (f[0] == "D") {
+        grid.push_back({sharedv::num(f[1]), sharedv::num(f[2]), sharedv::num(f[3]), sharedv::num(f[4]), sharedv::num(f[5]), f[6]});
+      }
+    }
+    // The drain grid through the real accumulator: one float sample a second, as the board would see it.
+    std::map<std::string, std::vector<std::pair<double, bool>>> groups;
+    std::vector<std::string> drainUndecidable, drainDisagree;
+    for (const D& d : grid) {
+      ++nd;
+      ocvw::Windows w;
+      for (uint32_t t = 0; t <= 3960; ++t) {
+        const double v = vinf - (double)d.sign * (d.amp / 1000.0) * std::exp(-(double)t / tauS)
+                       - (d.slope / 10.0 / 1000.0) * 100.0 * ((d.ma / 1000.0) * t / 3600.0) / (double)d.ah;
+        w.add(t * 1000u, (float)v);
+      }
+      const ocvw::Result r = w.evaluate(NAN);
+      const std::string fw = fwWord(r.v0, r.v1, r.v2);
+      const F32Judge j = judgeF32(r.v0, r.v1, r.v2, d.word);
+      char key[64];
+      std::snprintf(key, sizeof key, "%lld/%lld/%lld", d.amp, d.sign, d.slope);
+      char pt[96];
+      std::snprintf(pt, sizeof pt, "%s/%lld/%lld", key, d.ma, d.ah);
+      if (r.method != methodFor(fw) || !j.hostIsAModel) { ++mismatch; std::printf("   FAIL drain %s: evaluate() / model check\n", pt); }
+      if (j.kind == F32::Undecidable) {
+        drainUndecidable.push_back(pt);
+        std::printf("   UNDECIDABLE IN FLOAT32 drain %s: app %s, this build %s\n", pt, d.word.c_str(), fw.c_str());
+        continue;
+      }
+      if (j.kind == F32::Disagree) {
+        drainDisagree.push_back(pt);
+        std::printf("   DISAGREEMENT drain %s: app %s, firmware %s\n", pt, d.word.c_str(), j.word.c_str());
+      }
+      if (fw != j.word) { ++mismatch; std::printf("   MISMATCH drain %s: this build %s, float32 %s\n", pt, fw.c_str(), j.word.c_str()); }
+      groups[key].push_back({(double)d.ma / (double)d.ah, r.method == ocvw::Method::None});
+    }
+    std::vector<std::string> monotoneViolations;
+    for (auto& g : groups) {
+      std::stable_sort(g.second.begin(), g.second.end(), [](const std::pair<double, bool>& a, const std::pair<double, bool>& b) { return a.first < b.first; });
+      bool refusedYet = false;
+      for (const auto& p : g.second) {
+        if (refusedYet && !p.second) monotoneViolations.push_back(g.first);
+        refusedYet = refusedYet || p.second;
+      }
+    }
+    for (const auto& v : monotoneViolations) std::printf("   PROPERTY VIOLATED (float32) in group %s\n", v.c_str());
+    eq("12 board readings", nb, 12);
+    eq("20 refused real triples", nr, 20);
+    eq("144 drain-grid points", nd, 144);
+    eq("board readings and refused triples: all decidable, all agree; drain: this build = float32", mismatch, 0);
+    // FOUND BY B2.4: the synthetic drain grid puts fits within ~1 mV of V2 (k small at A = 0.03 V), where the
+    // float32 fit cannot decide the wrong-side test. 8 points are undecidable; on 2 every float32 order refuses
+    // what the double accepts; and in group A 30 mV rising 7.6 mV/% that makes the firmware refuse at
+    // I/Ah 0.003 and fit again at 0.006 - the PROPERTY holds in the app (exact) and fails in float32.
+    // Pinned as found (platform-independent sets), reported in the B2.4 notes, not loosened or hidden.
+    eq("drain points undecidable in float32", (int)drainUndecidable.size(), 8);
+    ok("drain points every float32 order refuses and the app fits: 30/1/76/300/100 and 30/1/105/300/50",
+       drainDisagree.size() == 2 && drainDisagree[0] == "30/1/76/300/100" && drainDisagree[1] == "30/1/105/300/50");
+    ok("PROPERTY in float32 (decidable points): violated once, in group 30/1/76 only",
+       monotoneViolations.size() == 1 && monotoneViolations[0] == "30/1/76");
   }
 
   std::printf("\n%s  (%d failure%s)\n", fails ? "FAILED" : "all vectors pass",

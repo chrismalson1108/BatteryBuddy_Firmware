@@ -26,6 +26,13 @@
 
 #include "../src/TempStuck.h"
 #include "tempfilter_733a_fixture.h"
+#include "shared_vectors.h"
+#include "shared_util.h"
+#include <string>
+
+// The app repo's tempStuckVectors.json (plan B2.4), checked by hash before use; scripts/check_shared_vectors.py
+// --app <app checkout> compares this hash with the app file.
+static const char* kSharedSha = "8300569e0d12a2fbefa7a74f06094b668892852358666e281274b4cc7fb15c9f";  // shared: tempStuckVectors.json
 
 #include <cmath>
 #include <cstdio>
@@ -1127,6 +1134,73 @@ int main() {
       std::snprintf(what, sizeof(what), "heat soak %d (%+.2f C in %u s): RMS %.4f C <= 0.1, max %.4f, %u NaN, %u glitches",
                     k, (good.back().count - good.front().count) / 16.0, end, rms, maxErr, nanOut, d.glitches);
       yes(what, rms <= 0.1 && nanOut == 1 && d.glitches == 0 && !d.stuck);
+    }
+  }
+
+
+  /* ======================================================================== *
+   *  SHARED VECTORS - the app's tempStuckVectors.json (plan B2.4)
+   * ======================================================================== */
+  std::puts("\n== shared vectors: the real 10-18 freeze and the natural runs, ONE CALL PER LOGGED ROW ==");
+  // IN-SAMPLE REGRESSION PINS on LOGGED ROWS (10-60 s apart), not the board's 1 Hz reads, and not evidence.
+  // Detector::update is driven once per logged row, no glitch flag, with the TRUE clock as its millis (the
+  // board's millis did not jump at the 10-18 clock sync). The app runs frozenTemp.frozenRunAround on the same
+  // rows (app __tests__/sharedVectors.test.ts): it flags only after 2 h with 10 min of engine; this rule
+  // withholds after 3 h parked; neither flags the natural runs.
+  {
+    yes("tempStuckVectors: the canonical text hashes to kSharedSha", sharedv::sha256Hex(shared::kCanon_tempStuckVectors) == kSharedSha);
+    struct R { long long t; bool ok; int16_t count; bool engine; };
+    std::vector<R> freeze;
+    std::vector<std::pair<std::string, std::vector<R>>> natural;
+    long long freezeStart = 0, fwTrip = 0, appFlag = 0;
+    std::vector<long long> natFrom, natTo;
+    for (const std::string& ln : sharedv::lines(shared::kCanon_tempStuckVectors)) {
+      const auto f = sharedv::split(ln, ',');
+      auto row = [&]() { bool has = false; const long long c = sharedv::num(f[3], &has);
+                         return R{sharedv::num(f[1]), has, (int16_t)c, sharedv::num(f[4]) >= 13200}; };
+      if (f[0] == "F") freeze.push_back(row());
+      else if (f[0] == "FE") { freezeStart = sharedv::num(f[1]); fwTrip = sharedv::num(f[2]); appFlag = sharedv::num(f[3]); }
+      else if (f[0] == "NR") { natural.push_back({f[1], {}}); natFrom.push_back(sharedv::num(f[2])); natTo.push_back(sharedv::num(f[3])); }
+      else if (f[0] == "N") natural.back().second.push_back(row());
+    }
+    Detector d;
+    long long tripT = -1;
+    Reason tripWhy = Reason::None;
+    unsigned withheldBefore = 0, publishedAfter = 0, spikes = 0;
+    const long long t0 = freeze.front().t;
+    for (const R& r : freeze) {
+      const Step st = update(d, r.ok, r.count, (uint32_t)((r.t - t0) * 1000), r.engine);
+      if (r.ok && r.count == 660) ++spikes;
+      if (st.event == Event::Tripped && tripT < 0) { tripT = r.t; tripWhy = d.reason; }
+      if (r.ok && tripT < 0 && !st.valid) ++withheldBefore;
+      if (r.ok && tripT >= 0 && r.t > tripT && st.valid) ++publishedAfter;
+    }
+    eq("rows in the sequence", (long)freeze.size(), 2016L);
+    eq("the 41.25 C read is in it once", spikes, 1u);
+    eq("first withheld row = the pinned firmwareTripT", tripT, fwTrip);
+    yes("...for one value held over 3 h (Any3h), parked", tripWhy == Reason::Any3h);
+    yes("...not before 3 h of the frozen value", tripT - freezeStart >= 3 * 3600);
+    eq("...180 min after the freeze began (logged cadence)", (long)((tripT - freezeStart) / 60), 180L);
+    eq("no good read was withheld before the trip", withheldBefore, 0u);
+    eq("no frozen read was published after it", publishedAfter, 0u);
+    yes("the app flags later, once a drive adds 10 min of engine (appFlagT, asserted in the app suite)", appFlag > fwTrip);
+
+    eq("natural runs", (long)natural.size(), 2L);
+    for (size_t k = 0; k < natural.size(); ++k) {
+      Detector n;
+      bool tripped = false;
+      uint32_t maxEngine = 0;
+      const long long n0 = natural[k].second.front().t;
+      for (const R& r : natural[k].second) {
+        const Step st = update(n, r.ok, r.count, (uint32_t)((r.t - n0) * 1000), r.engine);
+        if (st.event == Event::Tripped || n.stuck) tripped = true;
+        if (n.runEngineMs > maxEngine) maxEngine = n.runEngineMs;
+      }
+      char what[128];
+      std::snprintf(what, sizeof what, "natural run '%s' (%lld s): never withheld", natural[k].first.c_str(), natTo[k] - natFrom[k]);
+      yes(what, !tripped);
+      if (natural[k].first == "longest-watched") eq("...longest watched run, ms (16 min parked)", n.longestRunMs, 960000u);
+      if (natural[k].first == "longest-engine")  eq("...longest engine-running run, ms (70 s)", maxEngine, 70000u);
     }
   }
 
