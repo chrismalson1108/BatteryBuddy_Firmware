@@ -94,6 +94,9 @@ static std::string fwWord(float v0, float v1, float v2) {
   if ((d1 > 0.0f) != (d2 > 0.0f)) return "refused:turned";
   if (!(std::fabs(d2) / std::fabs(d1) < ocvw::kMaxDecayRatio)) return "refused:not-slowing";
   if (!((d1 > 0.0f) ? (e >= v2) : (e <= v2))) return "refused:wrong-side";
+  // B3.6: the raw formula itself must be in the band - e may be ocvExtrapolate's V2 fallback. Checked last, so
+  // every other refusal keeps its word (the shared files' words are unchanged by the fix).
+  if (!est::ocvFormulaInBand(est::ocvFormula(v0, v1, v2))) return "refused:band";
   return "fitted";
 }
 static ocvw::Method methodFor(const std::string& word) {
@@ -126,18 +129,26 @@ static float meanF(long long sumMv, long long n) { return (float)((double)sumMv 
  * against the float32 orders.
  */
 static float rf(double x) { volatile float y = (float)x; return y; }
-static float extModel(float v0, float v1, float v2, int mode) {
+/** The raw formula under one order: NaN under the denominator floor (est::ocvFormula). */
+static float rawModel(float v0, float v1, float v2, int mode) {
   const float den = rf(rf((double)v0 - 2.0 * (double)v1) + (double)v2);
-  if (!std::isfinite(den) || std::fabs(den) < 1e-4f) return v2;
+  if (!std::isfinite(den) || std::fabs(den) < 1e-4f) return NAN;
   float num;
   if (mode == 0)      num = rf((double)rf((double)v0 * v2) - (double)rf((double)v1 * v1));
   else if (mode == 1) num = rf((double)v0 * v2 - (double)rf((double)v1 * v1));
   else                num = rf((double)rf((double)v0 * v2) - (double)v1 * v1);
-  const float e = rf((double)num / (double)den);
-  if (!std::isfinite(e) || e < 10.5f || e > 13.5f) return v2;
-  return e;
+  return rf((double)num / (double)den);
 }
-static std::string wordWith(float v0, float v1, float v2, float e) {
+/** est::ocvExtrapolate under one order: the raw formula in 10.5-13.5 V, else V2. */
+static float extModel(float v0, float v1, float v2, int mode) {
+  const float e = rawModel(v0, v1, v2, mode);
+  return est::ocvFormulaInBand(e) ? e : v2;
+}
+static std::string wordWith(float v0, float v1, float v2, float e, bool fit);
+static std::string wordAt(float v0, float v1, float v2, int mode) {
+  return wordWith(v0, v1, v2, extModel(v0, v1, v2, mode), est::ocvFormulaInBand(rawModel(v0, v1, v2, mode)));
+}
+static std::string wordWith(float v0, float v1, float v2, float e, bool fit) {
   const float d1 = v1 - v0, d2 = v2 - v1;
   if (std::fabs(d1) < ocvw::kMinFirstStepV && std::fabs(d2) < ocvw::kMinFirstStepV) return fwWord(v0, v1, v2);
   if (!(std::isfinite(e) && e > 10.0f && e < 14.0f)) return "refused:band";
@@ -145,21 +156,22 @@ static std::string wordWith(float v0, float v1, float v2, float e) {
   if ((d1 > 0.0f) != (d2 > 0.0f)) return "refused:turned";
   if (!(std::fabs(d2) / std::fabs(d1) < ocvw::kMaxDecayRatio)) return "refused:not-slowing";
   if (!((d1 > 0.0f) ? (e >= v2) : (e <= v2))) return "refused:wrong-side";
+  if (!fit) return "refused:band";   // B3.6: e was the V2 fallback, not a fit
   return "fitted";
 }
 /** The order the board's compiler emits (xtensa-esp32 gcc, 0.34.0 ELF): fused (v0*v2) - v1*v1. */
 static const int kBoardOrder = 2;
 /** evaluate()'s decision as the BOARD makes it: the same walk, on the board's float32 ocvExtrapolate. */
 static std::string boardWord(float v0, float v1, float v2) {
-  return wordWith(v0, v1, v2, extModel(v0, v1, v2, kBoardOrder));
+  return wordAt(v0, v1, v2, kBoardOrder);
 }
 static uint32_t bitsOf(float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; }
 enum class F32 { Agree, Disagree, Undecidable };
 struct F32Judge { F32 kind; std::string word; bool hostIsAModel; };
 static F32Judge judgeF32(float v0, float v1, float v2, const std::string& app) {
-  const std::string w0 = wordWith(v0, v1, v2, extModel(v0, v1, v2, 0));
-  const std::string w1 = wordWith(v0, v1, v2, extModel(v0, v1, v2, 1));
-  const std::string w2 = wordWith(v0, v1, v2, extModel(v0, v1, v2, 2));
+  const std::string w0 = wordAt(v0, v1, v2, 0);
+  const std::string w1 = wordAt(v0, v1, v2, 1);
+  const std::string w2 = wordAt(v0, v1, v2, 2);
   const float host = est::ocvExtrapolate(v0, v1, v2);
   const bool isModel = host == extModel(v0, v1, v2, 0) || host == extModel(v0, v1, v2, 1) || host == extModel(v0, v1, v2, 2);
   if (w0 != w1 || w0 != w2) return {F32::Undecidable, fwWord(v0, v1, v2), isModel};

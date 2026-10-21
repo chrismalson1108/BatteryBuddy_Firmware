@@ -158,16 +158,25 @@ int main() {
     }
   }
 
-  // evaluate()'s own 10-14 V band (two literals in OcvWindows.h). ocvExtrapolate falls back to V2 outside
-  // 10.5-13.5 V, so a clean relaxation whose V2 sits just outside 10-14 V reaches this band with e = V2, and the
-  // band is all that stops it: WIDENING it (looser) publishes these as Extrapolated. Pinned on the outside
-  // only, 5 mV past each edge.
-  std::puts("\n-- OcvWindows.h: evaluate()'s 10-14 V band (probed) -----------------------------------");
+  // evaluate()'s bands. Since B3.6 the 10.5-13.5 V band is applied to the RAW formula inside evaluate()
+  // (est::ocvFormulaInBand), so ocvExtrapolate's V2 fallback can no longer be published as a fit; the 10-14 V
+  // band (two literals in OcvWindows.h) stays as a second fence behind it. Every probe is a clean relaxation
+  // (looksLikeRelaxation passes with e = V2, which is how the fallback used to get through) whose raw fit is
+  // outside 10.5-13.5 V:
+  //   - V2 just OUTSIDE 10-14 V (5 mV past each edge): refused by both bands;
+  //   - V2 INSIDE 10-14 V (B2.4's two probes, B3.6's two examples): refused by the raw band alone. Before B3.6
+  //     these were published as method 1 (Extrapolated) at V2: 10.2000, 13.8000, 10.6000 and 13.4500 V.
+  //     Removing the raw check, or widening the raw band past these fits, fails here.
+  std::puts("\n-- OcvWindows.h: evaluate() refuses a fit outside 10.5-13.5 V, wherever V2 is (probed) -");
   {
-    struct Band { const char* what; float v0, v1, v2; };
+    struct Band { const char* what; float v0, v1, v2; double rawFit; };
     const Band bands[] = {
-      {"rising relaxation, V2 9.995 V (below 10 V): None",  9.965f,  9.985f,  9.995f},
-      {"falling relaxation, V2 14.005 V (above 14 V): None", 14.035f, 14.015f, 14.005f},
+      {"rising, V2 9.995 V (below 10 V): None",                    9.965f,  9.985f,  9.995f,  10.005},
+      {"falling, V2 14.005 V (above 14 V): None",                  14.035f, 14.015f, 14.005f, 13.995},
+      {"B2.4 rising 10.17/10.19/10.20 (fit 10.21): None, was 1",   10.17f,  10.19f,  10.20f,  10.21},
+      {"B2.4 falling 13.83/13.81/13.80 (fit 13.79): None, was 1",  13.83f,  13.81f,  13.80f,  13.79},
+      {"falling 11.00/10.75/10.60 (fit 10.375): None, was 1",      11.00f,  10.75f,  10.60f,  10.375},
+      {"rising 13.00/13.30/13.45 (fit 13.60): None, was 1",        13.00f,  13.30f,  13.45f,  13.60},
     };
     for (const Band& b : bands) {
       ocvw::Windows w;
@@ -176,9 +185,30 @@ int main() {
         w.add(ms, ms < ocvw::kW0EndMs ? b.v0 : ms < ocvw::kW1EndMs ? b.v1 : b.v2);
       }
       const ocvw::Result r = w.evaluate(b.v2);
-      const bool ok = r.method == ocvw::Method::None && r.v2 == b.v2 && ocvw::Windows::looksLikeRelaxation(b.v0, b.v1, b.v2, b.v2);
+      const float raw = est::ocvFormula(b.v0, b.v1, b.v2);
+      const bool ok = r.method == ocvw::Method::None && !std::isfinite(r.extrapolated) && r.v2 == b.v2
+                      && std::fabs(raw - b.rawFit) < 0.002 && !est::ocvFormulaInBand(raw)
+                      && est::ocvExtrapolate(b.v0, b.v1, b.v2) == b.v2                 // the fallback that used to pass
+                      && ocvw::Windows::looksLikeRelaxation(b.v0, b.v1, b.v2, b.v2);   // ...and the shape test with it
       if (!ok) fails++;
-      std::printf("%-52s method %d  %s\n", b.what, (int)r.method, ok ? "ok" : "FAIL");
+      std::printf("%-58s method %d  raw %.4f  %s\n", b.what, (int)r.method, raw, ok ? "ok" : "FAIL");
+    }
+    // The other side of the same probe: a clean relaxation whose raw fit is just INSIDE the band is still a fit,
+    // so the check refuses only what is not one (13.45 and 10.55 V, the ocvExtrapolate probes' asymptotes).
+    struct In { const char* what; double vinf, a; };
+    const In ins[] = { {"rising to 13.45 V (inside): Extrapolated at the fit", 13.45, 0.30},
+                       {"falling to 10.55 V (inside): Extrapolated at the fit", 10.55, -0.30} };
+    for (const In& in : ins) {
+      const float v0 = (float)(in.vinf - in.a), v1 = (float)(in.vinf - in.a * 0.5), v2 = (float)(in.vinf - in.a * 0.25);
+      ocvw::Windows w;
+      for (uint32_t t = 0; t <= 3960; t += 10) {
+        const uint32_t ms = t * 1000u;
+        w.add(ms, ms < ocvw::kW0EndMs ? v0 : ms < ocvw::kW1EndMs ? v1 : v2);
+      }
+      const ocvw::Result r = w.evaluate(v2);
+      const bool ok = r.method == ocvw::Method::Extrapolated && std::fabs(r.volts - (float)in.vinf) < 0.01f;
+      if (!ok) fails++;
+      std::printf("%-58s method %d  %.4f  %s\n", in.what, (int)r.method, r.volts, ok ? "ok" : "FAIL");
     }
   }
 

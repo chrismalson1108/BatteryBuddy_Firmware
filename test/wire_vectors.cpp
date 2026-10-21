@@ -26,6 +26,7 @@
 #include "../lib/Ble/src/BleWire.h"
 #include "../src/LogCodec.h"
 #include "../src/SocStore.h"   // socstore::kMaxRestoreAgeS, a constant the app mirrors
+#include "../src/OcvWindows.h" // B3.6: evaluate()'s refused band cases, packed into RawState 72-91
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -77,6 +78,12 @@ static const char* kRawStateAnchorRestored =   // byte 1 = 0xFD: 65-minute/resto
   "01fd010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100bff8";
 static const char* kRawStateOcvUnanchored =    // byte 1 = 0xFD, byte 2 = 0x21: the reading did not anchor
   "01fd210100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100ea4d";
+// 0.34.0 B3.6: evaluate()'s Result for a relaxation whose raw fit is outside 10.5-13.5 V (method None,
+// extrapolated NaN), packed over rawState124's fields; app firmware_vectors.json holds the same literals.
+static const char* kRawStateOcvBandRefusedLow =    // 11.00 / 10.75 / 10.60 V, raw fit 10.375 V
+  "0101010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c44003200000000304100002c419a9929410000c07f010000003c0f000040e20100000070c34c1d0000000034c3201c000001006094";
+static const char* kRawStateOcvBandRefusedHigh =   // 13.00 / 13.30 / 13.45 V, raw fit 13.600 V
+  "0101010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c440032000000005041cdcc5441333357410000c07f010000003c0f000040e20100000070c34c1d0000000034c3201c00000100e6a1";
 static const char* kConfig =
   "0201ee0248008c000097f1626400000024fafffffc0800000097f1620780830205002afd00006fcc";
 static const char* kStatus =
@@ -97,7 +104,7 @@ static const char* kSocRestoreMaxAge = "c0a80000";   // uint32 43200 = 12 h: est
 static const char* kChargingVolts    = "33335341";   // float32 13.2: trips.ts / contract.ts CHARGING_VOLTS
 
 struct Emitted { const char* name; std::string hex; };
-static Emitted g_out[24];
+static Emitted g_out[32];
 static int g_nout = 0;
 static void emit(const char* name, const std::string& h) { g_out[g_nout++] = { name, h }; }
 
@@ -452,6 +459,45 @@ int main() {
       z.anchored = 0;
       uint8_t c[SIZE_RAW_STATE]; packRawState(z, c);
       yes("...the whole frame equals the one with kind and age 0", std::memcmp(b, c, SIZE_RAW_STATE) == 0);
+    }
+    {
+      // 0.34.0 B3.6 (found by B2.4): a relaxation whose RAW fit is outside 10.5-13.5 V is refused, wherever V2
+      // sits. ocvExtrapolate's fallback is V2, and before this fix evaluate() published that V2 as method 1
+      // (Extrapolated) when it lay in 10-14 V. EMITTED BY THIS PACKER from evaluate()'s own Result for the
+      // windows (method, V0-V2, extrapolated into bytes 72 and 76-91, over rawState124's fields) and copied
+      // verbatim into the app's firmware_vectors.json, whose boardVerdict must refuse the same V0-V2 ('band').
+      // ⚠️ A RESULT ON THE WIRE LAYOUT, NOT A FRAME SENT AT THAT MOMENT: main.cpp publishes a Result only when
+      // its method changes, so a refusal (None) is not sent - the last published reading stays. This pins
+      // what evaluate() answers, in the bytes the app decodes.
+      struct Case { const char* name; const char* lit; float v0, v1, v2; };
+      const Case cases[] = {
+        {"rawStateOcvBandRefusedLow",  kRawStateOcvBandRefusedLow,  11.00f, 10.75f, 10.60f},   // raw fit 10.375 V
+        {"rawStateOcvBandRefusedHigh", kRawStateOcvBandRefusedHigh, 13.00f, 13.30f, 13.45f},   // raw fit 13.600 V
+      };
+      for (const Case& cs : cases) {
+        ocvw::Windows w;
+        for (uint32_t t = 0; t <= 3960; t += 10) {
+          const uint32_t ms = t * 1000u;
+          w.add(ms, ms < ocvw::kW0EndMs ? cs.v0 : ms < ocvw::kW1EndMs ? cs.v1 : cs.v2);
+        }
+        const ocvw::Result res = w.evaluate(cs.v2);
+        live::RawState r; base124(r);
+        r.ocvMethod = (uint8_t)res.method;
+        r.ocvV0 = res.v0; r.ocvV1 = res.v1; r.ocvV2 = res.v2;
+        r.ocvExtrapolated = res.extrapolated;
+        uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+        const std::string h = hex(b, sizeof b);
+        hexeq(cs.name, h, cs.lit);
+        eq("...method None (was Extrapolated at V2 before B3.6)", b[72], 0);
+        uint32_t ex; std::memcpy(&ex, b + 88, 4);
+        yes("...extrapolated is NaN", std::isnan(res.extrapolated) && (ex & 0x7f800000u) == 0x7f800000u && (ex & 0x007fffffu) != 0);
+        yes("...V0-V2 are the windows exactly", res.v0 == cs.v0 && res.v1 == cs.v1 && res.v2 == cs.v2);
+        bool rest = true;
+        for (int k = 0; k < (int)SIZE_RAW_STATE - 2; ++k)
+          if (k != 72 && !(k >= 76 && k < 92) && b[k] != ref[k]) rest = false;
+        yes("...only bytes 72, 76-91 and the CRC differ from rawState124", rest);
+        emit(cs.name, h);
+      }
     }
   }
   {

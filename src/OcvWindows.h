@@ -189,7 +189,16 @@ class Windows {
     r.v2 = n2_ ? (float)(s2_ / n2_) : NAN;
 
     if (windowsComplete()) {
-      const float e = est::ocvExtrapolate(r.v0, r.v1, r.v2);
+      // ⚠️ THE BAND IS APPLIED TO THE RAW FORMULA (B3.6; found by B2.4). e is
+      // exactly est::ocvExtrapolate, whose out-of-band fallback is V2 - a
+      // measured terminal voltage. That V2 used to reach the branch below, pass
+      // the 10-14 V band (V2 in 10.0-10.5 or 13.5-14.0 V) and the wrong-side
+      // test (e == V2), and go out as Extrapolated: 11.00 / 10.75 / 10.60 V
+      // published 10.600 V as a fit whose true value is 10.375 V. `fit` refuses
+      // it, as the app's own cdrWorkings ('band') and boardVerdict do.
+      const float raw = est::ocvFormula(r.v0, r.v1, r.v2);
+      const bool  fit = est::ocvFormulaInBand(raw);
+      const float e   = fit ? raw : r.v2;
       // ⚠️ A PLAUSIBILITY BAND IS NOT A VALIDITY TEST, and this used to be only
       // `e > 10 && e < 14`. Measured on a real overnight rest, 2026-09-26:
       //
@@ -233,7 +242,7 @@ class Windows {
           r.extrapolated = r.v2;
           settled = true;
         }
-      } else if (isfinite(e) && e > 10.0f && e < 14.0f
+      } else if (fit && isfinite(e) && e > 10.0f && e < 14.0f
                  && looksLikeRelaxation(r.v0, r.v1, r.v2, e)) {
         r.extrapolated = e;
       }
