@@ -95,6 +95,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.33.0 (local build, espressif32 7.1.3) | 1,383,157 B | 87.9 % |
 | 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +3,164 B over 0.33.0, incl. +552 B from the three review rounds; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,386,321 B | 88.1 % |
 | 0.34.0 + B2.6 FW-ANCHOR (local build, espressif32 7.1.3; +4,856 B over B1.8, +8,020 B over 0.33.0; 24,400 B under the C24 ceiling) | 1,391,177 B | 88.4 % |
+| 0.34.0 + B2.6 review fixes (gains_v2_ guard, isKey reads, stamp-trust; +272 B over B2.6, +5,128 B over B1.8, +8,292 B over 0.33.0; 24,128 B under the C24 ceiling) | 1,391,449 B | 88.5 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -279,7 +280,10 @@ until the app has synced the clock this boot); 0x00 exactly when unanchored.
 `learn()` is off (`soc::Tracker::kLearnEnabled = false`, D8) and the trip
 window closes without learning; SocStore gains-blob version 2 resets v1
 gains to the seeds after copying them to NVS key `gains_v1` (console `soc`
-prints it); new NVS keys `anc_k`, `anc_ep`, `gver`, `gains_v1`. The log's soc
+prints it; if that backup write fails nothing migrates, no save writes chg,
+dsg or gver, and the next boot retries); new NVS keys `anc_k`, `anc_ep`,
+`gver`, `gains_v1`. anc_ep is stamped only on a clock synced within a day
+(Fresh/Good, `clockTrustedToStamp`), else 0 (age 63 after a reboot). The log's soc
 is written only when anchored AND a capacity is set (as est.socPct). The app
 decodes all of it since B1.4; flip `RAW_FLAG_034_PACKED.OCV_UNANCHORED` landed
 with the vectors.)

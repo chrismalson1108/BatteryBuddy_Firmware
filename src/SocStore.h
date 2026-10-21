@@ -90,6 +90,12 @@ struct Snapshot {
  * then dsg[4], 32 bytes) before anything is overwritten, only if that key is
  * empty, so a power cut part-way can never replace the backup with seeds
  * (amendment C28: never delete data). The console's `soc` prints it.
+ *
+ * ⚠️ IF THE gains_v1 WRITE FAILS, NOTHING IS MIGRATED THIS BOOT: the v1 gains
+ * stay in use, and no save writes chg, dsg or gver until a boot has backed
+ * them up - so the next boot sees the same v1 blob and retries. (saveNow()
+ * used to write gver = 2 regardless, which would have labelled the un-backed-
+ * up v1 gains v2 for ever.) The console's `soc` says "v1 KEPT" meanwhile.
  * ------------------------------------------------------------------------- */
 constexpr uint8_t kGainsVersion = 2;
 

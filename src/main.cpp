@@ -206,11 +206,15 @@ static ocvw::Method    g_last_ocv_method = ocvw::Method::None;
 // 0.34.0 (B2.6): the reading now in RawState lastOcv* did not re-anchor the
 // counter (est::ocvAnchorDecision refused it). Published as kRawOcvUnanchored
 // until the next reading replaces it; false after a reboot (lastOcv* is empty).
+// ⚠️ HANDOFF TO B5.2: RAM only, so a clear bit means something only beside a
+// finite lastOcvVolts. When B5.2 restores lastOcv* at boot (C9) it must persist
+// and restore this flag WITH it (its snapshot lists "unanchored"), or a reading
+// refused before the reboot would read as anchored after it.
 static bool            g_ocv_unanchored = false;
 
 /**
- * Is the wall clock good enough to stamp an anchor with, and to count an
- * anchor's age across a reboot from?
+ * Is the wall clock good enough to count an anchor's age from (and, with the
+ * extra day limit of clockTrustedToStamp() below, to stamp one with)?
  *
  * ⚠️ SYNCED SINCE POWER-ON, NOT MERELY NON-ZERO. After a reset clk::begin()
  * restores the NVS floor (or carries the RTC through a soft reset) and the
@@ -219,6 +223,27 @@ static bool            g_ocv_unanchored = false;
  * under-reported. Confidence::Never until the app's first SetTime this boot.
  */
 static bool clockTrusted() { return clk::confidence() != clk::Confidence::Never; }
+
+/**
+ * Is the wall clock good enough to STAMP a new anchor's epoch (anc_ep) with?
+ * clockTrusted() AND synced within the last day: Fresh or Good, not Stale.
+ *
+ * ⚠️ STRICTER THAN clockTrusted() BECAUSE THE STAMP OUTLIVES THE BOOT. The RTC
+ * runs off an RC oscillator (Clock.h: up to ~30 min a day before the measured
+ * correction), so an epoch stamped more than a day after the last sync can sit
+ * minutes AHEAD of the truth, and every later cross-boot age (now - anc_ep)
+ * would come out short by that much. Unstamped (0), a restored anchor's age is
+ * 63 (unknown) - the honest direction; an anchor taken this boot still ages
+ * from millis(). The age side keeps clockTrusted(): there the epoch age is only
+ * ever the LARGER of it and millis() within a boot (the guard against millis()
+ * wrapping at 49.7 days), and after a reboot the clock is Fresh at its first
+ * sync. Residual: inside Good the RC clamp allows up to 5 % of the time since
+ * the sync before the measured correction - see the B2.6 build notes.
+ */
+static bool clockTrustedToStamp() {
+  const clk::Confidence c = clk::confidence();
+  return c == clk::Confidence::Fresh || c == clk::Confidence::Good;
+}
 
 static float           g_r0_smoothed = NAN;
 // ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
@@ -905,7 +930,7 @@ static void pollEstimators() {
           // The epoch only when the clock is trustworthy: it is what the age is
           // counted from after a reboot, and a guessed one makes a stale anchor
           // look fresh. millis() gives the exact age within this boot.
-          g_soc.setSoc(socTrue, d.kind, millis(), clockTrusted() ? Store.epochNow() : 0u);
+          g_soc.setSoc(socTrue, d.kind, millis(), clockTrustedToStamp() ? Store.epochNow() : 0u);
         }
         g_ocv_unanchored = !d.anchor;
         g_last_ocv_method = ocv.method;

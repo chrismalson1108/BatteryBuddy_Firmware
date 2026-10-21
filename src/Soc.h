@@ -230,8 +230,10 @@ class Tracker {
    *
    * `nowMs` is millis() at the anchor, so the age within this boot is exact.
    * `epoch` is the wall clock at the anchor ONLY when the clock is trustworthy
-   * (synced since power-on), else 0: it is what the age is counted from after
-   * a reboot, and a guessed epoch would make a stale anchor look fresh.
+   * (synced since power-on AND within the last day - main.cpp
+   * clockTrustedToStamp()), else 0: it is what the age is counted from after
+   * a reboot, and a guessed or drifted epoch would make a stale anchor look
+   * fresh.
    */
   void setSoc(float pct, AnchorKind kind, uint32_t nowMs, uint32_t epoch) {
     soc_ = clamp(pct);
@@ -437,8 +439,10 @@ class Tracker {
    *
    *   - One trip's implied gain is (dSoC_true / dSoC_counted) x gain, and
    *     dSoC_true is the difference of TWO OCV readings, each about 2.8 SoC
-   *     points of uncertainty (the method's own 0.3 % of 12.3 V through the
-   *     curve, with the temperature and the 65-minute bias on top). So
+   *     points of uncertainty (the study's empirical scatter of the 12-hour
+   *     truth, sigma about 2.8 points (CI 0-5.7),
+   *     OCV_PREDICTOR_AND_COULOMB_2026-10-20; plan B2.3 "truth noise sigma 2.8
+   *     points"). So
    *       SE(gain) ~= sqrt(2) x 2.8 / dSoC_chg
    *     which is >= 0.79 even at the kMinTripPctSoc = 5 % floor.
    *   - Through the EMA (alpha 0.1) that is 0.1 x 0.79 per trip, and the

@@ -42,6 +42,7 @@ std::string g_nvs_path;
 uint32_t g_ms = 1000;
 uint32_t g_puts = 0;
 uint32_t g_cut_after = 0;   // 0 = no power cut this boot
+std::string g_refuse_key;   // a key whose every write fails (returns 0, stores nothing)
 std::string g_log;
 int g_fails = 0;
 
@@ -71,6 +72,7 @@ void loadNvs() {
   fclose(f);
 }
 size_t put(const std::string &ns, const char *k, const void *p, size_t n) {
+  if (!g_refuse_key.empty() && g_refuse_key == k) return 0;   // NVS refused it: nothing written
   g_nvs[ns][k] = std::vector<uint8_t>((const uint8_t *)p, (const uint8_t *)p + n);
   if (g_cut_after && ++g_puts == g_cut_after) {   // the power goes, this write kept
     saveNvs();
@@ -95,6 +97,7 @@ std::string &harnessLog() { return g_log; }
 
 bool Preferences::begin(const char *ns, bool) { ns_ = ns; g_nvs[ns_]; return true; }
 bool Preferences::clear() { g_nvs[ns_].clear(); return true; }
+bool Preferences::isKey(const char *k) { return g_nvs[ns_].count(k) != 0; }
 uint32_t Preferences::getUInt(const char *k, uint32_t d) { return get<uint32_t>(ns_, k, d); }
 size_t Preferences::putUInt(const char *k, uint32_t v) { return put(ns_, k, &v, sizeof v); }
 float Preferences::getFloat(const char *k, float d) { return get<float>(ns_, k, d); }
@@ -199,7 +202,10 @@ std::vector<uint8_t> nvsKey(const char *k) {
   auto it = m.find(k);
   return it == m.end() ? std::vector<uint8_t>() : it->second;
 }
-// 733a's learned table as 0.33 left it: chg[3] 0.880 -> 0.848 (plan SOC-4).
+// A v1 table as 0.33 could leave it. chg[3] 0.848 is 733a's real learned value
+// (0.880 -> 0.848, plan SOC-4; its only learned gain in estimator_state.json).
+// dsg[2] 0.97 is SYNTHETIC - 733a's gains_dsg are [1,1,1,1] in all 605 non-null
+// reads - so the dsg half of the gains_v1 copy is checked byte for byte too.
 const float kV1Chg[4] = { 0.70f, 0.80f, 0.90f, 0.848f };
 const float kV1Dsg[4] = { 1.00f, 1.00f, 0.97f, 1.00f };
 const uint32_t kSavedAt = kT0 + 10 * kDay - 600;   // ten minutes before pollStore's clock
@@ -475,6 +481,87 @@ int main(int argc, char **argv) {
     const socstore::Snapshot &s = socstore::snapshot();
     check("not reset: chg[3] is still 0.848", !s.gainsReset && s.gains.chg[3] == 0.848f && s.gains.dsg[2] == 0.97f);
     check("no gains_v1 key written", nvsKey("gains_v1").empty());
+  }));
+
+  printf("\n-- 0.34.0: the gains_v1 backup write FAILS: nothing migrates, and the next boot retries --\n");
+  // The review's case: putBytes(gains_v1) refused (a nearly full NVS) while the
+  // smaller writes succeed. saveNow() used to write gver = 2 over the still-v1
+  // chg/dsg, so the next boot kept 0.848 for ever with no backup.
+  seed033();
+  g_refuse_key = "gains_v1";
+  expectOk(boot("0.34.0 boot over 0.33.0, NVS refuses gains_v1; applyTo, saveNow, poll", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("gains version at boot 1, NOT reset", s.gainsVersion == 1 && !s.gainsReset);
+    check("the v1 gains stay in use (chg[3] 0.848, dsg[2] 0.97)", s.gains.chg[3] == 0.848f && s.gains.dsg[2] == 0.97f);
+    check("no gains_v1 key", nvsKey("gains_v1").empty());
+    check("the failure is LOGged", harnessLog().find("backup to gains_v1 failed") != std::string::npos);
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes it", socstore::applyTo(g_tracker, kT0 + 10 * kDay));
+    check("...counting with the v1 gains", g_tracker.gains().chg[3] == 0.848f);
+    check("saveNow lands", socstore::saveNow(g_tracker, kT0 + 10 * kDay));
+    g_ms += socstore::kSaveIntervalMs + 1;
+    g_tracker.setSoc(70.0f, soc::AnchorKind::Rested12h, millis(), kT0 + 10 * kDay);   // moves SOC: poll saves
+    socstore::poll(g_tracker, kT0 + 10 * kDay + 601);
+    check("...and the periodic save landed too", socstore::lastSaveEpoch() == kT0 + 10 * kDay + 601);
+    check("after both saves: NO gver in NVS (the next boot must migrate)", nvsKey("gver").empty());
+    check("...and NVS chg/dsg still hold the v1 bytes, untouched",
+          nvsKey("chg").size() == 16 && memcmp(nvsKey("chg").data(), kV1Chg, 16) == 0
+          && nvsKey("dsg").size() == 16 && memcmp(nvsKey("dsg").data(), kV1Dsg, 16) == 0);
+    harnessLog().clear();
+    socstore::printStatus(kT0 + 10 * kDay);
+    check("console `soc` says the v1 gains were KEPT, not reset", harnessLog().find("v1 KEPT") != std::string::npos);
+  }));
+  g_refuse_key.clear();
+  expectOk(boot("healthy reboot: the migration retries and lands", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("gains version at boot read as 1 again, and reset this time", s.gainsVersion == 1 && s.gainsReset);
+    check("the seeds are active", isSeeds(s.gains));
+    check("gains_v1 holds the v1 chg[4] + dsg[4] byte for byte", backupIsV1());
+    check("NVS chg/dsg are the seeds and gver is 2",
+          nvsGainsAreSeeds() && nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+  }));
+  expectOk(boot("reboot: v2, not reset again; a bench clear() keeps gains_v1", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("gains version at boot 2, not reset", s.gainsVersion == 2 && !s.gainsReset && isSeeds(s.gains));
+    check("clear() succeeds", socstore::clear());
+    check("...the snapshot is gone (no magic, no gver)", nvsKey("magic").empty() && nvsKey("gver").empty());
+    check("...but gains_v1 is still the v1 values (C28)", backupIsV1());
+  }));
+
+  // The same refusal, but a save from a tracker that never had applyTo (it holds
+  // the seeds): the un-backed-up v1 blob is the ONLY copy, so it must not be
+  // overwritten - with seeds or anything else.
+  seed033();
+  g_refuse_key = "gains_v1";
+  expectOk(boot("NVS refuses gains_v1; saveNow from a tracker that holds the seeds", [] {
+    soc::Tracker fresh;
+    check("the fresh tracker holds the seeds", isSeeds(fresh.gains()));
+    socstore::saveNow(fresh, kT0 + 10 * kDay);
+    check("NVS chg/dsg still hold the v1 bytes - never the seeds without a backup",
+          nvsKey("chg").size() == 16 && memcmp(nvsKey("chg").data(), kV1Chg, 16) == 0
+          && nvsKey("dsg").size() == 16 && memcmp(nvsKey("dsg").data(), kV1Dsg, 16) == 0);
+    check("...and no gver", nvsKey("gver").empty());
+  }));
+  g_refuse_key.clear();
+  expectOk(boot("healthy reboot: the real v1 values reach gains_v1", [] {
+    check("gains_v1 holds the v1 chg[4] + dsg[4] byte for byte", backupIsV1());
+    check("the seeds are active and gver is 2",
+          isSeeds(socstore::snapshot().gains) && nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+  }));
+
+  printf("\n-- 0.34.0: a virgin board's first save is version 2 at once --\n");
+  g_nvs.clear();
+  saveNvs();
+  expectOk(boot("virgin board: no snapshot; saveNow", [] {
+    check("nothing restored", !socstore::restored());
+    check("saveNow lands", socstore::saveNow(g_tracker, kT0 + 10 * kDay));
+    check("NVS chg/dsg are the seeds and gver is 2",
+          nvsGainsAreSeeds() && nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+    check("no gains_v1 (nothing to keep)", nvsKey("gains_v1").empty());
+  }));
+  expectOk(boot("reboot: v2, nothing to migrate", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("gains version at boot 2, not reset", s.gainsVersion == 2 && !s.gainsReset && isSeeds(s.gains));
   }));
 
   printf("\n-- 0.34.0: the migration cut by a power loss after each NVS write --\n");

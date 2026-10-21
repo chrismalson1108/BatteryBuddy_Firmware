@@ -13,6 +13,7 @@ class Preferences {
   bool begin(const char *ns, bool readOnly = false);
   void end() {}
   bool clear();
+  bool isKey(const char *key);
   uint32_t getUInt(const char *key, uint32_t def = 0);
   size_t putUInt(const char *key, uint32_t v);
   float getFloat(const char *key, float def = NAN);

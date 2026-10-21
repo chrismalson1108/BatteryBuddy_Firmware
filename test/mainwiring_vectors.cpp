@@ -629,7 +629,7 @@ int main() {
           has(pollB, "est::ocvAnchorDecision(ocv.method, ocv.volts, g_temp_c, g_soc.anchored())"));
     boolv("setSoc only under the decision: `if (d.anchor)` before g_soc.setSoc(",
           before(ocvBlock, "est::ocvAnchorDecision(", "if (d.anchor) {")
-          && before(ocvBlock, "if (d.anchor) {", "g_soc.setSoc(socTrue, d.kind, millis(), clockTrusted() ? Store.epochNow() : 0u)"));
+          && before(ocvBlock, "if (d.anchor) {", "g_soc.setSoc(socTrue, d.kind, millis(), clockTrustedToStamp() ? Store.epochNow() : 0u)"));
     boolv("exactly one g_soc.setSoc( in main.cpp, and no provenance-free g_soc.setSoc(socTrue)",
           count(mainCpp, "g_soc.setSoc(") == 1 && !has(mainCpp, "g_soc.setSoc(socTrue);"));
     boolv("g_ocv_unanchored = !d.anchor, set with the reading",
@@ -660,6 +660,12 @@ int main() {
           && has(setupB, "rs.anchorAgeCode = g_soc.wireAgeCode(millis(), Store.epochNow(), clockTrusted());"));
     boolv("clockTrusted() is 'synced since power-on' (Confidence::Never)",
           has(mainCpp, "return clk::confidence() != clk::Confidence::Never;"));
+    // B2.6 review: the anchor's epoch is STAMPED only on a clock synced within a
+    // day (Fresh or Good) - a Stale clock can be RC-drift minutes ahead, and the
+    // stamp outlives the boot as anc_ep.
+    boolv("clockTrustedToStamp() is Fresh or Good (not Never, not Stale)",
+          has(functionBody(mainCpp, "static bool clockTrustedToStamp() {"),
+              "return c == clk::Confidence::Fresh || c == clk::Confidence::Good;"));
     boolv("O5: the log's soc uses the published predicate (anchored AND a capacity)",
           has(pollB, "Store.setSoc(g_soc.soc(), g_soc.anchored() && g_soc.capacityAh() > 0.0f);")
           && !has(pollB, "Store.setSoc(g_soc.soc(), g_soc.anchored());"));
@@ -682,10 +688,20 @@ int main() {
     boolv("saveNow writes anc_k, anc_ep and gver BEFORE the magic",
           before(save, "putUChar(kAncK", "putUInt(kMagic") && before(save, "putUInt(kAncEp", "putUInt(kMagic")
           && before(save, "putUChar(kGver", "putUInt(kMagic"));
+    // The empty-key test is isKey() since the B2.6 review (getBytes on an absent
+    // key logs a NOT_FOUND error on the board); the order it pins is unchanged.
     boolv("begin: the v1 blob is copied to gains_v1 BEFORE the seeds are written, only into an empty key",
-          before(beg, "prefs.getBytes(kGainsV1, probe, sizeof(probe)) == 0", "prefs.putBytes(kGainsV1")
+          before(beg, "!prefs.isKey(kGainsV1)", "prefs.putBytes(kGainsV1")
           && before(beg, "prefs.putBytes(kGainsV1", "prefs.putBytes(kChg, gl.gains.chg")
           && before(beg, "prefs.putBytes(kChg, gl.gains.chg", "prefs.putUChar(kGver, kGainsVersion)"));
+    // B2.6 review: a failed gains_v1 backup must not be labelled v2 by a later save.
+    boolv("begin: gains_v2_ follows the backup (false while the v1 blob has none)",
+          has(beg, "const bool backedUp = !(nc || nd) || prefs.isKey(kGainsV1);")
+          && before(beg, "const bool backedUp", "gains_v2_ = backedUp;"));
+    boolv("saveNow writes chg/dsg and gver ONLY under gains_v2_",
+          has(save, "if (gains_v2_) {\n    ok &= prefs.putBytes(kChg, g.chg")
+          && has(save, "if (gains_v2_) ok &= prefs.putUChar(kGver, kGainsVersion) > 0;")
+          && count(save, "putBytes(kChg") == 1 && count(save, "putUChar(kGver") == 1);
     boolv("the NVS key names fit the 15-character limit",
           has(socCpp, "kAncK    = \"anc_k\"") && has(socCpp, "kAncEp   = \"anc_ep\"")
           && has(socCpp, "kGver    = \"gver\"") && has(socCpp, "kGainsV1 = \"gains_v1\""));
