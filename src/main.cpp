@@ -83,7 +83,7 @@ static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncerta
 //   L8  GPIO33                        R8  GPIO19   ADC_MISO
 //   L9  GPIO25  ADC_CLKIN             R9  GPIO18   ADC_SCLK
 //   L10 GPIO26  LED_R                 R10 GPIO5    ADC_CS   (boot-strap: HIGH)
-//   L11 GPIO27                        R11 GPIO17
+//   L11 GPIO27  ANALOG_LDO_EN         R11 GPIO17
 //   L12 GPIO14                        R12 GPIO16   LED_B
 //   L13 GPIO12  (boot-strap: LOW)     R13 GPIO4    ADC_READY
 //   L14 GND                           R14 GPIO0    (BOOT btn, boot-strap)
@@ -126,6 +126,13 @@ constexpr uint8_t PIN_ADC_SCLK  = 18;   // R9,  net ADC_SCLK  (33R series)
 constexpr uint8_t PIN_ADC_CS    =  5;   // R10, net ADC_CS    (10k pull-up to 3V3)
 constexpr uint8_t PIN_ADC_READY =  4;   // R13, net "GPIO 4 (ADC Ready)"
 constexpr uint8_t PIN_ADC_CLKIN = 25;   // L9,  net ADC_CLKIN (33R series)
+
+// -- U4 (TPS78433B) analog-rail LDO enable, new in V2.8 --
+//    EN moved off IN onto this GPIO, with R25 (10k) pulling it to GND, so
+//    +5V_ANALOG_IN -> +3.3V (ADS131M02, P3T1755, MAX40056) is OFF at reset
+//    until firmware drives this pin high (V2.8 audit A2; TPS784-Q1 SBVS387C
+//    Table 5-1: "Do not float this pin"). L11 was unused on earlier boards.
+constexpr uint8_t PIN_ANALOG_LDO_EN = 27;   // L11, net ANALOG_LDO_EN / EN_LDO
 
 // =====================================================================
 //  configuration
@@ -633,6 +640,14 @@ void setup() {
     live::endRawWrite(rs);
   }
   LOG.section("Sensors");
+  // ⚠️ ANALOG RAIL FIRST, BEFORE ANYTHING BELOW TALKS TO IT (V2.8 audit A2).
+  // R25 pulls U4's EN low by default, so +3.3V to the ADS131M02, P3T1755 and
+  // MAX40056 is off at reset; TempSense/AdcSense would otherwise probe a dead
+  // rail and look offline. The delay is a conservative settling margin, not a
+  // datasheet-cited turn-on time (TI's TPS784-Q1 sheet does not state one).
+  pinMode(PIN_ANALOG_LDO_EN, OUTPUT);
+  digitalWrite(PIN_ANALOG_LDO_EN, HIGH);
+  delay(10);
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
   AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
