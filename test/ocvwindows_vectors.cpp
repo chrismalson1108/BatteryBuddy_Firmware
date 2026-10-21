@@ -7,6 +7,8 @@
 #include "shared_util.h"
 #include <cstdio>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <algorithm>
 #include <map>
 #include <string>
@@ -113,6 +115,15 @@ static float meanF(long long sumMv, long long n) { return (float)((double)sumMv 
  *   DISAGREE   every order agrees, but not with the app (double) - this build must give the float word;
  *   UNDECIDABLE the orders disagree - float32 cannot decide it; this build's word is printed, not asserted.
  * The sets are platform-independent and are pinned here and in the app's jest suites (computed there in JS).
+ * ⚠️ "UNDECIDABLE" IS A HOST-PORTABILITY STATEMENT, NOT A STATEMENT ABOUT THE BOARD. The board's compiler
+ * picks ONE order, and it is order 2 (kBoardOrder below): the 0.34.0 ELF's ocvw::Windows::evaluate computes
+ * the numerator as `mul.s f0,f2,f3` (v0*v2, rounded) then `msub.s f0,f1,f1` (minus v1*v1, fused), then a
+ * correctly rounded software divide (__divsf3); the denominator's 2*v1 is exact, so fusing it changes nothing.
+ * The board's own data says the same: its published 10-07 fit, 0x414bc305, is order 2 bit for bit (order 0
+ * gives 0x414bc8a4, order 1 0x414bc4f6). Host builds compile order 0 (x86, no FMA) or order 1 (Apple clang),
+ * so a HOST build can refuse a triple the board fits. The board's decisions are therefore modelled explicitly
+ * (boardWord) and compared with the app on every shared triple; this host build's own word is checked only
+ * against the float32 orders.
  */
 static float rf(double x) { volatile float y = (float)x; return y; }
 static float extModel(float v0, float v1, float v2, int mode) {
@@ -136,6 +147,13 @@ static std::string wordWith(float v0, float v1, float v2, float e) {
   if (!((d1 > 0.0f) ? (e >= v2) : (e <= v2))) return "refused:wrong-side";
   return "fitted";
 }
+/** The order the board's compiler emits (xtensa-esp32 gcc, 0.34.0 ELF): fused (v0*v2) - v1*v1. */
+static const int kBoardOrder = 2;
+/** evaluate()'s decision as the BOARD makes it: the same walk, on the board's float32 ocvExtrapolate. */
+static std::string boardWord(float v0, float v1, float v2) {
+  return wordWith(v0, v1, v2, extModel(v0, v1, v2, kBoardOrder));
+}
+static uint32_t bitsOf(float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; }
 enum class F32 { Agree, Disagree, Undecidable };
 struct F32Judge { F32 kind; std::string word; bool hostIsAModel; };
 static F32Judge judgeF32(float v0, float v1, float v2, const std::string& app) {
@@ -462,7 +480,9 @@ int main() {
     const std::string got = sharedv::sha256Hex(shared::kCanon_ocvStretchVerdicts_733a);
     ok("ocvStretchVerdicts_733a: the canonical text hashes to kSharedSha", got == stretch_::kSharedSha);
     std::map<std::string, int> tally;
+    std::map<std::string, int> boardTally;
     int rows = 0, mismatch = 0, methodDisagree = 0, llrDisagree = 0, robustDisagree = 0;
+    int boardDisagree = 0, boardLlrDisagree = 0;
     std::vector<long long> undecidable;
     for (const std::string& ln : sharedv::lines(shared::kCanon_ocvStretchVerdicts_733a)) {
       const auto f = sharedv::split(ln, ',');
@@ -482,9 +502,17 @@ int main() {
       const F32Judge j = judgeF32(v0, v1, v2, app);
       if (!j.hostIsAModel) { fails++; std::printf("   FAIL %s: this build's ocvExtrapolate is none of the three float32 orders\n", f[1].c_str()); }
       const bool llr = ocvw::Windows::looksLikeRelaxation(v0, v1, v2, est::ocvExtrapolate(v0, v1, v2));
+      // THE BOARD'S OWN DECISION (kBoardOrder), on every row, undecidable ones included: it must be the app's.
+      const std::string bw = boardWord(v0, v1, v2);
+      boardTally[bw]++;
+      if (bw != app) { ++boardDisagree; std::printf("   BOARD/APP DISAGREEMENT at %s: board %s, app %s\n", f[1].c_str(), bw.c_str(), app.c_str()); }
+      if (ocvw::Windows::looksLikeRelaxation(v0, v1, v2, extModel(v0, v1, v2, kBoardOrder)) != (app == "fitted")) {
+        ++boardLlrDisagree; std::printf("   looksLikeRelaxation on the board's fit disagrees at %s\n", f[1].c_str());
+      }
       if (j.kind == F32::Undecidable) {
         undecidable.push_back(sharedv::num(f[1]));
-        std::printf("   UNDECIDABLE IN FLOAT32 at %s: app %s, this build %s (reported, not asserted)\n", f[1].c_str(), app.c_str(), fw.c_str());
+        std::printf("   UNDECIDABLE IN FLOAT32 at %s: app %s, board (order 2) %s, this host build %s (host word reported, not asserted)\n",
+                    f[1].c_str(), app.c_str(), bw.c_str(), fw.c_str());
         continue;
       }
       if (j.kind == F32::Disagree) { ++robustDisagree; std::printf("   DISAGREEMENT at %s: app %s, firmware %s\n", f[1].c_str(), app.c_str(), j.word.c_str()); }
@@ -497,25 +525,33 @@ int main() {
     eq("robust app/firmware disagreements (every float32 order differs from the app)", robustDisagree, 0);
     eq("evaluate() vs the named walk disagreements", methodDisagree, 0);
     eq("looksLikeRelaxation(V0,V1,V2, ocvExtrapolate) accepts exactly the fitted ones (decidable rows)", llrDisagree, 0);
-    // FOUND BY B2.4 (2026-10-20): ONE real triple float32 cannot decide. 10-02 04:50Z: d1 +17.76 mV, d2 +0.56 mV,
-    // so the exact asymptote is V2 + 0.018 mV - inside the ~1 mV rounding of a float32 Aitken. The app (double)
-    // fits it; this host build refuses it as wrong-side. Not loosened, not hidden: it is the one row the app and
-    // the firmware may decide differently, and the fix (compute the fit in a stable form or in double) is a
-    // decision recorded in the B2.4 notes, not a test change.
-    ok("exactly one undecidable real triple: 1790916617 (10-02 04:50Z)", undecidable.size() == 1 && undecidable[0] == 1790916617LL);
+    // THE BOARD AGREES WITH THE APP ON ALL 96 (the plan's acceptance), on its own arithmetic (kBoardOrder, pinned
+    // against its published 10-07 bit pattern in the next block).
+    eq("BOARD (order 2) vs app disagreements, all 96 rows", boardDisagree, 0);
+    eq("BOARD looksLikeRelaxation(V0,V1,V2, its own fit) = app fitted, all 96 rows", boardLlrDisagree, 0);
+    eq("BOARD fitted (Extrapolated) - the app's 2", boardTally["fitted"], 2);
+    eq("BOARD settled (SettledTerminal) - the app's 10", boardTally["settled"], 10);
+    // HOST PORTABILITY (found by B2.4, 2026-10-20): ONE real triple the three float32 orders decide differently.
+    // 10-02 04:50Z: d1 +17.76 mV, d2 +0.56 mV, so the exact asymptote is V2 + 0.018 mV - inside the ~1 mV
+    // rounding of a float32 Aitken. Order 2 (the board) gives V2 + 0.391 mV and fits it, as the app does; order
+    // 0 (V2 - 0.026 mV) and order 1 (V2 - 0.399 mV) refuse it as wrong-side, so x86 and Apple-clang HOST builds
+    // refuse it. The board does not. This set says which rows a host build cannot stand in for the board on.
+    ok("exactly one row undecidable across float32 orders: 1790916617 (10-02 04:50Z)", undecidable.size() == 1 && undecidable[0] == 1790916617LL);
+    ok("...and the board's order fits it, as the app does", boardWord(meanF(1512855, 120), meanF(1514986, 120), meanF(1515053, 120)) == "fitted");
+    // The tally below is THIS HOST BUILD's, over the 95 rows every order decides alike.
     eq("refused:not-slowing", tally["refused:not-slowing"], 61);
     eq("refused:first-step", tally["refused:first-step"], 12);
     eq("refused:speeding-up", tally["refused:speeding-up"], 8);
     eq("refused:turned", tally["refused:turned"], 3);
     eq("settled (SettledTerminal)", tally["settled"], 10);
-    eq("fitted (Extrapolated), the decidable one", tally["fitted"], 1);
+    eq("fitted (Extrapolated), the one every order fits", tally["fitted"], 1);
   }
 
   std::printf("\n-- SHARED VECTORS: the board's 12 readings, 20 refused triples, the drain grid (app ocvWindowVectors.json) --\n");
   {
     const std::string got = sharedv::sha256Hex(shared::kCanon_ocvWindowVectors);
     ok("ocvWindowVectors: the canonical text hashes to kSharedSha", got == windows_::kSharedSha);
-    int nb = 0, nr = 0, nd = 0, mismatch = 0;
+    int nb = 0, nr = 0, nd = 0, mismatch = 0, nFitted = 0;
     double vinf = 0, tauS = 0;
     struct D { long long amp, sign, slope, ma, ah; std::string word; };
     std::vector<D> grid;
@@ -536,12 +572,25 @@ int main() {
         if (f[2] == "3" && r.method == ocvw::Method::SettledTerminal && r.volts != pub) {
           fails++; std::printf("   FAIL %s: SettledTerminal is not the published V2\n", f[1].c_str());
         }
-        if (f[2] == "1" && r.method == ocvw::Method::Extrapolated) {
-          // FOUND, NOT FIXED: the published fit vs this host's float32 ocvExtrapolate on the same floats. The
-          // board (xtensa) and the host round differently; the app's double differs by 0.90 mV.
-          const float d = std::fabs(r.volts - pub);
-          std::printf("   10-07 fitted reading: board published %.6f, host float32 %.6f (%.3f mV)\n", pub, r.volts, d * 1000.0f);
-          if (!(d < 0.003f)) { fails++; std::printf("   FAIL: more than 3 mV apart\n"); }
+        if (boardWord(v0, v1, v2) != f[8]) { ++mismatch; std::printf("   MISMATCH board reading %s: board order %s, app %s\n", f[1].c_str(), boardWord(v0, v1, v2).c_str(), f[8].c_str()); }
+        // (The 09-29 reading is also method 1, but under an older rule it published V2 itself; today's rule
+        // refuses it, so only the 10-07 reading is a fit the board computed with ocvExtrapolate.)
+        if (f[2] == "1" && f[8] == "fitted") {
+          ++nFitted;
+          // THE BOARD'S ARITHMETIC, PINNED BY ITS OWN OUTPUT. The 10-07 fit the board published (0x414bc305) is
+          // order 2 - fused (v0*v2) - v1*v1 - bit for bit, and orders 0 and 1 are not. That is what licenses
+          // modelling the board as kBoardOrder above; the 0.34.0 ELF's evaluate() disassembles to the same
+          // mul.s / msub.s pair. This host build's own value is printed: it is whatever order the host compiled.
+          const float b0 = extModel(v0, v1, v2, 0), b1 = extModel(v0, v1, v2, 1), b2 = extModel(v0, v1, v2, kBoardOrder);
+          std::printf("   10-07 fitted reading: published 0x%08x; order 0 0x%08x, order 1 0x%08x, order 2 0x%08x; this host 0x%08x (%.3f mV from published)\n",
+                      (unsigned)bitsOf(pub), (unsigned)bitsOf(b0), (unsigned)bitsOf(b1), (unsigned)bitsOf(b2),
+                      (unsigned)bitsOf(est::ocvExtrapolate(v0, v1, v2)), std::fabs(est::ocvExtrapolate(v0, v1, v2) - pub) * 1000.0f);
+          ok("the board's published 10-07 fit is order 2 bit for bit (0x414bc305)", bitsOf(b2) == bitsOf(pub) && bitsOf(pub) == 0x414bc305u);
+          ok("...and neither order 0 (0x414bc8a4) nor order 1 (0x414bc4f6) reproduces it",
+             bitsOf(b0) == 0x414bc8a4u && bitsOf(b1) == 0x414bc4f6u);
+          if (r.method == ocvw::Method::Extrapolated && !(std::fabs(r.volts - pub) < 0.003f)) {
+            fails++; std::printf("   FAIL: this host's fit is more than 3 mV from the published one\n");
+          }
         }
       } else if (f[0] == "R") {
         ++nr;
@@ -553,7 +602,7 @@ int main() {
         const ocvw::Result r = w.evaluate(v2);
         const std::string fw = fwWord(v0, v1, v2);
         const F32Judge j = judgeF32(v0, v1, v2, f[8]);
-        if (j.kind != F32::Agree || r.method != ocvw::Method::None || fw != f[8]) {
+        if (j.kind != F32::Agree || r.method != ocvw::Method::None || fw != f[8] || boardWord(v0, v1, v2) != f[8]) {
           ++mismatch; std::printf("   MISMATCH refused %s: firmware %s, app %s\n", f[1].c_str(), fw.c_str(), f[8].c_str());
         }
       } else if (f[0] == "DP") {
@@ -564,7 +613,9 @@ int main() {
     }
     // The drain grid through the real accumulator: one float sample a second, as the board would see it.
     std::map<std::string, std::vector<std::pair<double, bool>>> groups;
-    std::vector<std::string> drainUndecidable, drainDisagree;
+    std::vector<std::string> drainUndecidable, drainDisagree, boardDrainDisagree, boardUndecidedFits, boardUndecidedRefusals;
+    std::map<std::string, std::vector<std::pair<double, bool>>> boardGroups;
+    std::map<std::string, std::vector<std::string>> boardGroupIds;
     for (const D& d : grid) {
       ++nd;
       ocvw::Windows w;
@@ -581,9 +632,14 @@ int main() {
       char pt[96];
       std::snprintf(pt, sizeof pt, "%s/%lld/%lld", key, d.ma, d.ah);
       if (r.method != methodFor(fw) || !j.hostIsAModel) { ++mismatch; std::printf("   FAIL drain %s: evaluate() / model check\n", pt); }
+      const std::string bw = boardWord(r.v0, r.v1, r.v2);
+      if (bw != d.word) { boardDrainDisagree.push_back(pt); std::printf("   BOARD/APP DISAGREEMENT drain %s: board %s, app %s\n", pt, bw.c_str(), d.word.c_str()); }
+      boardGroups[key].push_back({(double)d.ma / (double)d.ah, bw.compare(0, 7, "refused") == 0});
+      boardGroupIds[key].push_back(pt);
       if (j.kind == F32::Undecidable) {
         drainUndecidable.push_back(pt);
-        std::printf("   UNDECIDABLE IN FLOAT32 drain %s: app %s, this build %s\n", pt, d.word.c_str(), fw.c_str());
+        (bw == "fitted" ? boardUndecidedFits : boardUndecidedRefusals).push_back(pt + std::string(" ") + bw);
+        std::printf("   UNDECIDABLE IN FLOAT32 drain %s: app %s, board (order 2) %s, this host build %s\n", pt, d.word.c_str(), bw.c_str(), fw.c_str());
         continue;
       }
       if (j.kind == F32::Disagree) {
@@ -603,10 +659,24 @@ int main() {
       }
     }
     for (const auto& v : monotoneViolations) std::printf("   PROPERTY VIOLATED (float32) in group %s\n", v.c_str());
+    // The same property on the BOARD's decisions (every point, kBoardOrder).
+    std::vector<std::string> boardViolations;
+    for (auto& g : boardGroups) {
+      std::vector<size_t> idx(g.second.size());
+      for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+      std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return g.second[a].first < g.second[b].first; });
+      bool refusedYet = false;
+      for (size_t i : idx) {
+        if (refusedYet && !g.second[i].second) boardViolations.push_back(boardGroupIds[g.first][i]);
+        refusedYet = refusedYet || g.second[i].second;
+      }
+    }
+    for (const auto& v : boardViolations) std::printf("   PROPERTY VIOLATED (board order) at %s\n", v.c_str());
     eq("12 board readings", nb, 12);
     eq("20 refused real triples", nr, 20);
     eq("144 drain-grid points", nd, 144);
-    eq("board readings and refused triples: all decidable, all agree; drain: this build = float32", mismatch, 0);
+    eq("board readings and refused triples: all decidable, all agree (board order too); drain: this build = float32", mismatch, 0);
+    eq("the 10-07 fitted reading was checked against the board's order", nFitted, 1);
     // FOUND BY B2.4: the synthetic drain grid puts fits within ~1 mV of V2 (k small at A = 0.03 V), where the
     // float32 fit cannot decide the wrong-side test. 8 points are undecidable; on 2 every float32 order refuses
     // what the double accepts; and in group A 30 mV rising 7.6 mV/% that makes the firmware refuse at
@@ -617,6 +687,21 @@ int main() {
        drainDisagree.size() == 2 && drainDisagree[0] == "30/1/76/300/100" && drainDisagree[1] == "30/1/105/300/50");
     ok("PROPERTY in float32 (decidable points): violated once, in group 30/1/76 only",
        monotoneViolations.size() == 1 && monotoneViolations[0] == "30/1/76");
+    // ON THE BOARD'S ORDER the 8 host-undecidable points are decided: 5 fitted (as the app) and 3 refused
+    // wrong-side (fit 0.18-0.95 mV below V2 on a rising curve whose double fit is 0.0002-1.04 mV above it). With
+    // the 2 every order refuses, the board refuses 5 synthetic drain points the app fits - all on the rising
+    // A = 30 mV shape, all in the safe direction (refuse, never publish) - and the more-drain-only-refuses
+    // property fails on the board in groups 30/1/76 and 30/1/105. SYNTHETIC: no real triple is involved (the 96
+    // agree, above). Pinned as found; whether to compute the fit in a stable form is in the B2.4 notes.
+    auto joined = [](const std::vector<std::string>& v) { std::string s; for (const auto& x : v) s += x + ";"; return s; };
+    ok("BOARD on the 8 host-undecidable points: fits 5",
+       joined(boardUndecidedFits) == "30/1/76/100/50 fitted;30/1/105/50/100 fitted;30/1/105/300/100 fitted;10/-1/76/300/50 fitted;10/-1/105/100/35 fitted;");
+    ok("BOARD on the 8 host-undecidable points: refuses 3 as wrong-side",
+       joined(boardUndecidedRefusals) == "30/1/76/300/35 refused:wrong-side;30/1/105/50/35 refused:wrong-side;30/1/105/300/35 refused:wrong-side;");
+    ok("BOARD vs app on the drain grid: 5 refused where the app fits, nothing published that the app refuses",
+       joined(boardDrainDisagree) == "30/1/76/300/35;30/1/76/300/100;30/1/105/50/35;30/1/105/300/35;30/1/105/300/50;");
+    ok("PROPERTY on the board's order: violated at 30/1/76/300/50, 30/1/105/100/50, 30/1/105/100/35, 30/1/105/300/100",
+       joined(boardViolations) == "30/1/105/100/50;30/1/105/100/35;30/1/105/300/100;30/1/76/300/50;");
   }
 
   std::printf("\n%s  (%d failure%s)\n", fails ? "FAILED" : "all vectors pass",

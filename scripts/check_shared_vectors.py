@@ -262,13 +262,50 @@ def check_app(root, app, canons, say):
     return bad
 
 
+PINS_BLOCK = re.compile(r"const Pin pins\[\]\s*=\s*\{(.*?)\n\s*\};", re.S)
+PIN_ROWS_DECL = re.compile(r"const int kPinRows\s*=\s*(\d+);")
+
+
+def ratchet_rows(root, say):
+    """The pins[] rows of test/guardratchet_vectors.cpp, and a count of the ones PIN_ROW could not parse.
+
+    Every row in pins[] must parse - a reformatted row, a new direction word or a line break inside a row would
+    otherwise drop out of the cross-repo comparison silently - and the parsed count must equal the suite's own
+    kPinRows (which the C++ checks against sizeof pins)."""
+    p = root / "test" / "guardratchet_vectors.cpp"
+    if not p.exists():
+        say(f"FAIL {p} is missing")
+        return [], 1
+    cpp = p.read_text(encoding="utf-8")
+    m = PINS_BLOCK.search(cpp)
+    if not m:
+        say("FAIL guardratchet_vectors.cpp: no `const Pin pins[] = {...};` block")
+        return [], 1
+    block = m.group(1)
+    rows = PIN_ROW.findall(block)
+    opened = len(re.findall(r'^\s*\{\s*"', block, re.M))
+    decl = PIN_ROWS_DECL.search(cpp)
+    bad = 0
+    if len(rows) != opened:
+        say(f"FAIL guardratchet_vectors.cpp: pins[] opens {opened} rows but only {len(rows)} parse")
+        bad += 1
+    if not decl:
+        say("FAIL guardratchet_vectors.cpp: no `const int kPinRows = N;`")
+        bad += 1
+    elif int(decl.group(1)) != len(rows):
+        say(f"FAIL guardratchet_vectors.cpp: kPinRows is {decl.group(1)}, {len(rows)} rows parse")
+        bad += 1
+    if not bad:
+        say(f"ok   guardratchet_vectors.cpp: {len(rows)} pin rows, all parsed ({sum(1 for r in rows if r[3])} mirrored in the app lock)")
+    return rows, bad
+
+
 def check_ratchet(root, app, say):
     """test/guardratchet_vectors.cpp's pinned constants against the app's guard ratchet lock."""
-    cpp = (root / "test" / "guardratchet_vectors.cpp").read_text(encoding="utf-8")
     lock_path = app / "__tests__" / "fixtures" / "guardRatchet.lock.json"
     lock = {e["id"]: e for e in json.loads(lock_path.read_text(encoding="utf-8"))["entries"]}
-    bad = 0
-    for fid, pinned, looser, mirror in PIN_ROW.findall(cpp):
+    rows, bad = ratchet_rows(root, say)
+    for fid, pinned, looser, mirror in rows:
         if not mirror:
             continue
         m = re.fullmatch(r"([\w.]+)(?:#(\d+))?(?:\*(\d+))?", mirror)
@@ -306,6 +343,8 @@ def main(argv=None):
     if a.app:
         bad += check_app(a.root, a.app, canons, say)
         bad += check_ratchet(a.root, a.app, say)
+    else:
+        bad += ratchet_rows(a.root, say)[1]
     print("\n".join(lines))
     print("SHARED VECTORS: " + ("PASS" if bad == 0 else f"FAIL ({bad})") + ("" if a.app else " (firmware only; pass --app <checkout> to compare with the app)"))
     return 0 if bad == 0 else 1

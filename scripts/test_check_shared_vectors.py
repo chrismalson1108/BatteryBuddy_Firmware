@@ -66,6 +66,25 @@ with tempfile.TemporaryDirectory() as d:
     if code == 0 or "tempstuck_vectors.cpp" not in out:
         fails.append(f"an edited kSharedSha was not caught:\n{out}")
 
+# 3b. A guard-ratchet row the parser cannot read (a suffixed literal, or an unknown direction word) is a
+#     failure, not a silently skipped row. (A line break between fields still parses: PIN_ROW allows \s*.)
+for label, edit in (
+    ("a float suffix on the pinned value", lambda t: t.replace('{"ocvw.kMaxDecayRatio",        0.70,', '{"ocvw.kMaxDecayRatio",        0.70f,', 1)),
+    ("an unknown direction word", lambda t: t.replace('"higher",     ocvw::kMaxDecayRatio', '"wider",      ocvw::kMaxDecayRatio', 1)),
+):
+    with tempfile.TemporaryDirectory() as d:
+        root = copy_fw(pathlib.Path(d))
+        p = root / "test" / "guardratchet_vectors.cpp"
+        t = p.read_text()
+        t2 = edit(t)
+        if t2 == t:
+            fails.append(f"guard-ratchet mutation '{label}' did not apply (the row text changed?)")
+            continue
+        p.write_text(t2)
+        code, out = run(["--root", str(root)])
+        if code == 0 or "only" not in out:
+            fails.append(f"{label} in pins[] was not caught:\n{out}")
+
 # 4. The Python canonical rows, by hand, on a small document.
 doc = {"format": "bb-shared/railSliceVectors/1", "fullScaleA": 1200,
        "rows": [{"t": 10, "tBoard": 5, "mv": 12655, "da": -2, "dq": 282}, {"t": 20, "tBoard": 15, "mv": 11478, "da": 12000, "dq": 286}]}
