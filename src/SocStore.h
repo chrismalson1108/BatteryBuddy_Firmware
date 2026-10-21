@@ -33,7 +33,11 @@
 //     since 0.34.0 - Tracker::kLearnEnabled - so today this never happens)
 //   - a NEW ANCHOR (0.34.0) also makes the next periodic save due even when the
 //     percentage did not move 0.1 %, so the anchor's kind and epoch (anc_k,
-//     anc_ep) reach NVS within kSaveIntervalMs
+//     anc_ep) reach NVS within kSaveIntervalMs; so does MORE REFUSED TIME
+//     (B4.7, key refs), which a refusal at rest adds without moving the SOC
+//   - at once (still not while flashHeld()): the pass on which the guard's
+//     refusals first set CURRENT_REFUSED (Tracker::currentRefused()), at most
+//     once per anchor; a failed save is retried at most every kRefusedRetryMs
 //
 // ⚠️ TRIP TOTALS ARE SAVED BUT NOT RESTORED, ON PURPOSE (decision D33). A
 // reboot loses up to kSaveIntervalMs of integration, so a restored trip would
@@ -213,6 +217,8 @@ void printStatus(uint32_t nowEpoch);
 
 // Ten minutes: see the wear budget above.
 constexpr uint32_t kSaveIntervalMs = 600000u;
+// The CURRENT_REFUSED edge save above: at most one attempt a minute while it keeps failing.
+constexpr uint32_t kRefusedRetryMs = 60000u;
 
 // Below this, a restored SOC is close enough to carry on from. Twelve hours is
 // chosen against the parasitic draw this product measures: at the 50 mA a

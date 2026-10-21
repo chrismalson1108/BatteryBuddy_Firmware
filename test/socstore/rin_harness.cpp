@@ -789,6 +789,115 @@ int main(int argc, char **argv) {
     check("engineEpoch() 0", socstore::engineEpoch() == 0u);
   }));
 
+  // B4.7 review round 2. Refused current is never integrated, so a refusal at rest does not move the SOC;
+  // poll() used to skip the save unless the SOC moved 0.1 % or the anchor changed, refs never reached NVS,
+  // and a reboot restored "nothing refused" - RawState CURRENT_REFUSED clear, which 0.34.0 packs and the
+  // app reads as a statement. Every boot here ends WITHOUT an explicit saveNow(): only poll() writes.
+  printf("\n-- 0.34.0 B4.7 (review round 2): a refusal at rest reaches NVS through poll() alone --\n");
+  static const auto refsInNvs = [](double &as, double &sec) {
+    const std::vector<uint8_t> v = nvsKey("refs");
+    if (v.size() != 16) return false;
+    memcpy(&as, v.data(), 8); memcpy(&sec, v.data() + 8, 8);
+    return true;
+  };
+  static const uint32_t kE = kT0 + 10 * kDay;
+  seed033();
+  expectOk(boot("anchor, poll saves; the rail is refused at rest (SOC unchanged); poll() only", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kE);
+    g_tracker.setSoc(80.0f, soc::AnchorKind::Rested12h, millis(), kE);
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    double as = -1, sec = -1;
+    check("the anchor's save: refs = 0 As over 0 s", refsInNvs(as, sec) && as == 0.0 && sec == 0.0);
+    g_tracker.noteRefused(25800.0, 21.5);           // the 10-18 rail: 21.5 s refused, the SOC does not move
+    check("CURRENT_REFUSED is set in RAM, the SOC has not moved", g_tracker.currentRefused() && g_tracker.soc() == 80.0f);
+    g_ms += 61000; socstore::poll(g_tracker, kE + 61);
+    check("61 s later (inside the 10-min cadence) poll() saved it: refs = 25800 As over 21.5 s",
+          refsInNvs(as, sec) && as == 25800.0 && sec == 21.5);
+    check("...stamped with that poll's epoch", socstore::lastSaveEpoch() == kE + 61);
+    for (int i = 1; i <= 5; i++) { g_ms += 700000; socstore::poll(g_tracker, kE + 61 + 700 * i); }
+    check("five polls 700 s apart with nothing new: no further write", socstore::lastSaveEpoch() == kE + 61);
+  }));
+  expectOk(boot("reboot: CURRENT_REFUSED survives", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes the anchor", socstore::applyTo(g_tracker, kE + 3600));
+    check("...with 21.5 s refused: CURRENT_REFUSED still set", g_tracker.refusedSeconds() == 21.5 && g_tracker.currentRefused());
+    check("...and 25800 As", g_tracker.refusedAs() == 25800.0);
+  }));
+
+  seed033();
+  expectOk(boot("refusals below the 1 s flag, then past it: each reaches NVS through poll()", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kE);
+    g_tracker.setSoc(80.0f, soc::AnchorKind::Rested12h, millis(), kE);
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    double as = -1, sec = -1;
+    g_tracker.noteRefused(600.0, 0.5);              // below kRefusedFlagS: no flag, no edge
+    g_ms += 61000; socstore::poll(g_tracker, kE + 61);
+    check("0.5 s refused (no flag): not saved at once (cadence not due)", refsInNvs(as, sec) && sec == 0.0);
+    g_ms += socstore::kSaveIntervalMs; socstore::poll(g_tracker, kE + 661);
+    check("...saved at the next periodic pass: more refused time is a change (0.5 s)", refsInNvs(as, sec) && sec == 0.5 && as == 600.0);
+    g_tracker.noteRefused(700.0, 0.6);              // 1.1 s: past the flag
+    g_ms += 61000; socstore::poll(g_tracker, kE + 722);
+    check("1.1 s: the flag's first pass saves at once (refs 1300 As over 1.1 s)",
+          refsInNvs(as, sec) && fabs(sec - 1.1) < 1e-12 && as == 1300.0 && g_tracker.currentRefused());
+  }));
+  expectOk(boot("reboot: the 1.1 s survive, CURRENT_REFUSED set", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes the anchor", socstore::applyTo(g_tracker, kE + 1200));
+    check("...CURRENT_REFUSED set", g_tracker.currentRefused() && fabs(g_tracker.refusedSeconds() - 1.1) < 1e-12);
+    g_ms += 1000; socstore::poll(g_tracker, kE + 1200);   // the boot's first pass saves (as it always has)
+    const uint32_t at = socstore::lastSaveEpoch();
+    g_ms += 61000; socstore::poll(g_tracker, kE + 1261);
+    check("a restored flag is not a new edge: no write 61 s later", socstore::lastSaveEpoch() == at);
+  }));
+
+  seed033();
+  expectOk(boot("the edge save waits for the flash hold, then lands", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kE);
+    g_tracker.setSoc(80.0f, soc::AnchorKind::Rested12h, millis(), kE);
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    double as = -1, sec = -1;
+    g_tracker.noteRefused(25800.0, 21.5);
+    Store.held = true;
+    g_ms += 61000; socstore::poll(g_tracker, kE + 61);
+    check("held (a crank is plausible): refs not written", refsInNvs(as, sec) && sec == 0.0);
+    Store.held = false;
+    g_ms += 1000; socstore::poll(g_tracker, kE + 62);
+    check("released: the next pass writes it (21.5 s)", refsInNvs(as, sec) && sec == 21.5);
+  }));
+
+  // A refusing NVS: the edge save fails, is not retried on every 50 ms pass, and is retried after a minute.
+  seed033();
+  g_refuse_key = "refs";
+  expectOk(boot("NVS refuses refs: the edge save is retried at most once a minute", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kE);
+    g_tracker.setSoc(80.0f, soc::AnchorKind::Rested12h, millis(), kE);
+    g_ms += 1000; socstore::poll(g_tracker, kE);    // fails (refs refused): logged once
+    static const auto fails = [] {
+      size_t n = 0, at = 0; const std::string &l = harnessLog();
+      while ((at = l.find("save FAILED - estimator", at)) != std::string::npos) { n++; at++; }
+      return n;
+    };
+    const size_t f0 = fails();
+    g_tracker.noteRefused(25800.0, 21.5);
+    g_ms += 61000; socstore::poll(g_tracker, kE + 61);
+    check("the edge attempts a save, which fails (one more FAILED line)", fails() == f0 + 1);
+    for (int i = 0; i < 20; i++) { g_ms += 50; socstore::poll(g_tracker, kE + 61); }
+    check("...not retried on the next 20 passes (1 s)", fails() == f0 + 1);
+    g_ms += 60000; socstore::poll(g_tracker, kE + 122);
+    check("...retried a minute later", fails() == f0 + 2);
+  }));
+  g_refuse_key.clear();
+
   printf("\n%s (%d failing boots, %d power cuts exercised)\n",
          failures ? "SOCSTORE RIN HARNESS: FAIL" : "SOCSTORE RIN HARNESS: PASS", failures, cuts);
   return failures ? 1 : 0;

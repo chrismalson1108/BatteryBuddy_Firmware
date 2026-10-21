@@ -73,6 +73,12 @@ uint32_t last_save_epoch_ = 0;
 // The tracker's anchorGeneration() at the last successful save: a new anchor
 // makes the periodic save due even when the percentage did not move.
 uint32_t last_saved_anchor_gen_ = 0;
+// The guard's refusals (B4.7, key refs) at the last SUCCESSFUL save: seconds, and whether they were past
+// soc::Tracker::kRefusedFlagS (RawState CURRENT_REFUSED). Refused current is never integrated, so a
+// refusal at rest leaves the SOC where it was; without these the "only when SOC moved" skip in poll()
+// kept refs out of NVS and a reboot restored "nothing refused" (B4.7 review round 2).
+double   last_saved_refused_s_ = 0.0;
+bool     last_saved_refused_flag_ = false;
 // May saveNow() write chg/dsg and gver = 2? Only once the gains are KNOWN to be
 // version 2: NVS held gver >= 2 at boot, or there was no snapshot to migrate,
 // or begin() backed the v1 gains up to gains_v1 and put the seeds in. ⚠️ FALSE
@@ -333,6 +339,9 @@ bool applyTo(soc::Tracker &t, uint32_t nowEpoch) {
   // C8: restored, so the wire kind is 0 whatever anc_k says; anc_ep gives the age.
   t.restoreSoc(snap_.soc, (soc::AnchorKind)snap_.anchorKind, snap_.anchorEpoch);
   t.restoreRefused(snap_.refusedAs, snap_.refusedS);   // the holes in the count since that anchor (B4.7)
+  // ...which is what NVS holds now, so restoring them is not itself a change worth a write.
+  last_saved_refused_s_ = t.refusedSeconds();
+  last_saved_refused_flag_ = t.currentRefused();
   char v[96];
   snprintf(v, sizeof(v), "resumed at %.1f %%, saved %ld s ago (anchor %s, reported as restored)",
            snap_.soc, (long)age,
@@ -377,7 +386,12 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
   if (!ok) LOG("SocStore: save FAILED - estimator state will not survive a reboot");
   // Only a save that landed moves the stamp: a failed write must not advertise
   // itself as a fresh snapshot to the app.
-  if (ok) { last_save_epoch_ = nowEpoch; last_saved_anchor_gen_ = t.anchorGeneration(); }
+  if (ok) {
+    last_save_epoch_ = nowEpoch;
+    last_saved_anchor_gen_ = t.anchorGeneration();
+    last_saved_refused_s_ = t.refusedSeconds();
+    last_saved_refused_flag_ = t.currentRefused();
+  }
   last_save_ms_ = millis();
   last_saved_soc_ = t.soc();
   return ok;
@@ -434,15 +448,31 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   // is not this path and is not gated.
   if (Store.flashHeld()) return;
 
+  // ⚠️ THE PASS THAT FIRST SETS CURRENT_REFUSED SAVES AT ONCE (B4.7 review round 2). The bit says "the
+  // count has holes since the anchor"; the app reads it clear as "nothing refused". A refusal at rest (a
+  // rail while parked - 2026-10-18's rows sat inside a boot burst on a board that resets) does not move
+  // the SOC, so neither the ten-minute cadence nor the 0.1 % rule would ever write it, and a reboot
+  // restored refs = 0. This edge happens at most once per anchor (a new anchor clears the refusals), so
+  // it costs nothing against the wear budget; it still waits for the flash hold above, and a save that
+  // failed is retried at most once a minute (kRefusedRetryMs), not on every pass.
+  if (t.currentRefused() && !last_saved_refused_flag_
+      && (!last_save_ms_ || (now - last_save_ms_) >= kRefusedRetryMs)) {
+    saveNow(t, nowEpoch);
+    return;
+  }
+
   if (last_save_ms_ && (now - last_save_ms_) < kSaveIntervalMs) return;
 
   // ⚠️ ONLY WHEN IT HAS ACTUALLY MOVED. A parked car sits at the same state of
   // charge for days; rewriting the identical value every ten minutes spends
   // the wear budget on nothing. 0.1% is below anything the app displays, so a
   // skipped write cannot lose a visible change.
-  // A new anchor (0.34.0) is a change worth a write even at the same percentage.
+  // A new anchor (0.34.0) is a change worth a write even at the same percentage, and so is more refused
+  // time (B4.7: refs keeps the amp-seconds and seconds the count is missing; while a rail persists this
+  // is at most one write per kSaveIntervalMs, the cadence the budget above already allows).
   if (isfinite(last_saved_soc_) && fabsf(t.soc() - last_saved_soc_) < 0.1f
-      && t.anchorGeneration() == last_saved_anchor_gen_) {
+      && t.anchorGeneration() == last_saved_anchor_gen_
+      && t.refusedSeconds() == last_saved_refused_s_) {
     last_save_ms_ = now;      // re-arm, so this is not re-evaluated every loop
     return;
   }
@@ -511,6 +541,8 @@ bool clear() {
   last_saved_soc_ = NAN;
   last_save_epoch_ = 0;
   last_saved_anchor_gen_ = 0;
+  last_saved_refused_s_ = 0.0;
+  last_saved_refused_flag_ = false;
   return ok;
 }
 

@@ -11,6 +11,7 @@
 
 #pragma once
 #include <Arduino.h>
+#include <atomic>
 
 // One bit each. Add an entry when a new module can fault; keep Count last.
 enum class FaultId : uint8_t {
@@ -33,11 +34,14 @@ class FaultRegistry {
  public:
   void set(FaultId id, bool active);          // raise (active) / clear one bit; logs the edge
   bool raised(FaultId id) const;
-  bool any() const { return bits_ != 0; }     // true if any module has a fault up
-  uint16_t mask() const { return bits_; }     // bit per FaultId, for logging
+  bool any() const { return bits_.load() != 0; }   // true if any module has a fault up
+  uint16_t mask() const { return static_cast<uint16_t>(bits_.load()); }   // bit per FaultId, for logging
 
  private:
-  uint16_t bits_ = 0;
+  // Atomic since 0.34.0 (B4.7 review round 2): CurrentSign is set from the sampler task, the others from
+  // loopTask, so a plain read-modify-write could drop a bit when two edges land at once on two cores.
+  // 32-bit so the ESP32's native compare-and-swap word is used; mask() still reports the low 16.
+  std::atomic<uint32_t> bits_{0};
 };
 
 extern FaultRegistry Fault;   // the one shared instance
