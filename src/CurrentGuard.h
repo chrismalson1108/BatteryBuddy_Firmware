@@ -96,8 +96,10 @@ inline float fullScaleAmps(float shuntOhms) {
  * accepted here (rule 2 needs the voltage to stay up) and refused from health as clipped elsewhere.
  *
  * Non-finite amps -> Accept (there is nothing to integrate; the sampler drops such conversions before
- * they get here). A non-finite volts cannot satisfy rule 2, and drops out of rule 3's max exactly as
- * fmaxf ignores a NaN, so rule 3 becomes amps > kNoiseA - the app's currentVerdict does the same.
+ * they get here). NaN volts cannot satisfy rule 2, and drops out of rule 3's max exactly as fmaxf ignores
+ * a NaN, so rule 3 becomes amps > kNoiseA - the app's currentVerdict does the same for NaN. ±inf volts is
+ * NOT identical: +inf can satisfy rule 2 here. The sampler drops non-finite volts before the guard (and
+ * restarts the blanking), so that path is unreachable on the board.
  */
 inline IVerdict currentVerdict(float volts, float amps, float fsAmps) {
   if (!isfinite(amps)) return IVerdict::Accept;
@@ -126,21 +128,31 @@ inline const char* verdictName(IVerdict v) {
  * ⚠️ THE FIRST kBlankConversions AFTER A START OR A FAILED FRAME ARE BLANKED, NOT JUDGED. The sampler
  * restarts this on Sampler.start() (the boot and every console stop/start) and on every conversion the
  * driver refused - which includes the sampler-path reinit, whose sampleNoWait() returns false. A blanked
- * conversion is refused like any other (its amp-seconds and seconds go to the refused side), but it is
- * counted apart, so RawState's CURRENT_REFUSED speaks only for current the guard actually judged
- * implausible.
+ * conversion is refused like any other: its amp-seconds and seconds go to the refused side, unfilled.
+ *
+ * ⚠️ ONLY THE PLAN'S BLANKING IS KEPT OUT OF CURRENT_REFUSED. After a start or an ADC re-init
+ * (restartBlanking(false)) the conversions are the filter settling, and they go to blanked* as well, which
+ * RawState's flag subtracts. After a CRC failure or a non-finite frame (restartBlanking(true)) they do NOT
+ * go to blanked*: each such blanking leaves ~2.3 ms of the count unfilled, and before 0.34.0 the next good
+ * conversion covered that gap - so a burst of errors is a hole in the count, and it counts toward the flag
+ * (B4.7 review).
  *
  * add() returns the verdict and accumulates the integrand only for a usable interval (dt > 0), the same
  * interval test the sampler applies to g_soc_as.
  */
 struct Accumulator {
   uint8_t  blankLeft = kBlankConversions;
+  bool     blankFlagged = false;                 // the blanking in progress counts toward CURRENT_REFUSED
   double   acceptedAs = 0.0, acceptedS = 0.0;
   double   refusedAs = 0.0, refusedS = 0.0;     // every refused conversion, blanked included
-  double   blankedAs = 0.0, blankedS = 0.0;     // the blanked part of refused*
+  double   blankedAs = 0.0, blankedS = 0.0;     // the start/re-init blanking: the part of refused* the flag skips
+  // Lifetime conversions per verdict since boot, for the console only. ⚠️ EACH WRAPS AT 2^32: at 3,906
+  // conversions/s the Accept count wraps after ~12.7 days of uptime. Nothing but `soc` reads them.
   uint32_t counts[(int)IVerdict::Count] = {0, 0, 0, 0, 0};
 
-  void restartBlanking() { blankLeft = kBlankConversions; }
+  /** Re-arm the blanking. `flagged`: false after a start or an ADC re-init (the filter settling, kept out
+   *  of the flag), true after a CRC-failed or non-finite frame (a hole in the count, counted toward it). */
+  void restartBlanking(bool flagged) { blankLeft = kBlankConversions; blankFlagged = flagged; }
 
   IVerdict judge(float volts, float amps, float fsAmps) {
     if (blankLeft) { --blankLeft; return IVerdict::Blanked; }
@@ -155,7 +167,7 @@ struct Accumulator {
       if (v == IVerdict::Accept) { acceptedAs += as; acceptedS += dtS; }
       else {
         refusedAs += as; refusedS += dtS;
-        if (v == IVerdict::Blanked) { blankedAs += as; blankedS += dtS; }
+        if (v == IVerdict::Blanked && !blankFlagged) { blankedAs += as; blankedS += dtS; }
       }
     }
     return v;

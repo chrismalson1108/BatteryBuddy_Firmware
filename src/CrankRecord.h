@@ -287,9 +287,42 @@ constexpr uint32_t kJoinS    = 120u;
 // the join) before it is trusted, so the loss can only make REST_8H rarer.
 constexpr uint32_t kPersistEveryS = 600u;
 constexpr uint32_t kPersistLagS   = kPersistEveryS + kJoinS;
-// What NVS holds for "unknown" (engine activity seen on an unsynced clock). NOT 0: 0 is an ABSENT key, which
-// lets the newest crank on flash stand in at boot; an explicit unknown must not be replaced by an older crank.
+// What NVS holds for "unknown" (engine activity seen on an unsynced clock). Distinct from 0, an ABSENT key;
+// both restore as unknown (engineRestoreValue below).
 constexpr uint32_t kEngineUnknown = 0xFFFFFFFFu;
+// |I| at or above this in an estimator pass is engine evidence beside ENGINE_RUNNING (C16; the app's
+// RESTART_AMPS): a smart-alternator car at 12.8-13.0 V never classifies as Charging, but it moves current.
+// ⚠️ A REST_8H GUARD: raising it lets more driving pass as rest, so more starts are stamped rested.
+constexpr float kEngineEvidenceAmps = 5.0f;
+
+/**
+ * The epoch main.cpp hands EngineClock::note(), and the sampler stamps a crank's end with: the clock only
+ * when it has been SYNCED THIS BOOT, otherwise 0 (unsynced, so the evidence makes the reference unknown).
+ *
+ * ⚠️ NON-ZERO IS NOT SYNCED. After a reset clk::begin() restores the NVS floor (or carries the RTC through a
+ * soft reset), so the clock reads plausibly while it lacks every second the board was unpowered. A drive
+ * stamped on it lands hours early; after the phone's SetTime the next start would be measured against that
+ * stale stamp and called rested (B4.7 review: a 12 h power cut, a 30-min drive before the sync and a
+ * restart an hour later came out REST_8H). The app's log rows from the same drive carry the same early
+ * stamps, so nothing downstream could contradict the bit.
+ */
+inline uint32_t engineEvidenceEpoch(bool clockSyncedThisBoot, uint32_t epochNow) {
+  return clockSyncedThisBoot ? epochNow : 0u;
+}
+
+/**
+ * The value EngineClock::restore() gets at boot, from NVS eng_ep and the newest crank on flash (0 = none).
+ *
+ * ⚠️ ONLY A RECORDED eng_ep AT LEAST AS NEW AS THE NEWEST CRANK. A crank's epoch is when a run STARTED, not
+ * when it ended - the drive after it can last hours - so it can never stand in for the reference. Absent
+ * (0: the first 0.34.0 boot over 0.33.0 NVS, or after clear()), an explicit unknown, or an eng_ep older than
+ * the newest crank (the run that crank began has an unknown end, e.g. a reboot before its first write) all
+ * restore UNKNOWN, and REST_8H stays clear until the engine is next seen on a synced clock.
+ */
+inline uint32_t engineRestoreValue(uint32_t savedEngEp, uint32_t newestCrankEpoch) {
+  if (savedEngEp == 0u || savedEngEp == kEngineUnknown) return 0u;
+  return savedEngEp >= newestCrankEpoch ? savedEngEp : 0u;
+}
 
 /**
  * REST_8H for a crank stamped `crankEpoch`, against `refEpoch` - the latest engine evidence before the

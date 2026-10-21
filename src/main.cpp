@@ -217,9 +217,12 @@ static bool            g_ocv_unanchored = false;
 // RunningNotCharging (the ENGINE_RUNNING telemetry states), any |I| of 5 A or
 // more (the app's RESTART_AMPS: a smart-alternator car at 12.8-13.0 V never
 // classifies as Charging, but it moves current), and every finished crank.
-// Restored from NVS eng_ep at boot; published to the sampler each pass.
+// Restored from NVS eng_ep at boot (crank::engineRestoreValue); published to
+// the sampler each pass. The 5 A is crank::kEngineEvidenceAmps (ratchet-pinned).
+// ⚠️ FED ONLY A CLOCK SYNCED THIS BOOT (crank::engineEvidenceEpoch with
+// clockTrusted() below): evidence on the restored floor clock is undatable and
+// makes the reference unknown, never a stale stamp a later start is judged by.
 static crank::EngineClock g_engine;
-static constexpr float  kEngineEvidenceAmps = 5.0f;
 
 /**
  * Is the wall clock good enough to count an anchor's age from (and, with the
@@ -555,17 +558,18 @@ void setup() {
   // that was perfectly good ten minutes ago.
   socstore::begin();
   socstore::applyTo(g_soc, Store.epochNow());
-  // REST_8H's engine reference across the reboot: NVS eng_ep, or the newest
-  // crank on flash when that is later (a reboot inside the flash hold after a
-  // start can beat the eng_ep write) - each moved later by the persistence lag.
-  // Neither: unknown, REST_8H clear until the engine runs again.
+  // REST_8H's engine reference across the reboot: NVS eng_ep, moved later by
+  // the persistence lag, and ONLY when it is a recorded value at least as new
+  // as the newest crank on flash. A crank's epoch is when a run STARTED, so it
+  // never stands in: absent eng_ep (the first 0.34.0 boot), an explicit
+  // unknown, or an eng_ep older than the newest crank restores UNKNOWN, and
+  // REST_8H stays clear until the engine is next seen on a synced clock.
   {
     CrankMeta m{};
     const uint32_t saved = socstore::engineEpoch();
     const uint32_t crankEp = Store.loadCrankMeta(0, &m) ? m.epoch_s : 0u;
-    // An explicit unknown (activity on an unsynced clock) is never replaced by an older crank.
-    g_engine.restore(saved == crank::kEngineUnknown ? saved : (saved > crankEp ? saved : crankEp));
-    Sampler.setRestReference(g_engine.refForCrankNow(Store.epochNow()));
+    g_engine.restore(crank::engineRestoreValue(saved, crankEp));
+    Sampler.setRestReference(g_engine.refForCrankNow(crank::engineEvidenceEpoch(clockTrusted(), Store.epochNow())));
   }
   LOG.section("Bluetooth");
   BLE.begin();   // name and UUIDs come from the app contract, not from us
@@ -859,7 +863,7 @@ static void pollEstimators() {
     // refused amp-seconds are never counted, and their time is not filled:
     // soc::passCharge scales the pass's dt to the accepted fraction, and a pass
     // with only refused current calls no sample() at all. The refusal is noted
-    // instead (minus the blanked conversions after a start), and RawState byte 2
+    // instead (minus the blanking after a start or re-init), and RawState byte 2
     // bit 6 says so while more than 1 s has been refused since the anchor. The
     // park accumulators and the trip sums are inside sample(), so they get the
     // same filtered amps. The 10-18 ground test (+1,200 A for 21-24 s) added
@@ -888,8 +892,8 @@ static void pollEstimators() {
     {
       const float allA = soc::intervalAmps(passAs + refusedAs, passSeconds + refusedS, a.amps);
       const bool engine = (car::telemetryFlags(st) & car::kTfEngineRunning) != 0
-                          || fabsf(allA) >= kEngineEvidenceAmps;
-      const uint32_t ep = Store.epochNow();
+                          || fabsf(allA) >= crank::kEngineEvidenceAmps;
+      const uint32_t ep = crank::engineEvidenceEpoch(clockTrusted(), Store.epochNow());
       g_engine.note(engine, ep, soc::clockAllowanceReadS(clk::secondsSinceSync()));
       if (g_engine.dirty) { socstore::noteEngineEpoch(g_engine.persistValue()); g_engine.markQueued(ep); }
       Sampler.setRestReference(g_engine.refForCrankNow(ep));
@@ -1185,8 +1189,8 @@ static void pollEstimators() {
       g_last_soh_seq = m.seq;
       evaluateCrankForSoh(m);
       // C16: a crank's end is engine evidence (the sampler also keeps it for a
-      // re-crank before this pass sees it).
-      const uint32_t ep = Store.epochNow();
+      // re-crank before this pass sees it). Unsynced: 0, so the reference goes unknown.
+      const uint32_t ep = crank::engineEvidenceEpoch(clockTrusted(), Store.epochNow());
       g_engine.note(true, ep, soc::clockAllowanceReadS(clk::secondsSinceSync()));
       if (g_engine.dirty) { socstore::noteEngineEpoch(g_engine.persistValue()); g_engine.markQueued(ep); }
     }

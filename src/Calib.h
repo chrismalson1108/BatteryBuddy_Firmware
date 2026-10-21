@@ -105,9 +105,11 @@ class CalibClass {
   bool  zeroForced() const { return prov_.zeroForced; }
 
   // The board's own supply current, measured by P7 (`cal self <mA>`), 0 = not
-  // measured. ⚠️ NOTHING SUBTRACTS IT IN 0.34.0, and selfCurrentSet() - Config
-  // byte 28 bit 5, the gate B4.7 reads - is true only when `--bypass` recorded
-  // that the path test found it bypassing the shunt (amendment C15).
+  // measured. ⚠️ 0.34.0 SUBTRACTS IT ONLY UNDER selfCurrentSet() - Config byte
+  // 28 bit 5, true only when `--bypass` recorded that the path test found it
+  // bypassing the shunt (amendment C15) - and then from the SOC count and the
+  // trip sums, never the park figure (B4.7, main.cpp setSelfCurrent). A value
+  // measured without `--bypass` is reported and never subtracted.
   float selfCurrentA() const { return prov_.selfA; }
   bool  selfCurrentBypass() const { return prov_.selfBypass; }
   bool  selfCurrentSet() const { return calpol::selfCurrentSet(prov_); }

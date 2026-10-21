@@ -103,10 +103,12 @@ class SamplerClass {
   // the accepted mean (main.cpp). Any pointer may be null; all four drain
   // together under one lock.
   void chargeInterval(double *amp_seconds, double *seconds, double *refused_as, double *refused_s);
-  // The blanked part of the refused amp-seconds/seconds the LAST chargeInterval()
-  // returned (drained in the same critical section, so the two always agree).
-  // Blanked time is unfilled like any refusal, but it is the filter settling,
-  // not current the guard judged implausible, so CURRENT_REFUSED leaves it out.
+  // The start/re-init blanked part of the refused amp-seconds/seconds the LAST
+  // chargeInterval() returned (drained in the same critical section, so the two
+  // always agree). That time is unfilled like any refusal, but it is the filter
+  // settling, not current the guard judged implausible, so CURRENT_REFUSED
+  // leaves it out. Blanking after a CRC-failed or non-finite frame is NOT in
+  // it: those holes count toward the flag (CurrentGuard.h Accumulator).
   void lastBlanked(double *amp_seconds, double *seconds) const;
   // Conversions per iguard::IVerdict since boot (Accept, PosRail,
   // NegRailNoCollapse, ChargeImplausible, Blanked) - the console's `soc`.

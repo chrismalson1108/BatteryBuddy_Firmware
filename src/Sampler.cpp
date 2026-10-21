@@ -432,13 +432,16 @@ void finishCrank() {
   // clear, never set: the app reads a set bit as a rested start.
   {
     const uint32_t sinceSync = clk::secondsSinceSync();
+    const bool synced = clk::confidence() != clk::Confidence::Never;
     const bool r8 = crank::rest8h(g_live.epoch_s, g_rest_ref_at_trigger,
-                                  clk::confidence() != clk::Confidence::Never,
-                                  soc::clockAllowanceS(sinceSync));
+                                  synced, soc::clockAllowanceS(sinceSync));
     g_live.flags = stampFlags(g_live.flags, r8, kCaptureRev, g_live.lost_samples);
     // This record is now engine evidence for the next one (a re-crank seconds
     // later is a restart), moved later by the clock residual like every stamp.
-    g_last_crank_end = g_live.epoch_s ? g_live.epoch_s + soc::clockAllowanceReadS(sinceSync) : 0u;
+    // ⚠️ ONLY ON A CLOCK SYNCED THIS BOOT: an epoch on the restored floor clock
+    // is hours early (crank::engineEvidenceEpoch), so it is 0 (unknown) instead.
+    const uint32_t endEp = crank::engineEvidenceEpoch(synced, g_live.epoch_s);
+    g_last_crank_end = endEp ? endEp + soc::clockAllowanceReadS(sinceSync) : 0u;
   }
 
   // Flash FIRST, RAM second. A deep crank can brown the board out moments
@@ -511,14 +514,16 @@ static void samplerTask(void *) {
     crash::samplerPhase(crash::SP_Sample);
     // A refused frame - a CRC failure, or the sampler-path reinit, which
     // returns false - restarts the guard's blanking: the conversions after a
-    // reinit are the filter settling, not current (CurrentGuard.h).
-    if (!AdcSense.sampleNoWait()) { ++g_dropped; g_guard.restartBlanking(); continue; }
+    // reinit are the filter settling, not current (CurrentGuard.h). Only a
+    // CRC failure's blanking counts toward CURRENT_REFUSED: the plan blanks
+    // after a start or a re-init, and each CRC blanking is a ~2.3 ms hole.
+    if (!AdcSense.sampleNoWait()) { ++g_dropped; g_guard.restartBlanking(AdcSense.lastFailWasCrc()); continue; }
     crash::samplerPhase(crash::SP_Accumulate);
-    if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(); }
+    if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(false); }
 
     const float v = AdcSense.volts();
     const float a = AdcSense.amps();
-    if (!isfinite(v) || !isfinite(a)) { ++g_dropped; g_guard.restartBlanking(); continue; }
+    if (!isfinite(v) || !isfinite(a)) { ++g_dropped; g_guard.restartBlanking(true); continue; }
     // Full scale follows the calibrated shunt (1200 A at 100 uOhm).
     const float fs = iguard::fullScaleAmps(Calib.shuntOhms());
 

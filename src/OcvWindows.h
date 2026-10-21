@@ -65,9 +65,10 @@ constexpr float kMinFirstStepV  = 0.004f;   // 4 mV across the first 20 minutes
 // On 733a the post-drive median d2/d1 is 1.250 (quartiles 0.997 / 1.617, the
 // 37 first post-drive stretches, plan B2.4's measured set): the steps GROW
 // after a drive, so 35 of 37 post-drive stretches are refused, and the refused
-// values read 130-397 mV above V(12 h) on the rests where a later 12-hour
-// value exists (DATA_REVIEW_2026-10-20, ocv-1; +129.7..+412.5 mV on B2.4's
-// stretch windows). ⚠️ NOT EVERY REFUSED VALUE IS ABOVE V2: the raw formula
+// values read 130-397 mV above V(12 h) on 10 of the 11 rests where a later
+// 12-hour value exists (DATA_REVIEW_2026-10-20, ocv-1; +129.7..+412.5 mV on
+// B2.4's stretch windows) - the 11th has an out-of-band formula (8.70 V,
+// which falls back to V2). ⚠️ NOT EVERY REFUSED VALUE IS ABOVE V2: the raw formula
 // lands above V2 on 28 of the 35 refusals (B2.4; 33 of 37 on B2.1's set). The
 // other 7 fall and decelerate, only too slowly (0.70 < k < 1), with the formula
 // BELOW V2 - the right side of a falling curve; the 0.70 cap alone refuses

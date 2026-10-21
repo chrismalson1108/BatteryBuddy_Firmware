@@ -106,6 +106,7 @@ int main() {
     {"crank.kRest8hS",             28800,     "lower",      crank::kRest8hS,            ""},
     {"crank.kKeyOnS",              120,       "higher",     crank::kKeyOnS,             ""},
     {"crank.kPersistLagS",         720,       "lower",      crank::kPersistLagS,        ""},
+    {"crank.kEngineEvidenceAmps",  5.0,       "higher",     crank::kEngineEvidenceAmps, ""},
     {"crank.kCaptureRev",          4,         "any-change", kCaptureRev,                ""},
   };
   // B3.6 (CalibPolicy.h): `zero measure` implies an itc only across >= 10 degC (a narrower span divides the
@@ -118,8 +119,8 @@ int main() {
   // blanked conversions integrate the filter settling; a longer refused allowance hides holes in the count;
   // a higher pre-trigger clip fraction flags fewer clipped inrushes; a longer or larger sign-fault run stays
   // silent longer; a shorter 8 h, a longer key-on window or a shorter persistence lag claims more rested
-  // starts. The capture revision may only move in the commit that changes what a crank record measures.
-  const int kPinRows = 32;   // check_shared_vectors.py counts the rows it parsed against this too
+  // starts, and so does a higher engine-evidence current (more driving passes as rest). The capture revision may only move in the commit that changes what a crank record measures.
+  const int kPinRows = 33;   // check_shared_vectors.py counts the rows it parsed against this too
   if ((int)(sizeof pins / sizeof pins[0]) != kPinRows) { fails++; std::printf("FAIL: pins[] has %d rows, kPinRows says %d\n", (int)(sizeof pins / sizeof pins[0]), kPinRows); }
   for (const Pin& p : pins) {
     if (std::strcmp(p.id, "crank.kMinCrankAmps") == 0) std::puts("\n-- CrankGate.h: is this a crank at all --------------------------------------------");

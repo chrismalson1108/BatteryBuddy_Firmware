@@ -219,6 +219,59 @@ int main() {
     yes("...set once 8 h past the lag", crank::rest8h(T + kRest8hS + crank::kPersistLagS, h.refForCrankNow(T + kRest8hS), true, 0), true);
     EngineClock z; z.restore(0);
     eq("a reboot with no NVS value: unknown, REST_8H clear", z.refForCrankNow(T + 20 * 3600), 0);
+
+    // B4.7 review: what setup() hands restore() - crank::engineRestoreValue(eng_ep, newest crank epoch).
+    using crank::engineRestoreValue; using crank::kEngineUnknown;
+    eq("absent eng_ep, no crank on flash -> unknown", engineRestoreValue(0, 0), 0);
+    eq("absent eng_ep WITH a crank on flash -> unknown (a crank's epoch is a run's START)", engineRestoreValue(0, T), 0);
+    eq("recorded unknown -> unknown", engineRestoreValue(kEngineUnknown, T), 0);
+    eq("eng_ep older than the newest crank (that run's end is unknown) -> unknown", engineRestoreValue(T - 1, T), 0);
+    eq("eng_ep at the newest crank -> eng_ep", engineRestoreValue(T, T), T);
+    eq("eng_ep newer than the newest crank -> eng_ep", engineRestoreValue(T + 7200, T), T + 7200);
+    eq("eng_ep with no crank on flash -> eng_ep", engineRestoreValue(T, 0), T);
+    {
+      // The review's probe: newest crank at T, a 2 h drive after it, a 0.34.0 flash (no eng_ep) with the
+      // engine off, and the next start at T + 8.5 h. The real rest is 6.5 h. The 0.34.0 build under review
+      // restored from the crank (T + 720 s) and set REST_8H; now the reference is unknown and the bit clear.
+      EngineClock b; b.restore(engineRestoreValue(0, T));
+      const uint32_t S = T + 8 * 3600 + 1800;
+      for (uint32_t t = S - 20; t <= S; ++t) b.note(true, t, 0);   // key-on, 20 s before the trigger
+      yes("absent eng_ep + crank on flash, start 6.5 h after the drive: REST_8H clear",
+          crank::rest8h(S + 2, b.refForCrankNow(S), true, 0), false);
+      // The same board with eng_ep older than its newest crank (a reboot before that run's first write).
+      EngineClock o; o.restore(engineRestoreValue(T - 3600, T));
+      for (uint32_t t = S - 20; t <= S; ++t) o.note(true, t, 0);
+      yes("eng_ep 1 h older than the newest crank: REST_8H clear", crank::rest8h(S + 2, o.refForCrankNow(S), true, 0), false);
+    }
+
+    // B4.7 review: the engine clock driven the way main.cpp drives it. epochNow() is NON-ZERO after a reset
+    // (clk::begin() restores the NVS floor), while the clock is not synced this boot - so main.cpp feeds
+    // note() crank::engineEvidenceEpoch(clockTrusted(), Store.epochNow()), which is 0 until the SetTime.
+    using crank::engineEvidenceEpoch;
+    eq("engineEvidenceEpoch: unsynced this boot -> 0 even with a non-zero floor clock", engineEvidenceEpoch(false, T), 0);
+    eq("engineEvidenceEpoch: synced -> the clock", engineEvidenceEpoch(true, T), T);
+    eq("engineEvidenceEpoch: synced but epoch 0 -> 0", engineEvidenceEpoch(true, 0), 0);
+    {
+      // A drive ends at T (synced, persisted). A 12 h power cut; the board boots with the floor clock at T
+      // (+ the NVS lag), unsynced; a 30-min drive happens BEFORE the phone sets the clock; the clock then
+      // syncs to the truth; the engine is restarted 1 h after that drive ended.
+      EngineClock w; w.restore(engineRestoreValue(T, 0));
+      const uint32_t trueBoot = T + 12 * 3600, floorBoot = T + 60;   // the floor clock lacks the 12 h
+      for (uint32_t s = 0; s <= 1800; ++s) w.note(true, engineEvidenceEpoch(false, floorBoot + s), 0);
+      yes("the unsynced drive queues an unknown for NVS", w.dirty && w.persistValue() == kEngineUnknown, true);
+      const uint32_t driveEndTrue = trueBoot + 1800;
+      for (uint32_t s = 1; s <= 600; ++s) w.note(false, engineEvidenceEpoch(true, driveEndTrue + s), 0);   // synced now
+      const uint32_t R = driveEndTrue + 3600;
+      for (uint32_t t = R - 20; t <= R; ++t) w.note(true, engineEvidenceEpoch(true, t), 0);
+      eq("drive on the unsynced floor clock: the reference is unknown at the restart", w.refForCrankNow(R), 0);
+      yes("...so the restart 1 h after that drive is NOT REST_8H", crank::rest8h(R + 2, w.refForCrankNow(R), true, 0), false);
+      // What the 0.34.0 build under review did: the floor clock's epoch fed straight in.
+      EngineClock bad; bad.restore(engineRestoreValue(T, 0));
+      for (uint32_t s = 0; s <= 1800; ++s) bad.note(true, floorBoot + s, 0);
+      for (uint32_t t = R - 20; t <= R; ++t) bad.note(true, t, 0);
+      yes("(the ungated wiring would have claimed REST_8H here - the bug this pins)",
+          crank::rest8h(R + 2, bad.refForCrankNow(R), true, 0), true);
+    }
     // Persistence cadence: the first evidence queues at once, then at most every 600 s, and once at the end.
     EngineClock p;
     p.note(true, T, 0);

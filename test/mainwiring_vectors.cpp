@@ -413,10 +413,12 @@ int main() {
           && has(pollB, "g_soc.noteRefused(refusedAs - blankedAs, refusedS - blankedS);"));
     boolv("the fallback conversion is judged by the same guard",
           has(pollB, "iguard::currentVerdict(a.volts, a.amps, fs) == iguard::IVerdict::Accept"));
-    boolv("start() and a failed frame restart the blanking",
+    boolv("start() and a failed frame restart the blanking; only a CRC or non-finite frame's counts toward the flag",
           has(st, "g_blank_request = true;")
-          && has(task, "if (!AdcSense.sampleNoWait()) { ++g_dropped; g_guard.restartBlanking(); continue; }")
-          && has(task, "if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(); }"));
+          && has(task, "if (!AdcSense.sampleNoWait()) { ++g_dropped; g_guard.restartBlanking(AdcSense.lastFailWasCrc()); continue; }")
+          && has(task, "if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(false); }")
+          && has(task, "if (!isfinite(v) || !isfinite(a)) { ++g_dropped; g_guard.restartBlanking(true); continue; }")
+          && count(task, "restartBlanking(") == 3);
     boolv("full scale follows the calibrated shunt",
           has(task, "const float fs = iguard::fullScaleAmps(Calib.shuntOhms());"));
     boolv("RawState byte 2 bit 6 follows the tracker's refusals since the anchor",
@@ -444,13 +446,29 @@ int main() {
           && has(fin, "clk::confidence() != clk::Confidence::Never")
           && has(fin, "soc::clockAllowanceS(sinceSync)")
           && has(task, "const uint32_t ref = g_engine_ref;"));
+    // B4.7 review: a non-zero epoch is not a synced one (the floor clock after a reset), so every engine
+    // stamp goes through crank::engineEvidenceEpoch(clockTrusted(), ...) - both note() sites and the
+    // sampler's crank end.
+    boolv("every engine-clock note gets an epoch only on a clock synced this boot",
+          count(mainCpp, "g_engine.note(") == 2
+          && count(mainCpp, "const uint32_t ep = crank::engineEvidenceEpoch(clockTrusted(), Store.epochNow());") == 2
+          && !has(mainCpp, "const uint32_t ep = Store.epochNow();")
+          && has(mainCpp, "static bool clockTrusted() { return clk::confidence() != clk::Confidence::Never; }"));
+    boolv("the sampler's crank end is engine evidence only on a synced clock",
+          has(fin, "const bool synced = clk::confidence() != clk::Confidence::Never;")
+          && has(fin, "const uint32_t endEp = crank::engineEvidenceEpoch(synced, g_live.epoch_s);")
+          && has(fin, "g_last_crank_end = endEp ? endEp + soc::clockAllowanceReadS(sinceSync) : 0u;")
+          && count(sampler, "g_last_crank_end = ") == 2);   // the declaration and this one store
+    boolv("the 5 A engine evidence is the ratchet-pinned crank::kEngineEvidenceAmps",
+          has(pollB, "|| fabsf(allA) >= crank::kEngineEvidenceAmps;") && !has(mainCpp, "kEngineEvidenceAmps = "));
     boolv("main feeds the engine clock every pass, queues it for NVS, publishes the reference",
           has(pollB, "g_engine.note(engine, ep, soc::clockAllowanceReadS(clk::secondsSinceSync()));")
           && has(pollB, "socstore::noteEngineEpoch(g_engine.persistValue());")
           && has(pollB, "Sampler.setRestReference(g_engine.refForCrankNow(ep));")
           && has(pollB, "(car::telemetryFlags(st) & car::kTfEngineRunning) != 0"));
-    boolv("setup restores the engine clock from eng_ep or the newest crank",
-          has(setupB, "g_engine.restore(saved == crank::kEngineUnknown ? saved : (saved > crankEp ? saved : crankEp));")
+    boolv("setup restores the engine clock from a recorded eng_ep no older than the newest crank, else unknown",
+          has(setupB, "g_engine.restore(crank::engineRestoreValue(saved, crankEp));")
+          && count(setupB, "g_engine.restore(") == 1
           && before(setupB, "socstore::begin();", "g_engine.restore("));
     boolv("SocStore: refs before the magic, restored with the anchor; refs/eng_ep cleared by clear()",
           before(functionBody(socCpp, "bool saveNow("), "putBytes(kRefs", "putUInt(kMagic")

@@ -153,11 +153,48 @@ int main() {
     eqf("refused seconds now 9 conversions, blanked still 8", acc.refusedS - acc.blankedS, 256e-6, 1e-12);
     acc.add(12.6f, -0.5f, fs, 0.0);
     eqf("an unusable interval (dt 0) is judged but adds no time", acc.acceptedS, 256e-6, 1e-12);
-    acc.restartBlanking();
+    acc.restartBlanking(false);
     eqi("restartBlanking re-arms 8", acc.blankLeft, 8);
     acc.drain();
     yes("drain zeroes the sums and keeps the lifetime counts",
         acc.acceptedAs == 0 && acc.refusedS == 0 && acc.blankedS == 0 && acc.counts[(int)IVerdict::Blanked] == 8);
+    // B4.7 review: only the plan's blanking (a start or an ADC re-init) is kept out of CURRENT_REFUSED.
+    // Blanking after a CRC-failed or non-finite frame is a ~2.3 ms hole before 0.34.0 did not have: it is
+    // refused, unfilled AND counted toward the flag.
+    for (int k = 0; k < 8; ++k) acc.add(12.6f, -0.5f, fs, 256e-6);
+    eqf("start/re-init blanking (false): refused 8 conversions", acc.refusedS, 8 * 256e-6, 1e-12);
+    eqf("...all of it the blanked part the flag skips", acc.refusedS - acc.blankedS, 0.0, 1e-12);
+    acc.drain();
+    acc.restartBlanking(true);
+    for (int k = 0; k < 8; ++k) acc.add(12.6f, -0.5f, fs, 256e-6);
+    eqi("CRC blanking (true) blanks 8 too", acc.counts[(int)IVerdict::Blanked], 24);
+    eqf("...refused 8 conversions", acc.refusedS, 8 * 256e-6, 1e-12);
+    eqf("...and NONE of it is the part the flag skips (it counts toward CURRENT_REFUSED)", acc.blankedS, 0.0, 0);
+    acc.drain();
+    acc.restartBlanking(false);
+    for (int k = 0; k < 3; ++k) acc.add(12.6f, -0.5f, fs, 256e-6);
+    acc.restartBlanking(true);   // a CRC failure inside a start's blanking
+    for (int k = 0; k < 8; ++k) acc.add(12.6f, -0.5f, fs, 256e-6);
+    eqf("a CRC failure inside a start's blanking: the 3 before it skipped, the 8 after it counted",
+        acc.refusedS - acc.blankedS, 8 * 256e-6, 1e-12);
+    eqi("...and the next conversion is judged", (long)acc.add(12.6f, -0.5f, fs, 256e-6), (long)IVerdict::Accept);
+    // 500 CRC failures since the anchor (8 x 256 us each = 1.024 s) pass the 1 s flag allowance.
+    iguard::Accumulator burst; burst.blankLeft = 0;
+    soc::Tracker bt; bt.setSoc(80.0f);
+    for (int e = 0; e < 500; ++e) {
+      burst.restartBlanking(true);
+      for (int k = 0; k < 8; ++k) burst.add(12.6f, -0.5f, fs, 256e-6);
+    }
+    bt.noteRefused(burst.refusedAs - burst.blankedAs, burst.refusedS - burst.blankedS);
+    yes("500 CRC blankings (1.024 s of holes) set CURRENT_REFUSED", bt.currentRefused(), true);
+    iguard::Accumulator starts; starts.blankLeft = 0;
+    soc::Tracker st2; st2.setSoc(80.0f);
+    for (int e = 0; e < 500; ++e) {
+      starts.restartBlanking(false);
+      for (int k = 0; k < 8; ++k) starts.add(12.6f, -0.5f, fs, 256e-6);
+    }
+    st2.noteRefused(starts.refusedAs - starts.blankedAs, starts.refusedS - starts.blankedS);
+    yes("...500 start/re-init blankings do not (the plan's filter settling)", st2.currentRefused(), false);
   }
 
   std::puts("\n-- real stored waveforms (IN-SAMPLE REGRESSION PINS) ------------------------------------------");
@@ -342,6 +379,41 @@ int main() {
     eqi("every positive rail refused", posRailsRefused, posRails);
     is("a negative rail at 11.96 V (fs 1200) is refused", iguard::currentVerdict(11.96f, -1140.0f, 1200.0f), IVerdict::NegRailNoCollapse);
     is("...and one at 8 V accepted", iguard::currentVerdict(8.0f, -1140.0f, 1200.0f), IVerdict::Accept);
+  }
+
+  // B4.7 review: the sweep above starts at 11.8 V. An OVER-DISCHARGED battery (OCV under kOcvFloorV 11.6 V,
+  // e.g. after a jump start) being recharged sits at V = OCV + I x R, and rule 3 refuses its charge while
+  // I x (R - kRFloorOhm) < 11.6 - OCV, i.e. for 5 A < I < I* = (11.6 - OCV) / (R - 1 mOhm). That is a
+  // GENUINE charge the counter does not take: the count reads LOW and CURRENT_REFUSED is set (the flagged,
+  // under-claiming direction - never a fill). Pinned here so a change to rule 3 shows where it begins; it is
+  // stated in the plan's section 9 and in OPEN_WORK E4.
+  std::puts("\n-- known gap: recharging an over-discharged battery (OCV 10.5-11.6 V) ---------------------------");
+  {
+    const float fsS = 1200.0f;
+    long rows = 0, refused = 0, mismatched = 0;
+    for (int cca : { 300, 450, 600, 800, 1000 }) {
+      for (float age : { 1.0f, 1.5f, 3.0f }) {
+        const float r = 2.268f / cca * age;
+        for (float ocv : { 10.5f, 10.8f, 11.0f, 11.2f, 11.4f, 11.5f, 11.59f, 11.6f, 11.7f }) {
+          const float iStar = ocv < iguard::kOcvFloorV ? (iguard::kOcvFloorV - ocv) / (r - iguard::kRFloorOhm) : 0.0f;
+          for (float i = 0.5f; i <= 400.0f; i += 0.5f) {
+            if (std::fabs(i - iStar) < 0.5f || std::fabs(i - iguard::kNoiseA) < 0.01f) continue;  // float edge
+            const bool want = i > iguard::kNoiseA && i < iStar;
+            const bool got = iguard::currentVerdict(ocv + i * r, i, fsS) == IVerdict::ChargeImplausible;
+            ++rows; if (got) ++refused; if (got != want) ++mismatched;
+          }
+        }
+      }
+    }
+    std::printf("    %ld charge samples, %ld refused as charge-implausible\n", rows, refused);
+    eqi("refusal is exactly 5 A < I < (11.6 - OCV) / (R - 1 mOhm), nothing else", mismatched, 0);
+    const float r600 = 2.268f / 600;
+    char what[160];
+    std::snprintf(what, sizeof what, "OCV 11.0 V, 600 CCA new (R %.2f mOhm): a 20 A recharge is refused", r600 * 1e3f);
+    is(what, iguard::currentVerdict(11.0f + 20.0f * r600, 20.0f, fsS), IVerdict::ChargeImplausible);
+    eqf("...and refusal ends at I* = 0.6 / (R - 1 mOhm)", (11.6f - 11.0f) / (r600 - 0.001f), 215.8, 0.1);
+    is("...a 5 A float charge is accepted (the noise floor)", iguard::currentVerdict(11.0f + 5.0f * r600, 5.0f, fsS), IVerdict::Accept);
+    is("OCV 11.6 V and above: no charge is refused by rule 3", iguard::currentVerdict(11.6f + 40.0f * r600, 40.0f, fsS), IVerdict::Accept);
   }
 
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);

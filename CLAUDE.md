@@ -101,7 +101,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.34.0 + B2.4 review fixes (host tests and scripts only, no src change; +0 B over B2.4, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
 | 0.34.0 + B3.6 carried fixes (B2.6 review notes: in-boot age, read-side allowance, clear() key by key; B2.4: raw-band refusal in evaluate(); -12 B over B2.4 review fixes) | 1,391,789 B | 88.5 % |
 | 0.34.0 + B3.6 FW-CAL (calibration provenance on the wire, `zero measure`, `cal self`, `cal shunt --ref`, calibratedAt, 256-frame BLE zero, zero hold; +3,912 B over the carried fixes, +3,900 B over B2.4 review fixes, +12,544 B over 0.33.0; 19,876 B under the C24 ceiling) | 1,395,701 B | 88.7 % |
-| 0.34.0 + B4.7 FW-SAMPLER (current plausibility guard on the SOC integrator, sign-aware crank gate + sign Fault, pre-trigger clip, crank stamps REST_8H / CAPTURE_REV / LOST_LOG2 with the engine clock, self-current subtraction gated on `--bypass`; +5,028 B over B3.6, +17,572 B over 0.33.0; 14,848 B under the C24 ceiling) | 1,400,729 B | 89.1 % |
+| 0.34.0 + B4.7 FW-SAMPLER (current plausibility guard on the SOC integrator, sign-aware crank gate + sign Fault, pre-trigger clip, crank stamps REST_8H / CAPTURE_REV / LOST_LOG2 with the engine clock, self-current subtraction gated on `--bypass`; review round 1: engine clock fed only a synced clock, eng_ep-only restore, CRC blanking flagged; +5,104 B over B3.6, +17,648 B over 0.33.0; 14,772 B under the C24 ceiling) | 1,400,805 B | 89.1 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -324,7 +324,8 @@ spare capacity - byte 30 bit 2 (ITC_REPORTED, always set by 0.34), bytes 36-37
 <ohm> --ref`; a plain `cal shunt` clears it), bit 4 ZERO_FORCED (a zero stored
 only by `zero force`; the next unforced zero clears it), bit 5 SELF_CURRENT_SET
 (a `cal self <mA>` measurement AND `--bypass`, the P7 path test - amendment
-C15; nothing subtracts it in 0.34). New NVS keys shver, izforce, iself,
+C15; B4.7 then made 0.34.0 subtract it from the count and trip sums, never the
+park, only under this bit). New NVS keys shver, izforce, iself,
 ibypass (absent = false/0). calibratedAt is stamped by every successful `cal
 volts`, zero (console or BLE), `cal shunt` and `cal itc`, and is 0 (no date)
 while the clock has not been synced since power-on (src/CalibPolicy.h).
@@ -338,7 +339,8 @@ B4.7 FW-SAMPLER, 2026-10-21: the SOC counter integrates only current the
 plausibility guard accepts (src/CurrentGuard.h: a positive rail >= 0.95 fs, a
 negative rail with no voltage collapse, a charge above max(5 A, (V - 11.6) /
 1 mOhm), and the first 8 conversions after a start or a failed frame are
-refused - their seconds too, so refused time is never filled with the mean;
+blanked - refused, their seconds too, and only the start/re-init blanking is
+kept out of the flag below, so refused time is never filled with the mean;
 soc::passCharge). The 10-18 ground test's +1,200 A adds nothing now (it added
 +11.9 points). Refusals since the anchor live in the tracker (NVS key `refs`)
 and set RawState byte 2 bit 6, kRawCurrentRefused (0x40), above 1 s; console
@@ -351,8 +353,10 @@ flag is cleared BEFORE the pre-trigger scan (crank::scanPreTrigger, 0.98 of the
 clip in amps). Crank flags bits 7-15: REST_8H (8 h since max(last crank end,
 ENGINE_RUNNING states, |I| >= 5 A), on a synced clock, with the clock residual
 taken off both ends and a key-on episode younger than 120 s ignored; unknown -
-no evidence since a reboot with no NVS `eng_ep`, or activity on an unsynced
-clock - is clear), CAPTURE_REV 4, LOST_LOG2. The self-current is subtracted from
+no evidence since a reboot with no NVS `eng_ep` or one older than the newest
+crank (a crank's epoch is a run's START and never stands in), or activity while
+the clock was not synced THIS boot (the restored floor clock is not synced) -
+is clear), CAPTURE_REV 4, LOST_LOG2. The self-current is subtracted from
 the count and the trip sums (never the park) only under SELF_CURRENT_SET, i.e.
 `cal self <mA> --bypass` after P7's path test (C15). New NVS keys `refs`,
 `eng_ep`. The app decodes all of it (B1.4) and RAW_FLAG_034_PACKED.CURRENT_REFUSED
