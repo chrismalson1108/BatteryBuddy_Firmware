@@ -145,7 +145,8 @@ enum class AnchorKind : uint8_t {
  * 4-hour steps to 155 h, beyond the longest gap observed (91.7 h on 733a).
  * The INPUT age is made not-short separately: Tracker::anchorAgeS latches a
  * millis() age past 155 h (so a 49.7-day wrap cannot read small), and main.cpp
- * widens both wall-clock ends by clockAllowanceS() (the RC clock's residual).
+ * widens both wall-clock ends by the RC clock's residual (clockAllowanceS at
+ * the stamp, clockAllowanceReadS at the read).
  *
  * ⚠️ A NEGATIVE AGE IS UNKNOWN (63), NOT "AT MOST 1 h". A cross-boot age
  * (now - anchor epoch) goes negative when the clock was stepped backwards, and
@@ -162,8 +163,7 @@ constexpr uint8_t kAgeCodeLastBound = 62;
 constexpr uint32_t kAgeMaxBoundedS  = 155u * 3600u;
 
 /**
- * The wall clock's worst-case error, as a fraction of the time since the last
- * phone sync (B2.6 review).
+ * The wall clock's worst-case rate error after its correction, f (B2.6 review).
  *
  * ⚠️ 10 %, DERIVED, NOT MEASURED. The RTC's RC oscillator runs "roughly
  * +/-2-5%" (Clock.h) and the drift correction is clamped to +/-5 %
@@ -171,13 +171,31 @@ constexpr uint32_t kAgeMaxBoundedS  = 155u * 3600u;
  * another can sit on the far side of the raw rate, so |raw - correction| <= 10 %.
  * The phone is the only authority; this bounds how far the board's own clock
  * can have wandered from it since.
+ *
+ * ⚠️ THE TWO ENDS NEED DIFFERENT FRACTIONS OF THE MEASURED INTERVAL. `s` is the
+ * time since the sync AS THE BOARD COUNTED IT; the true time t lies in
+ * [s/(1+f), s/(1-f)]. So the board can be AHEAD by at most s - s/(1+f) =
+ * s*f/(1+f) <= s*f (the stamp side, clockAllowanceS), but BEHIND by up to
+ * s/(1-f) - s = s*f/(1-f), 11.1 % of s at f = 10 % (the read side,
+ * clockAllowanceReadS). Using f on the read side under-covered a slow clock by
+ * 1.1 % of the interval (B2.6 review notes, B3.6).
  */
-constexpr double kClockResidualFraction = 0.10;
+constexpr uint32_t kClockResidualInv = 10;   // f = 1 / 10
+constexpr double kClockResidualFraction = 1.0 / kClockResidualInv;
 
-/** Seconds the clock may be out by, `sinceSyncS` after a sync; 0 if never synced. */
+/** ceil(s / d) in integers: exact, where s * 0.1 in double can land a hair above an integer. */
+inline uint32_t ceilDiv(uint32_t s, uint32_t d) { return s / d + (s % d ? 1u : 0u); }
+
+/** Stamp side: seconds the clock may be AHEAD, ceil(s * f); 0 if never synced. */
 inline uint32_t clockAllowanceS(uint32_t sinceSyncS) {
   if (sinceSyncS == UINT32_MAX) return 0u;
-  return (uint32_t)ceil((double)sinceSyncS * kClockResidualFraction);
+  return ceilDiv(sinceSyncS, kClockResidualInv);
+}
+
+/** Read side: seconds the clock may be BEHIND, ceil(s * f/(1-f)) = ceil(s / 9) (11.1 %); 0 if never synced. */
+inline uint32_t clockAllowanceReadS(uint32_t sinceSyncS) {
+  if (sinceSyncS == UINT32_MAX) return 0u;
+  return ceilDiv(sinceSyncS, kClockResidualInv - 1u);
 }
 
 /**
@@ -192,12 +210,13 @@ inline uint32_t anchorStampEpoch(uint32_t nowEpoch, uint32_t sinceSyncS) {
 }
 
 /**
- * The "now" to count an anchor's age to: moved LATER by the allowance, so a
- * clock running behind cannot make the age short. 0 stays 0; saturates.
+ * The "now" to count an anchor's age to: moved LATER by the read-side
+ * allowance (f/(1-f) of the interval), so a clock running behind cannot make
+ * the age short. 0 stays 0; saturates.
  */
 inline uint32_t anchorAgeNowEpoch(uint32_t nowEpoch, uint32_t sinceSyncS) {
   if (nowEpoch == 0u) return 0u;
-  const uint32_t a = clockAllowanceS(sinceSyncS);
+  const uint32_t a = clockAllowanceReadS(sinceSyncS);
   return nowEpoch <= UINT32_MAX - a ? nowEpoch + a : UINT32_MAX;
 }
 
@@ -333,9 +352,13 @@ class Tracker {
   /**
    * How old the anchor is, in seconds, or a negative number when unknowable.
    *
-   *   - taken this boot: millis() - anchorMs_ (exact, unaffected by the clock);
-   *   - and when the clock is synced and the anchor carries an epoch, the
-   *     epoch age too, and the LARGER of the two is used;
+   *   - taken this boot and not latched: millis() - anchorMs_ ALONE. It is
+   *     exact (the crystal timer, unaffected by the RC wall clock), and the
+   *     wall-clock age is not consulted: both of its ends are widened by the
+   *     clock residual, so it can only over-report, and within a Good clock by
+   *     hours (B2.6 review notes, B3.6 - it used to win when LARGER);
+   *   - taken this boot and latched (below): over 155 h, or the epoch age when
+   *     that is larger still - it is code 63 either way;
    *   - restored (or no ms stamp): the epoch age alone, only when the clock is
    *     synced since power-on and the anchor has an epoch. A negative epoch age
    *     (the clock stepped backwards) is unknown, not "just now".
@@ -359,8 +382,9 @@ class Tracker {
     if (anchorMsValid_) {
       const uint32_t elapsedMs = (uint32_t)(nowMs - anchorMs_);
       if ((double)elapsedMs > (double)kAgeMaxBoundedS * 1000.0) msAgedOut_ = true;
-      const double ms = msAgedOut_ ? (double)kAgeMaxBoundedS + 1.0 : (double)elapsedMs / 1000.0;
-      return (ep > ms) ? ep : ms;
+      if (!msAgedOut_) return (double)elapsedMs / 1000.0;   // exact within the boot
+      const double latched = (double)kAgeMaxBoundedS + 1.0;
+      return (ep > latched) ? ep : latched;
     }
     return ep;   // negative = unknown (no epoch, no clock, or the clock went back)
   }
@@ -503,10 +527,13 @@ class Tracker {
    *     OCV_PREDICTOR_AND_COULOMB_2026-10-20; plan B2.3 "truth noise sigma 2.8
    *     points"). So
    *       SE(gain) ~= sqrt(2) x 2.8 / dSoC_chg
-   *     which is >= 0.79 even at the kMinTripPctSoc = 5 % floor.
-   *   - Through the EMA (alpha 0.1) that is 0.1 x 0.79 per trip, and the
-   *     stationary spread of the EMA is 0.79 x sqrt(0.1 / (2 - 0.1)) ~= 0.18 -
-   *     more than the seed's own +/-0.10.
+   *     which is 0.79 at the kMinTripPctSoc = 5 % floor (sqrt(2) x 2.8 / 5),
+   *     falling as 1/dSoC for longer trips (0.40 at 10 %, 0.20 at 20 %).
+   *   - Through the EMA (alpha 0.1) a floor trip moves a gain by 0.1 x 0.79,
+   *     and if every trip sat at the floor the stationary spread of the EMA
+   *     would be 0.79 x sqrt(0.1 / (2 - 0.1)) ~= 0.18 - more than the seed's
+   *     own +/-0.10. Even 10 % trips give 0.40 x 0.23 ~= 0.09, the seed's
+   *     whole band.
    *   - The one value it ever learned (733a chg[3] 0.880 -> 0.848) came from
    *     65-minute anchors that read high, i.e. an artefact; the study's
    *     learned-efficiency counter scored 0.0 [-2.6, +2.7] points against the

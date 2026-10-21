@@ -254,9 +254,13 @@ int main() {
     eqi("3 h later (ms clock): byte 1 = 0x0F (12 h, at most 3 h)", byte1(t, 1000u + 3u * H * 1000u, 0u, false), 0x0F);
     eqi("...the same with a synced clock agreeing", byte1(t, 1000u + 3u * H * 1000u, E0 + 3u * H, true), 0x0F);
     eqi("3 h + 1 ms -> code 4", t.wireAgeCode(1000u + 3u * H * 1000u + 1u, 0u, false), 4);
-    eqi("the epoch age wins when it is LARGER (millis wrapped)",
-        t.wireAgeCode(1000u + 60u * 1000u, E0 + 50u * H, true), 36);   // 50 h: 31 + ceil(19 / 4)
-    eqi("...and is ignored when the clock is not synced", t.wireAgeCode(1000u + 60u * 1000u, E0 + 50u * H, false), 1);
+    // B2.6 review notes (B3.6): within the boot, before the latch, the millis
+    // age ALONE - a larger wall-clock age (both ends widened by the clock
+    // residual) no longer wins. The wrap that rule once guarded is the latch's
+    // job now (the latch-plus-epoch cases below).
+    eqi("this boot, not latched: millis alone, a LARGER epoch age (50 h) is ignored -> 1",
+        t.wireAgeCode(1000u + 60u * 1000u, E0 + 50u * H, true), 1);
+    eqi("...and likewise when the clock is not synced", t.wireAgeCode(1000u + 60u * 1000u, E0 + 50u * H, false), 1);
     eqi("...and when it is SMALLER (clock went back), ms decides",
         t.wireAgeCode(1000u + 5u * H * 1000u, E0 - 100u, true), 5);
 
@@ -287,23 +291,49 @@ int main() {
     boolv("hourly from 156 h through the 49.7-day wrap + 10 h: always 63", all63, true);
     eqi("...the wrapped 2 h point itself: 63, not 2",
         t.wireAgeCode((uint32_t)((uint64_t)a0 + 4294967296ull + 2ull * H * 1000ull), 0u, false), 63);
-    eqi("...a LARGER epoch age still wins over the latch (200 h stamped)",
+    // Latch plus epoch: after the latch the epoch age is consulted, and only a
+    // LARGER one is reported (still code 63); a smaller one, or a wrapped
+    // millis value, can never bring the age back under 155 h.
+    eqi("latched + stamped: a LARGER epoch age is reported (200 h)",
         [&] { soc::Tracker u; u.setSoc(80.0f, soc::AnchorKind::Rested12h, a0, 1790000000u);
               (void)u.wireAgeCode(a0 + 156u * H * 1000u, 0u, false);
               return (long)(u.anchorAgeS(a0 + 1000u, 1790000000u + 200u * H, true) == 200.0 * H); }(), 1);
+    eqi("latched + stamped: a SMALLER epoch age (50 h) after the wrap still reads over 155 h -> 63",
+        [&] { soc::Tracker u; u.setSoc(80.0f, soc::AnchorKind::Rested12h, a0, 1790000000u);
+              (void)u.wireAgeCode(a0 + 156u * H * 1000u, 0u, false);
+              const uint32_t wrapped = (uint32_t)((uint64_t)a0 + 4294967296ull + 2ull * H * 1000ull);
+              return (long)(u.anchorAgeS(wrapped, 1790000000u + 50u * H, true) > 155.0 * H
+                            && u.wireAgeCode(wrapped, 1790000000u + 50u * H, true) == 63); }(), 1);
+    eqi("not latched + stamped (2 h by millis, 50 h by the epoch): code 2, the exact millis age",
+        [&] { soc::Tracker u; u.setSoc(80.0f, soc::AnchorKind::Rested12h, a0, 1790000000u);
+              return (long)u.wireAgeCode(a0 + 2u * H * 1000u, 1790000000u + 50u * H, true); }(), 2);
     t.setSoc(81.0f, soc::AnchorKind::Rested12h, 7000u, 0u);
     eqi("the next anchor clears the latch: 1 h -> code 1", t.wireAgeCode(7000u + H * 1000u, 0u, false), 1);
     soc::Tracker r; r.restoreSoc(70.0f, soc::AnchorKind::Rested12h, 1790000000u);
     eqi("a restored anchor ignores millis (epoch age only): 3 h", r.wireAgeCode(4000000000u, 1790000000u + 3u * H, true), 3);
 
-    // (b) The clock residual: 10 % of the time since the sync, at both ends.
+    // (b) The clock residual: f = 10 % of the time since the sync at the stamp,
+    // f/(1-f) = 11.1 % at the read (a slow clock under-counts the interval
+    // itself: the true time is up to s/(1-f), B2.6 review notes, B3.6).
     eqi("clockAllowanceS(never) = 0", (long)soc::clockAllowanceS(UINT32_MAX), 0);
     eqi("clockAllowanceS(0) = 0", (long)soc::clockAllowanceS(0u), 0);
     eqi("clockAllowanceS(1 s) = 1 (rounded up)", (long)soc::clockAllowanceS(1u), 1);
     eqi("clockAllowanceS(24 h) = 8640 s (2.4 h)", (long)soc::clockAllowanceS(24u * H), 8640);
     eqi("anchorStampEpoch(0, ...) stays 0 (untrusted)", (long)soc::anchorStampEpoch(0u, 3600u), 0);
     eqi("anchorStampEpoch: now - 10 % of since-sync", (long)(1790000000u - soc::anchorStampEpoch(1790000000u, 20u * H)), 7200);
-    eqi("anchorAgeNowEpoch: now + 10 % of since-sync", (long)(soc::anchorAgeNowEpoch(1790000000u, 600u) - 1790000000u), 60);
+    eqi("clockAllowanceReadS(never) = 0", (long)soc::clockAllowanceReadS(UINT32_MAX), 0);
+    eqi("clockAllowanceReadS(0) = 0", (long)soc::clockAllowanceReadS(0u), 0);
+    eqi("clockAllowanceReadS(900 s) = 100 s (f/(1-f) = 1/9)", (long)soc::clockAllowanceReadS(900u), 100);
+    eqi("clockAllowanceReadS(24 h) = 9600 s (2.67 h)", (long)soc::clockAllowanceReadS(24u * H), 9600);
+    eqi("anchorAgeNowEpoch: now + 11.1 % of since-sync (600 s -> ceil(66.7) = 67)",
+        (long)(soc::anchorAgeNowEpoch(1790000000u, 600u) - 1790000000u), 67);
+    // The read-side bound is exact at the edge: a clock 10 % slow counts s = 0.9 t,
+    // and t - s = s/9 is exactly the allowance; f alone (10 % of s) fell short.
+    {
+      const uint32_t t = 90000u, s = 81000u;               // 25 h true, counted 10 % slow
+      boolv("a clock 10 % slow: true - counted = clockAllowanceReadS(counted)", t - s == soc::clockAllowanceReadS(s), true);
+      boolv("...and f x counted (the old read side) fell short of it", soc::clockAllowanceS(s) < t - s, true);
+    }
     eqi("anchorAgeNowEpoch saturates", (long)(soc::anchorAgeNowEpoch(UINT32_MAX - 5u, 3600u) == UINT32_MAX), 1);
     eqi("anchorAgeNowEpoch(0, ...) stays 0", (long)soc::anchorAgeNowEpoch(0u, 3600u), 0);
     // The reviewer's case: an anchor stamped 24 h after a sync on a clock that
@@ -318,7 +348,7 @@ int main() {
     soc::Tracker x; x.restoreSoc(75.0f, soc::AnchorKind::Rested12h, soc::anchorStampEpoch(clockAtStamp, 24u * H));
     const double widened = x.anchorAgeS(0u, soc::anchorAgeNowEpoch(clockAtRead, 600u), true);
     boolv("widened by the residual: at least the true 10 h", widened >= 10.0 * H, true);
-    // stamp = T + 4320 - 8640 = T - 4320; now = T + 36000 - 6 + 60; age 40,374 s = 11.2 h.
+    // stamp = T + 4320 - 8640 = T - 4320; now = T + 36000 - 6 + 67; age 40,381 s = 11.2 h.
     eqi("...code 12 (at most 12 h): over-reported by about 1.2 h, never short",
         x.wireAgeCode(0u, soc::anchorAgeNowEpoch(clockAtRead, 600u), true), 12);
   }

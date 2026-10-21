@@ -81,6 +81,18 @@ size_t put(const std::string &ns, const char *k, const void *p, size_t n) {
   }
   return n;
 }
+// A remove commits on its own like a put, so it counts towards a power cut too
+// (B3.6: clear() removes key by key and must survive a cut after any one).
+bool erase(const std::string &ns, const char *k) {
+  if (!g_refuse_key.empty() && g_refuse_key == k) return false;   // NVS refused it: nothing removed
+  if (!g_nvs[ns].erase(k)) return false;                          // ESP32: absent key -> false
+  if (g_cut_after && ++g_puts == g_cut_after) {
+    saveNvs();
+    fflush(stdout);
+    _exit(77);
+  }
+  return true;
+}
 template <class T> T get(const std::string &ns, const char *k, T def) {
   auto &m = g_nvs[ns];
   auto it = m.find(k);
@@ -96,7 +108,15 @@ HarnessLog LOG;
 std::string &harnessLog() { return g_log; }
 
 bool Preferences::begin(const char *ns, bool) { ns_ = ns; g_nvs[ns_]; return true; }
-bool Preferences::clear() { g_nvs[ns_].clear(); return true; }
+// A whole-namespace erase also commits on its own; counted as one write, so a
+// cut can land straight after it (SocStore no longer calls it - B3.6 - but a
+// return to clear()-then-put would be caught by the clear() cut boots below).
+bool Preferences::clear() {
+  g_nvs[ns_].clear();
+  if (g_cut_after && ++g_puts == g_cut_after) { saveNvs(); fflush(stdout); _exit(77); }
+  return true;
+}
+bool Preferences::remove(const char *k) { return erase(ns_, k); }
 bool Preferences::isKey(const char *k) { return g_nvs[ns_].count(k) != 0; }
 uint32_t Preferences::getUInt(const char *k, uint32_t d) { return get<uint32_t>(ns_, k, d); }
 size_t Preferences::putUInt(const char *k, uint32_t v) { return put(ns_, k, &v, sizeof v); }
@@ -598,6 +618,71 @@ int main(int argc, char **argv) {
           harnessLog().find("none saved, nothing to keep") != std::string::npos
           && harnessLog().find("kept in NVS gains_v1") == std::string::npos);
   }));
+
+  printf("\n-- 0.34.0 (B2.6 review notes, B3.6): a power cut inside clear() never removes gains_v1 --\n");
+  // clear() used to be prefs.clear() then a put of gains_v1: a cut between the
+  // two lost the only copy of the learned v1 gains. It now removes the snapshot
+  // keys one by one, magic first, and never gains_v1. Cut after each removal of
+  // a clear over a migrated board (gains_v1 = the v1 values, chg/dsg = seeds,
+  // gver 2, a Rin baseline), then boot again.
+  {
+    auto seedMigrated = [] {
+      seed033();
+      g_nvs["bbsoc"]["gains_v1"].assign((const uint8_t *)kV1Chg, (const uint8_t *)kV1Chg + 16);
+      g_nvs["bbsoc"]["gains_v1"].insert(g_nvs["bbsoc"]["gains_v1"].end(), (const uint8_t *)kV1Dsg, (const uint8_t *)kV1Dsg + 16);
+      soc::Gains seeds;
+      g_nvs["bbsoc"]["chg"].assign((const uint8_t *)seeds.chg, (const uint8_t *)seeds.chg + 16);
+      g_nvs["bbsoc"]["dsg"].assign((const uint8_t *)seeds.dsg, (const uint8_t *)seeds.dsg + 16);
+      putRaw("gver", (uint8_t)2);
+      putRaw("anc_k", (uint8_t)2);
+      putRaw("anc_ep", (uint32_t)(kT0 + 9 * kDay));
+      putRaw("rinr", 0.005f);
+      putRaw("rinseq", (uint32_t)7);
+      putRaw("rinat", (uint32_t)(kT0 + 9 * kDay));
+      putRaw("rincca", kCca);
+      putRaw("rinjump", (float)NAN);
+      putRaw("rininst", kNew);
+      saveNvs();
+    };
+    uint32_t k = 1;
+    for (; k <= 40; k++) {
+      seedMigrated();
+      char t[96];
+      snprintf(t, sizeof t, "clear() on a migrated board, power cut after removal %u", k);
+      const int st = boot(t, [] { (void)socstore::clear(); }, k);
+      if (st == 0) break;                        // clear() finished before the k-th write: every cut covered
+      if (st != 77) { failures++; printf("    ^ expected a power cut, boot exited %d\n", st); break; }
+      cuts++;
+      snprintf(t, sizeof t, "clear cut %u: recovery boot", k);
+      expectOk(boot(t, [] {
+        check("gains_v1 is still the v1 values, byte for byte", backupIsV1());
+        check("no snapshot restored (the magic went first)", !socstore::restored() && nvsKey("magic").empty());
+        const rintrend::Baseline b = socstore::rinBaseline();
+        check("the Rin baseline is whole or gone, never half-cleared",
+              !std::isfinite(b.r25) || (b.r25 == 0.005f && b.seq == 7u));
+      }));
+    }
+    if (!(k >= 18 && k <= 40)) { failures++; printf("    ^ the cut loop stopped at %u, before the end of clear()\n", k); }
+    else printf("    the cut loop covered every one of clear()'s %u writes                     ok\n", k - 1);
+    seedMigrated();
+    expectOk(boot("clear() on a migrated board, no cut", [] {
+      check("clear() succeeds", socstore::clear());
+      bool onlyV1 = nvsKey("gains_v1").size() == 32;
+      for (auto &kv : g_nvs["bbsoc"]) onlyV1 = onlyV1 && kv.first == "gains_v1";
+      check("...NVS holds gains_v1 and nothing else", onlyV1 && backupIsV1());
+    }));
+    // A magic that will not go: the clear refuses and removes nothing.
+    seedMigrated();
+    g_refuse_key = "magic";
+    expectOk(boot("NVS refuses to remove the magic: clear() refuses, nothing removed", [] {
+      harnessLog().clear();
+      const size_t before = g_nvs["bbsoc"].size();
+      check("clear() returns false", !socstore::clear());
+      check("...the refusal is LOGged", harnessLog().find("clear REFUSED") != std::string::npos);
+      check("...every key is still there", g_nvs["bbsoc"].size() == before && !nvsKey("magic").empty());
+    }));
+    g_refuse_key.clear();
+  }
 
   printf("\n-- 0.34.0: a virgin board's first save is version 2 at once --\n");
   g_nvs.clear();

@@ -431,15 +431,34 @@ bool clear() {
       }
     }
   }
-  // C28: gains_v1 is kept for ever, so a bench clear puts it back. gains_v2_
+  // C28: gains_v1 is kept for ever, so a bench clear NEVER TOUCHES IT. gains_v2_
   // is left as it is: the tracker may still hold the v1 gains in RAM, and the
   // next save must not label them v2. (After this clear such a save writes no
   // chg/dsg/gver; the next boot finds none and writes the seeds as v2, with the
   // v1 values safe in gains_v1.)
-  uint8_t v1[32];
-  const size_t n1 = prefs.isKey(kGainsV1) ? prefs.getBytes(kGainsV1, v1, sizeof(v1)) : 0;
-  bool ok = prefs.clear();
-  if (n1) ok &= prefs.putBytes(kGainsV1, v1, n1) == n1;
+  //
+  // ⚠️ KEY BY KEY, MAGIC FIRST - NOT prefs.clear() (B2.6 review notes, B3.6).
+  // clear() then a put of gains_v1 left a power-cut window between the two in
+  // which the only backup of the learned v1 gains was gone. Each remove commits
+  // on its own, so the order is the protection: the magic goes first (a cut
+  // after it leaves "no snapshot", which begin() already treats as a fresh
+  // board), and gains_v1 is never in the list. rinr goes before the other Rin
+  // keys, so a cut mid-way leaves "no baseline" rather than a half-cleared one.
+  // A magic that will not go refuses the clear with nothing removed.
+  static const char *const kClearKeys[] = {
+    kMagic, kSoc, kAnch, kChg, kDsg, kTripC, kTripD, kAt, kAncK, kAncEp, kGver, kBoots,
+    kRinR, kRinSeq, kRinAt, kRinCca, kRinJump, kRinInst,
+  };
+  bool ok = true;
+  for (const char *k : kClearKeys) {
+    if (!prefs.isKey(k)) continue;           // ESP32 remove() of an absent key returns false
+    const bool gone = prefs.remove(k);
+    if (!gone && k == kMagic) {
+      LOG("SocStore: clear REFUSED - the snapshot magic could not be removed; nothing cleared");
+      return false;
+    }
+    ok &= gone;
+  }
   restored_ = false;
   snap_ = Snapshot{};
   rin_ = rintrend::Baseline{};

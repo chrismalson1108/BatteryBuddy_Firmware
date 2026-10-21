@@ -284,9 +284,11 @@ RawState byte 1 = anchored | kind << 1 | ageCode << 2 (kind 1 = a 12-hour
 anchor taken THIS boot; a restored one is 0 whatever NVS says, C8; age code
 1-31 h, then 4 h steps to 155 h, 63 = older or unknown, rounded up; 63 for a
 restored anchor until the app has synced the clock this boot - an anchor
-taken this boot ages from millis(), latched at 63 once past 155 h so the
-49.7-day wrap cannot read small, and both wall-clock ends are widened by 10 %
-of the time since the last sync, `soc::clockAllowanceS`); 0x00 exactly when
+taken this boot ages from millis() alone, latched at 63 once past 155 h so the
+49.7-day wrap cannot read small (the epoch age is consulted only after that
+latch or for a restored anchor), and the wall-clock ends are widened by the
+clock residual since the last sync: the stamp by 10 % (`soc::clockAllowanceS`),
+the read by f/(1-f) = 11.1 % (`soc::clockAllowanceReadS`)); 0x00 exactly when
 unanchored.
 `learn()` is off (`soc::Tracker::kLearnEnabled = false`, D8) and the trip
 window closes without learning; SocStore gains-blob version 2 resets v1
@@ -295,8 +297,10 @@ prints it; if that backup write fails nothing migrates, no save writes chg,
 dsg or gver, and the next boot retries); new NVS keys `anc_k`, `anc_ep`,
 `gver`, `gains_v1`. anc_ep is stamped only on a clock synced within a day
 (Fresh/Good, `clockTrustedToStamp`), moved earlier by that allowance, else 0
-(age 63 after a reboot). `socstore::clear()` puts back gains_v1 and, while
-the v1 gains are not yet backed up, chg/dsg as well. The log's soc
+(age 63 after a reboot). socstore::clear() keeps gains_v1; while the v1 gains are not yet backed up it
+first copies chg/dsg into gains_v1, and if that write fails it refuses and
+clears nothing. (It removes the other keys one by one, magic first, never
+prefs.clear(), so a power cut inside it cannot take gains_v1 - B3.6.) The log's soc
 is written only when anchored AND a capacity is set (as est.socPct). The app
 decodes all of it since B1.4; flip `RAW_FLAG_034_PACKED.OCV_UNANCHORED` landed
 with the vectors.)

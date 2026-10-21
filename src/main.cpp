@@ -234,11 +234,11 @@ static bool clockTrusted() { return clk::confidence() != clk::Confidence::Never;
  * minutes AHEAD of the truth, and every later cross-boot age (now - anc_ep)
  * would come out short by that much. Unstamped (0), a restored anchor's age is
  * 63 (unknown) - the honest direction; an anchor taken this boot still ages
- * from millis(). The age side keeps clockTrusted(): there the epoch age is only
- * ever the LARGER of it and millis() within a boot (the guard against millis()
- * wrapping at 49.7 days, now latched in Soc.h as well), and after a reboot the
- * clock is synced this boot. The clock's own residual is covered at both ends
- * by anchorStampNow() / anchorAgeNow() below.
+ * from millis(). The age side keeps clockTrusted(): within a boot the age is
+ * millis() alone until it latches past 155 h (Soc.h anchorAgeS; the epoch age
+ * is consulted only after that latch or for a restored anchor), and after a
+ * reboot the clock is synced this boot. The clock's own residual is covered at
+ * both ends by anchorStampNow() / anchorAgeNow() below.
  */
 static bool clockTrustedToStamp() {
   const clk::Confidence c = clk::confidence();
@@ -247,8 +247,10 @@ static bool clockTrustedToStamp() {
 
 /**
  * The two wall-clock ends of an anchor's age, each widened by the clock's
- * worst-case residual since the last sync (soc::clockAllowanceS, 10 % - B2.6
- * review). The stamp moves EARLIER and "now" moves LATER, so a clock running
+ * worst-case residual since the last sync (B2.6 review): the stamp by
+ * soc::clockAllowanceS (10 % of the interval the board counted), "now" by
+ * soc::clockAllowanceReadS (f/(1-f), 11.1 %, because a slow clock under-counts
+ * the interval itself). The stamp moves EARLIER and "now" moves LATER, so a clock running
  * fast at the stamp or slow at the read over-reports the age, never shortens
  * it. Within a Good clock (<= 24 h since sync) the stamp moves at most 2.4 h.
  */
