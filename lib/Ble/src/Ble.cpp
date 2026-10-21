@@ -1552,7 +1552,7 @@ static void servicePending() {
     // 3906 SPS, 0.33 mA rms of noise left in the zero instead of 0.67 mA.
     const bool ok = AdcSense.zeroCurrent(256);
     if (was) Sampler.start();
-    LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (load still on the shunt?)");
+    LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (reason in the AdcSense / Calib lines above; none = ADC offline)");
   }
   if (g_reboot_request) {
     g_reboot_request = false;

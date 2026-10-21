@@ -3,8 +3,9 @@
 //
 // Calib stores what the board was calibrated WITH; this header decides what the
 // record says ABOUT it: when it was done, whether the shunt value was checked
-// against a reference, whether the zero was forced past the refusal band, and
-// whether a measured self-current may be used. Calib.cpp owns one Provenance
+// against a reference, whether the zero rests on a `zero force` override (past
+// the refusal band, or with no usable board temperature), and whether a
+// measured self-current may be used. Calib.cpp owns one Provenance
 // and changes it only through the transitions below, so the rules tested here
 // are the rules on the board.
 //
@@ -46,7 +47,8 @@ constexpr float kMaxSelfCurrentA = 0.2f;
 struct Provenance {
   uint32_t calAt = 0;              // epoch of the last calibration step, 0 = no date
   bool     shuntVerified = false;  // set only by `cal shunt <ohm> --ref`
-  bool     zeroForced = false;     // the stored zero was outside the band, stored only by force
+  bool     zeroForced = false;     // the stored zero rests on `zero force`: outside the band, OR
+                                   // taken with no usable board temperature (unstamped, B5.2)
   float    selfA = 0.0f;           // measured board supply current, A; 0 = not measured
   bool     selfBypass = false;     // P7's path test recorded that it BYPASSES the shunt (C15)
 };
@@ -58,10 +60,18 @@ inline void onShunt(Provenance &p, bool ref, uint32_t stamp) {
 }
 
 /**
- * A zero that Calib stored (console or BLE). A forced zero - one ZeroGuard
- * stored only because of `zero force` - sets ZERO_FORCED; the next unforced
- * zero clears it. A `zero force` the band accepted anyway is NOT forced: the
- * guard would have stored it without the word.
+ * A zero that Calib stored (console or BLE). ZERO_FORCED (Config byte 28
+ * bit 4) means the stored zero exists only because of `zero force`, for
+ * EITHER of two reasons:
+ *   - ZeroGuard refused it (outside the amplifier-offset band) and the word
+ *     overrode that (AcceptForced) - it may hold real current;
+ *   - (0.34.0, B5.2) there was no usable board temperature, so the zero was
+ *     stored UNSTAMPED (forcedNoTemp) - its offset drift cannot be corrected,
+ *     even though it is inside the band.
+ * The next unforced zero clears it. A `zero force` that both the band and a
+ * stampable temperature accepted anyway is NOT forced: it would have been
+ * stored without the word. The flag does not say which reason applies; T0 =
+ * unknown (Config byte 29 = 0x80) alongside it means the temperature one.
  */
 inline void onZeroStored(Provenance &p, zeroguard::Verdict v, uint32_t stamp, bool forcedNoTemp = false) {
   p.zeroForced = (v == zeroguard::Verdict::AcceptForced) || forcedNoTemp;

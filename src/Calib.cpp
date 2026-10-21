@@ -32,7 +32,7 @@ constexpr const char *kKeyVCal   = "vcal";    // has voltage ever been calibrate
 // not verified, not forced, no self-current - the true state of every board
 // calibrated before these were recorded.
 constexpr const char *kKeyShVer  = "shver";   // bool: `cal shunt --ref`
-constexpr const char *kKeyZForce = "izforce"; // bool: the zero was forced past the band
+constexpr const char *kKeyZForce = "izforce"; // bool: the zero rests on `zero force` (band or no temperature)
 constexpr const char *kKeyISelf  = "iself";   // float A, 0..0.2: `cal self`, 0 = not measured
 constexpr const char *kKeyIBypas = "ibypass"; // bool: P7's path test says it bypasses the shunt (C15)
 

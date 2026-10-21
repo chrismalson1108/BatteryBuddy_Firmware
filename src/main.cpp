@@ -576,10 +576,14 @@ void setup() {
   {
     const ocvsnap::Decode dc = socstore::ocvSnapshot(&g_ocv_snap);
     g_ocv_snap_pending = (dc == ocvsnap::Decode::Ok);
-    char v[96];
+    char v[128];
+    // A reading stamped on an unsynced clock is refused by restoreDecision
+    // (RejectUnsyncedStamp), so do not promise to publish it.
     if (g_ocv_snap_pending)
-      snprintf(v, sizeof(v), "%.3f V by %s, epoch %lu - published once the app syncs the clock",
-               g_ocv_snap.volts, ocvMethodName((ocvw::Method)g_ocv_snap.method), (unsigned long)g_ocv_snap.epoch);
+      snprintf(v, sizeof(v), "%.3f V by %s, epoch %lu - %s",
+               g_ocv_snap.volts, ocvMethodName((ocvw::Method)g_ocv_snap.method), (unsigned long)g_ocv_snap.epoch,
+               g_ocv_snap.stampSynced ? "published once the app syncs the clock"
+                                      : "will be refused: stamped on an unsynced clock");
     else
       snprintf(v, sizeof(v), "none restored (%s)", ocvsnap::decodeName(dc));
     LOG.field("last OCV", v);
@@ -838,6 +842,15 @@ static void pollOcvRestore() {
   if (socstore::ocvSnapshot(nullptr) != ocvsnap::Decode::Ok) {
     g_ocv_snap_pending = false;
     LOG("OCV: last reading from before the reboot - dropped: the snapshot was cleared");
+    return;
+  }
+  // A reading older than the commissioned install date belongs to the battery
+  // that was swapped out (a swap power-cycles the board): never republished
+  // under the new one (B5.2 review round 2; ocvsnap::predatesInstall).
+  if (ocvsnap::predatesInstall(g_ocv_snap.epoch, BLE.installedAt())) {
+    g_ocv_snap_pending = false;
+    LOG("OCV: last reading from before the reboot - dropped: it predates the commissioned install date",
+        BLE.installedAt());
     return;
   }
   const ocvsnap::Restore r =

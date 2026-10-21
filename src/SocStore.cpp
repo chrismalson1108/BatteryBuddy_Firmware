@@ -109,6 +109,7 @@ ocvsnap::Snapshot ocv_boot_;
 uint8_t  ocv_q_[ocvsnap::kBytes];
 bool     ocv_dirty_ = false;
 uint32_t ocv_try_ms_ = 0;
+bool     ocv_noted_ = false;   // a reading was queued this boot (ocv_q_ holds it), for printStatus
 
 bool saveRin() {
   // r25 last: it is what restore keys on, so a brownout part-way leaves the
@@ -449,7 +450,9 @@ ocvsnap::Decode ocvSnapshot(ocvsnap::Snapshot *out) {
   if (ocv_boot_dc_ == ocvsnap::Decode::Ok && out) *out = ocv_boot_;
   return ocv_boot_dc_;
 }
-void noteOcvReading(const ocvsnap::Snapshot &s) { ocvsnap::encode(s, ocv_q_); ocv_dirty_ = true; ocv_try_ms_ = 0; }
+void noteOcvReading(const ocvsnap::Snapshot &s) {
+  ocvsnap::encode(s, ocv_q_); ocv_dirty_ = true; ocv_try_ms_ = 0; ocv_noted_ = true;
+}
 
 void noteEngineEpoch(uint32_t epoch) { eng_ep_ = epoch; eng_dirty_ = true; eng_try_ms_ = 0; }
 uint32_t engineEpoch() { return snap_.engineEpoch; }
@@ -573,7 +576,7 @@ bool clear() {
   rin_dirty_ = false;
   rin_try_ms_ = 0;
   eng_ep_ = 0; eng_dirty_ = false; eng_try_ms_ = 0;
-  ocv_boot_dc_ = ocvsnap::Decode::Absent; ocv_dirty_ = false; ocv_try_ms_ = 0;
+  ocv_boot_dc_ = ocvsnap::Decode::Absent; ocv_dirty_ = false; ocv_try_ms_ = 0; ocv_noted_ = false;
   last_saved_soc_ = NAN;
   last_save_epoch_ = 0;
   last_saved_anchor_gen_ = 0;
@@ -609,6 +612,21 @@ void printStatus(uint32_t nowEpoch) {
         ocv_dirty_ ? "- newer reading queued" : "");
   else
     LOG("  last OCV at boot (ocvsnap):", ocvsnap::decodeName(ocv_boot_dc_), ocv_dirty_ ? "- newer reading queued" : "");
+  // ⚠️ "AT BOOT" IS THE PREVIOUS BOOT'S READING. ocv_boot_ is decoded once in
+  // begin() and never moves, so after this boot's own 65-minute reading the
+  // line above still names the older one. This line names the reading THIS
+  // boot queued - the one a reboot will restore - so an operator checking the
+  // restore notes it here before rebooting (B5.2 review round 2).
+  if (ocv_noted_) {
+    ocvsnap::Snapshot q;
+    if (ocvsnap::decode(ocv_q_, sizeof(ocv_q_), &q) == ocvsnap::Decode::Ok)
+      LOG("  newest OCV this boot:", q.volts, "V method", q.method, "epoch", q.epoch,
+          "V0-V2", q.v0, q.v1, q.v2,
+          q.stampSynced ? "stamped on a synced clock" : "stamped on an UNSYNCED clock (a reboot will refuse it)",
+          ocv_dirty_ ? "- queued, not yet in NVS" : "- written to NVS");
+  } else {
+    LOG("  newest OCV this boot: none yet");
+  }
   LOG("  engine last ran (eng_ep, NVS)", eng_ep_, eng_dirty_ ? "(newer value queued)" : "",
       "- 0 = none, 4294967295 = unknown; either way REST_8H clear until the engine runs on a synced clock");
   // C28: the learned v1 gains this firmware set aside, kept for ever.

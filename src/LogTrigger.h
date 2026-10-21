@@ -35,6 +35,7 @@
 #pragma once
 #include <stdint.h>
 #include "CarState.h"
+#include "ClockMath.h"   // kMaxCorrectionPpm, for kMinGapToLastRowMs
 
 namespace logtrigger {
 
@@ -48,8 +49,24 @@ constexpr uint32_t kNever = 0xFFFFFFFFu;
 // with INSERT OR IGNORE (Store.h), so a requested row stamped in the same
 // second as the row before it would be silently discarded upstream. Store
 // therefore waits until at least this long after its last row; the edge is
-// still logged within ~1 s.
-constexpr uint32_t kMinGapToLastRowMs = 1000;
+// still logged within ~1.1 s.
+//
+// ⚠️ NOT 1000 MS: THE GAP IS MEASURED IN millis(), THE STAMP IS NOT. epoch_s
+// comes from the drift-corrected clock (clk::epochNow), which may run up to
+// clockmath::kMaxCorrectionPpm (5 %) slower than millis(). 1000 ms of millis
+// can then be 950 ms of epoch, and a row at x.02 s followed by one at x.97 s
+// shares the second - and the cloud drops it. Two rows land in different
+// epoch seconds whenever >= 1 s of corrected epoch separates them, i.e.
+// gap * (1 - 5 %) >= 1000 ms, gap >= 1053 ms (kMinGapForClampMs). 1100 ms
+// covers that with margin (B5.2 review round 2). A phone SetTime between the
+// two rows can still step the clock; no gap guards against a step.
+constexpr uint32_t kMinGapForClampMs =
+    (uint32_t)((1000ull * 1000000ull + (1000000ull - (uint64_t)clockmath::kMaxCorrectionPpm) - 1ull)
+               / (1000000ull - (uint64_t)clockmath::kMaxCorrectionPpm));
+constexpr uint32_t kMinGapToLastRowMs = 1100;
+static_assert(kMinGapToLastRowMs >= kMinGapForClampMs,
+              "a requested row could share an epoch second with the row before it at the clock's slowest correction");
+static_assert(kMinGapToLastRowMs < kMinRequestSpacingMs, "the gap must stay well inside the 10 s rate limit");
 
 /** ParkedActive or KeyOn: something is drawing with the engine off. */
 inline bool isParkedLoad(car::State s) {

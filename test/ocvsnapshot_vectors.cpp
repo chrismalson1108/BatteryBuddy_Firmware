@@ -219,6 +219,15 @@ int main() {
        dec && memcmp(w1 + 44, w2 + 44, 16) == 0 && w1[72] == w2[72] && memcmp(w1 + 76, w2 + 76, 16) == 0 && w1[2] == w2[2]);
   }
 
+  std::puts("\n-- a reading older than the commissioned install date is dropped (battery swap; review round 2) --");
+  {
+    const uint32_t inst = 1792400000u;
+    ok("uncommissioned (installedAt 0): never dropped on this ground", !ocvsnap::predatesInstall(1792300000u, 0u));
+    ok("a reading one second before the install date: dropped (the old battery's)", ocvsnap::predatesInstall(inst - 1u, inst));
+    ok("a reading at the install second: kept", !ocvsnap::predatesInstall(inst, inst));
+    ok("a reading after the install date: kept", !ocvsnap::predatesInstall(inst + 3600u, inst));
+  }
+
   std::puts("\n-- why the restore does NOT set g_last_ocv_method (deviation from C9's text) --");
   {
     car::Classifier c;

@@ -444,8 +444,9 @@ inline void packConfig(const ConfigInputs &in, uint8_t *b) {
   // plausible readings, which is the worst kind of wrong. Byte 28 is the flag
   // set the app gates commissioning on; bytes 24-27 say when.
   put_u32(b, 24, in.calibratedAt);
-  // Bits 3-5 (0.34.0, B3.6): SHUNT_VERIFIED (`cal shunt --ref`), ZERO_FORCED,
-  // SELF_CURRENT_SET (a measured self-current whose path test confirmed it
+  // Bits 3-5 (0.34.0, B3.6): SHUNT_VERIFIED (`cal shunt --ref`), ZERO_FORCED
+  // (the zero rests on `zero force`: past the offset band, or - B5.2 - stored
+  // unstamped with no usable board temperature), SELF_CURRENT_SET (a measured self-current whose path test confirmed it
   // bypasses the shunt, C15). Meaningful only with byte 30 bit 2.
   const bool p = in.itcReported;
   put_u8 (b, 28, (uint8_t)((in.voltsCalibrated ? 0x01 : 0)

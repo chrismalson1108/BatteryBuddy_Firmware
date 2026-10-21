@@ -32,8 +32,9 @@ static const State kAll[] = {State::Unknown, State::Resting, State::ParkedActive
 /**
  * A model of Store::poll's cadence for one wake (not Store.cpp itself - the
  * storage harness runs that): periodic rows every `cadenceS` with phase
- * `phaseS`, plus, when `request`, a row at each edge (>= 1 s after the last row,
- * restarting the cadence). Does any row land inside [start, start + d)?
+ * `phaseS`, plus, when `request`, a row at each edge (>= kMinGapToLastRowMs
+ * after the last row - 2 s at this 1 s resolution - restarting the cadence).
+ * Does any row land inside [start, start + d)?
  */
 static bool wakeLogged(int phaseS, int d, int cadenceS, bool request) {
   const int start = 1000;
@@ -42,7 +43,7 @@ static bool wakeLogged(int phaseS, int d, int cadenceS, bool request) {
   for (int t = 0; t < start + d + 2 * cadenceS; ++t) {
     bool row = false;
     const bool edgeDue = (pendingStart && t >= start) || (pendingEnd && t >= start + d);
-    if (edgeDue && t - last >= 1) {
+    if (edgeDue && (uint32_t)(t - last) * 1000u >= logtrigger::kMinGapToLastRowMs) {
       row = true;
       if (pendingStart && t >= start) pendingStart = false; else pendingEnd = false;
     } else if (t - last >= cadenceS) {
@@ -86,8 +87,27 @@ int main() {
   std::puts("\n-- Store's side: one row per epoch second (the cloud keys on (device, epoch_s)) --");
   ok("nothing requested: not due", !logtrigger::requestedRowDue(false, true, 60000));
   ok("requested, no row yet this boot: due", logtrigger::requestedRowDue(true, false, 0));
+  // Review round 2: 1000 ms of millis() can be 950 ms of the drift-corrected epoch (5 % clamp),
+  // so the gap is 1100 ms, not 1000. The 1000 ms boundary now waits - a tightening.
+  ok("the clamp-derived minimum gap is 1053 ms (ceil(1000 / (1 - 0.05)))", logtrigger::kMinGapForClampMs == 1053u);
   ok("requested 999 ms after the last row: waits", !logtrigger::requestedRowDue(true, true, 999));
-  ok("requested 1,000 ms after the last row: due", logtrigger::requestedRowDue(true, true, 1000));
+  ok("requested 1,000 ms after the last row: waits (could share the second on a 5 % slow clock)",
+     !logtrigger::requestedRowDue(true, true, 1000));
+  ok("requested 1,099 ms after the last row: waits", !logtrigger::requestedRowDue(true, true, 1099));
+  ok("requested 1,100 ms after the last row: due", logtrigger::requestedRowDue(true, true, 1100));
+  {
+    // Worst case, exhaustively at 1 ms resolution: the earlier row at every fractional epoch
+    // position, the corrected clock at its slowest (0.95 epoch-s per millis-s) and the gap at
+    // its minimum. Every pair lands in different epoch seconds; at 1000 ms some do not.
+    int sameAt1100 = 0, sameAt1000 = 0;
+    for (int fracMs = 0; fracMs < 1000; ++fracMs) {
+      const double a = 100.0 + fracMs / 1000.0;
+      sameAt1100 += (std::floor(a) == std::floor(a + 1.100 * 0.95)) ? 1 : 0;
+      sameAt1000 += (std::floor(a) == std::floor(a + 1.000 * 0.95)) ? 1 : 0;
+    }
+    ok("a 5 % slow epoch clock: 0 of 1000 phases share a second at the 1100 ms gap", sameAt1100 == 0);
+    ok("...while the old 1000 ms gap shared a second on 50 of 1000 phases (the review's case)", sameAt1000 == 50);
+  }
 
   std::puts("\n-- the real classifier through a 53 s wake, 1 s passes (car::Classifier, main.cpp's call) --");
   {
@@ -235,7 +255,10 @@ int main() {
   }
   {
     // IN-SAMPLE REGRESSION PIN, NOT EVIDENCE: the 31 733a wakes the 10 s rest
-    // capture resolved (rests.json kind 'wake', >= 2 rows <= 15 s apart),
+    // capture resolved (rests.json kind 'wake', n_rows >= 2 and MEAN row
+    // spacing <= 15 s, so the 368 s and 528 s wakes contain longer gaps;
+    // the B5.2 round-2 reviewer's recount with EVERY gap <= 15 s gives 33
+    // wakes, median 55 s, 20.5 % missed - the same conclusion),
     // duration = first..last row + one 10 s cadence (an estimate, +/- 10 s).
     // Biased long: a wake under ~10 s leaves at most one row and is not here.
     const int durs[] = {20, 20, 20, 20, 30, 30, 31, 31, 31, 50, 50, 50, 50, 51, 55, 55,

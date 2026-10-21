@@ -191,6 +191,20 @@ inline Restore restoreDecision(uint32_t epoch, bool stampSynced, uint32_t nowEpo
 }
 
 /**
+ * Was the reading taken BEFORE the battery now commissioned was installed?
+ * `installedAt` is BLE.installedAt() (epoch s, 0 = uncommissioned). A battery
+ * swap always power-cycles the board - it runs from the battery it measures -
+ * so without this the OLD battery's last reading would be published again
+ * after the swap, under the new battery (B5.2 review round 2). True = drop
+ * the pending restore. Uncommissioned (0) never drops: there is no install
+ * date to compare against, and the restore's other checks still apply. Only a
+ * tightening: it can withhold a reading, never publish one.
+ */
+inline bool predatesInstall(uint32_t epoch, uint32_t installedAt) {
+  return installedAt != 0u && epoch < installedAt;
+}
+
+/**
  * Publish a restored reading into RawState: the reading fields only, and byte 2
  * bit 5 SET (C9). The caller brackets it with live::beginRawWrite/endRawWrite.
  * The anchor fields (byte 1), the rest clock (restedS, resting) and every

@@ -898,6 +898,10 @@ int main() {
                  "g_ocv_snap_pending = false;")
           && has(between(restoreB, "if (socstore::ocvSnapshot(nullptr) != ocvsnap::Decode::Ok) {", "ocvsnap::restoreDecision("),
                  "return;"));
+    boolv("a reading predating the commissioned install date (BLE.installedAt()) is dropped BEFORE the decision",
+          before(restoreB, "if (ocvsnap::predatesInstall(g_ocv_snap.epoch, BLE.installedAt())) {", "ocvsnap::restoreDecision(")
+          && has(between(restoreB, "if (ocvsnap::predatesInstall(g_ocv_snap.epoch, BLE.installedAt())) {", "ocvsnap::restoreDecision("),
+                 "g_ocv_snap_pending = false;"));
     boolv("Defer returns before the pending flag is cleared; any other verdict clears it (decided once)",
           has(restoreB, "if (r == ocvsnap::Restore::Defer) return;\n  g_ocv_snap_pending = false;\n  if (r == ocvsnap::Restore::Apply) {"));
     boolv("the publish is seqlocked (one frame, one reading, bit 5 with it)",
@@ -923,6 +927,17 @@ int main() {
           before(functionBody(socCpp, "void begin() {"), "prefs.getBytes(kOcvSnap", "if (prefs.getUInt(kMagic, 0) != kMagicV1) {"));
     boolv("SocStore: clear() removes ocvsnap and still lists refs and eng_ep (B4.7 hand-off)",
           has(functionBody(socCpp, "bool clear() {"), "kRefs, kEngEp,") && has(functionBody(socCpp, "bool clear() {"), "kOcvSnap,"));
+    // Review round 2: the after-flash restore check reads `soc`. "last OCV at
+    // boot" is the PREVIOUS boot's snapshot, so the reading a reboot will
+    // restore must be printed from the queue this boot filled.
+    boolv("SocStore: noteOcvReading marks ocv_noted_, clear() resets it, printStatus prints 'newest OCV this boot' from ocv_q_",
+          has(functionBody(socCpp, "void noteOcvReading("), "ocv_noted_ = true;")
+          && has(functionBody(socCpp, "bool clear() {"), "ocv_noted_ = false;")
+          && has(socCpp, "\"  newest OCV this boot:\"")
+          && has(socCpp, "ocvsnap::decode(ocv_q_, sizeof(ocv_q_), &q)"));
+    boolv("setup()'s 'last OCV' line does not promise to publish a snapshot stamped on an unsynced clock",
+          has(setupB, "g_ocv_snap.stampSynced ? \"published once the app syncs the clock\"")
+          && has(setupB, "\"will be refused: stamped on an unsynced clock\""));
   }
 
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);

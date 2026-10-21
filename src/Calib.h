@@ -105,8 +105,9 @@ class CalibClass {
   float currentTcCountsPerC() const { return i_tc_; }
   bool  setCurrentTcCountsPerC(float c);
 
-  // Was the stored zero FORCED past the band (`zero force`, AcceptForced)?
-  // The next unforced zero clears it (Config byte 28 bit 4).
+  // Does the stored zero rest on `zero force` - past the band (AcceptForced),
+  // or with no usable board temperature (unstamped, B5.2)? The next unforced
+  // zero clears it (Config byte 28 bit 4).
   bool  zeroForced() const { return prov_.zeroForced; }
 
   // The board's own supply current, measured by P7 (`cal self <mA>`), 0 = not
