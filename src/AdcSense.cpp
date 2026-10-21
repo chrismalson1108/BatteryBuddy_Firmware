@@ -211,7 +211,9 @@ constexpr float kCsaGainVperV = 10.0f;
 //    500 nV/degC. At 100 uOhm that is
 //
 //      offset before zeroing   +/-50 mA typ, +/-200 mA worst case
-//      drift after zeroing     5 mA per degC
+//      drift after zeroing     5 mA per degC (datasheet typical; MEASURED
+//                              9.4-11.0 mA/degC on the two boards, about
+//                              twice that - BleWire.h, plan B1.5/B3.6)
 //      gain error              0.05% typ, under 0.5% over -40..+125 degC
 //
 //    Cranking and charging are therefore easy - 0.05% of 400 A is 0.2 A. What
@@ -870,6 +872,7 @@ bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
   // the zero is stored UNSTAMPED and no drift correction is ever made from it.
   const float   tc   = TempSense.cachedCelsius();
   const float   t    = tempstuck::stampable(tc, TempSense.stuck(), TempSense.cachedAgeMs()) ? tc : NAN;
+  const bool    stampOk = isfinite(t);   // stampable() admits only a finite value
 
   // Report what was measured BEFORE deciding whether to keep it, so a refusal
   // still tells the operator the number that caused it.
@@ -877,7 +880,20 @@ bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
       zero * kVoltsPerCount * 1000.0f, "mV at the ADC,",
       zero * kVoltsPerCount * ampsPerVolt(), "A apparent )");
 
-  if (!Calib.setCurrentZero(zero, t, force)) {
+  // ⚠️ NO USABLE TEMPERATURE, NO ZERO - UNLESS FORCED (0.34.0, B5.2; calpol::zeroTempVerdict).
+  // The stamp is what every later drift correction runs from (9.4-11.0 mA/degC
+  // measured on the two boards), so an unstamped zero is an offset nobody can
+  // correct. Console `zero` and BLE ZeroCurrent alike; the app already refuses
+  // to send it then. `zero force` stores it unstamped with ZERO_FORCED set.
+  const calpol::ZeroTemp zt = calpol::zeroTempVerdict(stampOk, force);
+  if (zt == calpol::ZeroTemp::Refuse) {
+    LOG("  zero REFUSED - no usable board temperature (",
+        TempSense.stuck() ? "the reading is held STUCK" : "NaN or stale",
+        "): drift could never be corrected from it. Re-zero once `temp` reads live;"
+        " on a bench, `zero force` stores it unstamped and flagged ZERO_FORCED.");
+    return false;
+  }
+  if (!Calib.setCurrentZero(zero, t, force, zt == calpol::ZeroTemp::ForcedNoTemp)) {
     LOG("  zero NOT stored - the previous one is still in use.");
     return false;
   }

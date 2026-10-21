@@ -12,6 +12,7 @@
 // at the right places and that `zero measure` calls nothing that writes.
 
 #include "../src/CalibPolicy.h"
+#include "../src/TempStuck.h"   // tempstuck::stampable - which temperatures a zero may be stamped with (B5.2)
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -109,6 +110,28 @@ int main() {
         !zeroguard::stores(zeroguard::judge(5000, false)));
   }
 
+  std::puts("\n-- a zero with no usable temperature (0.34.0, B5.2; OPEN_WORK E4 hand-off from B4.3) --");
+  {
+    yes("stampable temperature: Stamp (forced or not)",
+        calpol::zeroTempVerdict(true, false) == calpol::ZeroTemp::Stamp
+        && calpol::zeroTempVerdict(true, true) == calpol::ZeroTemp::Stamp);
+    yes("NaN / stuck / stale, not forced: Refuse (console `zero` and BLE ZeroCurrent)",
+        calpol::zeroTempVerdict(false, false) == calpol::ZeroTemp::Refuse);
+    yes("NaN / stuck / stale, `zero force`: ForcedNoTemp",
+        calpol::zeroTempVerdict(false, true) == calpol::ZeroTemp::ForcedNoTemp);
+    // The three temperatures the hand-off names, through the board's own stampable().
+    yes("tempstuck::stampable refuses NaN, a stuck reading and one older than 5 s",
+        !tempstuck::stampable(NAN, false, 100) && !tempstuck::stampable(24.5f, true, 100)
+        && !tempstuck::stampable(24.5f, false, tempstuck::kStampMaxAgeMs + 1) && tempstuck::stampable(24.5f, false, 100));
+    calpol::Provenance p;
+    calpol::onZeroStored(p, zeroguard::judge(-726, true), E, true);
+    yes("forced past a missing temperature, INSIDE the band: ZERO_FORCED set", p.zeroForced);
+    calpol::onZeroStored(p, zeroguard::judge(-726, false), E);
+    yes("...the next plain (stamped) zero clears it", !p.zeroForced);
+    calpol::onZeroStored(p, zeroguard::judge(5000, true), E, true);
+    yes("forced past both the band and the temperature: set", p.zeroForced);
+  }
+
   std::puts("\n-- self-current: measured by P7, and SELF_CURRENT_SET only with a recorded bypass (C15) --");
   {
     calpol::Provenance p;
@@ -155,7 +178,7 @@ int main() {
   {
     const std::string volts = functionBody(cal, "bool CalibClass::setVoltGain(float g) {");
     const std::string shunt = functionBody(cal, "bool CalibClass::setShuntOhms(float r, bool verified) {");
-    const std::string zero  = functionBody(cal, "bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force) {");
+    const std::string zero  = functionBody(cal, "bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool forcedNoTemp) {");
     const std::string itc   = functionBody(cal, "bool CalibClass::setCurrentTcCountsPerC(float c) {");
     const std::string self  = functionBody(cal, "bool CalibClass::setSelfCurrent(float amps, bool bypassConfirmed) {");
     const std::string stamp = functionBody(cal, "uint32_t CalibClass::stampNow() const {");
@@ -169,9 +192,9 @@ int main() {
     yes("cal shunt: onShunt(prov_, verified, stampNow()) BEFORE save(), after the refusal",
         before(shunt, "return false;", "calpol::onShunt(prov_, verified, stampNow());")
         && before(shunt, "calpol::onShunt(prov_, verified, stampNow());", "save()"));
-    yes("zero: onZeroStored(prov_, v, stampNow()) only past both refusals, BEFORE save()",
-        before(zero, "Verdict::Refuse)", "calpol::onZeroStored(prov_, v, stampNow());")
-        && before(zero, "calpol::onZeroStored(prov_, v, stampNow());", "return save();"));
+    yes("zero: onZeroStored(prov_, v, stampNow(), forcedNoTemp) only past both refusals, BEFORE save()",
+        before(zero, "Verdict::Refuse)", "calpol::onZeroStored(prov_, v, stampNow(), forcedNoTemp);")
+        && before(zero, "calpol::onZeroStored(prov_, v, stampNow(), forcedNoTemp);", "return save();"));
     yes("cal itc: dated BEFORE save(), after the refusal",
         before(itc, "return false;", "calpol::onTrim(prov_, stampNow());")
         && before(itc, "calpol::onTrim(prov_, stampNow());", "const bool ok = save();"));
@@ -213,6 +236,17 @@ int main() {
     yes("...ahead of the storing `zero` path, which it returns before",
         before(con, "AdcSense.measureZero(static_cast<uint16_t>(nn));", "AdcSense.zeroCurrent(256, force);")
         && has(zm, "AdcSense.measureZero(static_cast<uint16_t>(nn));\n      if (was) Sampler.start();\n      return;"));
+    // B5.2: a zero with no usable temperature is refused unless forced, BEFORE Calib stores anything.
+    const std::string zc = functionBody(adc, "bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {");
+    yes("zeroCurrent: zeroTempVerdict(stampOk, force) decides, its Refuse returns before setCurrentZero",
+        has(zc, "const calpol::ZeroTemp zt = calpol::zeroTempVerdict(stampOk, force);")
+        && has(zc, "const bool    stampOk = isfinite(t);")
+        && before(zc, "if (zt == calpol::ZeroTemp::Refuse) {", "Calib.setCurrentZero(")
+        && has(between(zc, "if (zt == calpol::ZeroTemp::Refuse) {", "Calib.setCurrentZero("), "return false;"));
+    yes("...and a ForcedNoTemp zero reaches Calib flagged (forcedNoTemp = true)",
+        has(zc, "Calib.setCurrentZero(zero, t, force, zt == calpol::ZeroTemp::ForcedNoTemp)"));
+    yes("the BLE zero is never forced (zeroCurrent(256), so a missing temperature refuses it)",
+        has(ble, "const bool ok = AdcSense.zeroCurrent(256);") && !has(ble, "zeroCurrent(256, true)"));
     const std::string mz = functionBody(adc, "bool AdcSenseClass::measureZero(uint16_t n) {");
     yes("AdcSense::measureZero found", !mz.empty());
     yes("...it reads Calib and writes nothing: no Calib.set, save, zeroNow_ =, prefs",

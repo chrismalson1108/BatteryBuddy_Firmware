@@ -575,7 +575,8 @@ void ConsoleClass::help() const {
   LOG("temp conf      decode its Conf register - SD=1 means it has stopped converting");
   LOG("temp reinit    rewrite the power-on Conf (0x28: converting, 55 ms) and read it back");
   LOG("zero           re-zero current (no current flowing!) - saved to NVS");
-  LOG("zero force     same, but stores an offset outside the normal band (bench only)");
+  LOG("zero force     same, but stores an offset outside the normal band, or one with no usable");
+  LOG("               board temperature (unstamped, flagged ZERO_FORCED) - bench only");
   LOG("zero measure   print the offset (n frames, default 1024) - stores NOTHING");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
   LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal reset',");

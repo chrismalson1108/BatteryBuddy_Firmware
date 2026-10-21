@@ -66,9 +66,12 @@ constexpr uint8_t kRawTempStuck     = 0x10;
 // was a 65-minute result while the counter already had an anchor
 // (est::ocvAnchorDecision, src/OcvAnchor.h). The reading is still published;
 // this bit says the percentage did not move to it. Set with the reading and
-// held until the next one replaces it; clear after a reboot (lastOcv* is empty
-// then). Clear = the reading anchored, or firmware before 0.34. The app's
-// contract.ts RawFlag.OCV_UNANCHORED = 1 << 5 reads it (B1.4).
+// held until the next one replaces it. After a reboot lastOcv* is empty until
+// the last reading is RESTORED from NVS (B5.2, src/OcvSnapshot.h, once the app
+// has synced the clock), and a restored reading ALWAYS carries this bit
+// (amendment C9: it did not anchor this boot's counter, whatever it did
+// before). Clear = the reading anchored this boot, or firmware before 0.34.
+// The app's contract.ts RawFlag.OCV_UNANCHORED = 1 << 5 reads it (B1.4).
 constexpr uint8_t kRawOcvUnanchored = 0x20;
 // 0.34.0 (B4.7, plan 4.1): the current plausibility guard (src/CurrentGuard.h)
 // has refused more than 1 s of current since the last anchor - a rail, a

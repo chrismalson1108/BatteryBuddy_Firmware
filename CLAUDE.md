@@ -102,6 +102,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.34.0 + B3.6 carried fixes (B2.6 review notes: in-boot age, read-side allowance, clear() key by key; B2.4: raw-band refusal in evaluate(); -12 B over B2.4 review fixes) | 1,391,789 B | 88.5 % |
 | 0.34.0 + B3.6 FW-CAL (calibration provenance on the wire, `zero measure`, `cal self`, `cal shunt --ref`, calibratedAt, 256-frame BLE zero, zero hold; +3,912 B over the carried fixes, +3,900 B over B2.4 review fixes, +12,544 B over 0.33.0; 19,876 B under the C24 ceiling) | 1,395,701 B | 88.7 % |
 | 0.34.0 + B4.7 FW-SAMPLER (current plausibility guard on the SOC integrator, sign-aware crank gate + sign Fault, pre-trigger clip, crank stamps REST_8H / CAPTURE_REV / LOST_LOG2 with the engine clock, self-current subtraction gated on `--bypass`; review round 1: engine clock fed only a synced clock, eng_ep-only restore, CRC blanking flagged; review round 2: refs saved on the CURRENT_REFUSED edge, atomic Fault bits; +5,392 B over B3.6, +17,936 B over 0.33.0; 14,484 B under the C24 ceiling) | 1,401,093 B | 89.1 % |
+| 0.34.0 + B5.2 FW-LOG (a log row at every parked load transition, the last OCV reading across a reboot - published, never anchored (C9) - and a zero with no usable temperature refused unless forced; +3,276 B over B4.7 review round 2, +21,212 B over 0.33.0; 11,208 B under the C24 ceiling) | 1,404,369 B | 89.3 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -217,7 +218,7 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
-          CalibPolicy ZeroTemp CurrentGuard
+          CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
           BulkStage.h (the resumable bulk stager)   Fault   Log
 test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
@@ -361,6 +362,25 @@ the count and the trip sums (never the park) only under SELF_CURRENT_SET, i.e.
 `cal self <mA> --bypass` after P7's path test (C15). New NVS keys `refs`,
 `eng_ep`. The app decodes all of it (B1.4) and RAW_FLAG_034_PACKED.CURRENT_REFUSED
 is true from this change.
+B5.2 FW-LOG, 2026-10-21: with the engine off (classifier engineOn() false), a
+Resting <-> ParkedActive/KeyOn edge asks Store for a log row at once
+(`logtrigger::shouldRequestRow`, src/LogTrigger.h; `Store.requestRow()`), at
+most one per 10 s (kRestLogIntervalS), never in the same epoch second as the
+row before it, through the flash hold and BEHIND any queued rows; it restarts
+the cadence; nothing with the log off. Row format unchanged. The last OCV
+reading (lastOcv*, method, V0-V2, extrapolation) is saved on every published
+reading to NVS key `ocvsnap` (one 44-byte blob, magic 'OCVS', version 1,
+CRC-32; src/OcvSnapshot.h; written by socstore::poll once the flash hold lifts,
+outside the SOC magic) and after a reboot is PUBLISHED again - never anchored
+(C9: no setSoc, RawState byte 2 bit 5 always set) - once the app has synced the
+clock this boot; an epoch before 2020 or after now is refused, and a reading
+taken this boot first supersedes it. The rest clock and windows are NOT
+restored, and g_last_ocv_method is not either (deviation from C9's text: it
+would silence the first post-reboot reading of the same method). A zero
+(console `zero` or BLE ZeroCurrent) with no stampable temperature (NaN, stuck,
+older than 5 s) is REFUSED; `zero force` stores it unstamped with ZERO_FORCED
+set (`calpol::zeroTempVerdict`). New NVS key `ocvsnap` (in `clear()`'s list).
+No wire change.
 0.33.0 (2026-10-20: a temperature that has not moved one
 LSB for 30 min of engine running or 3 h at any time is withheld - NaN to every
 consumer, no TEMP_VALID on cranks, INT16_MIN in telemetry and log rows - until

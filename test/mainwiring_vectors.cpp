@@ -46,6 +46,13 @@ static size_t count(const std::string& s, const char* needle) {
   return n;
 }
 static bool has(const std::string& s, const char* needle) { return s.find(needle) != std::string::npos; }
+/** The text from `from` up to (not including) the first `to` after it; empty if either is missing. */
+static std::string between(const std::string& s, const char* from, const char* to) {
+  const size_t a = s.find(from);
+  if (a == std::string::npos) return std::string();
+  const size_t b = s.find(to, a);
+  return b == std::string::npos ? std::string() : s.substr(a, b - a);
+}
 static bool endsWith(const std::string& s, const char* tail) {
   const size_t n = std::strlen(tail);
   return s.size() >= n && s.compare(s.size() - n, n, tail) == 0;
@@ -841,6 +848,73 @@ int main() {
     boolv("printStatus prints the gains_v1 backup (C28), and the console has `soc`",
           has(functionBody(socCpp, "void printStatus("), "gains_v1 backup chg")
           && has(readAll("src/Console.cpp"), "if (is(line, \"soc\")) {"));
+  }
+
+  std::puts("\n-- 0.34.0 B5.2: a log row at every parked load transition; the last OCV reading across a reboot --");
+  {
+    const std::string storeCpp = readAll("src/Store.cpp");
+    const std::string storeH   = readAll("src/Store.h");
+    boolv("src/Store.cpp / Store.h readable", !storeCpp.empty() && !storeH.empty());
+    // OCV-11: the trigger, after the classifier's update, into Store.requestRow().
+    boolv("main.cpp includes LogTrigger.h and OcvSnapshot.h",
+          has(mainCpp, "#include \"LogTrigger.h\"") && has(mainCpp, "#include \"OcvSnapshot.h\""));
+    boolv("the previous state is taken BEFORE g_car.update, the trigger asked AFTER it",
+          before(pollB, "const car::State prevSt = st;", "st = g_car.update(a.volts, a.amps, dt);")
+          && before(pollB, "st = g_car.update(a.volts, a.amps, dt);", "logtrigger::shouldRequestRow(prevSt, st, !g_car.engineOn(),"));
+    boolv("...with the rate limit's clock (kNever until the first request) and Store.requestRow() under it",
+          has(pollB, "g_load_row_valid ? now - g_load_row_ms : logtrigger::kNever)) {\n      Store.requestRow();")
+          && count(mainCpp, "Store.requestRow()") == 1);
+    boolv("Store.h declares requestRow(); Store.cpp defines it as a flag",
+          has(storeH, "void requestRow();") && has(storeCpp, "void StoreClass::requestRow() { row_requested_ = true; }"));
+    const std::string spoll = functionBody(storeCpp, "void StoreClass::poll() {");
+    boolv("Store::poll: the request is served AFTER the log-off return and BEFORE the held flush and the cadence",
+          before(spoll, "if (!mounted_ || log_interval_s_ == 0) return;", "logtrigger::requestedRowDue(row_requested_")
+          && before(spoll, "logtrigger::requestedRowDue(row_requested_", "if (!flash_hold_ && held_.count) {")
+          && before(spoll, "logtrigger::requestedRowDue(row_requested_", "} else if (now - last_log_ms_ < (uint32_t)log_interval_s_ * 1000u) {"));
+    boolv("...written directly only with no hold and an empty queue, otherwise pushed behind the queue",
+          has(spoll, "if (!flash_hold_ && !held_.count) { writeRow(s); return; }\n      held_.push(s);"));
+    boolv("...and it restarts the cadence (last_log_ms_ = now)",
+          has(between(spoll, "logtrigger::requestedRowDue(row_requested_", "if (!flash_hold_ && held_.count) {"), "last_log_ms_ = now;"));
+    boolv("the rest-capture cadence IS the trigger's rate limit (one constant, LogTrigger.h)",
+          has(storeCpp, "constexpr uint16_t kRestLogIntervalS = logtrigger::kRestLogIntervalS;"));
+    // OCV-12 and amendment C9.
+    const std::string restoreB = functionBody(mainCpp, "static void pollOcvRestore() {");
+    boolv("pollOcvRestore() found", !restoreB.empty());
+    boolv("C9: the restore path never anchors - no setSoc, restoreSoc, ocvAnchorDecision, learn",
+          !has(restoreB, "setSoc(") && !has(restoreB, "restoreSoc(") && !has(restoreB, "ocvAnchorDecision(")
+          && !has(restoreB, "learn("));
+    boolv("C9: ...it sets g_ocv_unanchored = true before publishing",
+          before(restoreB, "g_ocv_unanchored = true;", "ocvsnap::applyTo(g_ocv_snap, rs);"));
+    boolv("C9: still exactly one g_soc.setSoc( in main.cpp (the anchor block's)", count(mainCpp, "g_soc.setSoc(") == 1);
+    boolv("the rest is not restored: no g_resting_since_ms, g_ocv., g_last_ocv_method in the restore",
+          !has(restoreB, "g_resting_since_ms") && !has(restoreB, "g_ocv.") && !has(restoreB, "g_last_ocv_method"));
+    boolv("the decision is ocvsnap::restoreDecision on the board clock and clockTrusted() (synced THIS boot)",
+          has(restoreB, "ocvsnap::restoreDecision(g_ocv_snap.epoch, Store.epochNow(), clockTrusted());"));
+    boolv("Defer returns before the pending flag is cleared; any other verdict clears it (decided once)",
+          before(restoreB, "if (r == ocvsnap::Restore::Defer) return;", "g_ocv_snap_pending = false;"));
+    boolv("the publish is seqlocked (one frame, one reading, bit 5 with it)",
+          before(restoreB, "live::beginRawWrite(rs);", "ocvsnap::applyTo(g_ocv_snap, rs);")
+          && before(restoreB, "ocvsnap::applyTo(g_ocv_snap, rs);", "live::endRawWrite(rs);"));
+    boolv("setup() LOADS the snapshot after socstore::begin and never publishes it there",
+          before(setupB, "socstore::begin();", "socstore::ocvSnapshot(&g_ocv_snap)")
+          && !has(setupB, "ocvsnap::applyTo(") && !has(setupB, "pollOcvRestore();"));
+    boolv("pollEstimators calls pollOcvRestore() AFTER the anchor block and BEFORE the per-pass publish",
+          before(pollB, "g_ocv_unanchored = !d.anchor;", "pollOcvRestore();")
+          && before(pollB, "pollOcvRestore();", "if (g_ocv_unanchored) rs.flags |= live::kRawOcvUnanchored;")
+          && count(mainCpp, "pollOcvRestore();") == 1);
+    const std::string ocvB = pollB.substr(pollB.find("g_ocv.evaluate("));
+    boolv("a reading taken this boot supersedes the pending restore and is queued for NVS as published",
+          before(ocvB, "live::endRawWrite(rs);", "g_ocv_snap_pending = false;")
+          && has(ocvB, "socstore::noteOcvReading(ocvsnap::fromRaw(rs, !d.anchor, clockTrusted()));")
+          && count(mainCpp, "socstore::noteOcvReading(") == 1);
+    boolv("SocStore: ocvsnap is its own key (15-char limit), outside the SOC magic, written by poll() after the hold",
+          has(socCpp, "kOcvSnap = \"ocvsnap\"") && has(functionBody(socCpp, "void poll("), "pollOcv(now);")
+          && before(functionBody(socCpp, "void poll("), "pollOcv(now);", "if (!t.anchored() && restored_ && snap_.anchored) return;")
+          && has(functionBody(socCpp, "static void pollOcv("), "if (!ocv_dirty_ || Store.flashHeld()) return;"));
+    boolv("SocStore: begin() reads ocvsnap BEFORE the SOC magic check (a reading survives a missing snapshot)",
+          before(functionBody(socCpp, "void begin() {"), "prefs.getBytes(kOcvSnap", "if (prefs.getUInt(kMagic, 0) != kMagicV1) {"));
+    boolv("SocStore: clear() removes ocvsnap and still lists refs and eng_ep (B4.7 hand-off)",
+          has(functionBody(socCpp, "bool clear() {"), "kRefs, kEngEp,") && has(functionBody(socCpp, "bool clear() {"), "kOcvSnap,"));
   }
 
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);

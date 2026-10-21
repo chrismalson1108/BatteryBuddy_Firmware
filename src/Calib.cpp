@@ -346,7 +346,7 @@ bool CalibClass::setSelfCurrent(float amps, bool bypassConfirmed) {
 // The one setter that had no validation at all, guarding the one number this
 // whole module exists to protect. A zero far outside the amplifier's possible
 // offset is not an offset - it is current flowing while somebody typed `zero`.
-bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force) {
+bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool forcedNoTemp) {
   const zeroguard::Verdict v = zeroguard::judge(counts, force);
   if (v == zeroguard::Verdict::RefuseCeiling) {
     LOG("Calib: refusing a current zero of", counts, "counts - past even the forced");
@@ -371,7 +371,8 @@ bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force) {
   // outside the automotive range is recorded as "no stamp" instead.
   i_zero_c_ = (isfinite(tempC) && tempC > -45.0f && tempC < 130.0f) ? tempC : NAN;
   zeroed_   = true;            // separate from the stamp, deliberately
-  calpol::onZeroStored(prov_, v, stampNow());   // ZERO_FORCED only for AcceptForced
+  // ZERO_FORCED for AcceptForced, and for a zero forced past a missing temperature (B5.2).
+  calpol::onZeroStored(prov_, v, stampNow(), forcedNoTemp);
   return save();
 }
 

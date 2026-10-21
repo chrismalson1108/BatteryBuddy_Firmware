@@ -47,6 +47,8 @@
 #include "RinTrend.h"         // a sharp Rin rise between cranks (audit item 17)
 #include "OcvWindows.h"
 #include "OcvAnchor.h"        // est::ocvAnchorDecision - which readings may anchor the count (0.34.0)
+#include "OcvSnapshot.h"      // the last OCV reading across a reboot - published, never anchored (0.34.0, B5.2)
+#include "LogTrigger.h"       // a log row at every parked load transition (0.34.0, B5.2)
 #include "Store.h"          // LittleFS persistence for cranks and the slow log
 #include "StorePolicy.h"    // store::flashHold - when the slow log may touch the flash
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
@@ -206,12 +208,22 @@ static ocvw::Windows   g_ocv;
 static ocvw::Method    g_last_ocv_method = ocvw::Method::None;
 // 0.34.0 (B2.6): the reading now in RawState lastOcv* did not re-anchor the
 // counter (est::ocvAnchorDecision refused it). Published as kRawOcvUnanchored
-// until the next reading replaces it; false after a reboot (lastOcv* is empty).
-// ⚠️ HANDOFF TO B5.2: RAM only, so a clear bit means something only beside a
-// finite lastOcvVolts. When B5.2 restores lastOcv* at boot (C9) it must persist
-// and restore this flag WITH it (its snapshot lists "unanchored"), or a reading
-// refused before the reboot would read as anchored after it.
+// until the next reading replaces it. A clear bit means something only beside
+// a finite lastOcvVolts.
+// 0.34.0 (B5.2, amendment C9): a reading RESTORED after a reboot always sets it
+// (pollOcvRestore), whatever the reading did before the reboot - it did not
+// anchor THIS boot's counter, and the app must not count it as a re-anchor.
 static bool            g_ocv_unanchored = false;
+// 0.34.0 (B5.2, OCV-12): the last reading NVS held at boot (SocStore key
+// ocvsnap), waiting for the restore rule - deferred until the app syncs the
+// clock this boot. Cleared once decided, and by any reading taken this boot
+// first (a newer reading always wins). See pollOcvRestore.
+static ocvsnap::Snapshot g_ocv_snap;
+static bool            g_ocv_snap_pending = false;
+// 0.34.0 (B5.2, OCV-11): when this boot last asked Store for a load-transition
+// row (logtrigger::shouldRequestRow's rate limit); invalid until the first.
+static uint32_t        g_load_row_ms = 0;
+static bool            g_load_row_valid = false;
 // 0.34.0 (B4.7, SOH-4/TEM-8, amendment C16): when the engine last ran, for the
 // crank records' REST_8H. Fed every estimator pass - Cranking, Charging and
 // RunningNotCharging (the ENGINE_RUNNING telemetry states), any |I| of 5 A or
@@ -558,6 +570,20 @@ void setup() {
   // that was perfectly good ten minutes ago.
   socstore::begin();
   socstore::applyTo(g_soc, Store.epochNow());
+  // The last OCV reading (B5.2). Only LOADED here: the clock has not been
+  // synced this boot, so whether its epoch is in the future cannot be judged
+  // yet - pollOcvRestore() decides once the app's SetTime has landed.
+  {
+    const ocvsnap::Decode dc = socstore::ocvSnapshot(&g_ocv_snap);
+    g_ocv_snap_pending = (dc == ocvsnap::Decode::Ok);
+    char v[96];
+    if (g_ocv_snap_pending)
+      snprintf(v, sizeof(v), "%.3f V by %s, epoch %lu - published once the app syncs the clock",
+               g_ocv_snap.volts, ocvMethodName((ocvw::Method)g_ocv_snap.method), (unsigned long)g_ocv_snap.epoch);
+    else
+      snprintf(v, sizeof(v), "none restored (%s)", ocvsnap::decodeName(dc));
+    LOG.field("last OCV", v);
+  }
   // REST_8H's engine reference across the reboot: NVS eng_ep, moved later by
   // the persistence lag, and ONLY when it is a recorded value at least as new
   // as the newest crank on flash. A crank's epoch is when a run STARTED, so it
@@ -778,6 +804,47 @@ static void applyFlashHold() {
   Store.setFlashHold(store::flashHold(g_last_state, sinceLeft, inKey));
 }
 
+/**
+ * Publish the reading NVS held at boot, once the restore rule allows it
+ * (0.34.0, B5.2, OCV-12; src/OcvSnapshot.h). Called every pass, after the
+ * anchor block (so a reading taken this pass has already superseded it) and
+ * before the per-pass publish (which then ORs bit 5 from g_ocv_unanchored).
+ *
+ * ⚠️ A PUBLISH, NEVER AN ANCHOR (amendment C9). No est::ocvAnchorDecision, no
+ * setSoc, no restoreSoc: the counter's own state came back through
+ * socstore::applyTo alone, and an hours-old reading taken before the reboot
+ * must not move it. g_ocv_unanchored is set, so RawState byte 2 bit 5 says so.
+ *
+ * ⚠️ AND NOT THE REST. g_resting_since_ms, g_ocv (the windows) and
+ * g_last_ocv_method are this boot's rest and are not touched: a reboot ends
+ * the rest, and the next reading is a new rest's. C9 also asked for
+ * g_last_ocv_method to be set to the restored method; that is deliberately
+ * NOT done. The anchor block compares the LIVE windows' result with it, the
+ * restored reading never enters those windows, and the classifier returns
+ * Resting on its first quiet update - so a restored Extrapolated would have
+ * silenced this boot's own first 65-minute reading (published nor anchored)
+ * and a restored TrueRested its 12-hour one. Left at None, the first reading
+ * after a reboot is judged exactly as it was before 0.34.0 (B5.2 build notes).
+ *
+ * Deferred while the clock is not synced this boot; refused for an epoch
+ * before 2020 or after now. Decided once, then never again this boot.
+ */
+static void pollOcvRestore() {
+  if (!g_ocv_snap_pending) return;
+  const ocvsnap::Restore r = ocvsnap::restoreDecision(g_ocv_snap.epoch, Store.epochNow(), clockTrusted());
+  if (r == ocvsnap::Restore::Defer) return;
+  g_ocv_snap_pending = false;
+  if (r == ocvsnap::Restore::Apply) {
+    g_ocv_unanchored = true;
+    live::RawState& rs = live::raw();
+    live::beginRawWrite(rs);   // one frame describes one reading, bit 5 included
+    ocvsnap::applyTo(g_ocv_snap, rs);
+    live::endRawWrite(rs);
+  }
+  LOG("OCV: last reading from before the reboot", g_ocv_snap.volts, "V epoch", g_ocv_snap.epoch, "-",
+      ocvsnap::restoreName(r), r == ocvsnap::Restore::Apply ? "(published, not anchored)" : "");
+}
+
 static void pollEstimators() {
   const uint32_t now = millis();
   if (!g_last_estimate_ms) {
@@ -822,7 +889,18 @@ static void pollEstimators() {
     // wrote that frozen number as a measurement while the wire said NaN.
     Store.setSoc(g_soc.soc(), g_soc.anchored() && g_soc.capacityAh() > 0.0f);
 
+    const car::State prevSt = st;   // g_car.state() before this pass's reading
     st = g_car.update(a.volts, a.amps, dt);
+    // ⚠️ A LOG ROW AT EVERY PARKED LOAD TRANSITION (0.34.0, B5.2, OCV-11). With
+    // the engine off, Resting <-> ParkedActive/KeyOn asks Store for a row on
+    // this pass's Store.poll(), whatever the cadence - a 53 s wake no longer
+    // falls between two 60 s rows. One request per 10 s at most. src/LogTrigger.h.
+    if (logtrigger::shouldRequestRow(prevSt, st, !g_car.engineOn(),
+                                     g_load_row_valid ? now - g_load_row_ms : logtrigger::kNever)) {
+      Store.requestRow();
+      g_load_row_ms = now;
+      g_load_row_valid = true;
+    }
     // ⚠️ THE CACHED TEMPERATURE, NOT readCelsius(). That call is a blocking I2C
     // transaction; at loop rate it would put ~50 bus transactions a second
     // alongside the sampler's SPI traffic to feed a value that moves over
@@ -1043,6 +1121,11 @@ static void pollEstimators() {
         rs.anchorKind    = g_soc.wireKindBit();
         rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());
         live::endRawWrite(rs);
+        // B5.2 (OCV-12): this reading is the one a reboot must not lose - queued
+        // for NVS exactly as published (SocStore writes it when the flash hold
+        // lifts) - and it supersedes any reading still waiting to be restored.
+        g_ocv_snap_pending = false;
+        socstore::noteOcvReading(ocvsnap::fromRaw(rs, !d.anchor, clockTrusted()));
 
         LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
             ocvMethodName(ocv.method), "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ") -",
@@ -1072,6 +1155,9 @@ static void pollEstimators() {
     // stop the capture, exactly as before.
     if (!isDriveCapture(st)) Store.endRestCapture();
   }
+
+  // The reading from before the reboot, once the clock allows (B5.2, C9: never an anchor).
+  pollOcvRestore();
 
   // Publish what BLE reports. Written as whole words; see Live.h.
   live::Estimates& est = live::get();

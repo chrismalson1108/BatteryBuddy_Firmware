@@ -57,6 +57,9 @@ constexpr const char *kGainsV1 = "gains_v1";  // blob, 8 floats: the v1 chg[4] t
 // independent of the snapshot's magic, like the Rin keys.
 constexpr const char *kRefs    = "refs";
 constexpr const char *kEngEp   = "eng_ep";
+// 0.34.0 (B5.2): the last OCV reading, one blob with its own magic/version/CRC (src/OcvSnapshot.h);
+// independent of the snapshot's magic, like eng_ep.
+constexpr const char *kOcvSnap = "ocvsnap";
 
 constexpr uint32_t kMagicV1 = 0x534F4301;    // 'SOC\1'
 
@@ -99,6 +102,13 @@ uint32_t rin_try_ms_ = 0;
 uint32_t eng_ep_ = 0;
 bool     eng_dirty_ = false;
 uint32_t eng_try_ms_ = 0;
+
+// ocvsnap (B5.2): what NVS held at boot, decoded once; and the newest reading queued for NVS.
+ocvsnap::Decode   ocv_boot_dc_ = ocvsnap::Decode::Absent;
+ocvsnap::Snapshot ocv_boot_;
+uint8_t  ocv_q_[ocvsnap::kBytes];
+bool     ocv_dirty_ = false;
+uint32_t ocv_try_ms_ = 0;
 
 bool saveRin() {
   // r25 last: it is what restore keys on, so a brownout part-way leaves the
@@ -150,6 +160,14 @@ void begin() {
   // last ran. Absent = 0 = unknown, so REST_8H stays clear until the engine runs again (B4.7).
   eng_ep_ = prefs.isKey(kEngEp) ? prefs.getUInt(kEngEp, 0) : 0u;
   snap_.engineEpoch = eng_ep_;
+
+  // The last OCV reading (B5.2), independent of the snapshot too. Read into a buffer one byte longer than
+  // the blob, so a longer (newer-format) blob reads as the wrong length instead of being truncated to fit.
+  if (prefs.isKey(kOcvSnap)) {
+    uint8_t b[ocvsnap::kBytes + 1];
+    const size_t n = prefs.getBytes(kOcvSnap, b, sizeof(b));
+    ocv_boot_dc_ = n ? ocvsnap::decode(b, n, &ocv_boot_) : ocvsnap::Decode::BadLength;
+  }
 
   // The Rin baseline is independent of the SOC snapshot's magic - see kRinR.
   // ⚠️ seq, epoch and the install date come back WITHOUT an r25 too. A
@@ -418,6 +436,21 @@ static void pollEngine(uint32_t now) {
   else LOG("SocStore: eng_ep save FAILED - REST_8H after a reboot will use the older value moved later");
 }
 
+/** ocvsnap on the same terms: once the flash hold lifts, retried at most once a minute (B5.2). */
+static void pollOcv(uint32_t now) {
+  if (!ocv_dirty_ || Store.flashHeld()) return;
+  if (ocv_try_ms_ && (now - ocv_try_ms_) < 60000u) return;
+  ocv_try_ms_ = now;
+  if (prefs.putBytes(kOcvSnap, ocv_q_, sizeof(ocv_q_)) == sizeof(ocv_q_)) { ocv_dirty_ = false; ocv_try_ms_ = 0; }
+  else LOG("SocStore: OCV snapshot save FAILED - the last reading will not survive a reboot; retrying");
+}
+
+ocvsnap::Decode ocvSnapshot(ocvsnap::Snapshot *out) {
+  if (ocv_boot_dc_ == ocvsnap::Decode::Ok && out) *out = ocv_boot_;
+  return ocv_boot_dc_;
+}
+void noteOcvReading(const ocvsnap::Snapshot &s) { ocvsnap::encode(s, ocv_q_); ocv_dirty_ = true; ocv_try_ms_ = 0; }
+
 void noteEngineEpoch(uint32_t epoch) { eng_ep_ = epoch; eng_dirty_ = true; eng_try_ms_ = 0; }
 uint32_t engineEpoch() { return snap_.engineEpoch; }
 
@@ -428,6 +461,7 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   // Ahead of the SOC guards below: the Rin baseline does not depend on the anchor.
   pollRin(now);
   pollEngine(now);
+  pollOcv(now);   // B5.2: the last OCV reading, whatever the counter's state
 
   // WARNING: NEVER WRITE AN UNANCHORED STATE OVER AN ANCHORED SNAPSHOT.
   // On a fresh boot last_save_ms_ is 0 and last_saved_soc_ is NAN, so BOTH
@@ -519,6 +553,7 @@ bool clear() {
     kMagic, kSoc, kAnch, kChg, kDsg, kTripC, kTripD, kAt, kAncK, kAncEp, kGver, kBoots,
     kRinR, kRinSeq, kRinAt, kRinCca, kRinJump, kRinInst,
     kRefs, kEngEp,   // 0.34.0 (B4.7)
+    kOcvSnap,        // 0.34.0 (B5.2)
   };
   bool ok = true;
   for (const char *k : kClearKeys) {
@@ -538,6 +573,7 @@ bool clear() {
   rin_dirty_ = false;
   rin_try_ms_ = 0;
   eng_ep_ = 0; eng_dirty_ = false; eng_try_ms_ = 0;
+  ocv_boot_dc_ = ocvsnap::Decode::Absent; ocv_dirty_ = false; ocv_try_ms_ = 0;
   last_saved_soc_ = NAN;
   last_save_epoch_ = 0;
   last_saved_anchor_gen_ = 0;
@@ -565,6 +601,14 @@ void printStatus(uint32_t nowEpoch) {
     LOG("  restored guard refusals since that anchor", snap_.refusedAs, "As over", snap_.refusedS, "s");
   }
   if (!open_) return;
+  if (ocv_boot_dc_ == ocvsnap::Decode::Ok)
+    LOG("  last OCV at boot (ocvsnap):", ocv_boot_.volts, "V method", ocv_boot_.method, "epoch", ocv_boot_.epoch,
+        "rested", ocv_boot_.restedS, "s, V0-V2", ocv_boot_.v0, ocv_boot_.v1, ocv_boot_.v2,
+        ocv_boot_.unanchored ? "(did not anchor)" : "(anchored)",
+        ocv_boot_.stampSynced ? "stamped on a synced clock" : "stamped on an UNSYNCED clock",
+        ocv_dirty_ ? "- newer reading queued" : "");
+  else
+    LOG("  last OCV at boot (ocvsnap):", ocvsnap::decodeName(ocv_boot_dc_), ocv_dirty_ ? "- newer reading queued" : "");
   LOG("  engine last ran (eng_ep, NVS)", eng_ep_, eng_dirty_ ? "(newer value queued)" : "",
       "- 0 = none, 4294967295 = unknown; either way REST_8H clear until the engine runs on a synced clock");
   // C28: the learned v1 gains this firmware set aside, kept for ever.

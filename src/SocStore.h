@@ -38,6 +38,8 @@
 //   - at once (still not while flashHeld()): the pass on which the guard's
 //     refusals first set CURRENT_REFUSED (Tracker::currentRefused()), at most
 //     once per anchor; a failed save is retried at most every kRefusedRetryMs
+//   - the last OCV reading (0.34.0, B5.2, key ocvsnap): once per published
+//     reading (a few a day), queued and written when the flash hold lifts
 //
 // ⚠️ TRIP TOTALS ARE SAVED BUT NOT RESTORED, ON PURPOSE (decision D33). A
 // reboot loses up to kSaveIntervalMs of integration, so a restored trip would
@@ -48,6 +50,7 @@
 #include <stdint.h>
 #include "Soc.h"
 #include "RinTrend.h"
+#include "OcvSnapshot.h"   // the last OCV reading across a reboot (0.34.0, B5.2)
 
 namespace socstore {
 
@@ -202,6 +205,25 @@ void noteRinBaseline(const rintrend::Baseline &b);
 void noteEngineEpoch(uint32_t epoch);
 /** The eng_ep NVS held at boot (0 = no key, crank::kEngineUnknown = recorded as unknown). */
 uint32_t engineEpoch();
+
+/**
+ * The last OCV reading, across a reboot (0.34.0, B5.2, OCV-12; src/OcvSnapshot.h).
+ * NVS key "ocvsnap", one 44-byte blob with its own magic, version and CRC -
+ * independent of the SOC snapshot's magic, like eng_ep: a reading is a
+ * measurement, whatever became of the counter.
+ *
+ * ocvSnapshot(): what NVS held at boot, decoded; anything but Ok leaves *out
+ * alone. main.cpp decides whether and when to publish it (restoreDecision) and
+ * never anchors from it (C9).
+ *
+ * noteOcvReading(): ⚠️ QUEUED, NOT WRITTEN, like the Rin baseline and eng_ep -
+ * poll() writes it once Store.flashHeld() releases, retried at most once a
+ * minute. main.cpp queues every reading it publishes (each method change: the
+ * 65-minute result, then the 12-hour one), a few writes a day. A newer reading
+ * queued before the write lands replaces the older one; only the newest is kept.
+ */
+ocvsnap::Decode ocvSnapshot(ocvsnap::Snapshot *out);
+void noteOcvReading(const ocvsnap::Snapshot &s);
 
 /**
  * Forget everything. `cal reset`-style, for the bench.

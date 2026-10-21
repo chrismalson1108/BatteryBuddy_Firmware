@@ -63,9 +63,28 @@ inline void onShunt(Provenance &p, bool ref, uint32_t stamp) {
  * zero clears it. A `zero force` the band accepted anyway is NOT forced: the
  * guard would have stored it without the word.
  */
-inline void onZeroStored(Provenance &p, zeroguard::Verdict v, uint32_t stamp) {
-  p.zeroForced = (v == zeroguard::Verdict::AcceptForced);
+inline void onZeroStored(Provenance &p, zeroguard::Verdict v, uint32_t stamp, bool forcedNoTemp = false) {
+  p.zeroForced = (v == zeroguard::Verdict::AcceptForced) || forcedNoTemp;
   p.calAt = stamp;
+}
+
+/* ---- a zero with no usable board temperature (0.34.0, B5.2; OPEN_WORK E4 hand-off from B4.3) ---- *
+ * The zero's temperature stamp is what every later drift correction runs from
+ * (src/ZeroTemp.h), and the offset drifts 9.4-11.0 mA/degC on the two boards
+ * measured - so a zero taken while the reading is NaN, held stuck (TempStuck.h)
+ * or stale (tempstuck::stampable false) is an offset nobody can correct. The
+ * app already refuses to send ZeroCurrent then; the console `zero` and a BLE
+ * ZeroCurrent from any other client did not. Now:
+ *   - stampable temperature            -> Stamp: stored as before;
+ *   - not stampable, not forced        -> Refuse: nothing stored (console and BLE alike);
+ *   - not stampable, `zero force`      -> ForcedNoTemp: stored UNSTAMPED and ZERO_FORCED set
+ *     (Config byte 28 bit 4), so the app can see the zero rests on an override.
+ * `zero force` stays console-only (never BLE), and its band ceiling still applies.
+ * ------------------------------------------------------------------------------------------------- */
+enum class ZeroTemp : uint8_t { Stamp, Refuse, ForcedNoTemp };
+inline ZeroTemp zeroTempVerdict(bool tempStampable, bool force) {
+  if (tempStampable) return ZeroTemp::Stamp;
+  return force ? ZeroTemp::ForcedNoTemp : ZeroTemp::Refuse;
 }
 
 /** `cal volts` (a fitted trim) and `cal itc`: only the date moves. */

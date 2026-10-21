@@ -898,6 +898,117 @@ int main(int argc, char **argv) {
   }));
   g_refuse_key.clear();
 
+  // ---- 0.34.0 B5.2 (OCV-12): the last OCV reading, NVS key ocvsnap ----------------------------------
+  // 733a's 12-hour reading of 2026-10-03 (estimator_state.json), as the float32 words it published.
+  static const auto reading = [](uint32_t epoch) {
+    ocvsnap::Snapshot r;
+    r.volts = 12.5317649841309f; r.tempC = 26.375f; r.epoch = epoch; r.restedS = 43200u; r.method = 2;
+    r.v0 = 12.6513061523438f; r.v1 = 12.6403760910034f; r.v2 = 12.6295938491821f; r.extrapolated = NAN;
+    r.unanchored = false; r.stampSynced = true;
+    return r;
+  };
+  static const auto sameReading = [](const ocvsnap::Snapshot &a, const ocvsnap::Snapshot &b) {
+    uint8_t x[ocvsnap::kBytes], y[ocvsnap::kBytes];
+    ocvsnap::encode(a, x); ocvsnap::encode(b, y);
+    return memcmp(x, y, sizeof(x)) == 0;
+  };
+  seed033();
+  expectOk(boot("B5.2: a 0.33 NVS has no ocvsnap; a reading is queued and waits for the flash hold", [] {
+    ocvsnap::Snapshot out;
+    check("no key: Absent", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent);
+    socstore::noteOcvReading(reading(kE));
+    Store.held = true;
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    check("held (a crank is plausible): not written", nvsKey("ocvsnap").empty());
+    Store.held = false;
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    check("released: written, one 44-byte blob", nvsKey("ocvsnap").size() == ocvsnap::kBytes);
+  }));
+  expectOk(boot("reboot: the reading comes back bit for bit (Ok); a newer one replaces it", [] {
+    ocvsnap::Snapshot out;
+    check("decoded Ok, identical to what was queued",
+          socstore::ocvSnapshot(&out) == ocvsnap::Decode::Ok && sameReading(out, reading(kE)));
+    socstore::noteOcvReading(reading(kE + 100));
+    socstore::noteOcvReading(reading(kE + 200));     // two readings before the write: only the newest is kept
+    g_ms += 1000; socstore::poll(g_tracker, kE + 300);
+  }));
+  expectOk(boot("reboot: only the newest reading is in NVS", [] {
+    ocvsnap::Snapshot out;
+    check("epoch kE + 200, not kE + 100", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Ok && out.epoch == kE + 200);
+  }));
+  // The SOC's "never unanchored over anchored" guard must not keep a READING out of NVS.
+  seed033();
+  expectOk(boot("B5.2: an unanchored tracker over an anchored snapshot still saves the reading", [] {
+    g_tracker = soc::Tracker{};                       // applyTo never called: unanchored
+    socstore::noteOcvReading(reading(kE));
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    check("the SOC save is held back by its guard, the reading is written",
+          nvsKey("ocvsnap").size() == ocvsnap::kBytes && socstore::lastSaveEpoch() == kSavedAt);
+  }));
+  // A refusing NVS: logged, not retried on every pass, retried a minute later.
+  seed033();
+  g_refuse_key = "ocvsnap";
+  expectOk(boot("B5.2: NVS refuses ocvsnap: retried at most once a minute", [] {
+    static const auto fails = [] {
+      size_t n = 0, at = 0; const std::string &l = harnessLog();
+      while ((at = l.find("OCV snapshot save FAILED", at)) != std::string::npos) { n++; at++; }
+      return n;
+    };
+    socstore::noteOcvReading(reading(kE));
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    check("the first attempt fails and says so", fails() == 1);
+    for (int i = 0; i < 20; i++) { g_ms += 50; socstore::poll(g_tracker, kE); }
+    check("...not retried on the next 20 passes", fails() == 1);
+    g_ms += 60000; socstore::poll(g_tracker, kE + 61);
+    check("...retried a minute later", fails() == 2);
+  }));
+  g_refuse_key.clear();
+  // Damaged blobs are refused at boot, never restored.
+  {
+    uint8_t b[ocvsnap::kBytes];
+    ocvsnap::encode(reading(kE), b);
+    seed033();
+    b[20] ^= 0x01;   // the rest seconds: the CRC no longer matches
+    g_nvs["bbsoc"]["ocvsnap"].assign(b, b + sizeof(b));
+    saveNvs();
+    expectOk(boot("B5.2: a blob with one flipped bit: BadCrc, nothing restored", [] {
+      ocvsnap::Snapshot out; out.epoch = 7;
+      check("BadCrc, output untouched", socstore::ocvSnapshot(&out) == ocvsnap::Decode::BadCrc && out.epoch == 7);
+    }));
+    seed033();
+    g_nvs["bbsoc"]["ocvsnap"].assign(b, b + 40);
+    saveNvs();
+    expectOk(boot("B5.2: a short blob: BadLength", [] {
+      ocvsnap::Snapshot out;
+      check("BadLength", socstore::ocvSnapshot(&out) == ocvsnap::Decode::BadLength);
+    }));
+  }
+  // A power cut straight after the one write: the blob is whole (NVS writes a key atomically).
+  seed033();
+  {
+    const int st = boot("B5.2: power cut straight after the ocvsnap write", [] {
+      socstore::noteOcvReading(reading(kE));
+      g_ms += 1000; socstore::poll(g_tracker, kE);
+    }, 1);
+    if (st != 77) { failures++; printf("    ^ expected a cut (77), got %d\n", st); }
+    cuts++;
+    expectOk(boot("reboot after the cut: the reading is there, whole", [] {
+      ocvsnap::Snapshot out;
+      check("Ok and identical", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Ok && sameReading(out, reading(kE)));
+    }));
+  }
+  // A bench clear() forgets it (with refs and eng_ep, B4.7).
+  expectOk(boot("B5.2: clear() removes ocvsnap", [] {
+    check("clear() succeeds", socstore::clear());
+    check("ocvsnap gone from NVS", nvsKey("ocvsnap").empty());
+    ocvsnap::Snapshot out;
+    check("...and this boot no longer offers it", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent);
+  }));
+  expectOk(boot("reboot after clear(): Absent", [] {
+    ocvsnap::Snapshot out;
+    check("Absent", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent);
+  }));
+
   printf("\n%s (%d failing boots, %d power cuts exercised)\n",
          failures ? "SOCSTORE RIN HARNESS: FAIL" : "SOCSTORE RIN HARNESS: PASS", failures, cuts);
   return failures ? 1 : 0;
