@@ -236,8 +236,12 @@ void begin() {
       snprintf(v, sizeof(v), "v1 reset to the seeds (learning is off, D8); was chg %.3f %.3f %.3f %.3f",
                g.chg[0], g.chg[1], g.chg[2], g.chg[3]);
       LOG.field("gains", v);
-      snprintf(v, sizeof(v), "dsg %.3f %.3f %.3f %.3f - kept in NVS gains_v1%s",
-               g.dsg[0], g.dsg[1], g.dsg[2], g.dsg[3], ok ? "" : " (seed write FAILED - retried next boot)");
+      // "kept" only when gains_v1 really holds a copy: with no v1 chg/dsg saved
+      // (nc == nd == 0) there was nothing to keep.
+      snprintf(v, sizeof(v), "dsg %.3f %.3f %.3f %.3f - %s%s",
+               g.dsg[0], g.dsg[1], g.dsg[2], g.dsg[3],
+               prefs.isKey(kGainsV1) ? "kept in NVS gains_v1" : "none saved, nothing to keep",
+               ok ? "" : " (seed write FAILED - retried next boot)");
       LOG.field("gains", v);
     } else {
       // Keep using what was loaded: no backup, no overwrite - and gains_v2_ is
@@ -407,9 +411,31 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
 
 bool clear() {
   if (!open_) return false;
+  // ⚠️ UN-BACKED-UP v1 GAINS ARE BACKED UP FIRST, OR NOTHING IS CLEARED (B2.6
+  // review, C28). While gains_v2_ is false the boot's gains_v1 copy failed, so
+  // NVS chg/dsg are the ONLY copy of the learned v1 gains. Putting chg/dsg back
+  // after the wipe would not save them: with no magic the next boot treats
+  // chg/dsg as a torn first save and writes the seeds over them as v2. So the
+  // copy into gains_v1 is tried here, exactly as begin() does it (raw bytes,
+  // only into an empty key), and a clear that cannot make it refuses.
+  if (!gains_v2_ && !prefs.isKey(kGainsV1)) {
+    const bool hc = prefs.isKey(kChg), hd = prefs.isKey(kDsg);
+    if (hc || hd) {
+      uint8_t raw[32];
+      memset(raw, 0xFF, sizeof(raw));
+      if (hc) prefs.getBytes(kChg, raw, 16);
+      if (hd) prefs.getBytes(kDsg, raw + 16, 16);
+      if (prefs.putBytes(kGainsV1, raw, sizeof(raw)) != sizeof(raw)) {
+        LOG("SocStore: clear REFUSED - the v1 gains are not backed up and the gains_v1 write failed; nothing cleared");
+        return false;
+      }
+    }
+  }
   // C28: gains_v1 is kept for ever, so a bench clear puts it back. gains_v2_
-  // is left as it is: if the backup never landed, the tracker may still hold
-  // the v1 gains, and the next save must not label them v2.
+  // is left as it is: the tracker may still hold the v1 gains in RAM, and the
+  // next save must not label them v2. (After this clear such a save writes no
+  // chg/dsg/gver; the next boot finds none and writes the seeds as v2, with the
+  // v1 values safe in gains_v1.)
   uint8_t v1[32];
   const size_t n1 = prefs.isKey(kGainsV1) ? prefs.getBytes(kGainsV1, v1, sizeof(v1)) : 0;
   bool ok = prefs.clear();

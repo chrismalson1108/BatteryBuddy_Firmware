@@ -269,6 +269,60 @@ int main() {
     eqi("one-argument setSoc: kind 0, age unknown -> 0xFD", byte1(legacy, 123456u, E0, true), 0xFD);
   }
 
+  std::printf("\n-- B2.6 review: the age input is never short (millis wrap, clock drift)\n");
+  {
+    // (a) An UNSTAMPED anchor (epoch 0) ages from millis() alone. Without the
+    // latch, 49.7 days + 2 h later the 32-bit difference reads 2 h.
+    const uint32_t a0 = 5000u;
+    soc::Tracker t; t.setCapacity(640.0f, 50.0f);
+    t.setSoc(80.0f, soc::AnchorKind::Rested12h, a0, 0u);
+    eqi("unstamped, 2 h: code 2", t.wireAgeCode(a0 + 2u * H * 1000u, 0u, false), 2);
+    eqi("unstamped, 155 h exactly: code 62", t.wireAgeCode(a0 + 155u * H * 1000u, 0u, false), 62);
+    eqi("unstamped, 155 h + 1 ms: 63 (and latched)", t.wireAgeCode(a0 + 155u * H * 1000u + 1u, 0u, false), 63);
+    // Hourly passes up to and past the wrap: never anything but 63.
+    bool all63 = true;
+    for (uint64_t ms = (uint64_t)a0 + 156ull * H * 1000ull; ms < (uint64_t)a0 + 4294967296ull + 10ull * H * 1000ull;
+         ms += (uint64_t)H * 1000ull)
+      all63 = all63 && t.wireAgeCode((uint32_t)ms, 0u, false) == 63;
+    boolv("hourly from 156 h through the 49.7-day wrap + 10 h: always 63", all63, true);
+    eqi("...the wrapped 2 h point itself: 63, not 2",
+        t.wireAgeCode((uint32_t)((uint64_t)a0 + 4294967296ull + 2ull * H * 1000ull), 0u, false), 63);
+    eqi("...a LARGER epoch age still wins over the latch (200 h stamped)",
+        [&] { soc::Tracker u; u.setSoc(80.0f, soc::AnchorKind::Rested12h, a0, 1790000000u);
+              (void)u.wireAgeCode(a0 + 156u * H * 1000u, 0u, false);
+              return (long)(u.anchorAgeS(a0 + 1000u, 1790000000u + 200u * H, true) == 200.0 * H); }(), 1);
+    t.setSoc(81.0f, soc::AnchorKind::Rested12h, 7000u, 0u);
+    eqi("the next anchor clears the latch: 1 h -> code 1", t.wireAgeCode(7000u + H * 1000u, 0u, false), 1);
+    soc::Tracker r; r.restoreSoc(70.0f, soc::AnchorKind::Rested12h, 1790000000u);
+    eqi("a restored anchor ignores millis (epoch age only): 3 h", r.wireAgeCode(4000000000u, 1790000000u + 3u * H, true), 3);
+
+    // (b) The clock residual: 10 % of the time since the sync, at both ends.
+    eqi("clockAllowanceS(never) = 0", (long)soc::clockAllowanceS(UINT32_MAX), 0);
+    eqi("clockAllowanceS(0) = 0", (long)soc::clockAllowanceS(0u), 0);
+    eqi("clockAllowanceS(1 s) = 1 (rounded up)", (long)soc::clockAllowanceS(1u), 1);
+    eqi("clockAllowanceS(24 h) = 8640 s (2.4 h)", (long)soc::clockAllowanceS(24u * H), 8640);
+    eqi("anchorStampEpoch(0, ...) stays 0 (untrusted)", (long)soc::anchorStampEpoch(0u, 3600u), 0);
+    eqi("anchorStampEpoch: now - 10 % of since-sync", (long)(1790000000u - soc::anchorStampEpoch(1790000000u, 20u * H)), 7200);
+    eqi("anchorAgeNowEpoch: now + 10 % of since-sync", (long)(soc::anchorAgeNowEpoch(1790000000u, 600u) - 1790000000u), 60);
+    eqi("anchorAgeNowEpoch saturates", (long)(soc::anchorAgeNowEpoch(UINT32_MAX - 5u, 3600u) == UINT32_MAX), 1);
+    eqi("anchorAgeNowEpoch(0, ...) stays 0", (long)soc::anchorAgeNowEpoch(0u, 3600u), 0);
+    // The reviewer's case: an anchor stamped 24 h after a sync on a clock that
+    // ran 5 % fast (+72 min), read after a reboot 10 h later on a Fresh clock
+    // (synced 600 s ago) that is 1 % slow. True age 10 h.
+    const uint32_t T = 1790000000u;                       // the true epoch at the anchor
+    const uint32_t clockAtStamp = T + 72u * 60u;          // 5 % of 24 h ahead
+    const uint32_t trueRead = T + 10u * H;
+    const uint32_t clockAtRead = trueRead - 6u;           // 1 % of 600 s behind
+    const uint32_t bare = clockAtRead - clockAtStamp;     // what the bare clocks give
+    boolv("the bare clocks under-report it (8 h 48 min < 10 h)", bare < 10u * H, true);
+    soc::Tracker x; x.restoreSoc(75.0f, soc::AnchorKind::Rested12h, soc::anchorStampEpoch(clockAtStamp, 24u * H));
+    const double widened = x.anchorAgeS(0u, soc::anchorAgeNowEpoch(clockAtRead, 600u), true);
+    boolv("widened by the residual: at least the true 10 h", widened >= 10.0 * H, true);
+    // stamp = T + 4320 - 8640 = T - 4320; now = T + 36000 - 6 + 60; age 40,374 s = 11.2 h.
+    eqi("...code 12 (at most 12 h): over-reported by about 1.2 h, never short",
+        x.wireAgeCode(0u, soc::anchorAgeNowEpoch(clockAtRead, 600u), true), 12);
+  }
+
   std::printf("\n-- C8: a restored anchor is reported as restored ---------------------\n");
   {
     const uint32_t E0 = 1790000000u;
@@ -317,8 +371,11 @@ int main() {
     soc::Tracker t; t.setCapacity(640.0f, 50.0f);
     t.setSoc(83.3f, soc::AnchorKind::Rested12h, 0u, 0u);
     bool tripOpen = false;
-    // The 10-19 12-hour reading: 12.71 V at the frozen temperature (in 0.34.0, NaN).
-    const est::OcvAnchorDecision d = restStep(t, tripOpen, ocvw::Method::TrueRested, 12.71f, tempC, ms, 0u);
+    // The 10-19 12-hour reading: 12.570 V (rests.json #95 board_ocv 12.57021 /
+    // ocv_readings.json 12.5702095 at epoch 1792429999), TrueRested at the frozen
+    // 19.625 C (in 0.34.0, NaN). 0.31.2 anchored it: SoC 0.833 -> 0.909 (cloud_soc).
+    // In-sample regression pin on one real event, not evidence.
+    const est::OcvAnchorDecision d = restStep(t, tripOpen, ocvw::Method::TrueRested, 12.570f, tempC, ms, 0u);
     boolv("TrueRested at NaN: published", d.publish, true);
     boolv("...NOT anchored (reason: temperature)", !d.anchor && d.reason == est::AnchorReason::RefusedTempInvalid, true);
     near("...the counter keeps its own figure", t.soc(), 83.3f, 1e-4f);

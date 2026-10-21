@@ -236,14 +236,24 @@ static bool clockTrusted() { return clk::confidence() != clk::Confidence::Never;
  * 63 (unknown) - the honest direction; an anchor taken this boot still ages
  * from millis(). The age side keeps clockTrusted(): there the epoch age is only
  * ever the LARGER of it and millis() within a boot (the guard against millis()
- * wrapping at 49.7 days), and after a reboot the clock is Fresh at its first
- * sync. Residual: inside Good the RC clamp allows up to 5 % of the time since
- * the sync before the measured correction - see the B2.6 build notes.
+ * wrapping at 49.7 days, now latched in Soc.h as well), and after a reboot the
+ * clock is synced this boot. The clock's own residual is covered at both ends
+ * by anchorStampNow() / anchorAgeNow() below.
  */
 static bool clockTrustedToStamp() {
   const clk::Confidence c = clk::confidence();
   return c == clk::Confidence::Fresh || c == clk::Confidence::Good;
 }
+
+/**
+ * The two wall-clock ends of an anchor's age, each widened by the clock's
+ * worst-case residual since the last sync (soc::clockAllowanceS, 10 % - B2.6
+ * review). The stamp moves EARLIER and "now" moves LATER, so a clock running
+ * fast at the stamp or slow at the read over-reports the age, never shortens
+ * it. Within a Good clock (<= 24 h since sync) the stamp moves at most 2.4 h.
+ */
+static uint32_t anchorStampNow() { return soc::anchorStampEpoch(Store.epochNow(), clk::secondsSinceSync()); }
+static uint32_t anchorAgeNow()   { return soc::anchorAgeNowEpoch(Store.epochNow(), clk::secondsSinceSync()); }
 
 static float           g_r0_smoothed = NAN;
 // ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
@@ -562,7 +572,7 @@ void setup() {
     rs.anchored     = g_soc.anchored() ? 1 : 0;
     // A restored anchor: kind 0 (C8), and age 63 until the app syncs the clock.
     rs.anchorKind    = g_soc.wireKindBit();
-    rs.anchorAgeCode = g_soc.wireAgeCode(millis(), Store.epochNow(), clockTrusted());
+    rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());
     live::endRawWrite(rs);
   }
   LOG.section("Sensors");
@@ -929,8 +939,9 @@ static void pollEstimators() {
         if (d.anchor) {
           // The epoch only when the clock is trustworthy: it is what the age is
           // counted from after a reboot, and a guessed one makes a stale anchor
-          // look fresh. millis() gives the exact age within this boot.
-          g_soc.setSoc(socTrue, d.kind, millis(), clockTrustedToStamp() ? Store.epochNow() : 0u);
+          // look fresh. Moved earlier by the clock's residual (anchorStampNow).
+          // millis() gives the exact age within this boot.
+          g_soc.setSoc(socTrue, d.kind, millis(), clockTrustedToStamp() ? anchorStampNow() : 0u);
         }
         g_ocv_unanchored = !d.anchor;
         g_last_ocv_method = ocv.method;
@@ -958,6 +969,15 @@ static void pollEstimators() {
         // CDR's 0.3% into something measurable on this battery rather than
         // cited from a slide.
         rs.ocvExtrapolated = ocv.extrapolated;
+        // ⚠️ THE ANCHOR FIELDS GO IN THE SAME SECTION AS THE READING (B2.6
+        // review). The per-pass block below writes them too, but the LOG below
+        // can block on serial; a BLE copy taken in that gap would pair THIS
+        // reading with the LAST one's bit 5, kind and age. Written here, one
+        // frame always describes one reading. The per-pass writes stay.
+        rs.flags = (uint8_t)((rs.flags & ~live::kRawOcvUnanchored) | (d.anchor ? 0 : live::kRawOcvUnanchored));
+        rs.anchored      = g_soc.anchored() ? 1 : 0;
+        rs.anchorKind    = g_soc.wireKindBit();
+        rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());
         live::endRawWrite(rs);
 
         LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
@@ -1041,11 +1061,12 @@ static void pollEstimators() {
     rs.capacityAh   = capacityAhForWire();   // bytes 73-74: the Ah the counter divides by
     rs.anchored     = g_soc.anchored() ? 1 : 0;
     // Byte 1 bits 1-7 (0.34.0, B2.6): the anchor's kind - 1 only for a 12-hour
-    // reading taken this boot, never a restored one (C8) - and its age code,
-    // rounded up so it is never under-reported. packRawState sends 0x00 when
-    // unanchored whatever these hold.
+    // reading taken this boot, never a restored one (C8) - and its age code.
+    // Not short: rounded up, the millis() age latched past 155 h (Soc.h), and
+    // both clock ends widened by the residual (anchorAgeNow). packRawState
+    // sends 0x00 when unanchored whatever these hold.
     rs.anchorKind    = g_soc.wireKindBit();
-    rs.anchorAgeCode = g_soc.wireAgeCode(millis(), Store.epochNow(), clockTrusted());
+    rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());
     // Bytes 100-103: the heap's low-water mark since boot. The free heap in
     // DeviceInfo is the figure at the instant of the read, which a 32.9 KB
     // scratch allocation or a Bluedroid burst can move by tens of KB between

@@ -183,7 +183,14 @@ const rintrend::Baseline& rinBaseline();
  */
 void noteRinBaseline(const rintrend::Baseline &b);
 
-/** Forget everything. `cal reset`-style, for the bench. */
+/**
+ * Forget everything. `cal reset`-style, for the bench.
+ *
+ * Except NVS gains_v1 (C28), which is put back. While the v1 gains are not yet
+ * backed up (the boot's gains_v1 write failed), clear() first makes that copy,
+ * and returns false having cleared NOTHING if it cannot: chg/dsg are then the
+ * only copy of the learned values.
+ */
 bool clear();
 
 void printStatus(uint32_t nowEpoch);

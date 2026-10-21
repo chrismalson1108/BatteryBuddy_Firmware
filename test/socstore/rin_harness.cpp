@@ -549,6 +549,56 @@ int main(int argc, char **argv) {
           isSeeds(socstore::snapshot().gains) && nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
   }));
 
+  printf("\n-- 0.34.0 (B2.6 review): clear() never deletes un-backed-up v1 gains --\n");
+  // gains_v2_ false (the boot's gains_v1 write failed): chg/dsg are the only
+  // copy. The old clear() wiped them, and the next boot wrote the seeds as v2.
+  seed033();
+  g_refuse_key = "gains_v1";
+  expectOk(boot("NVS still refuses gains_v1: clear() refuses and clears nothing", [] {
+    harnessLog().clear();
+    check("clear() returns false", !socstore::clear());
+    check("...the refusal is LOGged", harnessLog().find("clear REFUSED") != std::string::npos);
+    check("...the snapshot is still there (magic kept)", !nvsKey("magic").empty());
+    check("...and chg/dsg still hold the v1 bytes",
+          nvsKey("chg").size() == 16 && memcmp(nvsKey("chg").data(), kV1Chg, 16) == 0
+          && nvsKey("dsg").size() == 16 && memcmp(nvsKey("dsg").data(), kV1Dsg, 16) == 0);
+  }));
+  expectOk(boot("boot-time backup failed, NVS healthy again by the clear: clear() backs up first", [] {
+    check("the boot kept v1 (gains_v1 refused at begin)", !socstore::snapshot().gainsReset && nvsKey("gains_v1").empty());
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes it, counting with the v1 gains",
+          socstore::applyTo(g_tracker, kT0 + 10 * kDay) && g_tracker.gains().chg[3] == 0.848f);
+    g_refuse_key.clear();   // in this boot only (the child)
+    check("clear() succeeds", socstore::clear());
+    check("...gains_v1 now holds the v1 chg[4] + dsg[4] byte for byte", backupIsV1());
+    check("...the snapshot is gone", nvsKey("magic").empty() && nvsKey("chg").empty() && nvsKey("gver").empty());
+    check("a save from the tracker still holding v1 gains writes no chg/dsg/gver",
+          socstore::saveNow(g_tracker, kT0 + 10 * kDay) && nvsKey("chg").empty() && nvsKey("gver").empty());
+  }));
+  g_refuse_key.clear();
+  expectOk(boot("the next boot: seeds as v2, the v1 values safe in gains_v1", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("reset to the seeds (no chg/dsg saved)", s.gainsReset && isSeeds(s.gains));
+    check("gver 2", nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+    check("gains_v1 is still the v1 values", backupIsV1());
+    check("the boot LOG names gains_v1, which does hold a copy",
+          harnessLog().find("kept in NVS gains_v1") != std::string::npos);
+  }));
+  // A snapshot with no chg/dsg and no gains_v1 (nothing learned was ever saved):
+  // the LOG must not claim a copy in gains_v1.
+  seed033();
+  g_nvs["bbsoc"].erase("chg");
+  g_nvs["bbsoc"].erase("dsg");
+  saveNvs();
+  expectOk(boot("a snapshot with no chg/dsg: nothing to keep, and the LOG says so", [] {
+    check("reset to the seeds, gver 2", socstore::snapshot().gainsReset && nvsKey("gver").size() == 1);
+    check("no gains_v1 written", nvsKey("gains_v1").empty());
+    check("the LOG says there was nothing to keep, not 'kept in NVS gains_v1'",
+          harnessLog().find("none saved, nothing to keep") != std::string::npos
+          && harnessLog().find("kept in NVS gains_v1") == std::string::npos);
+  }));
+
   printf("\n-- 0.34.0: a virgin board's first save is version 2 at once --\n");
   g_nvs.clear();
   saveNvs();

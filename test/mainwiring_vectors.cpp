@@ -629,14 +629,43 @@ int main() {
           has(pollB, "est::ocvAnchorDecision(ocv.method, ocv.volts, g_temp_c, g_soc.anchored())"));
     boolv("setSoc only under the decision: `if (d.anchor)` before g_soc.setSoc(",
           before(ocvBlock, "est::ocvAnchorDecision(", "if (d.anchor) {")
-          && before(ocvBlock, "if (d.anchor) {", "g_soc.setSoc(socTrue, d.kind, millis(), clockTrustedToStamp() ? Store.epochNow() : 0u)"));
+          && before(ocvBlock, "if (d.anchor) {", "g_soc.setSoc(socTrue, d.kind, millis(), clockTrustedToStamp() ? anchorStampNow() : 0u)"));
     boolv("exactly one g_soc.setSoc( in main.cpp, and no provenance-free g_soc.setSoc(socTrue)",
           count(mainCpp, "g_soc.setSoc(") == 1 && !has(mainCpp, "g_soc.setSoc(socTrue);"));
     boolv("g_ocv_unanchored = !d.anchor, set with the reading",
           before(ocvBlock, "if (d.anchor) {", "g_ocv_unanchored = !d.anchor;")
           && before(ocvBlock, "g_ocv_unanchored = !d.anchor;", "rs.lastOcvVolts   = ocv.volts;"));
-    boolv("g_last_ocv_method set whatever the decision (no retry every pass)",
-          before(ocvBlock, "g_ocv_unanchored = !d.anchor;", "g_last_ocv_method = ocv.method;"));
+    // B2.6 review (mutation M2): an order check alone passed with the latch moved
+    // under `if (d.anchor)`. Pin the exact statement pair, and that nothing
+    // inside the anchor branch touches the latch.
+    {
+      const size_t a0 = ocvBlock.find("if (d.anchor) {");
+      const size_t a1 = ocvBlock.find("}\n        g_ocv_unanchored", a0 == std::string::npos ? 0 : a0);
+      const std::string anchorBranch = (a0 == std::string::npos || a1 == std::string::npos)
+                                           ? std::string() : ocvBlock.substr(a0, a1 - a0);
+      boolv("g_last_ocv_method set whatever the decision (no retry every pass): the exact pair after the branch",
+            has(ocvBlock, "g_ocv_unanchored = !d.anchor;\n        g_last_ocv_method = ocv.method;"));
+      boolv("...and the `if (d.anchor)` branch found and free of g_last_ocv_method",
+            !anchorBranch.empty() && has(anchorBranch, "g_soc.setSoc(") && !has(anchorBranch, "g_last_ocv_method"));
+      boolv("exactly one `g_last_ocv_method = ocv.method;` in main.cpp",
+            count(mainCpp, "g_last_ocv_method = ocv.method;") == 1);
+    }
+    // B2.6 review: bit 5 and byte 1 go out in the SAME seqlock section as
+    // lastOcv*, so a BLE copy never pairs this reading with the last one's bit.
+    {
+      const size_t w0 = ocvBlock.find("live::beginRawWrite(rs);");
+      const size_t w1 = ocvBlock.find("live::endRawWrite(rs);", w0 == std::string::npos ? 0 : w0);
+      const std::string sect = (w0 == std::string::npos || w1 == std::string::npos)
+                                   ? std::string() : ocvBlock.substr(w0, w1 - w0);
+      boolv("the lastOcv* section holds the reading AND its bit 5, anchored, kind and age",
+            has(sect, "rs.lastOcvVolts   = ocv.volts;")
+            && has(sect, "rs.flags = (uint8_t)((rs.flags & ~live::kRawOcvUnanchored) | (d.anchor ? 0 : live::kRawOcvUnanchored));")
+            && has(sect, "rs.anchored      = g_soc.anchored() ? 1 : 0;")
+            && has(sect, "rs.anchorKind    = g_soc.wireKindBit();")
+            && has(sect, "rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());"));
+      boolv("...and the anchor decision precedes that section (d is this reading's)",
+            w0 != std::string::npos && ocvBlock.find("est::ocvAnchorDecision(") < w0);
+    }
     boolv("the reading is published whether or not it anchored (lastOcv* outside `if (d.anchor)`)",
           before(ocvBlock, "if (d.anchor) {", "}\n        g_ocv_unanchored") && has(ocvBlock, "rs.lastOcvTempC   = g_temp_c;"));
     boolv("the reason is LOGged (est::anchorReasonName(d.reason))", has(ocvBlock, "est::anchorReasonName(d.reason)"));
@@ -654,10 +683,10 @@ int main() {
     boolv("the learn step no longer falls back to 25 C", !has(ocvBlock, ": 25.0f)") && !has(ocvBlock, "? g_temp_c : 25.0f"));
     boolv("RawState byte 1 fields written every pass (wireKindBit / wireAgeCode)",
           has(pollB, "rs.anchorKind    = g_soc.wireKindBit();")
-          && has(pollB, "rs.anchorAgeCode = g_soc.wireAgeCode(millis(), Store.epochNow(), clockTrusted());"));
+          && has(pollB, "rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());"));
     boolv("...and in setup()'s first fill, after applyTo",
           before(setupB, "socstore::applyTo", "rs.anchorKind    = g_soc.wireKindBit();")
-          && has(setupB, "rs.anchorAgeCode = g_soc.wireAgeCode(millis(), Store.epochNow(), clockTrusted());"));
+          && has(setupB, "rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());"));
     boolv("clockTrusted() is 'synced since power-on' (Confidence::Never)",
           has(mainCpp, "return clk::confidence() != clk::Confidence::Never;"));
     // B2.6 review: the anchor's epoch is STAMPED only on a clock synced within a
@@ -666,6 +695,15 @@ int main() {
     boolv("clockTrustedToStamp() is Fresh or Good (not Never, not Stale)",
           has(functionBody(mainCpp, "static bool clockTrustedToStamp() {"),
               "return c == clk::Confidence::Fresh || c == clk::Confidence::Good;"));
+    // B2.6 review: both wall-clock ends are widened by the clock residual, and
+    // nothing in main.cpp ages or stamps an anchor from the bare clock.
+    boolv("anchorStampNow / anchorAgeNow are soc::anchorStampEpoch / anchorAgeNowEpoch on clk::secondsSinceSync()",
+          has(mainCpp, "static uint32_t anchorStampNow() { return soc::anchorStampEpoch(Store.epochNow(), clk::secondsSinceSync()); }")
+          && has(mainCpp, "static uint32_t anchorAgeNow()   { return soc::anchorAgeNowEpoch(Store.epochNow(), clk::secondsSinceSync()); }"));
+    boolv("no wireAgeCode( or setSoc( fed Store.epochNow() directly",
+          !has(mainCpp, "wireAgeCode(millis(), Store.epochNow()") && !has(mainCpp, "clockTrustedToStamp() ? Store.epochNow()")
+          && count(mainCpp, "g_soc.wireAgeCode(") == 3
+          && count(mainCpp, "g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted())") == 3);
     boolv("O5: the log's soc uses the published predicate (anchored AND a capacity)",
           has(pollB, "Store.setSoc(g_soc.soc(), g_soc.anchored() && g_soc.capacityAh() > 0.0f);")
           && !has(pollB, "Store.setSoc(g_soc.soc(), g_soc.anchored());"));

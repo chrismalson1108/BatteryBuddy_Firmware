@@ -140,9 +140,12 @@ enum class AnchorKind : uint8_t {
  *   code = h <= 31 ? h : min(62, 31 + ceil((h - 31) / 4))
  *   unknown, non-finite, negative or over 155 h -> 63
  *
- * ⚠️ ROUNDED UP, SO THE AGE IS NEVER UNDER-REPORTED: the app reads code N as
+ * ⚠️ ROUNDED UP, SO THE ROUNDING NEVER UNDER-REPORTS: the app reads code N as
  * "at most N hours" (31 + 4(N - 31) above 31). 1-hour steps to 31 h, then
  * 4-hour steps to 155 h, beyond the longest gap observed (91.7 h on 733a).
+ * The INPUT age is made not-short separately: Tracker::anchorAgeS latches a
+ * millis() age past 155 h (so a 49.7-day wrap cannot read small), and main.cpp
+ * widens both wall-clock ends by clockAllowanceS() (the RC clock's residual).
  *
  * ⚠️ A NEGATIVE AGE IS UNKNOWN (63), NOT "AT MOST 1 h". A cross-boot age
  * (now - anchor epoch) goes negative when the clock was stepped backwards, and
@@ -157,6 +160,46 @@ constexpr uint8_t kAgeCodeUnknown   = 63;
 constexpr uint8_t kAgeCodeLastHour  = 31;
 constexpr uint8_t kAgeCodeLastBound = 62;
 constexpr uint32_t kAgeMaxBoundedS  = 155u * 3600u;
+
+/**
+ * The wall clock's worst-case error, as a fraction of the time since the last
+ * phone sync (B2.6 review).
+ *
+ * ⚠️ 10 %, DERIVED, NOT MEASURED. The RTC's RC oscillator runs "roughly
+ * +/-2-5%" (Clock.h) and the drift correction is clamped to +/-5 %
+ * (clk::correctionPpm). A correction learned at one temperature and applied at
+ * another can sit on the far side of the raw rate, so |raw - correction| <= 10 %.
+ * The phone is the only authority; this bounds how far the board's own clock
+ * can have wandered from it since.
+ */
+constexpr double kClockResidualFraction = 0.10;
+
+/** Seconds the clock may be out by, `sinceSyncS` after a sync; 0 if never synced. */
+inline uint32_t clockAllowanceS(uint32_t sinceSyncS) {
+  if (sinceSyncS == UINT32_MAX) return 0u;
+  return (uint32_t)ceil((double)sinceSyncS * kClockResidualFraction);
+}
+
+/**
+ * The epoch to STAMP a new anchor with: now moved EARLIER by the allowance, so
+ * every later age (now - stamp) is at least the truth even if this clock is
+ * ahead. 0 (= untrusted) stays 0.
+ */
+inline uint32_t anchorStampEpoch(uint32_t nowEpoch, uint32_t sinceSyncS) {
+  if (nowEpoch == 0u) return 0u;
+  const uint32_t a = clockAllowanceS(sinceSyncS);
+  return nowEpoch > a ? nowEpoch - a : 0u;
+}
+
+/**
+ * The "now" to count an anchor's age to: moved LATER by the allowance, so a
+ * clock running behind cannot make the age short. 0 stays 0; saturates.
+ */
+inline uint32_t anchorAgeNowEpoch(uint32_t nowEpoch, uint32_t sinceSyncS) {
+  if (nowEpoch == 0u) return 0u;
+  const uint32_t a = clockAllowanceS(sinceSyncS);
+  return nowEpoch <= UINT32_MAX - a ? nowEpoch + a : UINT32_MAX;
+}
 
 inline uint8_t anchorAgeCode(bool known, double ageS) {
   if (!known || !isfinite(ageS) || ageS < 0.0 || ageS > (double)kAgeMaxBoundedS) return kAgeCodeUnknown;
@@ -233,7 +276,8 @@ class Tracker {
    * (synced since power-on AND within the last day - main.cpp
    * clockTrustedToStamp()), else 0: it is what the age is counted from after
    * a reboot, and a guessed or drifted epoch would make a stale anchor look
-   * fresh.
+   * fresh. main.cpp passes anchorStampEpoch(), already moved earlier by the
+   * clock's residual.
    */
   void setSoc(float pct, AnchorKind kind, uint32_t nowMs, uint32_t epoch) {
     soc_ = clamp(pct);
@@ -241,6 +285,7 @@ class Tracker {
     anchorKind_ = kind;
     anchorMs_ = nowMs;
     anchorMsValid_ = true;
+    msAgedOut_ = false;
     anchorEpoch_ = epoch;
     restored_ = false;
     ++anchorGen_;
@@ -262,6 +307,7 @@ class Tracker {
     anchorKind_ = kind;
     anchorMs_ = 0;
     anchorMsValid_ = false;
+    msAgedOut_ = false;
     anchorEpoch_ = epoch;
     restored_ = true;
   }
@@ -289,18 +335,31 @@ class Tracker {
    *
    *   - taken this boot: millis() - anchorMs_ (exact, unaffected by the clock);
    *   - and when the clock is synced and the anchor carries an epoch, the
-   *     epoch age too, and the LARGER of the two is used. That never
-   *     under-reports, and it covers millis() wrapping after 49.7 days;
+   *     epoch age too, and the LARGER of the two is used;
    *   - restored (or no ms stamp): the epoch age alone, only when the clock is
    *     synced since power-on and the anchor has an epoch. A negative epoch age
    *     (the clock stepped backwards) is unknown, not "just now".
+   *
+   * ⚠️ millis() WRAPS AT 49.7 DAYS, AND AN UNSTAMPED ANCHOR HAS NOTHING ELSE
+   * (B2.6 review). So the first call that sees the millis() age past 155 h
+   * (kAgeMaxBoundedS, already code 63) LATCHES it: from then on the ms age
+   * reads as "over 155 h" until the next anchor, and a wrap can no longer bring
+   * it back to a small number. main.cpp calls this every pass, so the latch is
+   * set within one pass of 155 h - about 43 days before any wrap. (A caller that
+   * first asks after the wrap cannot be protected; none does.)
+   *
+   * The wall-clock ends are the caller's: main.cpp passes anchorAgeNowEpoch()
+   * and stamps with anchorStampEpoch(), each widened by the clock residual,
+   * so a drifted clock over-reports the age rather than under-reporting it.
    */
   double anchorAgeS(uint32_t nowMs, uint32_t nowEpoch, bool clockSynced) const {
     if (!anchored_) return -1.0;
     const bool haveEpoch = clockSynced && anchorEpoch_ > 0u && nowEpoch > 0u;
     const double ep = haveEpoch ? (double)((int64_t)nowEpoch - (int64_t)anchorEpoch_) : -1.0;
     if (anchorMsValid_) {
-      const double ms = (double)(uint32_t)(nowMs - anchorMs_) / 1000.0;
+      const uint32_t elapsedMs = (uint32_t)(nowMs - anchorMs_);
+      if ((double)elapsedMs > (double)kAgeMaxBoundedS * 1000.0) msAgedOut_ = true;
+      const double ms = msAgedOut_ ? (double)kAgeMaxBoundedS + 1.0 : (double)elapsedMs / 1000.0;
       return (ep > ms) ? ep : ms;
     }
     return ep;   // negative = unknown (no epoch, no clock, or the clock went back)
@@ -586,6 +645,9 @@ class Tracker {
   AnchorKind anchorKind_ = AnchorKind::None;
   uint32_t anchorMs_ = 0;
   bool     anchorMsValid_ = false;
+  // Set once the millis() age passes 155 h; cleared by the next anchor. Mutable
+  // because the age is read through const paths; only the main loop reads it.
+  mutable bool msAgedOut_ = false;
   uint32_t anchorEpoch_ = 0;
   bool     restored_ = false;
   uint32_t anchorGen_ = 0;

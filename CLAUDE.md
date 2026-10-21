@@ -96,6 +96,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +3,164 B over 0.33.0, incl. +552 B from the three review rounds; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,386,321 B | 88.1 % |
 | 0.34.0 + B2.6 FW-ANCHOR (local build, espressif32 7.1.3; +4,856 B over B1.8, +8,020 B over 0.33.0; 24,400 B under the C24 ceiling) | 1,391,177 B | 88.4 % |
 | 0.34.0 + B2.6 review fixes (gains_v2_ guard, isKey reads, stamp-trust; +272 B over B2.6, +5,128 B over B1.8, +8,292 B over 0.33.0; 24,128 B under the C24 ceiling) | 1,391,449 B | 88.5 % |
+| 0.34.0 + B2.6 review fixes 2 (one-section anchor publish, age latch + clock allowance, clear() backup; +352 B over review fixes 1, +5,480 B over B1.8, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -275,15 +276,21 @@ SettledTerminal) anchors only a counter with no anchor yet; RawState byte 2
 bit 5, `kRawOcvUnanchored` (0x20), says the last reading did not anchor.
 RawState byte 1 = anchored | kind << 1 | ageCode << 2 (kind 1 = a 12-hour
 anchor taken THIS boot; a restored one is 0 whatever NVS says, C8; age code
-1-31 h, then 4 h steps to 155 h, 63 = older or unknown, rounded up, and 63
-until the app has synced the clock this boot); 0x00 exactly when unanchored.
+1-31 h, then 4 h steps to 155 h, 63 = older or unknown, rounded up; 63 for a
+restored anchor until the app has synced the clock this boot - an anchor
+taken this boot ages from millis(), latched at 63 once past 155 h so the
+49.7-day wrap cannot read small, and both wall-clock ends are widened by 10 %
+of the time since the last sync, `soc::clockAllowanceS`); 0x00 exactly when
+unanchored.
 `learn()` is off (`soc::Tracker::kLearnEnabled = false`, D8) and the trip
 window closes without learning; SocStore gains-blob version 2 resets v1
 gains to the seeds after copying them to NVS key `gains_v1` (console `soc`
 prints it; if that backup write fails nothing migrates, no save writes chg,
 dsg or gver, and the next boot retries); new NVS keys `anc_k`, `anc_ep`,
 `gver`, `gains_v1`. anc_ep is stamped only on a clock synced within a day
-(Fresh/Good, `clockTrustedToStamp`), else 0 (age 63 after a reboot). The log's soc
+(Fresh/Good, `clockTrustedToStamp`), moved earlier by that allowance, else 0
+(age 63 after a reboot). `socstore::clear()` puts back gains_v1 and, while
+the v1 gains are not yet backed up, chg/dsg as well. The log's soc
 is written only when anchored AND a capacity is set (as est.socPct). The app
 decodes all of it since B1.4; flip `RAW_FLAG_034_PACKED.OCV_UNANCHORED` landed
 with the vectors.)
