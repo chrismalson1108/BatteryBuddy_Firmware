@@ -169,6 +169,70 @@ int boot(const char *title, const std::function<void()> &body, uint32_t cutAfter
 int failures = 0;
 void expectOk(int st) { if (st != 0) { failures++; printf("    ^ boot exited %d\n", st); } }
 
+/** A boot whose power cut can land inside socstore::begin() (the gains migration runs there). */
+int bootCutInBegin(const char *title, uint32_t cutAfter, const std::function<void()> &body = [] {}) {
+  fflush(stdout);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    loadNvs();
+    g_fails = 0;
+    printf("  boot: %s\n", title);
+    g_puts = 0;
+    g_cut_after = cutAfter;   // counts begin()'s own writes: boots, then the migration
+    socstore::begin();
+    g_cut_after = 0;
+    body();
+    saveNvs();
+    fflush(stdout);
+    _exit(g_fails ? 1 : 0);
+  }
+  int st = 0;
+  waitpid(pid, &st, 0);
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 2;
+}
+
+template <class T> void putRaw(const char *k, const T &v) {
+  g_nvs["bbsoc"][k].assign((const uint8_t *)&v, (const uint8_t *)&v + sizeof(T));
+}
+std::vector<uint8_t> nvsKey(const char *k) {
+  auto &m = g_nvs["bbsoc"];
+  auto it = m.find(k);
+  return it == m.end() ? std::vector<uint8_t>() : it->second;
+}
+// 733a's learned table as 0.33 left it: chg[3] 0.880 -> 0.848 (plan SOC-4).
+const float kV1Chg[4] = { 0.70f, 0.80f, 0.90f, 0.848f };
+const float kV1Dsg[4] = { 1.00f, 1.00f, 0.97f, 1.00f };
+const uint32_t kSavedAt = kT0 + 10 * kDay - 600;   // ten minutes before pollStore's clock
+
+/** NVS as firmware 0.33.0 left it: an anchored SOC, learned v1 gains, no gver / anc_k / anc_ep keys. */
+void seed033() {
+  g_nvs.clear();
+  putRaw("magic", (uint32_t)0x534F4301);
+  putRaw("soc", 83.3f);
+  putRaw("anch", (uint8_t)1);
+  g_nvs["bbsoc"]["chg"].assign((const uint8_t *)kV1Chg, (const uint8_t *)kV1Chg + 16);
+  g_nvs["bbsoc"]["dsg"].assign((const uint8_t *)kV1Dsg, (const uint8_t *)kV1Dsg + 16);
+  putRaw("tripc", 1200.0);
+  putRaw("tripd", -300.0);
+  putRaw("at", kSavedAt);
+  putRaw("boots", (uint32_t)40);
+  saveNvs();
+}
+bool isSeeds(const soc::Gains &g) {
+  const float c[4] = { 0.70f, 0.80f, 0.90f, 0.88f };
+  for (int i = 0; i < 4; i++) if (g.chg[i] != c[i] || g.dsg[i] != 1.0f) return false;
+  return true;
+}
+bool backupIsV1() {
+  const std::vector<uint8_t> b = nvsKey("gains_v1");
+  return b.size() == 32 && memcmp(b.data(), kV1Chg, 16) == 0 && memcmp(b.data() + 16, kV1Dsg, 16) == 0;
+}
+bool nvsGainsAreSeeds() {
+  soc::Gains g;
+  const std::vector<uint8_t> c = nvsKey("chg"), d = nvsKey("dsg");
+  return c.size() == 16 && d.size() == 16 && memcmp(c.data(), g.chg, 16) == 0 && memcmp(d.data(), g.dsg, 16) == 0;
+}
+
 /** NVS as firmware 0.31.0 left it: the old battery, crank #2 latched a +30 % jump, no rininst key. */
 void seed031() {
   g_nvs.clear();
@@ -369,6 +433,106 @@ int main(int argc, char **argv) {
       check("either the new seed (4.2 mOhm) or none yet", std::isnan(b.r25) || fabsf(b.r25 - 0.0042f) < 1e-7f);
     }));
   }
+
+  /* ================================================================== *
+   * 0.34.0 B2.6: gains-blob version 2 (D8, C28), the anchor keys, C8
+   * ================================================================== */
+  printf("\n-- 0.34.0: a v1 gains blob loads as the seeds, and is kept in gains_v1 --\n");
+  seed033();
+  expectOk(boot("first 0.34.0 boot over 0.33.0's NVS", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("the snapshot restores (83.3 %, anchored)", socstore::restored() && s.anchored && fabsf(s.soc - 83.3f) < 1e-4f);
+    check("gains version at boot read as 1 (no gver key)", s.gainsVersion == 1);
+    check("the learned v1 gains (chg[3] 0.848) load as the SEEDS", isSeeds(s.gains) && s.gainsReset);
+    check("NVS gains_v1 holds the v1 chg[4] + dsg[4] byte for byte (C28)", backupIsV1());
+    check("NVS chg/dsg now hold the seeds", nvsGainsAreSeeds());
+    check("NVS gver = 2", nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+    check("the discarded values are LOGged (chg 0.848)", harnessLog().find("0.848") != std::string::npos);
+    check("no anc_k / anc_ep in a 0.33 snapshot: kind None, epoch 0", s.anchorKind == 0 && s.anchorEpoch == 0);
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes it (saved 10 min ago)", socstore::applyTo(g_tracker, kT0 + 10 * kDay));
+    check("...reported as restored: kind bit 0 (C8)", g_tracker.anchorRestored() && g_tracker.wireKindBit() == 0);
+    check("...age unknown (no anc_ep): code 63 even with a synced clock",
+          g_tracker.wireAgeCode(5000u, kT0 + 10 * kDay, true) == 63);
+    check("...the tracker counts with the seeds", isSeeds(g_tracker.gains()));
+    harnessLog().clear();
+    socstore::printStatus(kT0 + 10 * kDay);
+    check("console `soc` prints the gains_v1 backup", harnessLog().find("gains_v1 backup chg") != std::string::npos
+          && harnessLog().find("0.848") != std::string::npos);
+  }));
+  expectOk(boot("reboot: v2 now, nothing reset again", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("gains version at boot 2, not reset", s.gainsVersion == 2 && !s.gainsReset);
+    check("the seeds read back as v2", isSeeds(s.gains));
+    check("gains_v1 is still the v1 values", backupIsV1());
+  }));
+
+  printf("\n-- 0.34.0: a v2 blob is untouched, and gets no backup --\n");
+  seed033();
+  putRaw("gver", (uint8_t)2);
+  saveNvs();
+  expectOk(boot("a v2 blob holding non-seed gains", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("not reset: chg[3] is still 0.848", !s.gainsReset && s.gains.chg[3] == 0.848f && s.gains.dsg[2] == 0.97f);
+    check("no gains_v1 key written", nvsKey("gains_v1").empty());
+  }));
+
+  printf("\n-- 0.34.0: the migration cut by a power loss after each NVS write --\n");
+  // begin()'s writes on this NVS: boots, gains_v1, chg, dsg, gver.
+  for (uint32_t k = 1; k <= 5; k++) {
+    seed033();
+    char t[80];
+    snprintf(t, sizeof t, "0.34.0 boot over 0.33.0, power cut after write %u", k);
+    const int st = bootCutInBegin(t, k);
+    if (st != 77) { failures++; printf("    ^ expected a power cut, boot exited %d\n", st); continue; }
+    cuts++;
+    snprintf(t, sizeof t, "migration cut %u: recovery boot", k);
+    expectOk(boot(t, [] {
+      check("the backup is the v1 values - never the seeds", backupIsV1());
+      check("the active gains are the seeds", isSeeds(socstore::snapshot().gains));
+      check("chg/dsg in NVS are the seeds and gver is 2",
+            nvsGainsAreSeeds() && nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+    }));
+  }
+
+  printf("\n-- 0.34.0: the anchor keys round-trip; a restored 12 h anchor reports kind 0 (C8) --\n");
+  seed033();
+  expectOk(boot("0.34.0 anchors from a 12-hour reading and saves", [] {
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kT0 + 10 * kDay);
+    g_tracker.setSoc(86.0f, soc::AnchorKind::Rested12h, millis(), kT0 + 10 * kDay - 3600);
+    check("anchored this boot: kind bit 1", g_tracker.wireKindBit() == 1);
+    check("saveNow lands", socstore::saveNow(g_tracker, kT0 + 10 * kDay));
+  }));
+  expectOk(boot("reboot", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("anc_k = 12 h (2) came back", s.anchorKind == (uint8_t)soc::AnchorKind::Rested12h);
+    check("anc_ep came back", s.anchorEpoch == kT0 + 10 * kDay - 3600);
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes it", socstore::applyTo(g_tracker, kT0 + 10 * kDay));
+    check("C8: restore with anc_k = 12 h gives byte 1 bit 1 = 0", g_tracker.wireKindBit() == 0);
+    check("...the console still knows it was a 12-hour anchor", g_tracker.anchorKind() == soc::AnchorKind::Rested12h);
+    check("...age from anc_ep once the clock is synced: 1 h + 60 s -> code 2",
+          g_tracker.wireAgeCode(1000u, kT0 + 10 * kDay + 60, true) == 2);
+    check("...and 63 before the app syncs the clock", g_tracker.wireAgeCode(1000u, kT0 + 10 * kDay + 60, false) == 63);
+  }));
+
+  printf("\n-- 0.34.0: a new anchor makes the periodic save due even at the same percentage --\n");
+  seed033();
+  expectOk(boot("anchor at the same SOC, then poll", [] {
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kT0 + 10 * kDay);
+    socstore::saveNow(g_tracker, kT0 + 10 * kDay);       // the cadence starts here
+    g_ms += socstore::kSaveIntervalMs + 1;
+    check("before: anc_k in NVS is the restored snapshot's (none = 0)", nvsKey("anc_k").size() == 1 && nvsKey("anc_k")[0] == 0);
+    g_tracker.setSoc(83.3f, soc::AnchorKind::Rested12h, millis(), kT0 + 10 * kDay);   // same 83.3 %
+    socstore::poll(g_tracker, kT0 + 10 * kDay + 601);
+    check("poll saved although SOC moved < 0.1 %: anc_k = 12 h (2), at = the poll's epoch",
+          nvsKey("anc_k").size() == 1 && nvsKey("anc_k")[0] == 2 && socstore::lastSaveEpoch() == kT0 + 10 * kDay + 601);
+    g_ms += socstore::kSaveIntervalMs + 1;
+    socstore::poll(g_tracker, kT0 + 10 * kDay + 1202);
+    check("...and not again with nothing new (at unchanged)", socstore::lastSaveEpoch() == kT0 + 10 * kDay + 601);
+  }));
 
   printf("\n%s (%d failing boots, %d power cuts exercised)\n",
          failures ? "SOCSTORE RIN HARNESS: FAIL" : "SOCSTORE RIN HARNESS: PASS", failures, cuts);

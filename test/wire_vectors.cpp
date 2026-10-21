@@ -67,6 +67,16 @@ static const char* kRawState =
   "0101010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100418e";
 static const char* kRawStateStoreHealth =   // firmware_vectors.json rawStateStoreHealth (0.30.0)
   "0100070200000000000000000000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f000000000000000000000000b80100000000c07f000000340000c07f0000c07f0000c07f0000c07f000c0203000000000000000000000000000000000000000000000000003d7673";
+// 0.34.0 B2.6: RawState byte 1 = anchored | kind << 1 | ageCode << 2, and byte 2
+// bit 5 (kRawOcvUnanchored). EMITTED BY THIS PACKER (rawState124's fields with
+// only those bytes changed) and copied verbatim into the app's
+// __tests__/fixtures/firmware_vectors.json, whose decoder (B1.4) must read them.
+static const char* kRawStateAnchor12h =        // byte 1 = 0x0F: 12 h anchor, at most 3 h old
+  "010f010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100a212";
+static const char* kRawStateAnchorRestored =   // byte 1 = 0xFD: 65-minute/restored, age unknown (63)
+  "01fd010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100bff8";
+static const char* kRawStateOcvUnanchored =    // byte 1 = 0xFD, byte 2 = 0x21: the reading did not anchor
+  "01fd210100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100ea4d";
 static const char* kConfig =
   "0201ee0248008c000097f1626400000024fafffffc0800000097f1620780830205002afd00006fcc";
 static const char* kStatus =
@@ -370,6 +380,79 @@ int main() {
     packRawState(base, c);
     c[2] = 0x12;   // the only difference, and the CRC follows from it
     yes("every byte but 2 and the CRC is unchanged", std::memcmp(b, c, SIZE_RAW_STATE - 2) == 0);
+  }
+  {
+    // 0.34.0 B2.6: RawState byte 1 carries the anchor's kind and age; byte 2
+    // bit 5 says the last reading did not anchor. Spare bits only: no offset
+    // moves, the frame stays 124 bytes, and an older app still reads byte 1
+    // !== 0 as "anchored" correctly (bit 0 is set whenever any bit is).
+    eq("kRawOcvUnanchored is 0x20", live::kRawOcvUnanchored, 0x20);
+    eq("...and collides with no earlier bit",
+       live::kRawOcvUnanchored & (live::kRawEstimatorsRan | live::kRawParkRestIsNet | live::kRawStoreHealth |
+                                  live::kRawRinJump | live::kRawTempStuck), 0);
+    auto base124 = [](live::RawState& r) {   // rawState124's fields, exactly
+      r.flags = 0x01; r.carState = 1; r.anchored = 1;
+      r.tripChgAs = 4820.5f; r.tripDsgAs = -1260.25f;
+      const float gc[4] = { 0.7f, 0.8f, 0.91f, 0.88f }, gd[4] = { 0.93f, 0.95f, 0.97f, 0.99f };
+      for (int i = 0; i < 4; ++i) { r.gainsChg[i] = gc[i]; r.gainsDsg[i] = gd[i]; }
+      r.lastOcvVolts = 12.55f; r.lastOcvTempC = 21.5f; r.lastOcvEpoch = 1790290000;
+      r.lastOcvRestedS = 7200; r.stateSavedAt = 1790293000; r.reboots = 15; r.ratedCca = 625.0f;
+      r.ocvMethod = 3; r.capacityAh = 50;
+      r.ocvV0 = 12.264f; r.ocvV1 = 12.296f; r.ocvV2 = 12.310f; r.ocvExtrapolated = 12.3209f;
+      r.resting = 1; r.restedS = 3900; r.minFreeHeap = 123456;
+      r.parkAs = -240.0f; r.parkSeconds = 7500; r.parkRestAs = -180.0f; r.parkRestSeconds = 7200;
+      r.parkOpen = 1;
+    };
+    uint8_t ref[SIZE_RAW_STATE];
+    { live::RawState r; base124(r); packRawState(r, ref); }
+    yes("base124 reproduces the rawState124 golden (kind 0, age 0 -> byte 1 = 0x01)", hex(ref, sizeof ref) == kRawState);
+    auto onlyBytes = [&](const uint8_t* b, int i, int j) {   // every byte but i, j and the CRC equals rawState124's
+      for (int k = 0; k < (int)SIZE_RAW_STATE - 2; ++k) if (k != i && k != j && b[k] != ref[k]) return false;
+      return true;
+    };
+    {
+      live::RawState r; base124(r);
+      r.anchorKind = 1; r.anchorAgeCode = 3;
+      uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("rawStateAnchor12h", h, kRawStateAnchor12h);
+      eq("byte 1 = 0x0F (anchored, 12 h, at most 3 h)", b[1], 0x0F);
+      yes("...only byte 1 and the CRC differ from rawState124", onlyBytes(b, 1, 1));
+      emit("rawStateAnchor12h", h);
+    }
+    {
+      live::RawState r; base124(r);
+      r.anchorKind = 0; r.anchorAgeCode = 63;
+      uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("rawStateAnchorRestored", h, kRawStateAnchorRestored);
+      eq("byte 1 = 0xFD (anchored, 65-minute/restored, age unknown)", b[1], 0xFD);
+      yes("...only byte 1 and the CRC differ from rawState124", onlyBytes(b, 1, 1));
+      emit("rawStateAnchorRestored", h);
+    }
+    {
+      live::RawState r; base124(r);
+      r.anchorKind = 0; r.anchorAgeCode = 63;
+      r.flags = 0x01 | live::kRawOcvUnanchored;
+      uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("rawStateOcvUnanchored", h, kRawStateOcvUnanchored);
+      eq("byte 2 = 0x21 (estimatorsRan | OCV_UNANCHORED)", b[2], 0x21);
+      yes("...only bytes 1, 2 and the CRC differ from rawState124", onlyBytes(b, 1, 2));
+      emit("rawStateOcvUnanchored", h);
+    }
+    {
+      // C8: unanchored is 0x00 EXACTLY, whatever kind and age were left over -
+      // an app before 0.34 reads byte 1 !== 0 as anchored.
+      live::RawState r; base124(r);
+      r.anchored = 0; r.anchorKind = 1; r.anchorAgeCode = 3;
+      uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+      eq("C8: anchored 0 with kind 1 / age 3 left over -> byte 1 == 0x00", b[1], 0x00);
+      live::RawState z; base124(z);
+      z.anchored = 0;
+      uint8_t c[SIZE_RAW_STATE]; packRawState(z, c);
+      yes("...the whole frame equals the one with kind and age 0", std::memcmp(b, c, SIZE_RAW_STATE) == 0);
+    }
   }
   {
     // The initialiser Live.h gives the struct: byte 2 is never 0 on 0.28.

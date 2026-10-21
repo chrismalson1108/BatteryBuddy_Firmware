@@ -45,6 +45,7 @@
 #include "SocStore.h"
 #include "RinTrend.h"         // a sharp Rin rise between cranks (audit item 17)
 #include "OcvWindows.h"
+#include "OcvAnchor.h"        // est::ocvAnchorDecision - which readings may anchor the count (0.34.0)
 #include "Store.h"          // LittleFS persistence for cranks and the slow log
 #include "StorePolicy.h"    // store::flashHold - when the slow log may touch the flash
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
@@ -202,6 +203,22 @@ static bool            g_trip_open = false;
 static float           g_last_rest_temp = NAN;
 static ocvw::Windows   g_ocv;
 static ocvw::Method    g_last_ocv_method = ocvw::Method::None;
+// 0.34.0 (B2.6): the reading now in RawState lastOcv* did not re-anchor the
+// counter (est::ocvAnchorDecision refused it). Published as kRawOcvUnanchored
+// until the next reading replaces it; false after a reboot (lastOcv* is empty).
+static bool            g_ocv_unanchored = false;
+
+/**
+ * Is the wall clock good enough to stamp an anchor with, and to count an
+ * anchor's age across a reboot from?
+ *
+ * ⚠️ SYNCED SINCE POWER-ON, NOT MERELY NON-ZERO. After a reset clk::begin()
+ * restores the NVS floor (or carries the RTC through a soft reset) and the
+ * clock reads plausibly - but it lacks every second the board was unpowered,
+ * so an age counted from it would be SHORT, and an anchor age must never be
+ * under-reported. Confidence::Never until the app's first SetTime this boot.
+ */
+static bool clockTrusted() { return clk::confidence() != clk::Confidence::Never; }
 
 static float           g_r0_smoothed = NAN;
 // ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
@@ -518,6 +535,9 @@ void setup() {
     rs.ratedCca     = g_battery_cca > 0.0f ? g_battery_cca : NAN;
     rs.capacityAh   = capacityAhForWire();
     rs.anchored     = g_soc.anchored() ? 1 : 0;
+    // A restored anchor: kind 0 (C8), and age 63 until the app syncs the clock.
+    rs.anchorKind    = g_soc.wireKindBit();
+    rs.anchorAgeCode = g_soc.wireAgeCode(millis(), Store.epochNow(), clockTrusted());
     live::endRawWrite(rs);
   }
   LOG.section("Sensors");
@@ -735,7 +755,10 @@ static void pollEstimators() {
     // The log stamps whatever the estimator last knew. Anchored-or-not travels
     // with it, because an unanchored number must still be written as the
     // "not computed" sentinel rather than as a percentage - see Store::setSoc.
-    Store.setSoc(g_soc.soc(), g_soc.anchored());
+    // ⚠️ THE SAME PREDICATE AS est.socPct BELOW (0.34.0, O5): anchored AND a
+    // capacity. Anchored at capacity 0 the counter cannot move, and the log
+    // wrote that frozen number as a measurement while the wire said NaN.
+    Store.setSoc(g_soc.soc(), g_soc.anchored() && g_soc.capacityAh() > 0.0f);
 
     st = g_car.update(a.volts, a.amps, dt);
     // ⚠️ THE CACHED TEMPERATURE, NOT readCelsius(). That call is a blocking I2C
@@ -819,8 +842,9 @@ static void pollEstimators() {
 
     // ⚠️ FED EVERY PASS, WHICH IS WHAT MAKES THE WINDOW AVERAGES MEAN
     // ANYTHING. Each of the CDR's windows is twenty minutes; at this loop rate
-    // that is tens of thousands of samples, so the mean is not sensitive to
-    // the ADC being duty cycled or to the odd busy pass.
+    // that is tens of thousands of samples. Duty cycling is disabled
+    // (CarState.h dutyFor); a window can still be thin after a reboot or a
+    // busy loop, which is what kMinSamplesPerWindow refuses.
     g_ocv.add(restedMs, a.volts);
 
     const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts());
@@ -832,35 +856,58 @@ static void pollEstimators() {
       // the board and the phone disagreed by 10-20 points from the SAME anchor
       // and nobody could tell method drift from coulomb drift. g_temp_c is the
       // temperature the voltage was read at - the same value rs.lastOcvTempC
-      // records - and socFromOcv treats NaN as 25 C, never as 0 C.
+      // records. ⚠️ socFromOcv treats NaN as 25 C, so on a NaN temperature this
+      // figure is for the console line only: the decision below refuses to
+      // anchor on it (0.34.0, decision D6 - never assume 25 C).
       const float socTrue = est::socFromOcv(ocv.volts, commissionedChemistry(), g_temp_c);
 
-      // ⚠️ LEARN BEFORE RE-ANCHORING - see the note below - but only once per
-      // rest. g_trip_open is the latch; without it every pass after 65 minutes
-      // would call learn() again against the same trip and drive the gains
-      // with the same evidence over and over.
+      // ⚠️ CLOSE THE TRIP BEFORE RE-ANCHORING, and only once per rest.
+      // g_trip_open is the latch; without it every pass after 65 minutes
+      // would close (or learn from) the same trip again.
+      // ⚠️ LEARNING IS OFF (soc::Tracker::kLearnEnabled, decision D8): one
+      // trip's evidence moves a gain by more than the seed's own uncertainty
+      // (Soc.h learn()). The window is closed without learning so the trip
+      // totals keep their meaning. Were learning re-enabled, it still never
+      // runs on an unmeasured temperature (no 25 C default).
       if (g_trip_open && g_soc.anchored()) {
-        const float tAvg = isfinite(g_last_rest_temp) ? g_last_rest_temp
-                         : (isfinite(g_temp_c) ? g_temp_c : 25.0f);
-        LOG("SOC: trip ended - counter", g_soc.soc(), "% vs OCV", socTrue,
-            "% (", ocv.volts, "V by",
-            ocvMethodName(ocv.method), "); learning");
-        g_soc.learn(socTrue, tAvg);
+        if (soc::Tracker::kLearnEnabled && isfinite(g_temp_c)) {
+          const float tAvg = isfinite(g_last_rest_temp) ? g_last_rest_temp : g_temp_c;
+          LOG("SOC: trip ended - counter", g_soc.soc(), "% vs OCV", socTrue,
+              "% (", ocv.volts, "V by",
+              ocvMethodName(ocv.method), "); learning");
+          g_soc.learn(socTrue, tAvg);
+          // An NVS write on loopTask: named in the crumbs so a watchdog death
+          // here reads SocStore, not Estimators (CrashReport.h).
+          crash::loopPhase(crash::LP_SocStore);
+          socstore::saveNow(g_soc, Store.epochNow());
+          crash::loopPhase(crash::LP_Estimators);
+        } else {
+          LOG("SOC: trip ended - counter", g_soc.soc(), "% vs OCV", socTrue,
+              "% (", ocv.volts, "V by", ocvMethodName(ocv.method), "); learning is off");
+          g_soc.closeTrip();
+        }
         g_trip_open = false;
-        // An NVS write on loopTask: named in the crumbs so a watchdog death
-        // here reads SocStore, not Estimators (CrashReport.h).
-        crash::loopPhase(crash::LP_SocStore);
-        socstore::saveNow(g_soc, Store.epochNow());
-        crash::loopPhase(crash::LP_Estimators);
       }
 
-      // ⚠️ RE-ANCHOR WHENEVER THE ANSWER IMPROVES, NOT ONCE PER REST. The
-      // extrapolation lands at 65 minutes and the direct reading supersedes it
-      // at 12 hours; taking only the first would throw away the better
-      // measurement, and taking every pass would re-anchor thousands of times
-      // on the same number.
+      // ⚠️ ONCE PER METHOD CHANGE, NOT ONCE PER PASS. The extrapolation lands
+      // at 65 minutes and the direct reading supersedes it at 12 hours; each
+      // is considered once, and g_last_ocv_method is set whatever the
+      // decision, so a refused reading is not retried every pass on the same
+      // number.
       if (ocv.method != g_last_ocv_method) {
-        g_soc.setSoc(socTrue);
+        // ⚠️ WHICH READINGS MAY MOVE THE COUNT (0.34.0, B2.6; src/OcvAnchor.h).
+        // Every reading is published below. It anchors only with a measured
+        // temperature, and a 65-minute result anchors only a counter that has no
+        // anchor yet: on 733a those read 17-186 mV high, and 4 of 9 ended at
+        // exactly 100 %.
+        const est::OcvAnchorDecision d = est::ocvAnchorDecision(ocv.method, ocv.volts, g_temp_c, g_soc.anchored());
+        if (d.anchor) {
+          // The epoch only when the clock is trustworthy: it is what the age is
+          // counted from after a reboot, and a guessed one makes a stale anchor
+          // look fresh. millis() gives the exact age within this boot.
+          g_soc.setSoc(socTrue, d.kind, millis(), clockTrusted() ? Store.epochNow() : 0u);
+        }
+        g_ocv_unanchored = !d.anchor;
         g_last_ocv_method = ocv.method;
         g_last_rest_temp = g_temp_c;
 
@@ -869,6 +916,9 @@ static void pollEstimators() {
         // another core; V0/V1/V2 and the method describe ONE reading and a copy
         // landing between two of these stores pairs this rest's V0 with the
         // last one's V2. Live.h explains why the helpers, and never `seq++`.
+        // ⚠️ PUBLISHED WHETHER OR NOT IT ANCHORED. The reading is a measurement;
+        // only the anchor is refused. lastOcvTempC may be NaN, and is then the
+        // reason (kRawOcvUnanchored in byte 2 says it did not anchor).
         live::beginRawWrite(rs);
         rs.lastOcvVolts   = ocv.volts;
         rs.lastOcvTempC   = g_temp_c;
@@ -886,7 +936,8 @@ static void pollEstimators() {
         live::endRawWrite(rs);
 
         LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
-            ocvMethodName(ocv.method), "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ")");
+            ocvMethodName(ocv.method), "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ") -",
+            est::anchorReasonName(d.reason));
       }
     }
   } else {
@@ -947,6 +998,7 @@ static void pollEstimators() {
     rs.flags = live::kRawParkRestIsNet | (g_estimators_ran ? live::kRawEstimatorsRan : 0);
     if (socstore::rinBaseline().jumped) rs.flags |= live::kRawRinJump;   // audit item 17
     if (TempSense.stuck()) rs.flags |= live::kRawTempStuck;   // 0.33.0: why the temperature is null
+    if (g_ocv_unanchored) rs.flags |= live::kRawOcvUnanchored; // 0.34.0: lastOcv* did not anchor
     rs.tripChgAs = (float)g_soc.tripChargeAs();
     rs.tripDsgAs = (float)g_soc.tripDischargeAs();
     rs.parkAs           = (float)g_soc.parkAs();
@@ -963,6 +1015,12 @@ static void pollEstimators() {
     rs.ratedCca     = g_battery_cca > 0.0f ? g_battery_cca : NAN;
     rs.capacityAh   = capacityAhForWire();   // bytes 73-74: the Ah the counter divides by
     rs.anchored     = g_soc.anchored() ? 1 : 0;
+    // Byte 1 bits 1-7 (0.34.0, B2.6): the anchor's kind - 1 only for a 12-hour
+    // reading taken this boot, never a restored one (C8) - and its age code,
+    // rounded up so it is never under-reported. packRawState sends 0x00 when
+    // unanchored whatever these hold.
+    rs.anchorKind    = g_soc.wireKindBit();
+    rs.anchorAgeCode = g_soc.wireAgeCode(millis(), Store.epochNow(), clockTrusted());
     // Bytes 100-103: the heap's low-water mark since boot. The free heap in
     // DeviceInfo is the figure at the instant of the read, which a 32.9 KB
     // scratch allocation or a Bluedroid burst can move by tens of KB between
@@ -1113,8 +1171,14 @@ void loop() {
     // temperature through a 55 h drive-and-park cycle, whether the freeze
     // showed as a stuck reading or (after the I2cRegs.h fix) as reads that
     // fail every time. Stuck: NaN at once. Failing: NaN after 60 s.
-    // tempstuck::estimatorTemp (host-tested); each estimator already treats NaN
-    // as "use 25 C" (socFromOcv, the Soc.h window, the learn step).
+    // tempstuck::estimatorTemp (host-tested). What each estimator does with
+    // NaN (corrected 0.34.0 - this comment used to say all three "use 25 C"):
+    //   - the OCV anchor: REFUSED (est::ocvAnchorDecision); the reading is
+    //     still published and kRawOcvUnanchored says why it did not anchor;
+    //   - the Soc.h window: a NaN sample is left out of the temperature mean
+    //     AND its divisor (Window::tempN); only a minute with no finite
+    //     temperature at all closes at the 25 C capacity factor and gain band;
+    //   - learn(): off (kLearnEnabled), and gated on a finite temperature.
     const float    t     = TempSense.cachedCelsius();
     const uint32_t nowMs = millis();
     if (isfinite(t)) g_temp_live_ms = nowMs;

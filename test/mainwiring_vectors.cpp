@@ -617,6 +617,83 @@ int main() {
           has(con, "TempSense.readCelsius()"));
   }
 
+  std::puts("\n-- 0.34.0 B2.6: the anchor policy, anchor kind and age, learning off --");
+  {
+    const std::string ocvH  = readAll("src/OcvWindows.h");
+    const std::string socTH = readAll("src/Soc.h");
+    const std::string liveH = readAll("src/Live.h");
+    boolv("src/OcvWindows.h, src/Soc.h, src/Live.h readable", !ocvH.empty() && !socTH.empty() && !liveH.empty());
+    const std::string ocvBlock = pollB.substr(pollB.find("g_ocv.evaluate("));
+    boolv("main.cpp includes OcvAnchor.h", has(mainCpp, "#include \"OcvAnchor.h\""));
+    boolv("the anchor block calls est::ocvAnchorDecision(ocv.method, ocv.volts, g_temp_c, g_soc.anchored())",
+          has(pollB, "est::ocvAnchorDecision(ocv.method, ocv.volts, g_temp_c, g_soc.anchored())"));
+    boolv("setSoc only under the decision: `if (d.anchor)` before g_soc.setSoc(",
+          before(ocvBlock, "est::ocvAnchorDecision(", "if (d.anchor) {")
+          && before(ocvBlock, "if (d.anchor) {", "g_soc.setSoc(socTrue, d.kind, millis(), clockTrusted() ? Store.epochNow() : 0u)"));
+    boolv("exactly one g_soc.setSoc( in main.cpp, and no provenance-free g_soc.setSoc(socTrue)",
+          count(mainCpp, "g_soc.setSoc(") == 1 && !has(mainCpp, "g_soc.setSoc(socTrue);"));
+    boolv("g_ocv_unanchored = !d.anchor, set with the reading",
+          before(ocvBlock, "if (d.anchor) {", "g_ocv_unanchored = !d.anchor;")
+          && before(ocvBlock, "g_ocv_unanchored = !d.anchor;", "rs.lastOcvVolts   = ocv.volts;"));
+    boolv("g_last_ocv_method set whatever the decision (no retry every pass)",
+          before(ocvBlock, "g_ocv_unanchored = !d.anchor;", "g_last_ocv_method = ocv.method;"));
+    boolv("the reading is published whether or not it anchored (lastOcv* outside `if (d.anchor)`)",
+          before(ocvBlock, "if (d.anchor) {", "}\n        g_ocv_unanchored") && has(ocvBlock, "rs.lastOcvTempC   = g_temp_c;"));
+    boolv("the reason is LOGged (est::anchorReasonName(d.reason))", has(ocvBlock, "est::anchorReasonName(d.reason)"));
+    boolv("pollEstimators ORs live::kRawOcvUnanchored while g_ocv_unanchored",
+          has(pollB, "if (g_ocv_unanchored) rs.flags |= live::kRawOcvUnanchored;"));
+    boolv("kRawOcvUnanchored is 0x20 in Live.h", has(liveH, "constexpr uint8_t kRawOcvUnanchored = 0x20;"));
+    boolv("learn is gated on soc::Tracker::kLearnEnabled (and a measured temperature)",
+          before(ocvBlock, "if (soc::Tracker::kLearnEnabled && isfinite(g_temp_c)) {", "g_soc.learn(socTrue, tAvg);")
+          && count(mainCpp, "g_soc.learn(") == 1);
+    boolv("...otherwise the trip is closed without learning (g_soc.closeTrip())",
+          before(ocvBlock, "g_soc.learn(socTrue, tAvg);", "g_soc.closeTrip();"));
+    boolv("...and the trip is closed BEFORE the anchor decision",
+          before(ocvBlock, "g_soc.closeTrip();", "est::ocvAnchorDecision("));
+    boolv("kLearnEnabled is false in Soc.h (D8)", has(socTH, "static constexpr bool kLearnEnabled = false;"));
+    boolv("the learn step no longer falls back to 25 C", !has(ocvBlock, ": 25.0f)") && !has(ocvBlock, "? g_temp_c : 25.0f"));
+    boolv("RawState byte 1 fields written every pass (wireKindBit / wireAgeCode)",
+          has(pollB, "rs.anchorKind    = g_soc.wireKindBit();")
+          && has(pollB, "rs.anchorAgeCode = g_soc.wireAgeCode(millis(), Store.epochNow(), clockTrusted());"));
+    boolv("...and in setup()'s first fill, after applyTo",
+          before(setupB, "socstore::applyTo", "rs.anchorKind    = g_soc.wireKindBit();")
+          && has(setupB, "rs.anchorAgeCode = g_soc.wireAgeCode(millis(), Store.epochNow(), clockTrusted());"));
+    boolv("clockTrusted() is 'synced since power-on' (Confidence::Never)",
+          has(mainCpp, "return clk::confidence() != clk::Confidence::Never;"));
+    boolv("O5: the log's soc uses the published predicate (anchored AND a capacity)",
+          has(pollB, "Store.setSoc(g_soc.soc(), g_soc.anchored() && g_soc.capacityAh() > 0.0f);")
+          && !has(pollB, "Store.setSoc(g_soc.soc(), g_soc.anchored());"));
+    // The stale strings (OCV-8 firmware items 12-13).
+    boolv("stale: 'the ADC being duty cycled' gone from main.cpp", !has(mainCpp, "the ADC being duty cycled"));
+    boolv("stale: OcvWindows.h no longer says the ADC is duty cycled while resting",
+          !has(ocvH, "The ADC is duty\n// cycled while resting") && has(ocvH, "Duty cycling is\n// disabled"));
+    boolv("stale: 'k between 0.29 and 0.51' replaced by the 733a figures",
+          !has(ocvH, "Every real rest measured so far had k between 0.29 and 0.51.")
+          && has(ocvH, "median d2/d1 is 1.27 (IQR 0.99-1.71)") && has(ocvH, "35 of 37"));
+    boolv("stale: main.cpp no longer says every estimator treats NaN as 25 C",
+          !has(mainCpp, "each estimator already treats NaN\n    // as \"use 25 C\" (socFromOcv, the Soc.h window, the learn step)."));
+    // SocStore: the C8 restore, the anchor keys, the v2 gains migration and its backup.
+    const std::string apply = functionBody(socCpp, "bool applyTo(");
+    const std::string save  = functionBody(socCpp, "bool saveNow(");
+    const std::string beg   = functionBody(socCpp, "void begin() {");
+    boolv("applyTo restores through restoreSoc (reported as restored, C8), never setSoc",
+          has(apply, "t.restoreSoc(snap_.soc, (soc::AnchorKind)snap_.anchorKind, snap_.anchorEpoch);")
+          && !has(apply, "t.setSoc("));
+    boolv("saveNow writes anc_k, anc_ep and gver BEFORE the magic",
+          before(save, "putUChar(kAncK", "putUInt(kMagic") && before(save, "putUInt(kAncEp", "putUInt(kMagic")
+          && before(save, "putUChar(kGver", "putUInt(kMagic"));
+    boolv("begin: the v1 blob is copied to gains_v1 BEFORE the seeds are written, only into an empty key",
+          before(beg, "prefs.getBytes(kGainsV1, probe, sizeof(probe)) == 0", "prefs.putBytes(kGainsV1")
+          && before(beg, "prefs.putBytes(kGainsV1", "prefs.putBytes(kChg, gl.gains.chg")
+          && before(beg, "prefs.putBytes(kChg, gl.gains.chg", "prefs.putUChar(kGver, kGainsVersion)"));
+    boolv("the NVS key names fit the 15-character limit",
+          has(socCpp, "kAncK    = \"anc_k\"") && has(socCpp, "kAncEp   = \"anc_ep\"")
+          && has(socCpp, "kGver    = \"gver\"") && has(socCpp, "kGainsV1 = \"gains_v1\""));
+    boolv("printStatus prints the gains_v1 backup (C28), and the console has `soc`",
+          has(functionBody(socCpp, "void printStatus("), "gains_v1 backup chg")
+          && has(readAll("src/Console.cpp"), "if (is(line, \"soc\")) {"));
+  }
+
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);
   return fails ? 1 : 0;
 }

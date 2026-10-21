@@ -29,7 +29,16 @@
 //     and never while Store.flashHeld() (a crank is plausible); the first
 //     pass after the hold releases makes the save it skipped
 //   - immediate: after learn(), because a learned gain is expensive to
-//     re-acquire and rare enough that the write costs nothing
+//     re-acquire and rare enough that the write costs nothing (learn() is off
+//     since 0.34.0 - Tracker::kLearnEnabled - so today this never happens)
+//   - a NEW ANCHOR (0.34.0) also makes the next periodic save due even when the
+//     percentage did not move 0.1 %, so the anchor's kind and epoch (anc_k,
+//     anc_ep) reach NVS within kSaveIntervalMs
+//
+// ⚠️ TRIP TOTALS ARE SAVED BUT NOT RESTORED, ON PURPOSE (decision D33). A
+// reboot loses up to kSaveIntervalMs of integration, so a restored trip would
+// be a confident wrong number; the trip restarts at the next crank instead.
+// tripChg/tripDsg stay in the snapshot for the console only.
 
 #pragma once
 #include <stdint.h>
@@ -53,12 +62,48 @@ namespace socstore {
 struct Snapshot {
   float    soc = 0.0f;
   bool     anchored = false;
+  /**
+   * The anchor's kind and wall-clock time (0.34.0, keys anc_k / anc_ep). A
+   * snapshot saved by 0.33 or earlier has neither: kind None, epoch 0, so it
+   * restores with its age unknown (code 63). Used for the console and the age
+   * code ONLY - a restored anchor goes out as kind 0 whatever this says (C8).
+   */
+  uint8_t  anchorKind = 0;     // soc::AnchorKind
+  uint32_t anchorEpoch = 0;
   soc::Gains gains{};
+  /** The gains-blob version NVS held at boot: 1 = no gver key (0.33 and before). */
+  uint8_t  gainsVersion = 0;
+  /** True when this boot reset version-1 gains to the seeds (and backed them up). */
+  bool     gainsReset = false;
   double   tripChg = 0.0;
   double   tripDsg = 0.0;
   uint32_t savedAtEpoch = 0;
   uint32_t reboots = 0;        // how many times this board has come up
 };
+
+/* ---- the gains-blob version (0.34.0, decision D8, plan SOC-4) ------------ *
+ * Version 1 is every blob written before 0.34.0 (no "gver" key): gains that
+ * learn() moved on 65-minute anchors that read high - on 733a chg[3] went
+ * 0.880 -> 0.848, an artefact. Version 2 is written by 0.34.0, which no longer
+ * learns. Loading a version below 2 puts the seeds back, writes them, and
+ * KEEPS the discarded values: they are copied to NVS key "gains_v1" (chg[4]
+ * then dsg[4], 32 bytes) before anything is overwritten, only if that key is
+ * empty, so a power cut part-way can never replace the backup with seeds
+ * (amendment C28: never delete data). The console's `soc` prints it.
+ * ------------------------------------------------------------------------- */
+constexpr uint8_t kGainsVersion = 2;
+
+/** The gains a stored blob of `storedVersion` loads as: kept from v2, the seeds below it. */
+struct GainsLoad {
+  soc::Gains gains;
+  bool reset;
+};
+inline GainsLoad migrateGains(uint8_t storedVersion, const soc::Gains &stored) {
+  GainsLoad r;
+  r.reset = storedVersion < kGainsVersion;
+  r.gains = r.reset ? soc::Gains{} : stored;
+  return r;
+}
 
 /** Opens NVS and loads whatever is there. Safe to call before the clock is set. */
 void begin();
@@ -103,6 +148,10 @@ int32_t restoredAgeSeconds(uint32_t nowEpoch);
  * the SOC is restored as UNANCHORED - the gains are still taken, because those
  * are properties of the battery rather than of the moment, and re-learning
  * them costs cycles.
+ *
+ * ⚠️ AN ANCHOR IT DOES RESTORE IS REPORTED AS RESTORED (C8): Tracker::
+ * restoreSoc, so RawState byte 1 bit 1 is 0 even when anc_k says TrueRested.
+ * anc_ep gives the age once the clock is synced; until then the age is 63.
  */
 bool applyTo(soc::Tracker &t, uint32_t nowEpoch);
 

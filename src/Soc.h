@@ -8,6 +8,10 @@
 // -learning step, which is the honest shape: start from published lead-acid
 // behaviour, then let each measured OCV correct the gains. A LUT invented here
 // and presented as derived would be a fiction that looks like data.
+//
+// ⚠️ SINCE 0.34.0 THE LEARNING STEP IS OFF (Tracker::kLearnEnabled, decision
+// D8): one trip's evidence is far noisier than the seed it would correct, so
+// the board counts with the seeded table and learn() stays compiled and tested.
 
 #pragma once
 #include <math.h>
@@ -25,8 +29,9 @@ namespace soc {
  *
  * Lead-acid loses a large part of its capacity cold — this is a different
  * effect from the resistance rise in Estimate.h's tempFactor and must not be
- * confused with it. Seed values from published discharge curves; refined in
- * service by learn().
+ * confused with it. Seed values from published discharge curves. (The old
+ * note said learn() refines them in service; it never did - learn() moves the
+ * efficiency gains, not this curve - and it is off since 0.34.0.)
  */
 inline float capacityFactor(float tempC) {
   if (tempC <= -20.0f) return 0.60f;
@@ -104,6 +109,65 @@ inline float intervalAmps(double ampSeconds, double seconds, float fallback) {
 }
 
 /* ------------------------------------------------------------------ *
+ * The anchor: what kind of reading set the count, and how long ago
+ * ------------------------------------------------------------------ */
+
+/**
+ * What kind of rested reading anchored the counter (0.34.0, B2.6).
+ *
+ * ⚠️ NOT ALL ANCHORS ARE THE SAME CLAIM. A 12-hour reading (TrueRested) is a
+ * measured open-circuit voltage; a 65-minute result (Extrapolated or
+ * SettledTerminal) read 17-186 mV high on 733a (9 accepted in 21 days, 4 of
+ * them ending at exactly 100 %). The kind travels on the wire (RawState byte 1
+ * bit 1) so the app can tell them apart, and it is what stops a 65-minute
+ * result re-anchoring a counter that already has an anchor (OcvAnchor.h).
+ *
+ * None = an anchor with no stated provenance: the one-argument setSoc() the
+ * host vectors use, or a snapshot restored from a firmware that did not save
+ * the kind. It goes out exactly like a 65-minute/restored anchor (bit 1 clear).
+ */
+enum class AnchorKind : uint8_t {
+  None      = 0,
+  Rested65  = 1,   // a 65-minute result: Extrapolated or SettledTerminal
+  Rested12h = 2,   // TrueRested: 12 h of uninterrupted quiet, measured directly
+};
+
+/**
+ * The anchor age code, RawState byte 1 bits 2-7 (plan 4.1). `ageS` is an age
+ * in seconds; `known` false means the board cannot say.
+ *
+ *   h = max(1, ceil(ageS / 3600))
+ *   code = h <= 31 ? h : min(62, 31 + ceil((h - 31) / 4))
+ *   unknown, non-finite, negative or over 155 h -> 63
+ *
+ * ⚠️ ROUNDED UP, SO THE AGE IS NEVER UNDER-REPORTED: the app reads code N as
+ * "at most N hours" (31 + 4(N - 31) above 31). 1-hour steps to 31 h, then
+ * 4-hour steps to 155 h, beyond the longest gap observed (91.7 h on 733a).
+ *
+ * ⚠️ A NEGATIVE AGE IS UNKNOWN (63), NOT "AT MOST 1 h". A cross-boot age
+ * (now - anchor epoch) goes negative when the clock was stepped backwards, and
+ * max(1, ...) would then report the oldest anchor as the freshest. The app's
+ * anchorAgeCode (src/domain/rawState.ts, B1.4) applies the same table; the
+ * rows in test/socwiring_vectors.cpp are the rows its tests pin.
+ *
+ * 0 ("not reported") is never returned: an unanchored counter sends byte 1 =
+ * 0x00 exactly, which packRawState enforces whatever this says.
+ */
+constexpr uint8_t kAgeCodeUnknown   = 63;
+constexpr uint8_t kAgeCodeLastHour  = 31;
+constexpr uint8_t kAgeCodeLastBound = 62;
+constexpr uint32_t kAgeMaxBoundedS  = 155u * 3600u;
+
+inline uint8_t anchorAgeCode(bool known, double ageS) {
+  if (!known || !isfinite(ageS) || ageS < 0.0 || ageS > (double)kAgeMaxBoundedS) return kAgeCodeUnknown;
+  double h = ceil(ageS / 3600.0);
+  if (h < 1.0) h = 1.0;
+  if (h <= (double)kAgeCodeLastHour) return (uint8_t)h;
+  const double c = (double)kAgeCodeLastHour + ceil((h - (double)kAgeCodeLastHour) / 4.0);
+  return (uint8_t)(c < (double)kAgeCodeLastBound ? c : (double)kAgeCodeLastBound);
+}
+
+/* ------------------------------------------------------------------ *
  * The tracker
  * ------------------------------------------------------------------ */
 
@@ -156,8 +220,96 @@ class Tracker {
   void setCapacity(float cca) { setCapacity(cca, 0.0f); }
   /** Amp-hours in use; 0 until something has been commissioned. */
   float capacityAh() const    { return capacityAh_; }
-  void setSoc(float pct)      { soc_ = clamp(pct); anchored_ = true; }
+  /**
+   * Anchor the counter with no stated provenance: kind None, age unknown.
+   * The host vectors use it; main.cpp always uses the four-argument form.
+   */
+  void setSoc(float pct)      { setSoc(pct, AnchorKind::None, 0u, 0u); anchorMsValid_ = false; }
+  /**
+   * Anchor the counter from a rested reading taken NOW (B2.6).
+   *
+   * `nowMs` is millis() at the anchor, so the age within this boot is exact.
+   * `epoch` is the wall clock at the anchor ONLY when the clock is trustworthy
+   * (synced since power-on), else 0: it is what the age is counted from after
+   * a reboot, and a guessed epoch would make a stale anchor look fresh.
+   */
+  void setSoc(float pct, AnchorKind kind, uint32_t nowMs, uint32_t epoch) {
+    soc_ = clamp(pct);
+    anchored_ = true;
+    anchorKind_ = kind;
+    anchorMs_ = nowMs;
+    anchorMsValid_ = true;
+    anchorEpoch_ = epoch;
+    restored_ = false;
+    ++anchorGen_;
+  }
+  /**
+   * Resume an anchored count from NVS (socstore::applyTo).
+   *
+   * ⚠️ A RESTORED ANCHOR IS REPORTED AS RESTORED, WHATEVER KIND IT WAS (C8).
+   * The snapshot is up to kMaxRestoreAgeS old and up to kSaveIntervalMs of
+   * integration was lost with the reset - 5-10 Ah during a drive - so a
+   * restored TrueRested anchor is no longer the 12-hour measurement it was.
+   * wireKindBit() is 0 for it; the stored kind and epoch are kept for the
+   * console and for the age code only. The age comes from the epoch, never from
+   * millis(): this boot did not see the anchor.
+   */
+  void restoreSoc(float pct, AnchorKind kind, uint32_t epoch) {
+    soc_ = clamp(pct);
+    anchored_ = true;
+    anchorKind_ = kind;
+    anchorMs_ = 0;
+    anchorMsValid_ = false;
+    anchorEpoch_ = epoch;
+    restored_ = true;
+  }
   bool anchored() const       { return anchored_; }
+  /** The kind of reading behind the anchor (the restored one's, after a reboot). */
+  AnchorKind anchorKind() const { return anchorKind_; }
+  /** True when the anchor was resumed from NVS rather than taken this boot. */
+  bool anchorRestored() const { return restored_; }
+  /** Wall clock at the anchor, 0 = not trustworthy when it was taken. */
+  uint32_t anchorEpoch() const { return anchorEpoch_; }
+  /** Bumped by every setSoc(): SocStore saves the anchor keys when it moves. */
+  uint32_t anchorGeneration() const { return anchorGen_; }
+
+  /**
+   * RawState byte 1 bit 1: 1 only for a TrueRested anchor taken THIS boot.
+   * Restored anchors and 65-minute results are 0 (C8). 0 when unanchored, so
+   * byte 1 can never be non-zero with bit 0 clear.
+   */
+  uint8_t wireKindBit() const {
+    return (anchored_ && !restored_ && anchorKind_ == AnchorKind::Rested12h) ? 1u : 0u;
+  }
+
+  /**
+   * How old the anchor is, in seconds, or a negative number when unknowable.
+   *
+   *   - taken this boot: millis() - anchorMs_ (exact, unaffected by the clock);
+   *   - and when the clock is synced and the anchor carries an epoch, the
+   *     epoch age too, and the LARGER of the two is used. That never
+   *     under-reports, and it covers millis() wrapping after 49.7 days;
+   *   - restored (or no ms stamp): the epoch age alone, only when the clock is
+   *     synced since power-on and the anchor has an epoch. A negative epoch age
+   *     (the clock stepped backwards) is unknown, not "just now".
+   */
+  double anchorAgeS(uint32_t nowMs, uint32_t nowEpoch, bool clockSynced) const {
+    if (!anchored_) return -1.0;
+    const bool haveEpoch = clockSynced && anchorEpoch_ > 0u && nowEpoch > 0u;
+    const double ep = haveEpoch ? (double)((int64_t)nowEpoch - (int64_t)anchorEpoch_) : -1.0;
+    if (anchorMsValid_) {
+      const double ms = (double)(uint32_t)(nowMs - anchorMs_) / 1000.0;
+      return (ep > ms) ? ep : ms;
+    }
+    return ep;   // negative = unknown (no epoch, no clock, or the clock went back)
+  }
+
+  /** RawState byte 1 bits 2-7; 0 when unanchored. */
+  uint8_t wireAgeCode(uint32_t nowMs, uint32_t nowEpoch, bool clockSynced) const {
+    if (!anchored_) return 0u;
+    const double a = anchorAgeS(nowMs, nowEpoch, clockSynced);
+    return anchorAgeCode(a >= 0.0, a);
+  }
   float soc() const           { return soc_; }
   const Gains& gains() const  { return g_; }
   void setGains(const Gains& g) { g_ = g; }
@@ -278,7 +430,38 @@ class Tracker {
    * push error from one gain into the other and oscillate.
    *
    * Applied as 0.9*old + 0.1*new, per the CDR.
+   *
+   * ⚠️ NOT CALLED ON THE BOARD SINCE 0.34.0: kLearnEnabled is false (decision
+   * D8, plan SOC-4). Kept compiled and host-tested so it can be re-enabled on
+   * evidence, not re-written. Why it is off:
+   *
+   *   - One trip's implied gain is (dSoC_true / dSoC_counted) x gain, and
+   *     dSoC_true is the difference of TWO OCV readings, each about 2.8 SoC
+   *     points of uncertainty (the method's own 0.3 % of 12.3 V through the
+   *     curve, with the temperature and the 65-minute bias on top). So
+   *       SE(gain) ~= sqrt(2) x 2.8 / dSoC_chg
+   *     which is >= 0.79 even at the kMinTripPctSoc = 5 % floor.
+   *   - Through the EMA (alpha 0.1) that is 0.1 x 0.79 per trip, and the
+   *     stationary spread of the EMA is 0.79 x sqrt(0.1 / (2 - 0.1)) ~= 0.18 -
+   *     more than the seed's own +/-0.10.
+   *   - The one value it ever learned (733a chg[3] 0.880 -> 0.848) came from
+   *     65-minute anchors that read high, i.e. an artefact; the study's
+   *     learned-efficiency counter scored 0.0 [-2.6, +2.7] points against the
+   *     published count (OCV_PREDICTOR_AND_COULOMB_2026-10-20).
+   *
+   * SocStore's gains-blob version 2 put the seeds back on every board and kept
+   * the learned values in NVS key gains_v1.
    */
+  static constexpr bool kLearnEnabled = false;
+
+  /**
+   * Close the trip window without learning: what main.cpp does where it used
+   * to call learn(), while kLearnEnabled is false. Same bookkeeping as learn()'s
+   * own resetTrip(), so the trip totals on the wire keep their meaning ("since
+   * the crank, until the rest after it").
+   */
+  void closeTrip() { resetTrip(); }
+
   void learn(float socTrue, float tempAvg) {
     if (!anchored_ || !(capacityAh_ > 0.0f) || !isfinite(socTrue)) { resetTrip(); return; }
     const double total = tripChg_ - tripDsg_;          // tripDsg_ is negative
@@ -395,6 +578,13 @@ class Tracker {
   float  capacityAh_ = 0.0f;   // 0 = not commissioned: the tracker stays inert
   float  soc_ = 50.0f;
   bool   anchored_ = false;
+  // The anchor's provenance (B2.6). See setSoc / restoreSoc / anchorAgeS.
+  AnchorKind anchorKind_ = AnchorKind::None;
+  uint32_t anchorMs_ = 0;
+  bool     anchorMsValid_ = false;
+  uint32_t anchorEpoch_ = 0;
+  bool     restored_ = false;
+  uint32_t anchorGen_ = 0;
   double tripChg_ = 0.0, tripDsg_ = 0.0;
   // ⚠️ DOUBLE, NOT FLOAT, AND A PARK IS WHY. These are summed at loop rate
   // (dt >= 0.05 s, so up to 20 a second) across a park that can last weeks. In

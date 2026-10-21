@@ -1,0 +1,83 @@
+// Which rested readings may anchor the coulomb counter (0.34.0, B2.6).
+//
+// PURE, NO ARDUINO: test/ocvanchor_vectors.cpp runs it on a host, and main.cpp's
+// anchor block calls it (test/mainwiring_vectors.cpp pins that).
+//
+// ⚠️ ITS OWN HEADER, NOT Estimate.h. OcvWindows.h includes Estimate.h, so
+// Estimate.h cannot include OcvWindows.h for ocvw::Method without a cycle that
+// breaks whichever of the two a file happens to include first. This header sits
+// above both and above Soc.h (for soc::AnchorKind). The function keeps the
+// est:: namespace the plan names.
+//
+// Until 0.34.0 every OCV-method change called setSoc() - 65-minute results
+// included, which on 733a read 17-186 mV high (9 accepted in 21 days, 4 of
+// them ending at exactly 100 %) - and a NaN temperature was read as 25 C. Since
+// 0.33.0 NaN is what a stuck sensor gives, so in winter that put 20-45 mV
+// (2.4-6 points) of error into the anchor with nothing saying so. The rule now:
+//
+//   publish = m != None && isfinite(volts)
+//   anchor  = publish && isfinite(tempC) && (m == TrueRested || !anchored)
+//   kind    = TrueRested ? Rested12h : Rested65
+//
+// The reading is ALWAYS published (RawState lastOcv*, temperature NaN if so);
+// only the anchor is refused, and RawState byte 2 bit 5 (kRawOcvUnanchored)
+// says so.
+//
+// Why each refusal (plan B2.6, decisions D6 and D7):
+//   - temperature: the error of assuming 25 C is 1.3 mV/C x |T - 25|, and the
+//     tempco itself is uncertain up to 4.3 mV/C, so it has no useful bound;
+//   - 65 minutes while anchored: its bias of +17..+186 mV (2-23 points) is
+//     larger than a day of counter drift. A fresh or stale board (unanchored)
+//     still gets a labelled, low-grade first anchor (kind Rested65).
+
+#pragma once
+#include <math.h>
+#include <stdint.h>
+#include "Estimate.h"
+#include "OcvWindows.h"
+#include "Soc.h"
+
+namespace est {
+
+/** Why the decision came out as it did - for the console's LOG line. */
+enum class AnchorReason : uint8_t {
+  None = 0,               // nothing to publish: no method, or the volts are not finite
+  Anchored,               // published and anchored
+  RefusedTempInvalid,     // published; the temperature is NaN (stuck, failed, absent)
+  Refused65WhileAnchored, // published; a 65-minute result does not re-anchor an anchor
+};
+
+struct OcvAnchorDecision {
+  bool publish = false;
+  bool anchor = false;
+  soc::AnchorKind kind = soc::AnchorKind::None;
+  AnchorReason reason = AnchorReason::None;
+};
+
+inline OcvAnchorDecision ocvAnchorDecision(ocvw::Method m, float volts, float tempC, bool anchored) {
+  OcvAnchorDecision d;
+  d.publish = (m != ocvw::Method::None) && isfinite(volts);
+  if (!d.publish) return d;
+  d.kind = (m == ocvw::Method::TrueRested) ? soc::AnchorKind::Rested12h : soc::AnchorKind::Rested65;
+  if (!isfinite(tempC)) {
+    d.reason = AnchorReason::RefusedTempInvalid;
+  } else if (m != ocvw::Method::TrueRested && anchored) {
+    d.reason = AnchorReason::Refused65WhileAnchored;
+  } else {
+    d.anchor = true;
+    d.reason = AnchorReason::Anchored;
+  }
+  return d;
+}
+
+inline const char* anchorReasonName(AnchorReason r) {
+  switch (r) {
+    case AnchorReason::None:                   return "none";
+    case AnchorReason::Anchored:               return "anchored";
+    case AnchorReason::RefusedTempInvalid:     return "not anchored: temperature not measured";
+    case AnchorReason::Refused65WhileAnchored: return "not anchored: a 65-minute result does not replace an anchor";
+  }
+  return "?";
+}
+
+}  // namespace est

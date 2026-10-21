@@ -504,10 +504,24 @@ inline void packStatus(const StatusInputs &in, uint8_t *b) {
 //  only meaningful together, and a packer reading the live struct could pair
 //  the previous park's amp-seconds with the new park's seconds (W2-016).
 // ---------------------------------------------------------------------------
+/**
+ * RawState byte 1 (0.34.0, B2.6, plan 4.1): anchored | kind << 1 | ageCode << 2.
+ *
+ * ⚠️ 0x00 EXACTLY WHEN UNANCHORED (C8). Firmware before 0.34 wrote the bool
+ * into the whole byte and every app before 0.34 reads `byte !== 0` as
+ * anchored, so kind or age bits left over from an old anchor must never reach
+ * the wire with bit 0 clear. With bit 0 set an older app still reads
+ * "anchored" correctly; a 0.34 app reads bit 0, the kind and the age.
+ */
+inline uint8_t rawStateAnchorByte(const live::RawState &r) {
+  if (!r.anchored) return 0;
+  return (uint8_t)(0x01u | ((r.anchorKind & 0x01u) << 1) | ((r.anchorAgeCode & 0x3Fu) << 2));
+}
+
 inline void packRawState(const live::RawState &r, uint8_t *b) {
   memset(b, 0, SIZE_RAW_STATE);
   put_u8 (b, 0, 1);                 // packet version
-  put_u8 (b, 1, r.anchored);
+  put_u8 (b, 1, rawStateAnchorByte(r));
   // Bytes 2 and 3 were padding on 0.21-0.27 and always 0. The app reads byte
   // 2 == 0 as "firmware before 0.28, flags unknown" (B02) - Live.h's
   // initialiser keeps a 0.28 byte 2 non-zero - and byte 3 == 0 as Unknown.

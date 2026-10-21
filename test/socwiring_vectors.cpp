@@ -10,8 +10,14 @@
 
 #include "../src/Soc.h"
 #include "../src/Estimate.h"
+#include "../src/OcvAnchor.h"
+#include "../src/TempStuck.h"
+#include "../lib/Ble/src/BleWire.h"
 #include <cstdio>
 #include <cmath>
+
+using wire::SIZE_RAW_STATE;
+using wire::packRawState;
 
 static int fails = 0;
 static void near(const char* what, float got, float want, float tol) {
@@ -23,6 +29,41 @@ static void boolv(const char* what, bool got, bool want) {
   if (got != want) fails++;
   std::printf("%-58s got %9s  want %9s  %s\n", what, got ? "true" : "false",
               want ? "true" : "false", got == want ? "ok" : "FAIL");
+}
+
+static void eqi(const char* what, long got, long want) {
+  if (got != want) fails++;
+  std::printf("%-58s got %9ld  want %9ld  %s\n", what, got, want, got == want ? "ok" : "FAIL");
+}
+
+/** RawState byte 1 as the board would send it for this tracker (main.cpp's publish block). */
+static uint8_t byte1(const soc::Tracker& t, uint32_t nowMs, uint32_t nowEpoch, bool synced) {
+  live::RawState r;
+  r.anchored      = t.anchored() ? 1 : 0;
+  r.anchorKind    = t.wireKindBit();
+  r.anchorAgeCode = t.wireAgeCode(nowMs, nowEpoch, synced);
+  uint8_t b[SIZE_RAW_STATE];
+  packRawState(r, b);
+  return b[1];
+}
+
+/**
+ * main.cpp's anchor block, minus the RawState stores and the LOG lines
+ * (test/mainwiring_vectors.cpp pins main.cpp to the same calls in the same
+ * order): close the trip - learning only if soc::Tracker::kLearnEnabled and the
+ * temperature is measured - then decide, then anchor.
+ */
+static est::OcvAnchorDecision restStep(soc::Tracker& t, bool& tripOpen, ocvw::Method m, float volts,
+                                       float tempC, uint32_t nowMs, uint32_t epoch) {
+  const float socTrue = est::socFromOcv(volts, 0, tempC);
+  if (tripOpen && t.anchored()) {
+    if (soc::Tracker::kLearnEnabled && std::isfinite(tempC)) t.learn(socTrue, tempC);
+    else t.closeTrip();
+    tripOpen = false;
+  }
+  const est::OcvAnchorDecision d = est::ocvAnchorDecision(m, volts, tempC, t.anchored());
+  if (d.anchor) t.setSoc(socTrue, d.kind, nowMs, epoch);
+  return d;
 }
 
 /** One minute of steady current, as the loop would feed it at 50 ms. */
@@ -162,6 +203,168 @@ int main() {
     t.learn(t.soc() + 2.0f, 25.0f);
     near("half charge half discharge: chg untouched", t.gains().chg[2] - c, 0.0f, 1e-6f);
     near("half charge half discharge: dsg untouched", t.gains().dsg[2] - d, 0.0f, 1e-6f);
+  }
+
+  /* ================================================================== *
+   * 0.34.0 B2.6: the anchor's kind and age, the anchor policy, learning off
+   * ================================================================== */
+  const uint32_t H = 3600u;
+
+  std::printf("\n-- the age-code table (mirrors the app's anchorAgeCode, B1.4) ----------\n");
+  {
+    struct Row { const char* what; bool known; double ageS; int code; };
+    const Row rows[] = {
+      { "0 s -> 1",               true, 0.0, 1 },
+      { "3600 s -> 1",            true, 3600.0, 1 },
+      { "3601 s -> 2",            true, 3601.0, 2 },
+      { "31 h -> 31",             true, 31.0 * H, 31 },
+      { "31 h + 1 s -> 32",       true, 31.0 * H + 1, 32 },
+      { "35 h -> 32 (4 h steps)", true, 35.0 * H, 32 },
+      { "35 h + 1 s -> 33",       true, 35.0 * H + 1, 33 },
+      { "155 h -> 62",            true, 155.0 * H, 62 },
+      { "155 h + 1 s -> 63",      true, 155.0 * H + 1, 63 },
+      { "10 days -> 63",          true, 240.0 * H, 63 },
+      { "unknown -> 63",          false, 0.0, 63 },
+      { "NaN -> 63",              true, NAN, 63 },
+      { "+Inf -> 63",             true, INFINITY, 63 },
+      { "-1 s (clock went back) -> 63, never 'at most 1 h'", true, -1.0, 63 },
+      { "-10 h -> 63",            true, -10.0 * H, 63 },
+      { "-Inf -> 63",             true, -INFINITY, 63 },
+    };
+    for (const Row& r : rows) eqi(r.what, soc::anchorAgeCode(r.known, r.ageS), r.code);
+    soc::Tracker u;
+    eqi("unanchored -> 0 (and byte 1 = 0x00)", u.wireAgeCode(5000u, 1790000000u, true), 0);
+    eqi("...byte 1 of an unanchored tracker", byte1(u, 5000u, 1790000000u, true), 0x00);
+    // Exhaustive upper-bound property over every code: the bound the app reads
+    // (rawState.ts anchorAgeMaxS) encodes to that code, one second more to a later one.
+    bool all = true;
+    for (int c = 1; c <= 62; ++c) {
+      const double bound = (c <= 31 ? c : 31 + 4 * (c - 31)) * (double)H;
+      all = all && soc::anchorAgeCode(true, bound) == c && soc::anchorAgeCode(true, bound + 1) > c;
+    }
+    boolv("codes 1-62: encode(bound) = code, encode(bound + 1 s) > code", all, true);
+  }
+
+  std::printf("\n-- the tracker's anchor: kind, age within the boot and across it -----\n");
+  {
+    const uint32_t E0 = 1790000000u;
+    soc::Tracker t; t.setCapacity(640.0f, 50.0f);
+    t.setSoc(85.0f, soc::AnchorKind::Rested12h, 1000u, E0);
+    eqi("TrueRested this boot: kind bit 1", t.wireKindBit(), 1);
+    eqi("3 h later (ms clock): byte 1 = 0x0F (12 h, at most 3 h)", byte1(t, 1000u + 3u * H * 1000u, 0u, false), 0x0F);
+    eqi("...the same with a synced clock agreeing", byte1(t, 1000u + 3u * H * 1000u, E0 + 3u * H, true), 0x0F);
+    eqi("3 h + 1 ms -> code 4", t.wireAgeCode(1000u + 3u * H * 1000u + 1u, 0u, false), 4);
+    eqi("the epoch age wins when it is LARGER (millis wrapped)",
+        t.wireAgeCode(1000u + 60u * 1000u, E0 + 50u * H, true), 36);   // 50 h: 31 + ceil(19 / 4)
+    eqi("...and is ignored when the clock is not synced", t.wireAgeCode(1000u + 60u * 1000u, E0 + 50u * H, false), 1);
+    eqi("...and when it is SMALLER (clock went back), ms decides",
+        t.wireAgeCode(1000u + 5u * H * 1000u, E0 - 100u, true), 5);
+
+    soc::Tracker f; f.setCapacity(640.0f, 50.0f);
+    f.setSoc(97.0f, soc::AnchorKind::Rested65, 0u, 0u);
+    eqi("65-minute anchor: kind bit 0", f.wireKindBit(), 0);
+    eqi("...byte 1 after 20 min = 0x05", byte1(f, 20u * 60u * 1000u, 0u, false), 0x05);
+
+    soc::Tracker legacy; legacy.setSoc(50.0f);
+    eqi("one-argument setSoc: kind 0, age unknown -> 0xFD", byte1(legacy, 123456u, E0, true), 0xFD);
+  }
+
+  std::printf("\n-- C8: a restored anchor is reported as restored ---------------------\n");
+  {
+    const uint32_t E0 = 1790000000u;
+    soc::Tracker t; t.setCapacity(640.0f, 50.0f);
+    t.restoreSoc(88.0f, soc::AnchorKind::Rested12h, E0);     // anc_k = 2 (12 h) in NVS
+    boolv("restored: anchored", t.anchored(), true);
+    boolv("...anchorKind() keeps the stored kind for the console", t.anchorKind() == soc::AnchorKind::Rested12h, true);
+    eqi("...but byte 1 bit 1 = 0 (C8)", (byte1(t, 5000u, E0 + 2u * H, true) >> 1) & 1, 0);
+    eqi("clock not synced yet: age unknown -> 0xFD", byte1(t, 5000u, E0 + 2u * H, false), 0xFD);
+    eqi("clock synced, anchor 2 h old by its epoch -> code 2, byte 0x09", byte1(t, 5000u, E0 + 2u * H, true), 0x09);
+    eqi("clock synced but behind the anchor epoch -> 63, never 'fresh'", byte1(t, 5000u, E0 - 60u, true), 0xFD);
+    soc::Tracker noEp; noEp.restoreSoc(88.0f, soc::AnchorKind::Rested12h, 0u);   // a 0.33 snapshot
+    eqi("restored with no anc_ep (0.33 snapshot): 0xFD for ever", byte1(noEp, 5000u, E0, true), 0xFD);
+    // A new anchor this boot replaces the restored one completely.
+    t.setSoc(84.0f, soc::AnchorKind::Rested12h, 7000u, E0 + 3u * H);
+    eqi("a 12-hour anchor taken after the restore: kind 1 again, byte 0x07", byte1(t, 7000u, E0 + 3u * H, true), 0x07);
+  }
+
+  std::printf("\n-- C8: unanchored is byte 1 = 0x00 exactly, whatever is left over ----\n");
+  {
+    live::RawState r;
+    r.anchored = 0; r.anchorKind = 1; r.anchorAgeCode = 3;   // stale kind and age from an old anchor
+    uint8_t b[SIZE_RAW_STATE];
+    packRawState(r, b);
+    eqi("anchored 0, kind 1, age 3 -> byte 1 == 0x00", b[1], 0x00);
+    r.anchorKind = 1; r.anchorAgeCode = 63;
+    packRawState(r, b);
+    eqi("anchored 0, kind 1, age 63 -> byte 1 == 0x00", b[1], 0x00);
+    r.anchored = 1; r.anchorKind = 0xFF; r.anchorAgeCode = 0xFF;   // out-of-range fields are masked
+    packRawState(r, b);
+    eqi("anchored 1, kind 0xFF, age 0xFF -> 0xFF (masked, bit 0 set)", b[1], 0xFF);
+  }
+
+  std::printf("\n-- PR #31's stuck sensor drives NaN, and the anchor is refused --------\n");
+  {
+    // 733a, 10-18: 19.625 C (count 314) for good. 2 h parked, then a drive: the
+    // detector trips 30 min into it (tempstuck_vectors.cpp "the field case").
+    tempstuck::Detector det;
+    uint32_t ms = 0;
+    for (; ms < 2u * H * 1000u; ms += 1000u) tempstuck::update(det, true, 314, ms, false);
+    for (uint32_t end = ms + 40u * 60u * 1000u; ms < end; ms += 1000u) tempstuck::update(det, true, 314, ms, true);
+    boolv("the detector holds the reading stuck", det.stuck, true);
+    // The estimators' temperature: NaN at once while stuck.
+    const float tempC = tempstuck::estimatorTemp(19.625f, NAN, det.stuck, 0u);
+    boolv("estimatorTemp is NaN", std::isnan(tempC), true);
+    soc::Tracker t; t.setCapacity(640.0f, 50.0f);
+    t.setSoc(83.3f, soc::AnchorKind::Rested12h, 0u, 0u);
+    bool tripOpen = false;
+    // The 10-19 12-hour reading: 12.71 V at the frozen temperature (in 0.34.0, NaN).
+    const est::OcvAnchorDecision d = restStep(t, tripOpen, ocvw::Method::TrueRested, 12.71f, tempC, ms, 0u);
+    boolv("TrueRested at NaN: published", d.publish, true);
+    boolv("...NOT anchored (reason: temperature)", !d.anchor && d.reason == est::AnchorReason::RefusedTempInvalid, true);
+    near("...the counter keeps its own figure", t.soc(), 83.3f, 1e-4f);
+  }
+
+  std::printf("\n-- learning off: a 2 h charge trip then a 12 h rest leaves the seeds --\n");
+  {
+    boolv("soc::Tracker::kLearnEnabled is false (D8)", soc::Tracker::kLearnEnabled, false);
+    const soc::Gains seeds;
+    soc::Tracker t; t.setCapacity(640.0f, 50.0f);
+    t.setSoc(60.0f, soc::AnchorKind::Rested12h, 0u, 0u);
+    t.startTrip();
+    bool tripOpen = true;
+    for (int m = 0; m < 120; m++) runMinute(t, 15.0f, 25.0f);   // 108,000 As: 60 % of 50 Ah
+    boolv("the trip was informative (learn() WOULD have moved a gain)", t.tripIsInformative(), true);
+    // A reading that disagrees with the counter by 10 points: under learning
+    // this moves chg[2] (see "the gain moves toward the truth" above).
+    const float vTrue = est::ocvFromSoc(t.soc() - 10.0f, 0, 25.0f);
+    const est::OcvAnchorDecision d = restStep(t, tripOpen, ocvw::Method::TrueRested, vTrue, 25.0f, 0u, 0u);
+    boolv("the 12-hour reading anchored", d.anchor, true);
+    bool same = true;
+    for (int i = 0; i < 4; i++) same = same && t.gains().chg[i] == seeds.chg[i] && t.gains().dsg[i] == seeds.dsg[i];
+    boolv("every gain is still the seed {0.70 0.80 0.90 0.88}/{1 1 1 1}", same, true);
+    boolv("the trip was closed (totals reset, not merged into the next drive)",
+          !t.tripOpen() && t.tripChargeAs() == 0.0 && !tripOpen, true);
+    // The counterfactual, so the test cannot pass for the wrong reason: learn()
+    // itself, called directly on the same evidence, does move the gain.
+    soc::Tracker u; u.setCapacity(640.0f, 50.0f);
+    u.setSoc(60.0f, soc::AnchorKind::Rested12h, 0u, 0u);
+    u.startTrip();
+    for (int m = 0; m < 120; m++) runMinute(u, 15.0f, 25.0f);
+    u.learn(u.soc() - 10.0f, 25.0f);
+    boolv("(learn() called directly still works and moves chg[2])", u.gains().chg[2] != seeds.chg[2], true);
+  }
+
+  std::printf("\n-- 65-minute results anchor only an unanchored counter ----------------\n");
+  {
+    soc::Tracker t; t.setCapacity(640.0f, 50.0f);
+    bool tripOpen = false;
+    est::OcvAnchorDecision d = restStep(t, tripOpen, ocvw::Method::Extrapolated, 12.60f, 30.0f, 1000u, 0u);
+    boolv("fresh board: the 65-minute result anchors (kind 65)", d.anchor && t.anchorKind() == soc::AnchorKind::Rested65, true);
+    const float first = t.soc();
+    d = restStep(t, tripOpen, ocvw::Method::SettledTerminal, 12.75f, 30.0f, 2000u, 0u);
+    boolv("next rest: a 65-minute result does NOT move it", !d.anchor && t.soc() == first, true);
+    d = restStep(t, tripOpen, ocvw::Method::TrueRested, 12.50f, 30.0f, 3000u, 0u);
+    boolv("a 12-hour reading does", d.anchor && t.soc() != first && t.anchorKind() == soc::AnchorKind::Rested12h, true);
   }
 
   std::printf("\n%s  (%d failure%s)\n", fails ? "FAILED" : "all vectors pass",

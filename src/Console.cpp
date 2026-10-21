@@ -14,6 +14,8 @@
 #include "Sampler.h"
 #include "Store.h"
 #include "TempSense.h"
+#include "SocStore.h"      // `soc`: the saved estimator state and the gains_v1 backup (0.34.0)
+#include "Live.h"          // `soc`: the anchor kind and age the wire carries
 
 ConsoleClass Console;
 
@@ -432,6 +434,21 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "store")) { Store.printStatus(); return; }
 
+  // soc: the counter's anchor as the wire reports it, the snapshot restored at
+  // boot, and the learned v1 gains 0.34.0 set aside (NVS gains_v1, amendment
+  // C28 - printed here so the values are not only in a boot LOG line).
+  if (is(line, "soc")) {
+    live::RawState r;
+    if (!live::snapshotRaw(&r)) { LOG("SOC: RawState busy - try again"); return; }
+    LOG("SOC: anchored", r.anchored, "kind bit", r.anchorKind,
+        "(1 = 12h this boot, 0 = 65-min or restored) age code", r.anchorAgeCode,
+        "(1-31 h, 32-62 = 31+4(n-31) h, 63 = older or unknown)");
+    LOG("  last OCV", r.lastOcvVolts, "V at", r.lastOcvTempC, "C, method", r.ocvMethod,
+        (r.flags & live::kRawOcvUnanchored) ? "- did NOT anchor" : "");
+    socstore::printStatus(Store.epochNow());
+    return;
+  }
+
   // log | log csv [rows] | log every <seconds> | log clear
   if (is(line, "log")) {
     if (!arg) { Store.printStatus(); return; }
@@ -515,6 +532,7 @@ void ConsoleClass::help() const {
   LOG("crank dump <n> one crank's full waveform as CSV (n=0 is the newest)");
   LOG("ble            BLE name, service UUID and stream rate");
   LOG("store          LittleFS usage, cranks on flash, log rows");
+  LOG("soc            the counter's anchor (kind, age), saved state, gains_v1 backup");
   LOG("log csv        dump the slow log as CSV to paste into Excel");
   LOG("log every <s>  set the slow-log interval (0 = off)");
   LOG("scan           I2C bus scan");

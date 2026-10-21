@@ -94,6 +94,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.32.0 (local build, espressif32 7.1.3) | 1,375,929 B | 87.5 % |
 | 0.33.0 (local build, espressif32 7.1.3) | 1,383,157 B | 87.9 % |
 | 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +3,164 B over 0.33.0, incl. +552 B from the three review rounds; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,386,321 B | 88.1 % |
+| 0.34.0 + B2.6 FW-ANCHOR (local build, espressif32 7.1.3; +4,856 B over B1.8, +8,020 B over 0.33.0; 24,400 B under the C24 ceiling) | 1,391,177 B | 88.4 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -208,7 +209,7 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           PURE (host-tested, gnu++11-checked): Estimate OcvWindows RestWindow
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
-          Live CrashReport.h Version FlashLayout I2cRegs TempStuck
+          Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
           BulkStage.h (the resumable bulk stager)   Fault   Log
 test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
@@ -264,7 +265,24 @@ at a steady parked temperature can take many minutes (natural one-count runs
 reached 16 min). That is the safe direction (a value withheld, never one
 published), so it was kept as specified rather than adding a confirming
 second read. A Conf latch taken before a boot's first good reading
-(count = `kNoCount`) survives a reset like any other.)
+(count = `kNoCount`) survives a reset like any other.
+B2.6 FW-ANCHOR, 2026-10-20: which rested readings move the coulomb count -
+`est::ocvAnchorDecision` (src/OcvAnchor.h): every reading is published to
+RawState lastOcv*, but it anchors only with a measured temperature (NaN is
+refused, never read as 25 C), and a 65-minute result (Extrapolated or
+SettledTerminal) anchors only a counter with no anchor yet; RawState byte 2
+bit 5, `kRawOcvUnanchored` (0x20), says the last reading did not anchor.
+RawState byte 1 = anchored | kind << 1 | ageCode << 2 (kind 1 = a 12-hour
+anchor taken THIS boot; a restored one is 0 whatever NVS says, C8; age code
+1-31 h, then 4 h steps to 155 h, 63 = older or unknown, rounded up, and 63
+until the app has synced the clock this boot); 0x00 exactly when unanchored.
+`learn()` is off (`soc::Tracker::kLearnEnabled = false`, D8) and the trip
+window closes without learning; SocStore gains-blob version 2 resets v1
+gains to the seeds after copying them to NVS key `gains_v1` (console `soc`
+prints it); new NVS keys `anc_k`, `anc_ep`, `gver`, `gains_v1`. The log's soc
+is written only when anchored AND a capacity is set (as est.socPct). The app
+decodes all of it since B1.4; flip `RAW_FLAG_034_PACKED.OCV_UNANCHORED` landed
+with the vectors.)
 0.33.0 (2026-10-20: a temperature that has not moved one
 LSB for 30 min of engine running or 3 h at any time is withheld - NaN to every
 consumer, no TEMP_VALID on cranks, INT16_MIN in telemetry and log rows - until

@@ -61,6 +61,17 @@ constexpr uint8_t kRawRinJump       = 0x08;
 // before 0.33. A spare bit: no byte moves, an older app ignores it, and the
 // app's contract.ts RawFlag must add TEMP_STUCK: 1 << 4 to read it.
 constexpr uint8_t kRawTempStuck     = 0x10;
+// 0.34.0 (B2.6, plan 4.1): the reading in lastOcv* did NOT re-anchor the coulomb
+// counter - its temperature was not measured (NaN: stuck, failed, absent), or it
+// was a 65-minute result while the counter already had an anchor
+// (est::ocvAnchorDecision, src/OcvAnchor.h). The reading is still published;
+// this bit says the percentage did not move to it. Set with the reading and
+// held until the next one replaces it; clear after a reboot (lastOcv* is empty
+// then). Clear = the reading anchored, or firmware before 0.34. The app's
+// contract.ts RawFlag.OCV_UNANCHORED = 1 << 5 reads it (B1.4).
+constexpr uint8_t kRawOcvUnanchored = 0x20;
+// Byte 2 bit 6 is allocated to CURRENT_REFUSED (B4.7). Bit 7 is the last free
+// bit: the next flag after that needs a RawState frame growth, app first.
 
 /* ------------------------------------------------------------------ *
  * The RAW inputs those estimates were computed from.
@@ -152,7 +163,19 @@ struct RawState {
   float    ocvV0 = NAN, ocvV1 = NAN, ocvV2 = NAN;
   /** The extrapolation, kept even after a 12-hour reading supersedes it. */
   float    ocvExtrapolated = NAN;
+  /**
+   * Byte 1 on the wire, with the two fields below (0.34.0, B2.6):
+   *   anchored | anchorKind << 1 | anchorAgeCode << 2
+   * packRawState writes 0x00 EXACTLY when anchored is 0, whatever the other
+   * two hold (C8): every app before 0.34 reads the whole byte as a bool
+   * (codec.ts `byte !== 0`), so a non-zero byte with bit 0 clear would read as
+   * anchored there.
+   */
   uint8_t  anchored = 0;
+  /** 1 = a TrueRested (12 h) anchor taken this boot; 0 = 65-minute or restored (C8). */
+  uint8_t  anchorKind = 0;
+  /** soc::anchorAgeCode: 1-31 h, then 4 h steps to 155 h (62), 63 = older or unknown. */
+  uint8_t  anchorAgeCode = 0;
   /**
    * The board's OWN rest timer, and whether it is running.
    *

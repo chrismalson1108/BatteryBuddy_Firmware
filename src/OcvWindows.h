@@ -50,11 +50,11 @@ constexpr uint32_t kW2EndMs  = 65u * 60u * 1000u;
 // voltage IS the open-circuit voltage.
 constexpr uint32_t kTrueRestMs = 12u * 3600u * 1000u;
 
-// ⚠️ A WINDOW WITH ALMOST NOTHING IN IT IS NOT AN AVERAGE. The ADC is duty
-// cycled while resting and the board can be asleep or busy, so a window can
-// close having seen a handful of samples. Twenty minutes should contribute
-// thousands; below this the mean is noise and the extrapolation built on it is
-// worse than no answer.
+// ⚠️ A WINDOW WITH ALMOST NOTHING IN IT IS NOT AN AVERAGE. Duty cycling is
+// disabled (CarState.h dutyFor returns {0,0} in every state); a window can
+// still be thin after a reboot or a busy loop, so it can close having seen a
+// handful of samples. Twenty minutes should contribute thousands; below this
+// the mean is noise and the extrapolation built on it is worse than no answer.
 constexpr uint32_t kMinSamplesPerWindow = 60;
 
 // See Windows::looksLikeRelaxation.
@@ -62,7 +62,12 @@ constexpr float kMinFirstStepV  = 0.004f;   // 4 mV across the first 20 minutes
 // ⚠️ 0.70, DOWN FROM 0.90 ON 2026-10-01 (cross:X-10, W2-006; Chris's call, a
 // tightening). The remaining travel past V2 is d2*k/(1-k): at 0.90 the fit may
 // sit NINE times the last step beyond the data, at 0.70 at most 2.33 times.
-// Every real rest measured so far had k between 0.29 and 0.51.
+// On 733a the post-drive median d2/d1 is 1.27 (IQR 0.99-1.71): the steps GROW
+// after a drive, so 35 of 37 post-drive stretches are refused, and the refused
+// values read 130-397 mV above V(12 h) on the 10 rests where a later 12-hour
+// value exists (DATA_REVIEW_2026-10-20, ocv-1). The guard is right; do not
+// loosen it. (This used to say every real rest had k between 0.29 and 0.51;
+// the 733a data contradicts that.)
 constexpr float kMaxDecayRatio  = 0.70f;    // step 2 must be meaningfully smaller
 // The settled branch's non-accelerating allowance: |d2| <= |d1| + this.
 constexpr float kSettledGrowthV = 0.0005f;  // half a millivolt

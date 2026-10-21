@@ -4,6 +4,8 @@
 
 #include <Preferences.h>
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 #include <Arduino.h>
 #include <Log.h>
 #include "Store.h"   // Store.flashHeld() - the crank-plausible flash hold poll() honours
@@ -42,6 +44,13 @@ constexpr const char *kRinAt   = "rinat";
 constexpr const char *kRinCca  = "rincca";
 constexpr const char *kRinJump = "rinjump";   // float pct; NaN = not jumped
 constexpr const char *kRinInst = "rininst";   // u32, 0.31.1: install date it was built under
+// 0.34.0 (B2.6). Inside the SOC magic like the rest of the snapshot; a 0.33
+// snapshot has none of them and restores as: anchor kind None, epoch 0 (age
+// unknown), gains version 1 (reset to the seeds, backed up to gains_v1).
+constexpr const char *kAncK    = "anc_k";     // u8 soc::AnchorKind of the anchor
+constexpr const char *kAncEp   = "anc_ep";    // u32 epoch of the anchor, 0 = clock not trusted then
+constexpr const char *kGver    = "gver";      // u8 gains-blob version; absent = 1
+constexpr const char *kGainsV1 = "gains_v1";  // blob, 8 floats: the v1 chg[4] then dsg[4] (C28)
 
 constexpr uint32_t kMagicV1 = 0x534F4301;    // 'SOC\1'
 
@@ -55,6 +64,9 @@ float    last_saved_soc_ = NAN;
 // The stamp of the last SUCCESSFUL save, for the wire. Deliberately not a
 // field of snap_ - see lastSaveEpoch() in the header.
 uint32_t last_save_epoch_ = 0;
+// The tracker's anchorGeneration() at the last successful save: a new anchor
+// makes the periodic save due even when the percentage did not move.
+uint32_t last_saved_anchor_gen_ = 0;
 
 rintrend::Baseline rin_;
 bool rin_stored_finite_ = false;   // does NVS hold a finite r25 (see saveRin)
@@ -138,6 +150,13 @@ void begin() {
   snap_.tripChg  = prefs.getDouble(kTripC, 0.0);
   snap_.tripDsg  = prefs.getDouble(kTripD, 0.0);
   snap_.savedAtEpoch = prefs.getUInt(kAt, 0);
+  // 0.34.0. Absent (a 0.33 snapshot): kind None and epoch 0 - age unknown. An
+  // out-of-range kind byte is None too: it is only ever a label.
+  {
+    const uint8_t k = prefs.getUChar(kAncK, 0);
+    snap_.anchorKind  = k <= (uint8_t)soc::AnchorKind::Rested12h ? k : 0;
+    snap_.anchorEpoch = prefs.getUInt(kAncEp, 0);
+  }
   // Until this boot saves, the last save IS the restored one.
   last_save_epoch_ = snap_.savedAtEpoch;
 
@@ -159,6 +178,50 @@ void begin() {
     else LOG("SocStore: stored gains are out of range - keeping defaults");
   } else if (nc || nd) {
     LOG("SocStore: gain blob is the wrong size - keeping defaults");
+  }
+
+  /* ---- gains-blob version 2: the seeds back, the learned values kept ------ *
+   * See kGainsVersion in the header. ⚠️ THE BACKUP FIRST, AND ONLY INTO AN
+   * EMPTY KEY. Every put() commits on its own, so a cut after the seeds are
+   * written but before gver leaves this to run again on the next boot - and by
+   * then chg/dsg already hold the seeds. Copying again would replace the real
+   * v1 values with seeds; testing the key first means the first copy wins.
+   * The raw bytes are copied (a short blob leaves 0xFF = NaN in the gap), so
+   * even a blob the sanity check refused is kept as it was.
+   * ----------------------------------------------------------------------- */
+  snap_.gainsVersion = prefs.getUChar(kGver, 1);
+  const GainsLoad gl = migrateGains(snap_.gainsVersion, snap_.gains);
+  if (gl.reset) {
+    uint8_t probe[4];
+    if ((nc || nd) && prefs.getBytes(kGainsV1, probe, sizeof(probe)) == 0) {
+      uint8_t raw[32];
+      memset(raw, 0xFF, sizeof(raw));
+      prefs.getBytes(kChg, raw, 16);
+      prefs.getBytes(kDsg, raw + 16, 16);
+      if (prefs.putBytes(kGainsV1, raw, sizeof(raw)) != sizeof(raw))
+        LOG("SocStore: could not back up the v1 gains - leaving them in place, retrying next boot");
+    }
+    // Only once the backup is there (or there was nothing to back up) are the
+    // seeds written: losing the learned values is the one thing this must not do.
+    uint8_t probe2[4];
+    const bool backedUp = !(nc || nd) || prefs.getBytes(kGainsV1, probe2, sizeof(probe2)) > 0;
+    if (backedUp) {
+      snap_.gains = gl.gains;
+      snap_.gainsReset = true;
+      bool ok = prefs.putBytes(kChg, gl.gains.chg, sizeof(gl.gains.chg)) == sizeof(gl.gains.chg);
+      ok &= prefs.putBytes(kDsg, gl.gains.dsg, sizeof(gl.gains.dsg)) == sizeof(gl.gains.dsg);
+      if (ok) ok &= prefs.putUChar(kGver, kGainsVersion) > 0;
+      char v[120];
+      snprintf(v, sizeof(v), "v1 reset to the seeds (learning is off, D8); was chg %.3f %.3f %.3f %.3f",
+               g.chg[0], g.chg[1], g.chg[2], g.chg[3]);
+      LOG.field("gains", v);
+      snprintf(v, sizeof(v), "dsg %.3f %.3f %.3f %.3f - kept in NVS gains_v1%s",
+               g.dsg[0], g.dsg[1], g.dsg[2], g.dsg[3], ok ? "" : " (seed write FAILED - retried next boot)");
+      LOG.field("gains", v);
+    } else {
+      // Keep using what was loaded: no backup, no overwrite. Next boot retries.
+      LOG.field("gains", "v1 kept for now - backup to gains_v1 failed");
+    }
   }
 
   restored_ = true;
@@ -218,9 +281,13 @@ bool applyTo(soc::Tracker &t, uint32_t nowEpoch) {
     return false;
   }
 
-  t.setSoc(snap_.soc);
-  char v[48];
-  snprintf(v, sizeof(v), "resumed at %.1f %%, saved %ld s ago", snap_.soc, (long)age);
+  // C8: restored, so the wire kind is 0 whatever anc_k says; anc_ep gives the age.
+  t.restoreSoc(snap_.soc, (soc::AnchorKind)snap_.anchorKind, snap_.anchorEpoch);
+  char v[96];
+  snprintf(v, sizeof(v), "resumed at %.1f %%, saved %ld s ago (anchor %s, reported as restored)",
+           snap_.soc, (long)age,
+           snap_.anchorKind == (uint8_t)soc::AnchorKind::Rested12h ? "12h"
+           : snap_.anchorKind == (uint8_t)soc::AnchorKind::Rested65 ? "65min" : "of unknown kind");
   LOG.field("SOC", v);
   return true;
 }
@@ -241,12 +308,16 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
   ok &= prefs.putDouble(kTripC, t.tripChargeAs()) > 0;
   ok &= prefs.putDouble(kTripD, t.tripDischargeAs()) > 0;
   ok &= prefs.putUInt(kAt, nowEpoch) > 0;
+  // 0.34.0: the anchor's provenance and the gains-blob version, before the magic.
+  ok &= prefs.putUChar(kAncK, (uint8_t)t.anchorKind()) > 0;
+  ok &= prefs.putUInt(kAncEp, t.anchored() ? t.anchorEpoch() : 0u) > 0;
+  ok &= prefs.putUChar(kGver, kGainsVersion) > 0;
   if (ok) ok &= prefs.putUInt(kMagic, kMagicV1) > 0;
 
   if (!ok) LOG("SocStore: save FAILED - estimator state will not survive a reboot");
   // Only a save that landed moves the stamp: a failed write must not advertise
   // itself as a fresh snapshot to the app.
-  if (ok) last_save_epoch_ = nowEpoch;
+  if (ok) { last_save_epoch_ = nowEpoch; last_saved_anchor_gen_ = t.anchorGeneration(); }
   last_save_ms_ = millis();
   last_saved_soc_ = t.soc();
   return ok;
@@ -296,7 +367,9 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   // charge for days; rewriting the identical value every ten minutes spends
   // the wear budget on nothing. 0.1% is below anything the app displays, so a
   // skipped write cannot lose a visible change.
-  if (isfinite(last_saved_soc_) && fabsf(t.soc() - last_saved_soc_) < 0.1f) {
+  // A new anchor (0.34.0) is a change worth a write even at the same percentage.
+  if (isfinite(last_saved_soc_) && fabsf(t.soc() - last_saved_soc_) < 0.1f
+      && t.anchorGeneration() == last_saved_anchor_gen_) {
     last_save_ms_ = now;      // re-arm, so this is not re-evaluated every loop
     return;
   }
@@ -315,6 +388,7 @@ bool clear() {
   rin_try_ms_ = 0;
   last_saved_soc_ = NAN;
   last_save_epoch_ = 0;
+  last_saved_anchor_gen_ = 0;
   return ok;
 }
 
@@ -328,6 +402,20 @@ void printStatus(uint32_t nowEpoch) {
         snap_.gains.chg[2], snap_.gains.chg[3]);
     LOG("  gains dsg", snap_.gains.dsg[0], snap_.gains.dsg[1],
         snap_.gains.dsg[2], snap_.gains.dsg[3]);
+    LOG("  gains blob version at boot", snap_.gainsVersion,
+        snap_.gainsReset ? "(v1: reset to the seeds this boot)" : "");
+    LOG("  restored anchor kind", snap_.anchorKind, "(0 none, 1 65-min, 2 12h) at epoch",
+        snap_.anchorEpoch, "- reported on the wire as restored");
+  }
+  if (!open_) return;
+  // C28: the learned v1 gains this firmware set aside, kept for ever.
+  float b[8];
+  const size_t n = prefs.getBytes(kGainsV1, b, sizeof(b));
+  if (n == sizeof(b)) {
+    LOG("  gains_v1 backup chg", b[0], b[1], b[2], b[3]);
+    LOG("  gains_v1 backup dsg", b[4], b[5], b[6], b[7]);
+  } else {
+    LOG("  gains_v1 backup: none", n ? "(wrong size)" : "");
   }
 }
 
