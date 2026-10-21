@@ -35,6 +35,7 @@
 
 #include "Calib.h"
 #include "TempSense.h"
+#include "ZeroTemp.h"   // the drift correction and its hold (0.34.0, host-tested)
 
 AdcSenseClass AdcSense;   // the shared instance declared in AdcSense.h
 
@@ -783,32 +784,68 @@ int32_t AdcSenseClass::currentZeroCounts() const { return Calib.currentZeroCount
 // amps() and out of zeroCurrent()'s 256-frame loop because one correction per
 // pass is enough, not because the read is expensive.
 bool AdcSenseClass::zeroTempCorrectionOn() const {
-  return Calib.currentTcCountsPerC() != 0.0f && !isnan(Calib.currentZeroTempC());
+  return zerotemp::correctionOn(Calib.currentTcCountsPerC(), Calib.currentZeroTempC());
 }
 
 void AdcSenseClass::updateZeroForTemp() {
   // With tempco 0 (the default) or no stamp, the answer is the stored zero
   // whatever the sensor says. (No bus traffic either way since 0.34.0.)
-  if (!zeroTempCorrectionOn()) { zeroNow_ = Calib.currentZeroCounts(); return; }
+  if (!zeroTempCorrectionOn()) { zeroNow_ = Calib.currentZeroCounts(); zeroHolding_ = false; return; }
   // The one published value (0.34.0), as loop()'s refreshZeroForTemperature()
-  // already used: NaN falls back to the uncorrected zero.
+  // already used: NaN holds the last corrected zero (ZeroTemp.h).
   updateZeroForTempAt(TempSense.cachedCelsius());
 }
 
 void AdcSenseClass::updateZeroForTempAt(float now) {
-  const int32_t z  = Calib.currentZeroCounts();
-  const float   tc = Calib.currentTcCountsPerC();
-  const float   t0 = Calib.currentZeroTempC();
-  if (!zeroTempCorrectionOn()) { zeroNow_ = z; return; }   // correction disabled
   // isnan() alone is not enough. Since 0.33.0 TempSense returns NAN for a
   // failed read at either phase and for a reading held stuck (TempStuck.h),
   // but a sensor that completes the transfer with rubbish in it still yields
   // a finite, wrong number, and would extrapolate the zero somewhere absurd.
-  // Bound it to a range a car can actually be in and fall back to the
-  // uncorrected zero. The cached value from TempSense.poll() is the same
-  // reading, so the same bound applies to it; NAN there means no live reading.
-  if (!isfinite(now) || now < -45.0f || now > 130.0f) { zeroNow_ = z; return; }
-  zeroNow_ = z + static_cast<int32_t>(lroundf((now - t0) * tc));
+  // zerotemp::usable bounds it to a range a car can actually be in.
+  //
+  // ⚠️ OUTSIDE IT THE LAST CORRECTED ZERO IS HELD, NOT THE STAMP'S (0.34.0,
+  // B3.6). Snapping to the uncorrected zero was a step of (T - T0) * itc -
+  // 220 mA at 77 counts/degC and 20 degC from the stamp - on every NaN, and
+  // back on the next good read. zeroNow_ starts as the stored zero at boot,
+  // so a sensor dead from power-on holds exactly that.
+  const zerotemp::Next n = zerotemp::next(Calib.currentZeroCounts(), Calib.currentTcCountsPerC(),
+                                          Calib.currentZeroTempC(), now, zeroNow_);
+  const uint32_t ms = millis();
+  zeroHeldMs_  = zerotemp::accumulate(zeroHeldMs_, zeroHolding_, n.held, ms - zeroLastMs_);
+  zeroLastMs_  = ms;
+  zeroHolding_ = n.held;
+  zeroNow_     = n.zeroNow;
+}
+
+bool AdcSenseClass::measureZero(uint16_t n) {
+  if (!online_ || n == 0) return false;
+  int64_t sum = 0;
+  uint16_t got = 0;
+  for (uint16_t i = 0; i < n; ++i) {
+    if (!sample()) continue;
+    sum += raw_i_;
+    ++got;
+  }
+  if (got == 0 || got < n / 2) {
+    LOG("zero measure: only", got, "of", n, "frames - not trusting it");
+    return false;
+  }
+  // The same stampable temperature a zero would be stored with.
+  const float tc = TempSense.cachedCelsius();
+  const float t  = tempstuck::stampable(tc, TempSense.stuck(), TempSense.cachedAgeMs()) ? tc : NAN;
+  const calpol::ZeroMeasure m = calpol::measureReport(sum, got, Calib.currentZeroCounts(), t,
+                                                      Calib.currentZeroTempC());
+  // mA as amps() would report it, at the shunt Calib holds now.
+  const float maPerCount = kVoltsPerCount * ampsPerVolt() * 1000.0f;
+  char v[128];
+  snprintf(v, sizeof(v), "%.1f counts / %u frames = %.2f mA; %+.1f vs zero %ld (%.1f C) = %.2f mA; board %.2f C",
+           m.counts, (unsigned)got, m.counts * maPerCount, m.relCounts, (long)Calib.currentZeroCounts(),
+           Calib.currentZeroTempC(), m.relCounts * maPerCount, t);
+  LOG("zero measure:", v);
+  // |T - T0| >= 10 degC on a stamped zero (calpol::kMinItcSpanC); plan P6 wants a third point within 10 %.
+  if (isfinite(m.impliedItc)) LOG("  implied itc", m.impliedItc, "counts/degC");
+  LOG("  NOTHING STORED");
+  return true;
 }
 
 bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {

@@ -86,6 +86,13 @@ static const char* kRawStateOcvBandRefusedHigh =   // 13.00 / 13.30 / 13.45 V, r
   "0101010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c440032000000005041cdcc5441333357410000c07f010000003c0f000040e20100000070c34c1d0000000034c3201c00000100e6a1";
 static const char* kConfig =
   "0201ee0248008c000097f1626400000024fafffffc0800000097f1620780830205002afd00006fcc";
+// 0.34.0 B3.6: Config with the calibration provenance (byte 28 bits 3-5, byte 30
+// bit 2, itc at 36-37). EMITTED BY THIS PACKER over config028's inputs; the app's
+// firmware_vectors.json holds the identical literals.
+static const char* kConfig034Itc77 =          // itc 77.0, SHUNT_VERIFIED, SELF_CURRENT_SET
+  "0201ee0248008c000097f1626400000024fafffffc0800000097f1622f80870205002afd020345e6";
+static const char* kConfig034ItcNegForced =   // itc -65.7, ZERO_FORCED
+  "0201ee0248008c000097f1626400000024fafffffc0800000097f1621780870205002afd6ffd3272";
 static const char* kStatus =
   "0200000000000000000000000000000000000000000000000000000006000c300000905f01009c2b";
 static const char* kTelemetry =
@@ -547,6 +554,81 @@ int main() {
     in.adcCrcProven = false; in.adcCrcEnforced = false; packConfig(in, b);
     eq("byte 30 keeps bit 7 even with nothing proven: fields ARE present", b[30], 0x80);
     eq("bytes 36-37 stay 0", b[36] | b[37], 0);
+  }
+  {
+    // 0.34.0 B3.6: calibration provenance in Config's last spare capacity
+    // (allocation 4.1). itcReported false packs the 0.28-0.33 shape EXACTLY -
+    // that is what keeps config028 byte-identical - and Ble.cpp sets it on
+    // every 0.34 board. EMITTED BY THIS PACKER and copied verbatim into the
+    // app's firmware_vectors.json, whose decoder (B1.4) must read them.
+    auto base028 = [](ConfigInputs& in) {   // config028's inputs, exactly
+      in = ConfigInputs{};
+      in.chemistry = 1; in.ratedCca = 750; in.ratedAh = 72; in.reserveMin = 140;
+      in.installedAt = 1660000000;
+      in.shuntOhms = 100e-6f; in.voltGain = 1.0f - 1500e-6f; in.voltOffset = 2300e-6f;
+      in.calibratedAt = 1660000000;
+      in.voltsCalibrated = true; in.hasZero = true; in.complete = true;
+      in.zeroTempC = NAN;
+      in.adcCrcProven = true; in.adcCrcEnforced = true;
+      in.reinits = 2; in.crcBad = 5; in.zeroCounts = -726;
+    };
+    uint8_t ref[SIZE_CONFIG];
+    { ConfigInputs in; base028(in); packConfig(in, ref); }
+    yes("base028 reproduces the config028 golden", hex(ref, sizeof ref) == kConfig);
+    {
+      // Provenance set but not reported: nothing moves (a pre-0.34 shape cannot carry it).
+      ConfigInputs in; base028(in);
+      in.itcCountsPerC = 77.0f; in.shuntVerified = true; in.zeroForced = true; in.selfCurrentSet = true;
+      uint8_t b[SIZE_CONFIG]; packConfig(in, b);
+      yes("itcReported false: byte for byte config028 whatever the provenance says", std::memcmp(b, ref, SIZE_CONFIG) == 0);
+    }
+    auto onlyCfg = [&](const uint8_t* b) {   // every byte but 28, 30, 36, 37 and the CRC equals config028's
+      for (int k = 0; k < (int)SIZE_CONFIG - 2; ++k)
+        if (k != 28 && k != 30 && k != 36 && k != 37 && b[k] != ref[k]) return false;
+      return true;
+    };
+    {
+      ConfigInputs in; base028(in);
+      in.itcReported = true; in.itcCountsPerC = 77.0f; in.shuntVerified = true; in.selfCurrentSet = true;
+      uint8_t b[SIZE_CONFIG]; packConfig(in, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("config034Itc77", h, kConfig034Itc77);
+      eq("byte 28 = 0x2F: 0x07 | SHUNT_VERIFIED 0x08 | SELF_CURRENT_SET 0x20", b[28], 0x2F);
+      eq("byte 30 = 0x87: 0x83 | ITC_REPORTED 0x04", b[30], 0x87);
+      eq("bytes 36-37 = 0x02, 0x03 (770 = 77.0 x 10, little-endian)", b[36] | (b[37] << 8), 0x0302);
+      yes("...only bytes 28, 30, 36-37 and the CRC differ from config028", onlyCfg(b));
+      emit("config034Itc77", h);
+    }
+    {
+      // A negative itc (the sign is per part; -65.7 counts/degC is the 9.4
+      // mA/degC board's magnitude) and a FORCED zero, shunt not verified.
+      ConfigInputs in; base028(in);
+      in.itcReported = true; in.itcCountsPerC = -65.7f; in.zeroForced = true;
+      uint8_t b[SIZE_CONFIG]; packConfig(in, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("config034ItcNegForced", h, kConfig034ItcNegForced);
+      eq("byte 28 = 0x17: 0x07 | ZERO_FORCED 0x10", b[28], 0x17);
+      int16_t itc; std::memcpy(&itc, b + 36, 2);
+      eq("bytes 36-37 = -657 (0xFD6F)", itc, -657);
+      yes("...only bytes 28, 30, 36-37 and the CRC differ from config028", onlyCfg(b));
+      emit("config034ItcNegForced", h);
+    }
+    {
+      // itc 0 reported is "no correction", distinct from not reported.
+      ConfigInputs in; base028(in);
+      in.itcReported = true; in.itcCountsPerC = 0.0f;
+      uint8_t b[SIZE_CONFIG]; packConfig(in, b);
+      eq("cal itc 0: byte 30 = 0x87 and bytes 36-37 = 0 - reported, zero", (b[30] << 16) | b[36] | (b[37] << 8), 0x870000);
+      eq("...byte 28 = 0x07 (nothing verified, forced or set)", b[28], 0x07);
+    }
+    // calpol::itcWire: rounding, the clamp, NaN.
+    eq("itcWire(77.0) = 770", calpol::itcWire(77.0f), 770);
+    eq("itcWire(-65.7) = -657", calpol::itcWire(-65.7f), -657);
+    eq("itcWire(0.04) = 0, itcWire(0.05) = 1 (round half away)", calpol::itcWire(0.04f) * 10 + calpol::itcWire(0.05f), 1);
+    eq("itcWire(1000) = 10000 (Calib's bound)", calpol::itcWire(1000.0f), 10000);
+    eq("itcWire(4000) clamps to 32767", calpol::itcWire(4000.0f), 32767);
+    eq("itcWire(-4000) clamps to -32768", calpol::itcWire(-4000.0f), -32768);
+    eq("itcWire(NaN) = 0", calpol::itcWire(NAN), 0);
   }
 
   std::printf("\n-- Status, 40 bytes, reset reason at 28-29 -------------------------\n");

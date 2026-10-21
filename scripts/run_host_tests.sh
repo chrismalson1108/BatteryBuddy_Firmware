@@ -91,6 +91,7 @@ for h in src/Estimate.h src/OcvWindows.h src/RestWindow.h src/VoltScale.h \
          src/StorePolicy.h src/ClockMath.h src/OtaPolicy.h src/Crc32.h \
          src/LogSample.h src/LogCodec.h src/CrankLayouts.h src/CrashReport.h src/SocStore.h src/ZeroGuard.h \
          src/FlashLayout.h src/RinTrend.h src/I2cRegs.h src/TempStuck.h src/OcvAnchor.h \
+         src/CalibPolicy.h src/ZeroTemp.h \
          lib/Ble/src/BleWire.h lib/Ble/src/Opcodes.h lib/Ble/src/BulkStage.h; do
   [ -e "$h" ] || continue
   n11=$((n11 + 1))

@@ -23,6 +23,7 @@
 #pragma once
 #include <Arduino.h>
 #include "ZeroGuard.h"
+#include "CalibPolicy.h"   // the provenance rules (0.34.0, B3.6), host-tested
 
 // The shunt's default, defined ONCE. It used to exist twice - as kShuntOhms in
 // AdcSense.cpp and again as a literal in Calib - and the AdcSense copy was
@@ -61,7 +62,10 @@ class CalibClass {
 
   // ---- current channel -----------------------------------------------------
   float shuntOhms() const { return shunt_; }
-  bool  setShuntOhms(float r);
+  // `verified` is `cal shunt <ohm> --ref`: the value was checked against a
+  // reference. A plain `cal shunt` clears it (Config byte 28 bit 3).
+  bool  setShuntOhms(float r, bool verified = false);
+  bool  shuntVerified() const { return prov_.shuntVerified; }
 
   int32_t currentZeroCounts() const { return i_zero_; }
 
@@ -96,6 +100,19 @@ class CalibClass {
   float currentTcCountsPerC() const { return i_tc_; }
   bool  setCurrentTcCountsPerC(float c);
 
+  // Was the stored zero FORCED past the band (`zero force`, AcceptForced)?
+  // The next unforced zero clears it (Config byte 28 bit 4).
+  bool  zeroForced() const { return prov_.zeroForced; }
+
+  // The board's own supply current, measured by P7 (`cal self <mA>`), 0 = not
+  // measured. ⚠️ NOTHING SUBTRACTS IT IN 0.34.0, and selfCurrentSet() - Config
+  // byte 28 bit 5, the gate B4.7 reads - is true only when `--bypass` recorded
+  // that the path test found it bypassing the shunt (amendment C15).
+  float selfCurrentA() const { return prov_.selfA; }
+  bool  selfCurrentBypass() const { return prov_.selfBypass; }
+  bool  selfCurrentSet() const { return calpol::selfCurrentSet(prov_); }
+  bool  setSelfCurrent(float amps, bool bypassConfirmed);
+
   /* ---- provenance -------------------------------------------------------- *
    * ⚠️ A CALIBRATION WITH NO DATE IS A CALIBRATION NOBODY CAN TRUST. The
    * values were stored and the circumstances were not, so there was no way to
@@ -104,8 +121,12 @@ class CalibClass {
    * readings, which is the worst kind of wrong. complete() is what the app
    * gates commissioning on.
    * ------------------------------------------------------------------------ */
-  uint32_t calibratedAt() const { return cal_at_; }
-  bool setCalibratedAt(uint32_t epoch);
+  uint32_t calibratedAt() const { return prov_.calAt; }
+  // ⚠️ STAMPED BY EVERY SUCCESSFUL `cal volts`, ZERO (console or BLE), `cal
+  // shunt` AND `cal itc`, in the same save as the value (0.34.0, B3.6) - it had
+  // no caller before. calpol::stampEpoch: 0, "no date", while the clock has not
+  // been synced by the phone since power-on; never the previous date.
+  uint32_t stampNow() const;
 
   /**
    * Has this board had the calibration that cannot be defaulted?
@@ -150,7 +171,7 @@ class CalibClass {
   void migrateStoredTrim(uint32_t from);
   // Current-magic boards the old migration already damaged; see the definition.
   void repairMigratedDefault();
-  uint32_t cal_at_ = 0;
+  calpol::Provenance prov_;        // calibratedAt, shunt verified, zero forced, self-current
   bool     v_calibrated_ = false;
 
   float   v_gain_   = 1.0f;

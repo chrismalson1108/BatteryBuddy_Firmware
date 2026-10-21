@@ -40,6 +40,18 @@ bool parseNumber(const char *txt, double *out) {
 
 // Case-insensitive whole-word compare; the input is already NUL-terminated.
 bool is(const char *a, const char *b) { return strcasecmp(a, b) == 0; }
+
+// Strips a trailing " <flag>" word from txt and says whether it was there, so
+// `cal shunt 0.0001 --ref` parses its number with parseNumber's strictness.
+bool takeFlag(char *txt, const char *flag) {
+  if (!txt) return false;
+  char *sp = strrchr(txt, ' ');
+  if (!is(sp ? sp + 1 : txt, flag)) return false;
+  if (!sp) { *txt = '\0'; return true; }
+  while (sp > txt && sp[-1] == ' ') --sp;
+  *sp = '\0';
+  return true;
+}
 }  // namespace
 
 void ConsoleClass::begin(uint8_t r_pin, uint8_t g_pin, uint8_t b_pin) {
@@ -240,9 +252,17 @@ void ConsoleClass::dispatch(char *line) {
     return;
   }
 
-  // cal | cal volts <V> | cal shunt <ohms> | cal itc <counts/degC> | cal reset
+  // cal | cal volts <V> | cal shunt <ohms> [--ref] | cal itc <counts/degC> |
+  // cal self <mA> [--bypass] | cal reset
   if (is(line, "cal")) {
-    if (!arg) { LOG.section("Calibration"); Calib.print(); return; }
+    if (!arg) {
+      LOG.section("Calibration");
+      Calib.print();
+      // The drift correction's hold (ZeroTemp.h): how long the last corrected
+      // zero has stood in for an unusable temperature since boot.
+      LOG.field("zero hold s", AdcSense.zeroHeldS(), AdcSense.zeroHolding() ? "HOLDING now" : "");
+      return;
+    }
     char *val = strchr(arg, ' ');
     if (val) { *val = '\0'; ++val; while (*val == ' ') ++val; }
 
@@ -260,8 +280,23 @@ void ConsoleClass::dispatch(char *line) {
       return;
     }
     if (is(arg, "shunt")) {
-      if (!parseNumber(val, &num)) { LOG("usage: cal shunt 0.0001   (ohms)"); return; }
-      Calib.setShuntOhms(static_cast<float>(num));
+      // --ref only after the value was checked against a reference (a known
+      // current, or a four-wire measurement of the shunt): it sets
+      // SHUNT_VERIFIED. Without it the value is stored as unverified.
+      const bool ref = takeFlag(val, "--ref");
+      if (!parseNumber(val, &num)) { LOG("usage: cal shunt 0.0001 [--ref]   (ohms)"); return; }
+      Calib.setShuntOhms(static_cast<float>(num), ref);
+      return;
+    }
+    if (is(arg, "self")) {
+      // P7: the board's own supply current, from a meter in the fused B+ feed
+      // (advertising only). --bypass ONLY when the path test showed the
+      // board's reported current did NOT follow the meter between advertising
+      // and streaming (amendment C15); without it the value is an assumption
+      // and SELF_CURRENT_SET stays clear. 0 clears both.
+      const bool bypass = takeFlag(val, "--bypass");
+      if (!parseNumber(val, &num)) { LOG("usage: cal self <mA> [--bypass]   (0 clears)"); return; }
+      Calib.setSelfCurrent(static_cast<float>(num / 1000.0), bypass);
       return;
     }
     if (is(arg, "itc")) {
@@ -284,7 +319,7 @@ void ConsoleClass::dispatch(char *line) {
       return;
     }
     if (is(arg, "reset")) { Calib.reset(); LOG.section("Calibration"); Calib.print(); return; }
-    LOG("usage: cal | cal volts <V> | cal shunt <ohms> | cal itc <n> | cal reset");
+    LOG("usage: cal | cal volts <V> | cal shunt <ohms> [--ref] | cal itc <n> | cal self <mA> [--bypass] | cal reset");
     return;
   }
 
@@ -299,11 +334,27 @@ void ConsoleClass::dispatch(char *line) {
   }
 
   if (is(line, "zero")) {
+    // `zero measure [n]` (0.34.0): reads the offset and STORES NOTHING - the
+    // way to take the second-temperature point of plan P6 without overwriting
+    // the zero. It calls AdcSense.measureZero and nothing that writes.
+    char *nv = arg ? strchr(arg, ' ') : nullptr;
+    if (nv) { *nv = '\0'; ++nv; while (*nv == ' ') ++nv; }
+    if (arg && is(arg, "measure")) {
+      double nn = 1024.0;
+      if (nv && *nv && (!parseNumber(nv, &nn) || nn < 16.0 || nn > 16384.0 || (double)(uint32_t)nn != nn)) {
+        LOG("usage: zero measure [n]   (16..16384 frames, default 1024)");
+        return;
+      }
+      const bool was = Sampler.running(); if (was) Sampler.stop();
+      AdcSense.measureZero(static_cast<uint16_t>(nn));
+      if (was) Sampler.start();
+      return;
+    }
     // `zero force` is console-only on purpose: an operator at a serial cable
     // can see the bench; a phone in a car park cannot. The BLE ZeroCurrent
     // command keeps the strict band (ZeroGuard.h).
     const bool force = arg && is(arg, "force");
-    if (arg && *arg && !force) { LOG("usage: zero  |  zero force"); return; }
+    if ((arg && *arg && !force) || (nv && *nv)) { LOG("usage: zero  |  zero force  |  zero measure [n]"); return; }
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
     LOG("This is saved to NVS with the board temperature and survives a reflash.");
     if (force) LOG("FORCE: an offset outside the normal band will be stored (2 A ceiling).");
@@ -514,8 +565,10 @@ void ConsoleClass::help() const {
   LOG("temp reinit    rewrite the power-on Conf (0x28: converting, 55 ms) and read it back");
   LOG("zero           re-zero current (no current flowing!) - saved to NVS");
   LOG("zero force     same, but stores an offset outside the normal band (bench only)");
+  LOG("zero measure   print the offset (n frames, default 1024) - stores NOTHING");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
-  LOG("               'cal shunt <ohms>', 'cal itc <n>', 'cal reset'");
+  LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal reset',");
+  LOG("               'cal self <mA> [--bypass]' (P7; --bypass only after the path test)");
   LOG("standby | wake ADC low-power state - refused while the sampler runs");
   LOG("sampler stop   hand the ADC to the console (stops ALL measurement)");
   LOG("sampler start  give it back - only after a `sampler stop` typed here");

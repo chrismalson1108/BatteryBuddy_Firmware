@@ -322,6 +322,11 @@ static void publishConfig() {
   in.reinits         = AdcSense.reinits();
   in.crcBad          = AdcSense.crcBadCount();
   in.zeroCounts      = Calib.currentZeroCounts();
+  in.itcReported     = true;                     // 0.34.0: byte 30 bit 2, always
+  in.itcCountsPerC   = Calib.currentTcCountsPerC();
+  in.shuntVerified   = Calib.shuntVerified();
+  in.zeroForced      = Calib.zeroForced();
+  in.selfCurrentSet  = Calib.selfCurrentSet();
   uint8_t b[SIZE_CONFIG];
   packConfig(in, b);
   chr->setValue(b, SIZE_CONFIG);
@@ -1543,7 +1548,9 @@ static void servicePending() {
     g_zero_request = false;
     const bool was = Sampler.running();
     if (was) Sampler.stop();
-    const bool ok = AdcSense.zeroCurrent(64);
+    // 256 frames, as the console's `zero` (0.34.0, B3.6; it was 64): 65 ms at
+    // 3906 SPS, 0.33 mA rms of noise left in the zero instead of 0.67 mA.
+    const bool ok = AdcSense.zeroCurrent(256);
     if (was) Sampler.start();
     LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (load still on the shunt?)");
   }

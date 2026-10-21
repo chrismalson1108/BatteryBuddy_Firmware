@@ -99,6 +99,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.34.0 + B2.6 review fixes 2 (one-section anchor publish, age latch + clock allowance, clear() backup; +352 B over review fixes 1, +5,480 B over B1.8, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
 | 0.34.0 + B2.4 SHARED-VEC (host tests and scripts only, no src change; +0 B over B2.6 review fixes 2, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
 | 0.34.0 + B2.4 review fixes (host tests and scripts only, no src change; +0 B over B2.4, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
+| 0.34.0 + B3.6 carried fixes (B2.6 review notes: in-boot age, read-side allowance, clear() key by key; B2.4: raw-band refusal in evaluate(); -12 B over B2.4 review fixes) | 1,391,789 B | 88.5 % |
+| 0.34.0 + B3.6 FW-CAL (calibration provenance on the wire, `zero measure`, `cal self`, `cal shunt --ref`, calibratedAt, 256-frame BLE zero, zero hold; +3,912 B over the carried fixes, +3,900 B over B2.4 review fixes, +12,544 B over 0.33.0; 19,876 B under the C24 ceiling) | 1,395,701 B | 88.7 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -214,6 +216,7 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
+          CalibPolicy ZeroTemp
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
           BulkStage.h (the resumable bulk stager)   Fault   Log
 test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
@@ -303,7 +306,23 @@ clears nothing. (It removes the other keys one by one, magic first, never
 prefs.clear(), so a power cut inside it cannot take gains_v1 - B3.6.) The log's soc
 is written only when anchored AND a capacity is set (as est.socPct). The app
 decodes all of it since B1.4; flip `RAW_FLAG_034_PACKED.OCV_UNANCHORED` landed
-with the vectors.)
+with the vectors.
+B3.6 FW-CAL, 2026-10-20: calibration provenance on the wire, in Config's last
+spare capacity - byte 30 bit 2 (ITC_REPORTED, always set by 0.34), bytes 36-37
+= itc as int16 in 0.1 count/degC, byte 28 bit 3 SHUNT_VERIFIED (only `cal shunt
+<ohm> --ref`; a plain `cal shunt` clears it), bit 4 ZERO_FORCED (a zero stored
+only by `zero force`; the next unforced zero clears it), bit 5 SELF_CURRENT_SET
+(a `cal self <mA>` measurement AND `--bypass`, the P7 path test - amendment
+C15; nothing subtracts it in 0.34). New NVS keys shver, izforce, iself,
+ibypass (absent = false/0). calibratedAt is stamped by every successful `cal
+volts`, zero (console or BLE), `cal shunt` and `cal itc`, and is 0 (no date)
+while the clock has not been synced since power-on (src/CalibPolicy.h).
+`zero measure [n]` (default 1024) prints the offset and the implied itc and
+STORES NOTHING. The BLE zero averages 256 frames like the console. With itc
+set, an unusable temperature HOLDS the last corrected zero instead of snapping
+to the stamp (src/ZeroTemp.h); console `cal` prints the held seconds. Carried
+in the same package: evaluate() refuses a fit whose raw formula is outside
+10.5-13.5 V instead of publishing ocvExtrapolate's V2 fallback as Extrapolated.)
 0.33.0 (2026-10-20: a temperature that has not moved one
 LSB for 30 min of engine running or 3 h at any time is withheld - NaN to every
 consumer, no TEMP_VALID on cranks, INT16_MIN in telemetry and log rows - until

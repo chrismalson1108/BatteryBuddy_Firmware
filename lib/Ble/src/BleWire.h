@@ -36,6 +36,7 @@
 #include "../../../src/CrankRecord.h"   // CrankMeta, kCflag*
 #include "../../../src/Live.h"          // live::RawState
 #include "../../../src/CarState.h"      // car::State, car::telemetryFlags
+#include "../../../src/CalibPolicy.h"   // calpol::itcWire, Config bytes 36-37 (0.34.0)
 
 namespace wire {
 
@@ -399,11 +400,19 @@ struct ConfigInputs {
   uint8_t  reinits;                     // AdcSense.reinits(), already saturating
   uint32_t crcBad;                      // AdcSense.crcBadCount(); saturates to u16 here
   int32_t  zeroCounts;                  // Calib.currentZeroCounts(); clamps to i16 here
+  // Calibration provenance (0.34.0, B3.6; allocation 4.1). Ble.cpp sets
+  // itcReported on every 0.34 board; false packs the 0.28-0.33 shape exactly
+  // (bytes 36-37 zero, byte 28 bits 3-5 and byte 30 bit 2 clear), which is
+  // what keeps every existing golden byte-identical.
+  bool     itcReported;
+  float    itcCountsPerC;               // Calib.currentTcCountsPerC(); 0 = no correction
+  bool     shuntVerified, zeroForced, selfCurrentSet;
 };
 
 /**
  * Byte 29: the temperature the current zero was taken at, as a signed byte.
- * The offset drifts ~5 mA per degree C, so how far the board is from its zero
+ * The offset drifts with temperature - datasheet ~5 mA/degC; measured
+ * 9.4-11.0 mA/degC on the two boards - so how far the board is from its zero
  * temperature bounds how much a parasitic reading can be trusted.
  *
  * ⚠️ NaN -> 0x80 (-128), THE SENTINEL THE APP ALREADY DECODES AS "UNKNOWN".
@@ -435,9 +444,16 @@ inline void packConfig(const ConfigInputs &in, uint8_t *b) {
   // plausible readings, which is the worst kind of wrong. Byte 28 is the flag
   // set the app gates commissioning on; bytes 24-27 say when.
   put_u32(b, 24, in.calibratedAt);
+  // Bits 3-5 (0.34.0, B3.6): SHUNT_VERIFIED (`cal shunt --ref`), ZERO_FORCED,
+  // SELF_CURRENT_SET (a measured self-current whose path test confirmed it
+  // bypasses the shunt, C15). Meaningful only with byte 30 bit 2.
+  const bool p = in.itcReported;
   put_u8 (b, 28, (uint8_t)((in.voltsCalibrated ? 0x01 : 0)
                          | (in.hasZero         ? 0x02 : 0)
-                         | (in.complete        ? 0x04 : 0)));
+                         | (in.complete        ? 0x04 : 0)
+                         | (p && in.shuntVerified  ? 0x08 : 0)
+                         | (p && in.zeroForced     ? 0x10 : 0)
+                         | (p && in.selfCurrentSet ? 0x20 : 0)));
   put_u8 (b, 29, configZeroTempByte(in.zeroTempC));
   // ---- bytes 30-37, zero on every firmware before 0.28 (FW-08) --------------
   // ⚠️ BIT 7 OF BYTE 30 SAYS "THESE BYTES MEAN SOMETHING". A 0.22-0.27 board
@@ -447,7 +463,11 @@ inline void packConfig(const ConfigInputs &in, uint8_t *b) {
   // Whether frame-CRC enforcement is armed, and how many frames failed it, is
   // the difference between a CRC-verified reading and an unverified one, and
   // until now it lived on a serial console nobody was watching (W1-056).
-  put_u8 (b, 30, (uint8_t)(0x80 | (in.adcCrcProven ? 0x01 : 0) | (in.adcCrcEnforced ? 0x02 : 0)));
+  // Bit 2 (0.34.0, B3.6), ITC_REPORTED: bytes 36-37 and byte 28 bits 3-5 mean
+  // something. Set by every 0.34 board, so an app reads "itc 0" from a board
+  // that said so, never from one that sent nothing.
+  put_u8 (b, 30, (uint8_t)(0x80 | (in.adcCrcProven ? 0x01 : 0) | (in.adcCrcEnforced ? 0x02 : 0)
+                               | (p ? 0x04 : 0)));
   put_u8 (b, 31, in.reinits);
   put_u16(b, 32, (uint16_t)(in.crcBad > 0xFFFFu ? 0xFFFFu : in.crcBad));
   // The zero in ADC counts, clamped: the worst-case offset is about +/-2000
@@ -455,7 +475,11 @@ inline void packConfig(const ConfigInputs &in, uint8_t *b) {
   // reading real current, not offset - and Calib refuses such a zero anyway.
   const int32_t zc = in.zeroCounts > 32767 ? 32767 : (in.zeroCounts < -32768 ? -32768 : in.zeroCounts);
   put_i16(b, 34, (int16_t)zc);
-  // 36-37 stay 0.
+  // 36-37 (0.34.0, B3.6): the current-offset tempco, int16 in 0.1 count/degC
+  // (calpol::itcWire: round(itc x 10), clamped). The measured itc is about 77
+  // counts/degC (11.0 mA/degC / 143.05 uA per count); Calib bounds it to
+  // +/-1000, inside the int16's +/-3276.7. THE LAST CONFIG SPARE BYTES.
+  put_i16(b, 36, p ? calpol::itcWire(in.itcCountsPerC) : (int16_t)0);
   seal(b, SIZE_CONFIG);
 }
 
