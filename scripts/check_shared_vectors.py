@@ -269,6 +269,13 @@ def check_app(root, app, canons, say):
             say(f"FAIL {p.name}: " + "; ".join(problems))
         else:
             say(f"ok   {p.name} {got[:12]}... (app JSON = Python rows = firmware header)")
+    # The loop above walks the app's files, so a vector the firmware carries or a suite declares but the app
+    # has lost would never be compared (B5.3 hand-off).
+    present = {p.name for p in shared.glob("*.json")}
+    for name in sorted(set(canons) | set(decl)):
+        if name not in present:
+            bad += 1
+            say(f"FAIL {name}: the firmware carries or declares it, but {shared} has no such file")
     return bad
 
 

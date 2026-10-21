@@ -1096,8 +1096,8 @@ static void pollEstimators() {
         // ⚠️ WHICH READINGS MAY MOVE THE COUNT (0.34.0, B2.6; src/OcvAnchor.h).
         // Every reading is published below. It anchors only with a measured
         // temperature, and a 65-minute result anchors only a counter that has no
-        // anchor yet: on 733a those read 17-186 mV high, and 4 of 9 ended at
-        // exactly 100 %.
+        // anchor yet: on 733a those read 17-186 mV high, and 5 of 9 ended at
+        // exactly 100 % (recounted from the log rows, app DATA_REVIEW).
         const est::OcvAnchorDecision d = est::ocvAnchorDecision(ocv.method, ocv.volts, g_temp_c, g_soc.anchored());
         if (d.anchor) {
           // The epoch only when the clock is trustworthy: it is what the age is
