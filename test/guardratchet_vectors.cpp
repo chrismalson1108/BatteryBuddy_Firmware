@@ -19,6 +19,9 @@
 #include "../src/CrankGate.h"
 #include "../src/Estimate.h"
 #include "../src/CalibPolicy.h"
+#include "../src/CurrentGuard.h"   // B4.7: the plausibility guard on the integrator
+#include "../src/CrankAnalysis.h"  // B4.7: the pre-trigger clip fraction
+#include "../src/CrankRecord.h"    // B4.7: the REST_8H stamp and its engine clock
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -90,13 +93,33 @@ int main() {
     {"calpol.kMinItcSpanC",        10.0,      "lower",      calpol::kMinItcSpanC,       ""},
     {"calpol.kMaxSelfCurrentA",    0.2,       "higher",     calpol::kMaxSelfCurrentA,   ""},
     {"calpol.kMinStampEpoch",      1577836800, "lower",     calpol::kMinStampEpoch,     ""},
+    {"iguard.kRailFrac",           0.95,      "higher",     iguard::kRailFrac,          "soc.guard.railFrac"},
+    {"iguard.kRFloorOhm",          0.001,     "lower",      iguard::kRFloorOhm,         "soc.guard.rFloorOhm"},
+    {"iguard.kOcvFloorV",          11.6,      "lower",      iguard::kOcvFloorV,         "soc.guard.ocvFloorV"},
+    {"iguard.kOcvCeilV",           13.1,      "higher",     iguard::kOcvCeilV,          "soc.guard.ocvCeilV"},
+    {"iguard.kNoiseA",             5.0,       "higher",     iguard::kNoiseA,            "soc.guard.noiseA"},
+    {"iguard.kBlankConversions",   8,         "lower",      iguard::kBlankConversions,  ""},
+    {"iguard.kRefusedFlagS",       1.0,       "higher",     iguard::kRefusedFlagS,      ""},
+    {"crank.kPreClipFrac",         0.97899437,"higher",     crank::kPreClipFrac,        ""},
+    {"crank.kSignFaultRun",        3,         "higher",     crank::kSignFaultRun,       ""},
+    {"crank.kSignFaultAmps",       300.0,     "higher",     crank::kSignFaultAmps,      ""},
+    {"crank.kRest8hS",             28800,     "lower",      crank::kRest8hS,            ""},
+    {"crank.kKeyOnS",              120,       "higher",     crank::kKeyOnS,             ""},
+    {"crank.kPersistLagS",         720,       "lower",      crank::kPersistLagS,        ""},
+    {"crank.kCaptureRev",          4,         "any-change", kCaptureRev,                ""},
   };
   // B3.6 (CalibPolicy.h): `zero measure` implies an itc only across >= 10 degC (a narrower span divides the
   // offset noise by less); `cal self` accepts at most 200 mA; calibratedAt is stamped only from 2020 on.
   // est.kSohReplaceBelow is mirrored by the app's SOH_REPLACE_BELOW (src/domain/sohEstimation.ts), which is
   // not in the app's guard lock, so the cross-repo check cannot compare it; lowering it lets a weaker battery
   // through without the replace advice.
-  const int kPinRows = 18;   // check_shared_vectors.py counts the rows it parsed against this too
+  // B4.7: the current guard (each mirrored by the app's CURRENT_GUARD; a higher rail fraction, ceiling or noise
+  // floor, or a lower 1 mOhm floor or 11.6 V floor, accepts more current the battery could not carry); fewer
+  // blanked conversions integrate the filter settling; a longer refused allowance hides holes in the count;
+  // a higher pre-trigger clip fraction flags fewer clipped inrushes; a longer or larger sign-fault run stays
+  // silent longer; a shorter 8 h, a longer key-on window or a shorter persistence lag claims more rested
+  // starts. The capture revision may only move in the commit that changes what a crank record measures.
+  const int kPinRows = 32;   // check_shared_vectors.py counts the rows it parsed against this too
   if ((int)(sizeof pins / sizeof pins[0]) != kPinRows) { fails++; std::printf("FAIL: pins[] has %d rows, kPinRows says %d\n", (int)(sizeof pins / sizeof pins[0]), kPinRows); }
   for (const Pin& p : pins) {
     if (std::strcmp(p.id, "crank.kMinCrankAmps") == 0) std::puts("\n-- CrankGate.h: is this a crank at all --------------------------------------------");

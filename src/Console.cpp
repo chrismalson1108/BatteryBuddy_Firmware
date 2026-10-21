@@ -496,6 +496,16 @@ void ConsoleClass::dispatch(char *line) {
         "(1-31 h, 32-62 = 31+4(n-31) h, 63 = older or unknown)");
     LOG("  last OCV", r.lastOcvVolts, "V at", r.lastOcvTempC, "C, method", r.ocvMethod,
         (r.flags & live::kRawOcvUnanchored) ? "- did NOT anchor" : "");
+    // 0.34.0 (B4.7): what the current guard kept out of the count, and the self-current it subtracts.
+    {
+      uint32_t c[5];
+      Sampler.guardCounts(c);
+      LOG("  current guard: refused since the anchor", r.guardRefusedAs, "As over", r.guardRefusedS, "s",
+          (r.flags & live::kRawCurrentRefused) ? "(CURRENT_REFUSED set)" : "");
+      LOG("  conversions since boot: accept", c[0], "pos-rail", c[1], "neg-rail", c[2],
+          "charge-implausible", c[3], "blanked", c[4]);
+      LOG("  self-current subtracted", r.selfCurrentA * 1000.0f, "mA (0 = not measured or not shown to bypass the shunt)");
+    }
     socstore::printStatus(Store.epochNow());
     return;
   }
@@ -541,7 +551,8 @@ void ConsoleClass::dispatch(char *line) {
     LOG("Fault mask:", Hex(Fault.mask()),
         " TempSense:", Fault.raised(FaultId::TempSense),
         " Ble:", Fault.raised(FaultId::Ble),
-        " Adc:", Fault.raised(FaultId::Adc));
+        " Adc:", Fault.raised(FaultId::Adc),
+        " CurrentSign:", Fault.raised(FaultId::CurrentSign));
     return;
   }
 
@@ -585,7 +596,7 @@ void ConsoleClass::help() const {
   LOG("crank dump <n> one crank's full waveform as CSV (n=0 is the newest)");
   LOG("ble            BLE name, service UUID and stream rate");
   LOG("store          LittleFS usage, cranks on flash, log rows");
-  LOG("soc            the counter's anchor (kind, age), saved state, gains_v1 backup");
+  LOG("soc            the counter's anchor (kind, age), guard refusals, saved state, gains_v1 backup");
   LOG("log csv        dump the slow log as CSV to paste into Excel");
   LOG("log every <s>  set the slow-log interval (0 = off)");
   LOG("scan           I2C bus scan");

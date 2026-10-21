@@ -24,7 +24,7 @@ constexpr float    kDeadbandV   = 0.05f;   // AdcSense's reprint threshold
 const char* const kRule = "----------------------------------------";
 
 // Indexed by FaultId, so a new id must arrive with a name.
-const char* const kFaultNames[] = { "temp sensor", "BLE", "ADC" };
+const char* const kFaultNames[] = { "temp sensor", "BLE", "ADC", "current sign?" };
 static_assert(sizeof(kFaultNames) / sizeof(kFaultNames[0]) ==
                   static_cast<size_t>(FaultId::Count),
               "every FaultId needs a name in kFaultNames");

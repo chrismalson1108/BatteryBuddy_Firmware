@@ -23,6 +23,9 @@ enum class FaultId : uint8_t {
                // poll() runs only while the Sampler is stopped (main.cpp). The sampler
                // path (sampleNoWait) never raises it for CRC-rejected or all-zero
                // frames, and if a reinit leaves the part offline nothing clears it.
+  CurrentSign, // 0.34.0 (B4.7): three crank records in a row rejected as current INTO the
+               // battery at more than 300 A (CrankGate.h SignWatch) - "current sign
+               // reversed?". Latched; cleared by the next record the crank gate keeps.
   Count
 };
 

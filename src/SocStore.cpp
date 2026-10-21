@@ -51,6 +51,12 @@ constexpr const char *kAncK    = "anc_k";     // u8 soc::AnchorKind of the ancho
 constexpr const char *kAncEp   = "anc_ep";    // u32 epoch of the anchor, 0 = clock not trusted then
 constexpr const char *kGver    = "gver";      // u8 gains-blob version; absent = 1
 constexpr const char *kGainsV1 = "gains_v1";  // blob, 8 floats: the v1 chg[4] then dsg[4] (C28)
+// 0.34.0 (B4.7). refs: the current guard's refusals since the anchor, blob of 2 doubles (As, s), part of
+// the snapshot (written before the magic, restored only with a restored anchor). eng_ep: when the engine
+// last ran (crank::EngineClock), u32 epoch already moved later by its clock residual, 0xFFFFFFFF = unknown;
+// independent of the snapshot's magic, like the Rin keys.
+constexpr const char *kRefs    = "refs";
+constexpr const char *kEngEp   = "eng_ep";
 
 constexpr uint32_t kMagicV1 = 0x534F4301;    // 'SOC\1'
 
@@ -82,6 +88,11 @@ bool rin_stored_finite_ = false;   // does NVS hold a finite r25 (see saveRin)
 bool rin_clear_pending_ = false;   // a cleared baseline was noted and not yet saved
 bool rin_dirty_ = false;
 uint32_t rin_try_ms_ = 0;
+
+// eng_ep, queued by noteEngineEpoch() and written by poll() once Store's flash hold lifts.
+uint32_t eng_ep_ = 0;
+bool     eng_dirty_ = false;
+uint32_t eng_try_ms_ = 0;
 
 bool saveRin() {
   // r25 last: it is what restore keys on, so a brownout part-way leaves the
@@ -129,6 +140,11 @@ void begin() {
   snap_.reboots = prefs.getUInt(kBoots, 0) + 1;
   prefs.putUInt(kBoots, snap_.reboots);
 
+  // eng_ep is independent of the snapshot too: a board with no SOC snapshot can still know when the engine
+  // last ran. Absent = 0 = unknown, so REST_8H stays clear until the engine runs again (B4.7).
+  eng_ep_ = prefs.isKey(kEngEp) ? prefs.getUInt(kEngEp, 0) : 0u;
+  snap_.engineEpoch = eng_ep_;
+
   // The Rin baseline is independent of the SOC snapshot's magic - see kRinR.
   // ⚠️ seq, epoch and the install date come back WITHOUT an r25 too. A
   // baseline recommission() cleared is "no baseline, but the last crank folded
@@ -172,6 +188,12 @@ void begin() {
     const uint8_t k = prefs.isKey(kAncK) ? prefs.getUChar(kAncK, 0) : 0;
     snap_.anchorKind  = k <= (uint8_t)soc::AnchorKind::Rested12h ? k : 0;
     snap_.anchorEpoch = prefs.isKey(kAncEp) ? prefs.getUInt(kAncEp, 0) : 0u;
+    // 0.34.0 (B4.7): the guard's refusals since that anchor. Absent or short = none recorded.
+    double r[2] = {0.0, 0.0};
+    if (prefs.isKey(kRefs) && prefs.getBytes(kRefs, r, sizeof(r)) == sizeof(r)) {
+      snap_.refusedAs = isfinite(r[0]) ? r[0] : 0.0;
+      snap_.refusedS  = (isfinite(r[1]) && r[1] > 0.0) ? r[1] : 0.0;
+    }
   }
   // Until this boot saves, the last save IS the restored one.
   last_save_epoch_ = snap_.savedAtEpoch;
@@ -310,6 +332,7 @@ bool applyTo(soc::Tracker &t, uint32_t nowEpoch) {
 
   // C8: restored, so the wire kind is 0 whatever anc_k says; anc_ep gives the age.
   t.restoreSoc(snap_.soc, (soc::AnchorKind)snap_.anchorKind, snap_.anchorEpoch);
+  t.restoreRefused(snap_.refusedAs, snap_.refusedS);   // the holes in the count since that anchor (B4.7)
   char v[96];
   snprintf(v, sizeof(v), "resumed at %.1f %%, saved %ld s ago (anchor %s, reported as restored)",
            snap_.soc, (long)age,
@@ -344,6 +367,10 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
   // 0.34.0: the anchor's provenance and the gains-blob version, before the magic.
   ok &= prefs.putUChar(kAncK, (uint8_t)t.anchorKind()) > 0;
   ok &= prefs.putUInt(kAncEp, t.anchored() ? t.anchorEpoch() : 0u) > 0;
+  {
+    const double r[2] = { t.refusedAs(), t.refusedSeconds() };   // 0.34.0 (B4.7)
+    ok &= prefs.putBytes(kRefs, r, sizeof(r)) == sizeof(r);
+  }
   if (gains_v2_) ok &= prefs.putUChar(kGver, kGainsVersion) > 0;
   if (ok) ok &= prefs.putUInt(kMagic, kMagicV1) > 0;
 
@@ -368,12 +395,25 @@ static void pollRin(uint32_t now) {
   if (saveRin()) { rin_dirty_ = false; rin_try_ms_ = 0; }
 }
 
+/** eng_ep on the same terms as the Rin baseline: once the flash hold lifts, retried at most once a minute. */
+static void pollEngine(uint32_t now) {
+  if (!eng_dirty_ || Store.flashHeld()) return;
+  if (eng_try_ms_ && (now - eng_try_ms_) < 60000u) return;
+  eng_try_ms_ = now;
+  if (prefs.putUInt(kEngEp, eng_ep_) > 0) { eng_dirty_ = false; eng_try_ms_ = 0; }
+  else LOG("SocStore: eng_ep save FAILED - REST_8H after a reboot will use the older value moved later");
+}
+
+void noteEngineEpoch(uint32_t epoch) { eng_ep_ = epoch; eng_dirty_ = true; eng_try_ms_ = 0; }
+uint32_t engineEpoch() { return snap_.engineEpoch; }
+
 void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   if (!open_) return;
   const uint32_t now = millis();
 
   // Ahead of the SOC guards below: the Rin baseline does not depend on the anchor.
   pollRin(now);
+  pollEngine(now);
 
   // WARNING: NEVER WRITE AN UNANCHORED STATE OVER AN ANCHORED SNAPSHOT.
   // On a fresh boot last_save_ms_ is 0 and last_saved_soc_ is NAN, so BOTH
@@ -448,6 +488,7 @@ bool clear() {
   static const char *const kClearKeys[] = {
     kMagic, kSoc, kAnch, kChg, kDsg, kTripC, kTripD, kAt, kAncK, kAncEp, kGver, kBoots,
     kRinR, kRinSeq, kRinAt, kRinCca, kRinJump, kRinInst,
+    kRefs, kEngEp,   // 0.34.0 (B4.7)
   };
   bool ok = true;
   for (const char *k : kClearKeys) {
@@ -466,6 +507,7 @@ bool clear() {
   rin_clear_pending_ = false;
   rin_dirty_ = false;
   rin_try_ms_ = 0;
+  eng_ep_ = 0; eng_dirty_ = false; eng_try_ms_ = 0;
   last_saved_soc_ = NAN;
   last_save_epoch_ = 0;
   last_saved_anchor_gen_ = 0;
@@ -488,8 +530,11 @@ void printStatus(uint32_t nowEpoch) {
         : "");
     LOG("  restored anchor kind", snap_.anchorKind, "(0 none, 1 65-min, 2 12h) at epoch",
         snap_.anchorEpoch, "- reported on the wire as restored");
+    LOG("  restored guard refusals since that anchor", snap_.refusedAs, "As over", snap_.refusedS, "s");
   }
   if (!open_) return;
+  LOG("  engine last ran (eng_ep, NVS)", eng_ep_, eng_dirty_ ? "(newer value queued)" : "",
+      "- 0 = none, 4294967295 = unknown; either way REST_8H clear until the engine runs on a synced clock");
   // C28: the learned v1 gains this firmware set aside, kept for ever.
   float b[8];
   const size_t n = prefs.isKey(kGainsV1) ? prefs.getBytes(kGainsV1, b, sizeof(b)) : 0;

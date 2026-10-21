@@ -40,7 +40,8 @@ def copy_fw(tmp):
 code, out = run([])
 if code != 0:
     fails.append(f"firmware self-check failed on the committed tree:\n{out}")
-for name in ("ocvStretchVerdicts_733a.json", "ocvWindowVectors.json", "crankRVectors.json", "tempStuckVectors.json"):
+for name in ("ocvStretchVerdicts_733a.json", "ocvWindowVectors.json", "crankRVectors.json", "tempStuckVectors.json",
+             "crankGateVectors.json"):
     if f": {name} " not in out:
         fails.append(f"no suite declared {name}:\n{out}")
 

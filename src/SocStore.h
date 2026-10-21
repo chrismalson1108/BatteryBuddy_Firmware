@@ -79,6 +79,11 @@ struct Snapshot {
   double   tripDsg = 0.0;
   uint32_t savedAtEpoch = 0;
   uint32_t reboots = 0;        // how many times this board has come up
+  /** 0.34.0 (B4.7), key refs: the current guard's refusals since the anchor (As, non-blanked s). */
+  double   refusedAs = 0.0;
+  double   refusedS = 0.0;
+  /** 0.34.0 (B4.7), key eng_ep: when the engine last ran, as saved (0 = no key, 0xFFFFFFFF = unknown). Not part of the magic. */
+  uint32_t engineEpoch = 0;
 };
 
 /* ---- the gains-blob version (0.34.0, decision D8, plan SOC-4) ------------ *
@@ -182,6 +187,17 @@ const rintrend::Baseline& rinBaseline();
  * pass): nothing against the wear budget above.
  */
 void noteRinBaseline(const rintrend::Baseline &b);
+
+/**
+ * When the engine last ran (crank::EngineClock, B4.7 REST_8H), for the next boot. ⚠️ QUEUED, NOT
+ * WRITTEN, like the Rin baseline: poll() writes it once Store.flashHeld() releases. main.cpp queues it at
+ * the end of each engine episode and at most every 10 minutes during one (crank::kPersistEveryS), so a
+ * reboot loses at most that much - and EngineClock::restore moves the saved value later by that lag.
+ * crank::kEngineUnknown (0xFFFFFFFF) = unknown (activity seen on an unsynced clock).
+ */
+void noteEngineEpoch(uint32_t epoch);
+/** The eng_ep NVS held at boot (0 = no key, crank::kEngineUnknown = recorded as unknown). */
+uint32_t engineEpoch();
 
 /**
  * Forget everything. `cal reset`-style, for the bench.

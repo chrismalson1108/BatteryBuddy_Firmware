@@ -41,6 +41,7 @@
 #include "Ota.h"
 #include "Clock.h"
 #include "Estimate.h"
+#include "CurrentGuard.h"     // the SOC counter's plausibility guard: the fallback conversion is judged too (B4.7)
 #include "Soc.h"
 #include "SocStore.h"
 #include "RinTrend.h"         // a sharp Rin rise between cranks (audit item 17)
@@ -211,6 +212,14 @@ static ocvw::Method    g_last_ocv_method = ocvw::Method::None;
 // and restore this flag WITH it (its snapshot lists "unanchored"), or a reading
 // refused before the reboot would read as anchored after it.
 static bool            g_ocv_unanchored = false;
+// 0.34.0 (B4.7, SOH-4/TEM-8, amendment C16): when the engine last ran, for the
+// crank records' REST_8H. Fed every estimator pass - Cranking, Charging and
+// RunningNotCharging (the ENGINE_RUNNING telemetry states), any |I| of 5 A or
+// more (the app's RESTART_AMPS: a smart-alternator car at 12.8-13.0 V never
+// classifies as Charging, but it moves current), and every finished crank.
+// Restored from NVS eng_ep at boot; published to the sampler each pass.
+static crank::EngineClock g_engine;
+static constexpr float  kEngineEvidenceAmps = 5.0f;
 
 /**
  * Is the wall clock good enough to count an anchor's age from (and, with the
@@ -546,6 +555,18 @@ void setup() {
   // that was perfectly good ten minutes ago.
   socstore::begin();
   socstore::applyTo(g_soc, Store.epochNow());
+  // REST_8H's engine reference across the reboot: NVS eng_ep, or the newest
+  // crank on flash when that is later (a reboot inside the flash hold after a
+  // start can beat the eng_ep write) - each moved later by the persistence lag.
+  // Neither: unknown, REST_8H clear until the engine runs again.
+  {
+    CrankMeta m{};
+    const uint32_t saved = socstore::engineEpoch();
+    const uint32_t crankEp = Store.loadCrankMeta(0, &m) ? m.epoch_s : 0u;
+    // An explicit unknown (activity on an unsynced clock) is never replaced by an older crank.
+    g_engine.restore(saved == crank::kEngineUnknown ? saved : (saved > crankEp ? saved : crankEp));
+    Sampler.setRestReference(g_engine.refForCrankNow(Store.epochNow()));
+  }
   LOG.section("Bluetooth");
   BLE.begin();   // name and UUIDs come from the app contract, not from us
 
@@ -757,7 +778,7 @@ static void pollEstimators() {
   const uint32_t now = millis();
   if (!g_last_estimate_ms) {
     g_last_estimate_ms = g_window_started_ms = now;
-    Sampler.chargeInterval(nullptr, nullptr);   // boot-time charge belongs to no pass
+    Sampler.chargeInterval(nullptr, nullptr, nullptr, nullptr);   // boot-time charge belongs to no pass
     return;
   }
   const float dt = (now - g_last_estimate_ms) / 1000.0f;
@@ -833,9 +854,46 @@ static void pollEstimators() {
     // ⚠️ THE FULL-RATE MEAN OVER THIS PASS, NOT a.amps (audit item 18). a.amps
     // is one 256 us conversion; the sampler integrated every conversion since
     // the last pass into its own accumulator. See soc::intervalAmps.
-    double passAs = 0.0, passSeconds = 0.0;
-    Sampler.chargeInterval(&passAs, &passSeconds);
-    g_soc.sample(soc::intervalAmps(passAs, passSeconds, a.amps), g_temp_c, dt);
+    //
+    // ⚠️ AND ONLY WHAT THE CURRENT GUARD ACCEPTED (0.34.0, B4.7, SOC-2). The
+    // refused amp-seconds are never counted, and their time is not filled:
+    // soc::passCharge scales the pass's dt to the accepted fraction, and a pass
+    // with only refused current calls no sample() at all. The refusal is noted
+    // instead (minus the blanked conversions after a start), and RawState byte 2
+    // bit 6 says so while more than 1 s has been refused since the anchor. The
+    // park accumulators and the trip sums are inside sample(), so they get the
+    // same filtered amps. The 10-18 ground test (+1,200 A for 21-24 s) added
+    // +11.9 points of charge that never flowed; it adds nothing now.
+    double passAs = 0.0, passSeconds = 0.0, refusedAs = 0.0, refusedS = 0.0;
+    Sampler.chargeInterval(&passAs, &passSeconds, &refusedAs, &refusedS);
+    double blankedAs = 0.0, blankedS = 0.0;
+    Sampler.lastBlanked(&blankedAs, &blankedS);
+    if (refusedS > 0.0) g_soc.noteRefused(refusedAs - blankedAs, refusedS - blankedS);
+    // SOC-5: the board's own draw is subtracted only once it is measured AND the
+    // P7 path test recorded that it bypasses the shunt (Calib selfCurrentSet,
+    // amendment C15). Otherwise 0, and the band carries it (app bands.ts).
+    g_soc.setSelfCurrent(Calib.selfCurrentSet() ? Calib.selfCurrentA() : 0.0f);
+    {
+      const float fs = iguard::fullScaleAmps(Calib.shuntOhms());
+      const bool fallbackOk = iguard::currentVerdict(a.volts, a.amps, fs) == iguard::IVerdict::Accept;
+      const soc::PassCharge pc = soc::passCharge(passAs, passSeconds, refusedS, a.amps, fallbackOk, dt);
+      if (pc.integrate) g_soc.sample(pc.amps, g_temp_c, pc.dt);
+    }
+
+    // REST_8H's engine clock (C16): ENGINE_RUNNING states or 5 A either way this
+    // pass (refused current included - more evidence can only make REST_8H
+    // rarer). Stamps move later by the clock residual; activity on an unsynced
+    // clock makes the reference unknown. Queued for NVS at each episode's end
+    // and every 10 min during one; the sampler latches the reference at a trigger.
+    {
+      const float allA = soc::intervalAmps(passAs + refusedAs, passSeconds + refusedS, a.amps);
+      const bool engine = (car::telemetryFlags(st) & car::kTfEngineRunning) != 0
+                          || fabsf(allA) >= kEngineEvidenceAmps;
+      const uint32_t ep = Store.epochNow();
+      g_engine.note(engine, ep, soc::clockAllowanceReadS(clk::secondsSinceSync()));
+      if (g_engine.dirty) { socstore::noteEngineEpoch(g_engine.persistValue()); g_engine.markQueued(ep); }
+      Sampler.setRestReference(g_engine.refForCrankNow(ep));
+    }
 
     // The CDR reports SOC every minute; the window close is what applies it.
     if (now - g_window_started_ms >= 60000u) {
@@ -1046,6 +1104,10 @@ static void pollEstimators() {
     if (socstore::rinBaseline().jumped) rs.flags |= live::kRawRinJump;   // audit item 17
     if (TempSense.stuck()) rs.flags |= live::kRawTempStuck;   // 0.33.0: why the temperature is null
     if (g_ocv_unanchored) rs.flags |= live::kRawOcvUnanchored; // 0.34.0: lastOcv* did not anchor
+    if (g_soc.currentRefused()) rs.flags |= live::kRawCurrentRefused; // 0.34.0 (B4.7): > 1 s refused since the anchor
+    rs.guardRefusedAs = (float)g_soc.refusedAs();        // console only, not on the wire
+    rs.guardRefusedS  = (float)g_soc.refusedSeconds();
+    rs.selfCurrentA   = g_soc.selfCurrent();
     rs.tripChgAs = (float)g_soc.tripChargeAs();
     rs.tripDsgAs = (float)g_soc.tripDischargeAs();
     rs.parkAs           = (float)g_soc.parkAs();
@@ -1122,6 +1184,11 @@ static void pollEstimators() {
     if (Sampler.takeFinishedCrank(&m) && m.seq > g_last_soh_seq) {
       g_last_soh_seq = m.seq;
       evaluateCrankForSoh(m);
+      // C16: a crank's end is engine evidence (the sampler also keeps it for a
+      // re-crank before this pass sees it).
+      const uint32_t ep = Store.epochNow();
+      g_engine.note(true, ep, soc::clockAllowanceReadS(clk::secondsSinceSync()));
+      if (g_engine.dirty) { socstore::noteEngineEpoch(g_engine.persistValue()); g_engine.markQueued(ep); }
     }
   }
 

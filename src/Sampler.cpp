@@ -5,11 +5,16 @@
 #include <math.h>
 #include <string.h>
 #include <Log.h>
+#include <Fault.h>
 #include <esp_task_wdt.h>
 
 #include "AdcSense.h"
+#include "Calib.h"          // the shunt that sets the current channel's full scale (CurrentGuard.h)
+#include "Clock.h"          // REST_8H needs a synced clock and its residual (crank::rest8h)
 #include "CrankAnalysis.h"
 #include "CrankGate.h"
+#include "CurrentGuard.h"   // which conversions the SOC counter may integrate (0.34.0, B4.7)
+#include "Soc.h"            // soc::clockAllowanceS / clockAllowanceReadS
 #include "CrashReport.h"   // the sampler's feed stamp and phase crumbs for the watchdog ISR
 #include "TempSense.h"
 #include "Store.h"
@@ -36,7 +41,18 @@ volatile uint32_t g_n_t = 0;
 volatile double g_net_as = 0.0;          // amp-seconds
 // The SOC counter's full-rate accumulator, drained by chargeInterval(). See
 // Sampler.h: separate from g_net_as so neither consumer steals the other's.
-volatile double g_soc_as = 0.0, g_soc_s = 0.0;
+// ⚠️ 0.34.0 (B4.7, SOC-2): ONLY CONVERSIONS THE CURRENT GUARD ACCEPTS. g_guard
+// holds the accepted amp-seconds and seconds (the old g_soc_as / g_soc_s), the
+// refused ones beside them (blanked included, and the blanked part apart), and
+// lifetime counts per verdict. Touched under g_mux, except blankLeft, which only
+// this task reads or writes. g_net_as still integrates every conversion: it is
+// the cumulative figure the console and telemetry show, not the SOC count.
+iguard::Accumulator g_guard;
+// Set by start() (any task), consumed by samplerTask: the first conversions
+// after a start are blanked (CurrentGuard.h kBlankConversions).
+volatile bool g_blank_request = true;
+// The blanked part of the last chargeInterval(), handed out by lastBlanked().
+double g_last_blanked_as = 0.0, g_last_blanked_s = 0.0;
 volatile uint32_t g_samples = 0, g_dropped = 0;
 
 // ---- crank capture ---------------------------------------------------------
@@ -156,12 +172,23 @@ constexpr uint32_t kRestSettleMs = 10000;
 constexpr uint32_t kMaxCrankMs = 30000;
 uint32_t g_crank_len_ms = 0;   // running length of the crank in progress
 
-// Full scale for the ADC's signed 24-bit output. A reading pinned at the rail
-// is a lower bound on the real current, not a measurement of it, and dV/dI
-// computed from a clipped peak understates the internal resistance - which
-// makes a tired battery look healthy, the one direction that matters.
-constexpr int32_t kAdcClipCounts = 8380000;
+// Full scale for the ADC's signed 24-bit output (crank::kAdcClipCounts, now in
+// CrankAnalysis.h so the host can see it). A reading pinned at the rail is a
+// lower bound on the real current, not a measurement of it. ⚠️ A CLIPPED |I|
+// UNDERSTATES dI, SO dV/dI READS HIGH (pessimistic) - this comment used to say
+// the opposite. It is still refused, because the current is a bound, not a
+// measurement: a resistance computed from a bound is not a resistance.
 bool g_clipped_this_crank = false;
+// ⚠️ REST_8H (0.34.0, B4.7 SOH-4/TEM-8, amendment C16). The engine-run
+// reference main.cpp publishes every pass (crank::EngineClock::refForCrankNow:
+// the latest engine evidence, the previous run's end while the current one is
+// the start itself), the end of the last record this task kept, and the
+// reference latched at the trigger - all epochs, 0 = unknown.
+volatile uint32_t g_engine_ref = 0;
+uint32_t g_last_crank_end = 0;
+uint32_t g_rest_ref_at_trigger = 0;
+// Three ChargeNotDraw records in a row above 300 A latch FaultId::CurrentSign.
+crank::SignWatch g_sign_watch;
 // Conversions this crank never saw - see CrankMeta::lost_samples. Counted from
 // the gap between consecutive conversions that did arrive, so it sees every
 // way of losing one: a DRDY the task was too late for (the notification
@@ -269,6 +296,15 @@ void finishCrank() {
   // was even real. Tightening the trigger instead would lose genuine weak-
   // battery cranks, which are the ones that matter most.
   const crank::Reject why = crank::gate(g_live.i_at_vmin, g_live.v_rest, g_live.v_min);
+  // A board whose current sense reads backwards would stop recording starts
+  // in silence: three ChargeNotDraw in a row above 300 A latch a Fault, and
+  // only a kept record clears it (CrankGate.h SignWatch).
+  Fault.set(FaultId::CurrentSign, g_sign_watch.note(why, g_live.i_at_vmin));
+  if (why == crank::Reject::ChargeNotDraw) {
+    LOG("CRANK REJECTED: current into battery - Idip", g_live.i_at_vmin, "A (a start draws; + is charge)",
+        " Vrest", g_live.v_rest, "Vmin", g_live.v_min);
+    return;
+  }
   if (why != crank::Reject::None) {
     LOG("CRANK rejected:", crank::rejectName(why),
         " Vrest", g_live.v_rest, "Vmin", g_live.v_min,
@@ -387,6 +423,24 @@ void finishCrank() {
     g_live.flags |= kCflagTempValid;
   }
 
+  // ⚠️ THE 0.34.0 STAMPS, LAST, SO NOTHING ABOVE CAN OVERWRITE THEM (plan 4.1,
+  // B4.7). Bits 7-15 of the flags: REST_8H, the capture revision and the
+  // lost-sample class (CrankRecord.h). REST_8H needs a synced clock, a known
+  // engine-run reference (latched at the trigger: the latest evidence before
+  // this start, and the end of the last record kept) and 8 h between them
+  // after the clock's residual since the last sync is taken off. Unknown is
+  // clear, never set: the app reads a set bit as a rested start.
+  {
+    const uint32_t sinceSync = clk::secondsSinceSync();
+    const bool r8 = crank::rest8h(g_live.epoch_s, g_rest_ref_at_trigger,
+                                  clk::confidence() != clk::Confidence::Never,
+                                  soc::clockAllowanceS(sinceSync));
+    g_live.flags = stampFlags(g_live.flags, r8, kCaptureRev, g_live.lost_samples);
+    // This record is now engine evidence for the next one (a re-crank seconds
+    // later is a restart), moved later by the clock residual like every stamp.
+    g_last_crank_end = g_live.epoch_s ? g_live.epoch_s + soc::clockAllowanceReadS(sinceSync) : 0u;
+  }
+
   // Flash FIRST, RAM second. A deep crank can brown the board out moments
   // after the event, and the record of it is exactly what must not be lost to
   // the thing it recorded.
@@ -455,12 +509,18 @@ static void samplerTask(void *) {
     if (!g_want_run) continue;
 
     crash::samplerPhase(crash::SP_Sample);
-    if (!AdcSense.sampleNoWait()) { ++g_dropped; continue; }
+    // A refused frame - a CRC failure, or the sampler-path reinit, which
+    // returns false - restarts the guard's blanking: the conversions after a
+    // reinit are the filter settling, not current (CurrentGuard.h).
+    if (!AdcSense.sampleNoWait()) { ++g_dropped; g_guard.restartBlanking(); continue; }
     crash::samplerPhase(crash::SP_Accumulate);
+    if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(); }
 
     const float v = AdcSense.volts();
     const float a = AdcSense.amps();
-    if (!isfinite(v) || !isfinite(a)) { ++g_dropped; continue; }
+    if (!isfinite(v) || !isfinite(a)) { ++g_dropped; g_guard.restartBlanking(); continue; }
+    // Full scale follows the calibrated shunt (1200 A at 100 uOhm).
+    const float fs = iguard::fullScaleAmps(Calib.shuntOhms());
 
     const uint32_t now_us = micros();
     static uint32_t last_us = 0;
@@ -479,11 +539,16 @@ static void samplerTask(void *) {
     // one. A dropped frame or a stalled task makes the two differ, and a
     // counter that assumes a fixed period silently under-reports charge
     // whenever the system is busy - which is exactly when current is largest.
-    if (dt_us > 0 && dt_us < 100000u) {
-      const double dt_s = dt_us * 1e-6;
-      g_net_as += (double)a * dt_s;
-      g_soc_as += (double)a * dt_s;
-      g_soc_s  += dt_s;
+    // ⚠️ THE SOC COUNTER TAKES ONLY WHAT THE CURRENT GUARD ACCEPTS (0.34.0,
+    // B4.7). A rail, a negative rail with no voltage collapse, a charge the
+    // battery could not accept, or a conversion still inside the blanking goes
+    // to the refused side WITH ITS SECONDS, so main.cpp neither counts it nor
+    // fills its time with the accepted mean. g_net_as is unchanged.
+    {
+      const bool usable = dt_us > 0 && dt_us < 100000u;
+      const double dt_s = usable ? dt_us * 1e-6 : 0.0;
+      if (usable) g_net_as += (double)a * dt_s;
+      g_guard.add(v, a, fs, dt_s);
     }
     ++g_samples;
     portEXIT_CRITICAL(&g_mux);
@@ -582,28 +647,26 @@ static void samplerTask(void *) {
         // be in the history that seedFromPreRing just copied in. Initialising
         // from the trigger sample alone reported the voltage at the moment we
         // noticed as the minimum of an event that had been under way for a
-        // tenth of a second.
-        for (uint16_t k = 0; k < g_pre_points; ++k) {
-          const float pv = g_live.wave[k].v_mv / 1000.0f;
-          const float pa = g_live.wave[k].i_da / 10.0f;
-          // ⚠️ MULTIPLY FIRST, THEN DIVIDE. `(k - pre) * (bucketUs()/1000)` is
-          // integer division on a 256 us bucket, so the scale factor was 0 and
-          // EVERY pre-trigger timestamp came out as 0 ms. On the first real
-          // crank recorded with this buffer, t_vmin and t_ipeak both reported
-          // 0 - which reads as "the minimum was at the trigger" and is the one
-          // thing the pre-trigger history exists to disprove.
-          const int32_t pt = (int32_t)(((int64_t)k - (int64_t)g_pre_points) *
-                                       (int64_t)bucketUs() / 1000);
-          if (pv < g_live.v_min) {
-            g_live.v_min = pv; g_live.i_at_vmin = pa; g_live.t_vmin_ms = pt;
-          }
-          if (pv > g_live.v_max)  g_live.v_max = pv;
-          if (pa < g_live.i_peak) { g_live.i_peak = pa; g_live.t_ipeak_ms = pt; }
-          if (pa > g_live.i_max)    g_live.i_max = pa;
+        // tenth of a second. (crank::scanPreTrigger multiplies before it
+        // divides: `(k - pre) * (bucketUs()/1000)` was integer division on a
+        // 256 us bucket and stamped every pre-trigger time 0 ms.)
+        //
+        // ⚠️ THE CLIP FLAG IS CLEARED BEFORE THE SCAN, NOT AFTER IT (0.34.0,
+        // B4.7 SOH-2). It was reset here, after the loop - and the peak draw of
+        // a real start is in this history, so a clipped inrush could never be
+        // flagged. The scan now judges each stored point against 0.98 of the
+        // clip in amps (the history is buckets, not raw counts).
+        g_clipped_this_crank = false;
+        crank::scanPreTrigger(g_live.wave, g_pre_points, bucketUs(),
+                              crank::kPreClipFrac * fs, &g_live, &g_clipped_this_crank);
+        // REST_8H's reference, latched NOW: main.cpp moves its own on to this
+        // start within a pass or two, and the start is not a rest before itself.
+        {
+          const uint32_t ref = g_engine_ref;
+          g_rest_ref_at_trigger = (ref == 0u) ? 0u : (g_last_crank_end > ref ? g_last_crank_end : ref);
         }
         g_live.temp_c = NAN;
         g_live.r_int  = NAN;
-        g_clipped_this_crank = false;
         // Every loss inside the history just copied into the record, plus the
         // trigger pass's own gap - see PreLossRing.
         g_lost_this_crank = g_pre_loss.seed(g_pre_points);
@@ -665,7 +728,7 @@ static void samplerTask(void *) {
       // event rather than the worst one the battery has had.
       if (g_live.sample_count < 65535) ++g_live.sample_count;
       const int32_t raw_i = AdcSense.rawCurrentCounts();
-      if (raw_i >= kAdcClipCounts || raw_i <= -kAdcClipCounts)
+      if (raw_i >= crank::kAdcClipCounts || raw_i <= -crank::kAdcClipCounts)
         g_clipped_this_crank = true;
 
       const uint32_t ms = millis();
@@ -819,6 +882,7 @@ void SamplerClass::start() {
   // changes nothing, so this is safe to call unconditionally.
   if (g_task) esp_task_wdt_add(g_task);
   crash::samplerSubscribed(true);
+  g_blank_request = true;   // the first conversions after a start are the filter settling (CurrentGuard.h)
   g_want_run = true;
   running_   = true;
 }
@@ -852,14 +916,32 @@ void SamplerClass::intervalMean(float *volts, float *amps, uint32_t *n) {
   if (amps)  *amps  = c ? (float)(si / c) : g_amps;
 }
 
-void SamplerClass::chargeInterval(double *amp_seconds, double *seconds) {
+void SamplerClass::chargeInterval(double *amp_seconds, double *seconds,
+                                  double *refused_as, double *refused_s) {
   portENTER_CRITICAL(&g_mux);
-  const double as = g_soc_as, sec = g_soc_s;
-  g_soc_as = 0.0; g_soc_s = 0.0;
+  const double as = g_guard.acceptedAs, sec = g_guard.acceptedS;
+  const double ras = g_guard.refusedAs, rs = g_guard.refusedS;
+  g_last_blanked_as = g_guard.blankedAs; g_last_blanked_s = g_guard.blankedS;
+  g_guard.drain();
   portEXIT_CRITICAL(&g_mux);
   if (amp_seconds) *amp_seconds = as;
   if (seconds)     *seconds     = sec;
+  if (refused_as)  *refused_as  = ras;
+  if (refused_s)   *refused_s   = rs;
 }
+
+void SamplerClass::lastBlanked(double *amp_seconds, double *seconds) const {
+  if (amp_seconds) *amp_seconds = g_last_blanked_as;
+  if (seconds)     *seconds     = g_last_blanked_s;
+}
+
+void SamplerClass::guardCounts(uint32_t out[5]) const {
+  portENTER_CRITICAL(&g_mux);
+  for (int i = 0; i < 5; ++i) out[i] = g_guard.counts[i];
+  portEXIT_CRITICAL(&g_mux);
+}
+
+void SamplerClass::setRestReference(uint32_t epoch) { g_engine_ref = epoch; }
 
 float SamplerClass::deepestDipV() const { return g_deepest_dip; }
 float SamplerClass::restVolts()   const { return g_v_rest; }

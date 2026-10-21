@@ -61,6 +61,29 @@ static std::vector<WaveformPoint> synth(uint32_t bucketUs, uint16_t pre,
   return w;
 }
 
+// test/fixtures/crank_<dev>_<seq>.csv: a stored waveform (t_us, mv, da), as currentguard_vectors.cpp reads it.
+static std::vector<WaveformPoint> loadWave(const char* name, uint16_t* pre) {
+  std::vector<WaveformPoint> w;
+  *pre = 0;
+  const std::string paths[] = { std::string("test/fixtures/") + name, std::string("../test/fixtures/") + name };
+  for (const std::string& p : paths) {
+    FILE* f = std::fopen(p.c_str(), "r");
+    if (!f) continue;
+    char line[256];
+    while (std::fgets(line, sizeof line, f)) {
+      if (line[0] == '#' || line[0] == 't') continue;
+      int t, mv, da;
+      if (std::sscanf(line, "%d,%d,%d", &t, &mv, &da) != 3) continue;
+      WaveformPoint q; q.v_mv = (uint16_t)mv; q.i_da = (int16_t)da;
+      w.push_back(q);
+      if (t < 0) ++*pre;
+    }
+    std::fclose(f);
+    break;
+  }
+  return w;
+}
+
 int main() {
   float r = NAN;
   uint16_t used = 0;
@@ -240,6 +263,63 @@ int main() {
       near("#61: dipResistance(stored rest, pre-crank current) vs stored r_int (uOhm)", r * 1e6, (double)p61->rint, 1.0);
       near("#61: ...which is not the app's zero-referenced R: the term is 0.20 %",
            (double)p61->rint / 1e6 / (((p61->vr - p61->vm) / 1e6) / (-p61->ima / 1000.0)) - 1.0, 0.00195, 0.0002);
+    }
+  }
+
+  std::printf("\n--- 0.34.0 (B4.7 SOH-2): the pre-trigger scan flags a clipped inrush -------------------\n");
+  {
+    const float clip100 = crank::kPreClipFrac * 1200.0f;   // 100 uOhm: 1,174.8 A
+    near("kPreClipFrac x 1200 A = 0.98 x the clip (1,174.79 A)", clip100, 0.98 * 8380000.0 / 8388608.0 * 1200.0, 1e-3);
+    // The extremes the scan returns are the ones the inline loop computed: same record, same answers.
+    std::vector<WaveformPoint> w = synth(256, 977, 400.0);
+    CrankMeta m{}; m.v_min = m.v_max = 12.69f; m.i_peak = m.i_max = m.i_at_vmin = -0.2f;
+    bool clipped = false;
+    crank::scanPreTrigger(w.data(), 977, 256, clip100, &m, &clipped);
+    yes("a flat -0.2 A pre-ring is not clipped", clipped, false);
+    // A synthetic -1,190 A bucket in the pre-ring (a diesel's inrush, past 0.98 of the clip).
+    w[970] = pt(7.9, -1190.0);
+    m = CrankMeta{}; m.v_min = m.v_max = 12.69f; m.i_peak = m.i_max = m.i_at_vmin = -0.2f; clipped = false;
+    crank::scanPreTrigger(w.data(), 977, 256, clip100, &m, &clipped);
+    yes("a -1190 A pre-ring bucket is flagged clipped", clipped, true);
+    near("...and it is the minimum: v_min 7.9 V", m.v_min, 7.9, 1e-3);
+    near("...with its own current: i_at_vmin -1190 A", m.i_at_vmin, -1190.0, 1e-3);
+    near("...stamped at (970 - 977) x 256 us = -1 ms (multiply first)", m.t_vmin_ms, -1, 0);
+    // A positive rail (the ground test's sign) is a clip too.
+    w[970] = pt(12.6, 1200.0);
+    clipped = false;
+    crank::scanPreTrigger(w.data(), 977, 256, clip100, &m, &clipped);
+    yes("a +1200 A pre-ring bucket is flagged too (|I|)", clipped, true);
+    // The scan only ever SETS the flag: the caller clears it before.
+    clipped = true;
+    w[970] = pt(12.69, -0.2);
+    crank::scanPreTrigger(w.data(), 977, 256, clip100, &m, &clipped);
+    yes("the scan never clears a flag (the caller resets it first)", clipped, true);
+    // At a 50 uOhm shunt the clip is twice as far: -1,190 A is not clipped there.
+    w[970] = pt(7.9, -1190.0); clipped = false;
+    crank::scanPreTrigger(w.data(), 977, 256, crank::kPreClipFrac * 2400.0f, &m, &clipped);
+    yes("-1190 A at a 50 uOhm shunt (clip 2,349.6 A) is not clipped", clipped, false);
+
+    // Real records (IN-SAMPLE REGRESSION PINS): none of the real starts' pre-trigger history reaches the
+    // threshold. #1's profile peaks at -873.8 A; over all 89 real 733a starts the largest pre-trigger draw is
+    // 902.2 A (#11) - 0 of 89 flagged (computed over the raw pull in the B4.7 notes).
+    struct R { const char* file; const char* label; bool want; };
+    const R recs[] = {
+      {"crank_733a_1.csv",  "733a #1 (-873.8 A)",           false},
+      {"crank_733a_75.csv", "733a #75",                     false},
+      {"crank_7402_4.csv",  "7402 #4 (-599.3 A)",           false},
+      {"crank_7402_9.csv",  "7402 #9 (-570.4 A)",           false},
+      {"crank_733a_79.csv", "733a #79 (the +1200 A rail)",  true},
+    };
+    for (const R& r : recs) {
+      uint16_t pre = 0;
+      const std::vector<WaveformPoint> rw = loadWave(r.file, &pre);
+      if (rw.empty()) { yes(r.file, false, true); continue; }
+      CrankMeta rm{}; rm.v_min = rm.v_max = 99.0f; rm.i_peak = 9999.0f; rm.i_max = -9999.0f;
+      bool c = false;
+      crank::scanPreTrigger(rw.data(), pre, 256, clip100, &rm, &c);
+      char what[96];
+      std::snprintf(what, sizeof what, "%s: pre-trigger clip flag", r.label);
+      yes(what, c, r.want);
     }
   }
 

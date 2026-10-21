@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cmath>
 #include <cstddef>
+#include <string>
 
 static int fails = 0;
 static const char* name(crank::Reject r) { return crank::rejectName(r); }
@@ -72,12 +73,169 @@ int main() {
   std::printf("\n--- the boundaries, exactly where finishCrank has always put them ---\n");
   is("draw 49.9 A  -> rejected",                 gate(-49.9f, 12.4f, 8.0f), Reject::NoStarter);
   is("draw 50.0 A  -> kept (|i| < 50 rejects)",  gate(-50.0f, 12.4f, 8.0f), Reject::None);
-  is("draw +49.9 A -> rejected (magnitude)",     gate( 49.9f, 12.4f, 8.0f), Reject::NoStarter);
-  is("draw +50.0 A -> kept (magnitude)",         gate( 50.0f, 12.4f, 8.0f), Reject::None);
+  is("draw +49.9 A -> rejected, no starter",     gate( 49.9f, 12.4f, 8.0f), Reject::NoStarter);
+  // ⚠️ CHANGED DELIBERATELY IN 0.34.0 (plan B4.7 SOH-1). This vector read "+50.0 A -> kept (magnitude)": the
+  // gate was sign-blind, and that is how the 10-18 ground test's +1,200 A rail was stored as #79-84. A
+  // current INTO the battery is not a start.
+  is("draw +50.0 A -> current into battery (0.34.0; was kept)", gate( 50.0f, 12.4f, 8.0f), Reject::ChargeNotDraw);
   is("rest 13.00 V -> kept (> 13.0 rejects)",    gate(-600.0f, 13.00f, 8.0f), Reject::None);
   is("rest 13.01 V -> engine was running",       gate(-600.0f, 13.01f, 8.0f), Reject::EngineRunning);
   is("v_min 3.99 V -> impossible",               gate(-600.0f, 12.4f, 3.99f), Reject::ImpossibleVmin);
   is("v_min 4.00 V -> kept (< 4.0 rejects)",     gate(-600.0f, 12.4f, 4.00f), Reject::None);
+
+  std::printf("\n--- 0.34.0: current into the battery is not a start (SOH-1) ---\n");
+  // (i_at_vmin, v_rest, v_min) as stored in crank_events. #79 is the first of the six ground-test records
+  // (device 441d644f733a, 2026-10-18 02:57Z true clock): the front end at its +1,200 A rail.
+  is("real 733a #79  +1200.0 A / 12.654882 / 11.800864 -> current into battery",
+     gate(1200.000122f, 12.654882f, 11.800864f), Reject::ChargeNotDraw);
+  is("real 733a #80  +1200.0 A / 11.905716 / 11.801558 -> current into battery",
+     gate(1200.000122f, 11.905716f, 11.801558f), Reject::ChargeNotDraw);
+  is("real 7402 #4   -599.3 A / 12.070623 / 6.502 -> kept", gate(-599.3f, 12.070623f, 6.502f), Reject::None);
+  is("real 733a #1   -873.8 A / 12.693978 / 8.458 -> kept", gate(-873.799988f, 12.693978f, 8.458f), Reject::None);
+  is("-50.0 A -> kept",                                     gate(-50.0f, 12.4f, 8.0f), Reject::None);
+  is("-49.9 A -> no starter",                               gate(-49.9f, 12.4f, 8.0f), Reject::NoStarter);
+  // ChargeNotDraw is tested FIRST: a +1200 A record with an alternator rest and an impossible minimum
+  // names the sign, the actual fault.
+  is("+1200 A with rest 13.5 V and v_min 2 V -> current into battery (first)", gate(1200.0f, 13.5f, 2.0f), Reject::ChargeNotDraw);
+  is("+inf A -> not finite, so not ChargeNotDraw: no starter (fails closed)", gate(INFINITY, 12.4f, 8.0f), Reject::NoStarter);
+  // Tightened with the sign fix: the old fabsf(i) >= 50 admitted an infinite draw as a starter's.
+  is("-inf A -> no starter (a draw nobody measured fails closed)", gate(-INFINITY, 12.4f, 8.0f), Reject::NoStarter);
+  eq("Reject::ChargeNotDraw keeps the earlier numbers (appended, value 4)", (unsigned long)Reject::ChargeNotDraw, 4);
+  yes("rejectName(ChargeNotDraw) is 'current into battery'",
+      std::string(crank::rejectName(Reject::ChargeNotDraw)) == "current into battery", true);
+
+  std::printf("\n--- the sign watch: three in a row above 300 A latch the Fault, a kept record clears it ---\n");
+  {
+    crank::SignWatch w;
+    yes("one ChargeNotDraw at +1200 A                  -> not yet", w.note(Reject::ChargeNotDraw, 1200.0f), false);
+    yes("two                                           -> not yet", w.note(Reject::ChargeNotDraw, 1200.0f), false);
+    yes("three in a row (the ground test's #81)        -> raised",  w.note(Reject::ChargeNotDraw, 1200.0f), true);
+    yes("a NoStarter after it                          -> still latched", w.note(Reject::NoStarter, 0.2f), true);
+    yes("a kept record (a real draw)                   -> cleared", w.note(Reject::None, -850.0f), false);
+    crank::SignWatch b;
+    b.note(Reject::ChargeNotDraw, 1200.0f); b.note(Reject::ChargeNotDraw, 1200.0f);
+    yes("two, then a NoStarter breaks the run          -> not raised", b.note(Reject::NoStarter, 3.0f), false);
+    yes("...then one more is only the first of a new run", b.note(Reject::ChargeNotDraw, 1200.0f), false);
+    crank::SignWatch c;
+    c.note(Reject::ChargeNotDraw, 300.0f); c.note(Reject::ChargeNotDraw, 300.0f);
+    yes("three at exactly 300 A (not above)            -> not raised", c.note(Reject::ChargeNotDraw, 300.0f), false);
+    crank::SignWatch d;
+    d.note(Reject::ChargeNotDraw, 301.0f); d.note(Reject::ChargeNotDraw, 600.0f);
+    yes("three just above 300 A                        -> raised", d.note(Reject::ChargeNotDraw, 301.0f), true);
+    // The real sequence: #79-84, six ChargeNotDraw at +1,200 A in 56 s.
+    crank::SignWatch g; bool up = false; int raisedAt = 0;
+    const float seq[6] = {1200.000122f, 1200.000122f, 1200.0f, 1200.0f, 1200.000122f, 1200.0f};
+    for (int k = 0; k < 6; ++k) { up = g.note(crank::gate(seq[k], 12.65f, 11.8f), seq[k]); if (up && !raisedAt) raisedAt = 79 + k; }
+    eq("#79-84 replayed: the Fault rises at #81", (unsigned long)raisedAt, 81);
+    up = g.note(crank::gate(-833.5f, 12.392422f, 7.74f), -833.5f);
+    yes("...and #85 (a real start, -833.5 A) clears it", up, false);
+  }
+
+  std::printf("\n--- the 0.34.0 stamps: flags bits 7-15 (plan 4.1) ---\n");
+  eq("kCflagRest8h is bit 7 (0x80)", kCflagRest8h, 0x80);
+  eq("kCaptureRev is 4 (plan 4.3: 0.34.0, crank temperature from the cached median)", kCaptureRev, 4);
+  eq("lost 0     -> class 0",  lostLog2(0), 0);
+  eq("lost 1     -> class 1",  lostLog2(1), 1);
+  eq("lost 2     -> class 2",  lostLog2(2), 2);
+  eq("lost 3     -> class 2",  lostLog2(3), 2);
+  eq("lost 39    -> class 6",  lostLog2(39), 6);
+  eq("lost 16383 -> class 14", lostLog2(16383), 14);
+  eq("lost 16384 -> class 15", lostLog2(16384), 15);
+  eq("lost 65535 -> class 15", lostLog2(65535), 15);
+  eq("lost 0xFFFFFF (the running ceiling) -> 15", lostLog2(kLostCountCeiling), 15);
+  // The firmware-emitted wire vector crankRecord034Stamped: crankRecord2's 0x0046 + REST_8H + rev 4 + 3 lost.
+  eq("stampFlags(0x0046, rest8h, 4, 3) == 0x24C6", stampFlags(0x0046, true, kCaptureRev, 3), 0x24C6);
+  eq("bits 0-6 kept, 7-15 replaced: stampFlags(0xFFFF, false, 4, 0) == 0x047F", stampFlags(0xFFFF, false, 4, 0), 0x047F);
+  eq("stampFlags never touches kSohRejectCflags' bits (0x0059)", stampFlags(0x0000, true, 15, 65535) & 0x0059, 0);
+  eq("an unstamped record (0.33) has bits 7-15 zero: 0x0046 & 0xFF80", 0x0046 & 0xFF80, 0);
+
+  std::printf("\n--- REST_8H: 8 h since the engine last ran, on a synced clock ---\n");
+  {
+    using crank::rest8h; using crank::kRest8hS;
+    const uint32_t E = 1792300000u;
+    yes("8 h + 1 s after the reference, synced          -> set",   rest8h(E + kRest8hS + 1, E, true, 0), true);
+    yes("exactly 8 h                                   -> set (>= 8 h)", rest8h(E + kRest8hS, E, true, 0), true);
+    yes("8 h - 1 s                                     -> clear", rest8h(E + kRest8hS - 1, E, true, 0), false);
+    yes("unsynced clock                                -> clear", rest8h(E + 20 * 3600, E, false, 0), false);
+    yes("no reference (a reboot with no NVS value)     -> clear", rest8h(E + 20 * 3600, 0, true, 0), false);
+    yes("crank epoch 0 (no time sync at capture)       -> clear", rest8h(0, E, true, 0), false);
+    yes("reference after the crank (clock went back)   -> clear", rest8h(E, E + 60, true, 0), false);
+    yes("8 h + 1 s but the clock may be 600 s ahead    -> clear", rest8h(E + kRest8hS + 1, E, true, 600), false);
+    yes("8 h + 600 s with a 600 s allowance            -> set",   rest8h(E + kRest8hS + 600, E, true, 600), true);
+    yes("an allowance larger than the interval         -> clear", rest8h(E + 100, E, true, 1000), false);
+  }
+
+  std::printf("\n--- the engine clock (C16): what REST_8H is judged against ---\n");
+  {
+    using crank::EngineClock; using crank::kRest8hS;
+    const uint32_t T = 1792300000u;
+    EngineClock c;
+    eq("a fresh clock knows nothing (0)", c.refForCrankNow(T), 0);
+    // A drive: evidence every second from T to T+1800 on a fresh sync (allowance 0).
+    for (uint32_t t = T; t <= T + 1800; t += 1) c.note(true, t, 0);
+    eq("...the newest evidence is its last second", c.lastActive, T + 1800);
+    // Parked 9 h; then key-on 30 s before the crank (fuel pump, |I| >= 5 A).
+    const uint32_t K = T + 1800 + 9 * 3600;
+    c.note(false, K - 60, 0);
+    for (uint32_t t = K; t <= K + 30; ++t) c.note(true, t, 0);
+    eq("key-on 30 s before the trigger is the start itself: the reference is the drive's end",
+       c.refForCrankNow(K + 30), T + 1800);
+    yes("...so the start 9 h after the drive is REST_8H", crank::rest8h(K + 32, c.refForCrankNow(K + 30), true, 0), true);
+    // A key-on that lasted 3 minutes before the crank: older than kKeyOnS, so it is a run of its own.
+    EngineClock d;
+    for (uint32_t t = T; t <= T + 600; ++t) d.note(true, t, 0);
+    const uint32_t L = T + 600 + 9 * 3600;
+    for (uint32_t t = L; t <= L + 180; ++t) d.note(true, t, 0);
+    eq("activity that began 180 s before the trigger is not the start: reference = now", d.refForCrankNow(L + 180), L + 180);
+    // A restart 20 minutes after a drive: the young key-on episode points back at the drive, 20 min ago.
+    EngineClock e;
+    for (uint32_t t = T; t <= T + 1800; ++t) e.note(true, t, 0);
+    const uint32_t R = T + 1800 + 1200;
+    e.note(true, R, 0);
+    yes("a restart 20 min after a drive is not REST_8H", crank::rest8h(R + 2, e.refForCrankNow(R + 1), true, 0), false);
+    // The stamp is moved later by the read-side allowance: 9 h of board time with 1 h of possible slowness.
+    EngineClock f;
+    f.note(true, T, 3600);
+    eq("a stamp with a 3600 s read allowance sits 3600 s later", f.lastActive, T + 3600);
+    yes("...so 7.9 h of real gap cannot be claimed as 8 h", crank::rest8h(T + 7 * 3600 + 3540 + 3600, f.lastActive, true, 0), false);
+    // Activity on an unsynced clock makes the reference unknown.
+    EngineClock g;
+    for (uint32_t t = T; t <= T + 60; ++t) g.note(true, t, 0);
+    g.note(true, 0, 0);
+    eq("engine evidence while the clock is unsynced: unknown (0)", g.refForCrankNow(T + 20 * 3600), 0);
+    yes("...and the dirty flag queues that unknown for NVS", g.dirty, true);
+    eq("...as kEngineUnknown (not 0, which is an absent key)", g.persistValue(), crank::kEngineUnknown);
+    EngineClock gu; gu.restore(crank::kEngineUnknown);
+    eq("restoring kEngineUnknown is unknown", gu.refForCrankNow(T + 20 * 3600), 0);
+    // A key-on after an unknown: the young episode's previous run is unknown too, so REST_8H stays clear.
+    const uint32_t U = T + 20 * 3600;
+    for (uint32_t t = U; t <= U + 20; ++t) g.note(true, t, 0);
+    eq("...and the key-on after it still points at the unknown run (0)", g.refForCrankNow(U + 20), 0);
+    // Restore from NVS: moved later by the persistence lag (10 min + the 2 min join).
+    EngineClock h;
+    h.restore(T);
+    eq("restored eng_ep is moved later by kPersistLagS (720 s)", h.refForCrankNow(T + 9 * 3600), T + crank::kPersistLagS);
+    yes("REST_8H at 8 h + 1 s after a RESTORED value -> clear (the lag)", crank::rest8h(T + kRest8hS + 1, h.refForCrankNow(T + kRest8hS), true, 0), false);
+    yes("...set once 8 h past the lag", crank::rest8h(T + kRest8hS + crank::kPersistLagS, h.refForCrankNow(T + kRest8hS), true, 0), true);
+    EngineClock z; z.restore(0);
+    eq("a reboot with no NVS value: unknown, REST_8H clear", z.refForCrankNow(T + 20 * 3600), 0);
+    // Persistence cadence: the first evidence queues at once, then at most every 600 s, and once at the end.
+    EngineClock p;
+    p.note(true, T, 0);
+    yes("first evidence: queued", p.dirty, true);
+    p.markQueued(T);
+    for (uint32_t t = T + 1; t < T + 600; ++t) p.note(true, t, 0);
+    yes("599 s later: not re-queued", p.dirty, false);
+    p.note(true, T + 600, 0);
+    yes("600 s later: re-queued", p.dirty, true);
+    p.markQueued(T + 600);
+    p.note(true, T + 700, 0);
+    p.note(false, T + 800, 0);
+    yes("the run ended 100 s ago (inside the join): not yet", p.dirty, false);
+    p.note(false, T + 821, 0);
+    yes("the run ended more than 120 s ago: queued once more", p.dirty, true);
+    eq("...with its last second", p.persistValue(), T + 700);
+  }
 
   std::printf("\n--- non-finite inputs ---\n");
   // A NaN rest is NOT a reason to reject: finishCrank falls back to the filter

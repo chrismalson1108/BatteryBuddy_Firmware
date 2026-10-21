@@ -756,6 +756,39 @@ int main(int argc, char **argv) {
     check("...and not again with nothing new (at unchanged)", socstore::lastSaveEpoch() == kT0 + 10 * kDay + 601);
   }));
 
+  printf("\n-- 0.34.0 B4.7: the guard's refusals (refs) and the engine epoch (eng_ep) survive a reboot --\n");
+  seed033();
+  expectOk(boot("0.33 snapshot: no refs key restores as no refusals; no eng_ep is unknown (0)", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes the anchor", socstore::applyTo(g_tracker, kT0 + 10 * kDay));
+    check("...with no refusals recorded", g_tracker.refusedSeconds() == 0.0 && !g_tracker.currentRefused());
+    check("eng_ep absent -> engineEpoch() 0 (REST_8H clear)", socstore::engineEpoch() == 0u);
+    // Anchor now, then the guard refuses 21.5 s of rail, and the engine stopped at E.
+    g_tracker.setSoc(80.0f, soc::AnchorKind::Rested12h, millis(), kT0 + 10 * kDay);
+    g_tracker.noteRefused(25800.0, 21.5);
+    socstore::saveNow(g_tracker, kT0 + 10 * kDay);
+    check("refs written as two doubles", nvsKey("refs").size() == 16);
+    socstore::noteEngineEpoch(kT0 + 10 * kDay - 3600);
+    pollStore();
+    check("eng_ep written by poll() (no flash hold)", nvsKey("eng_ep").size() == 4);
+  }));
+  expectOk(boot("reboot: the refusals come back with the restored anchor; eng_ep is read", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes the anchor", socstore::applyTo(g_tracker, kT0 + 10 * kDay));
+    check("...and its 21.5 s of refusals: CURRENT_REFUSED still set", g_tracker.refusedSeconds() == 21.5 && g_tracker.currentRefused());
+    check("...and the amp-seconds", g_tracker.refusedAs() == 25800.0);
+    check("eng_ep = the saved engine epoch", socstore::engineEpoch() == kT0 + 10 * kDay - 3600);
+    g_tracker.setSoc(78.0f, soc::AnchorKind::Rested12h, millis(), kT0 + 10 * kDay);
+    check("a new anchor clears them", !g_tracker.currentRefused());
+    check("clear() succeeds", socstore::clear());
+    check("...and removes refs and eng_ep", nvsKey("refs").empty() && nvsKey("eng_ep").empty());
+  }));
+  expectOk(boot("reboot after clear(): eng_ep unknown", [] {
+    check("engineEpoch() 0", socstore::engineEpoch() == 0u);
+  }));
+
   printf("\n%s (%d failing boots, %d power cuts exercised)\n",
          failures ? "SOCSTORE RIN HARNESS: FAIL" : "SOCSTORE RIN HARNESS: PASS", failures, cuts);
   return failures ? 1 : 0;

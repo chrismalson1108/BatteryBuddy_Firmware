@@ -42,6 +42,7 @@ FORMATS = {
     "bb-shared/crankRVectors/1": "crankRVectors.json",
     "bb-shared/tempStuckVectors/1": "tempStuckVectors.json",
     "bb-shared/railSliceVectors/1": "railSliceVectors.json",
+    "bb-shared/crankGateVectors/1": "crankGateVectors.json",
 }
 
 
@@ -139,12 +140,21 @@ def _rail(d):
     return out
 
 
+def _crankgate(d):
+    out = [d["format"]]
+    for r in d["records"]:
+        out.append(",".join(["G", _word(r["device"], "device"), _int(r["seq"], "seq"), _int(r["iAtVminMa"], "i"),
+                             _int(r["vRestUv"], "vRest"), _int(r["vMinUv"], "vMin"), _word(r["verdict"], "verdict")]))
+    return out
+
+
 BUILDERS = {
     "bb-shared/ocvStretchVerdicts_733a/1": _stretches,
     "bb-shared/ocvWindowVectors/1": _windows,
     "bb-shared/crankRVectors/1": _crank,
     "bb-shared/tempStuckVectors/1": _temp,
     "bb-shared/railSliceVectors/1": _rail,
+    "bb-shared/crankGateVectors/1": _crankgate,
 }
 
 

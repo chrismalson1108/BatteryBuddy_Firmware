@@ -372,19 +372,95 @@ int main() {
    * draining intervalMean() or rewriting g_net_as, which telemetry owns.
    * -------------------------------------------------------------------------- */
   std::puts("\n-- item 18: g_soc.sample() integrates the full-rate interval, not one conversion --");
+  // 0.34.0 (B4.7): the same full-rate interval, now through the current guard - the four-argument
+  // chargeInterval and soc::passCharge replace intervalAmps on this path (pinned in the B4.7 block below).
   boolv("pollEstimators drains Sampler.chargeInterval before g_soc.sample",
-        before(pollB, "Sampler.chargeInterval(&passAs, &passSeconds);", "g_soc.sample(soc::intervalAmps(passAs, passSeconds, a.amps)"));
+        before(pollB, "Sampler.chargeInterval(&passAs, &passSeconds, &refusedAs, &refusedS);", "g_soc.sample(pc.amps, g_temp_c, pc.dt)"));
   boolv("pollEstimators no longer integrates the single conversion `g_soc.sample(a.amps`",
         !has(pollB, "g_soc.sample(a.amps"));
   boolv("pollEstimators never drains intervalMean (telemetry's) or re-anchors g_net_as",
         !has(pollB, "intervalMean") && !has(pollB, "anchorCoulomb"));
-  boolv("the sampler task adds every conversion to g_soc_as and g_soc_s beside g_net_as",
-        has(functionBody(sampler, "static void samplerTask(void *) {"), "g_soc_as += (double)a * dt_s;")
-        && has(functionBody(sampler, "static void samplerTask(void *) {"), "g_soc_s  += dt_s;")
-        && has(functionBody(sampler, "static void samplerTask(void *) {"), "g_net_as += (double)a * dt_s;"));
-  boolv("chargeInterval resets only the SOC accumulator, never g_net_as",
-        has(functionBody(sampler, "void SamplerClass::chargeInterval("), "g_soc_as = 0.0; g_soc_s = 0.0;")
+  boolv("the sampler task feeds every conversion to the guard's accumulator beside g_net_as",
+        has(functionBody(sampler, "static void samplerTask(void *) {"), "g_guard.add(v, a, fs, dt_s);")
+        && has(functionBody(sampler, "static void samplerTask(void *) {"), "if (usable) g_net_as += (double)a * dt_s;"));
+  boolv("chargeInterval drains only the guard's accumulator, never g_net_as",
+        has(functionBody(sampler, "void SamplerClass::chargeInterval("), "g_guard.drain();")
         && !has(functionBody(sampler, "void SamplerClass::chargeInterval("), "g_net_as"));
+
+  /* --------------------------------------------------------------------------
+   * 0.34.0 B4.7 (SOC-2, SOH-1, SOH-2, SOH-4/TEM-8, SOC-5): the guard on the
+   * integrator, the sign-aware crank gate, the pre-trigger clip, the crank
+   * stamps and the self-current - each wired where it must be.
+   * -------------------------------------------------------------------------- */
+  std::puts("\n-- 0.34.0 B4.7: the current guard, the crank gate's sign, the clip, the stamps --");
+  {
+    const std::string task = functionBody(sampler, "static void samplerTask(void *) {");
+    const std::string fin  = functionBody(sampler, "void finishCrank() {");
+    const std::string ci   = functionBody(sampler, "void SamplerClass::chargeInterval(");
+    const std::string st   = functionBody(sampler, "void SamplerClass::start() {");
+    boolv("chargeInterval is four-argument and drains accepted AND refused together",
+          has(ci, "double *refused_as, double *refused_s)") && has(ci, "g_guard.acceptedAs")
+          && has(ci, "g_guard.refusedAs") && has(ci, "g_guard.blankedAs") && before(ci, "g_guard.refusedS", "g_guard.drain();"));
+    boolv("the four-argument chargeInterval feeds sample() through soc::passCharge (refused time unfilled)",
+          before(pollB, "Sampler.chargeInterval(&passAs, &passSeconds, &refusedAs, &refusedS);",
+                 "soc::passCharge(passAs, passSeconds, refusedS, a.amps, fallbackOk, dt)")
+          && before(pollB, "soc::passCharge(", "if (pc.integrate) g_soc.sample(pc.amps, g_temp_c, pc.dt);")
+          && count(pollB, "g_soc.sample(") - count(pollB, "g_soc.sample()") == 1);   // the prose says "g_soc.sample()"
+    boolv("refused passes do not call sample(): the only call is behind pc.integrate",
+          has(pollB, "if (pc.integrate) g_soc.sample(") && !has(pollB, "g_soc.sample(soc::intervalAmps("));
+    boolv("the refusal minus the blanked part is noted on the tracker",
+          has(pollB, "Sampler.lastBlanked(&blankedAs, &blankedS);")
+          && has(pollB, "g_soc.noteRefused(refusedAs - blankedAs, refusedS - blankedS);"));
+    boolv("the fallback conversion is judged by the same guard",
+          has(pollB, "iguard::currentVerdict(a.volts, a.amps, fs) == iguard::IVerdict::Accept"));
+    boolv("start() and a failed frame restart the blanking",
+          has(st, "g_blank_request = true;")
+          && has(task, "if (!AdcSense.sampleNoWait()) { ++g_dropped; g_guard.restartBlanking(); continue; }")
+          && has(task, "if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(); }"));
+    boolv("full scale follows the calibrated shunt",
+          has(task, "const float fs = iguard::fullScaleAmps(Calib.shuntOhms());"));
+    boolv("RawState byte 2 bit 6 follows the tracker's refusals since the anchor",
+          has(mainCpp, "if (g_soc.currentRefused()) rs.flags |= live::kRawCurrentRefused;"));
+    boolv("the self-current is subtracted only under Calib.selfCurrentSet() (C15)",
+          has(pollB, "g_soc.setSelfCurrent(Calib.selfCurrentSet() ? Calib.selfCurrentA() : 0.0f);")
+          && count(mainCpp, "setSelfCurrent(") == 1);
+    boolv("the crank gate feeds the sign watch and its Fault before any return",
+          before(fin, "crank::gate(g_live.i_at_vmin, g_live.v_rest, g_live.v_min)",
+                 "Fault.set(FaultId::CurrentSign, g_sign_watch.note(why, g_live.i_at_vmin));")
+          && before(fin, "Fault.set(FaultId::CurrentSign", "if (why == crank::Reject::ChargeNotDraw) {")
+          && has(fin, "CRANK REJECTED: current into battery"));
+    boolv("the clip flag is cleared BEFORE the pre-trigger scan, and the scan can set it",
+          before(task, "g_clipped_this_crank = false;", "crank::scanPreTrigger(g_live.wave, g_pre_points, bucketUs(),")
+          && has(task, "crank::kPreClipFrac * fs, &g_live, &g_clipped_this_crank);")
+          && count(task, "g_clipped_this_crank = false;") == 1);
+    boolv("the stamps are applied after every other flag and before the save",
+          before(fin, "if (g_clipped_this_crank) g_live.flags |= kCflagCurrentClipped;",
+                 "g_live.flags = stampFlags(g_live.flags, r8, kCaptureRev, g_live.lost_samples);")
+          && before(fin, "if (g_lost_this_crank > 0) g_live.flags |= kCflagSamplesLost;", "stampFlags(")
+          && before(fin, "g_live.flags |= kCflagTempValid;", "stampFlags(")
+          && before(fin, "stampFlags(", "Store.saveCrank(g_live);"));
+    boolv("REST_8H uses the reference latched at the trigger, a synced clock and its residual",
+          has(fin, "crank::rest8h(g_live.epoch_s, g_rest_ref_at_trigger,")
+          && has(fin, "clk::confidence() != clk::Confidence::Never")
+          && has(fin, "soc::clockAllowanceS(sinceSync)")
+          && has(task, "const uint32_t ref = g_engine_ref;"));
+    boolv("main feeds the engine clock every pass, queues it for NVS, publishes the reference",
+          has(pollB, "g_engine.note(engine, ep, soc::clockAllowanceReadS(clk::secondsSinceSync()));")
+          && has(pollB, "socstore::noteEngineEpoch(g_engine.persistValue());")
+          && has(pollB, "Sampler.setRestReference(g_engine.refForCrankNow(ep));")
+          && has(pollB, "(car::telemetryFlags(st) & car::kTfEngineRunning) != 0"));
+    boolv("setup restores the engine clock from eng_ep or the newest crank",
+          has(setupB, "g_engine.restore(saved == crank::kEngineUnknown ? saved : (saved > crankEp ? saved : crankEp));")
+          && before(setupB, "socstore::begin();", "g_engine.restore("));
+    boolv("SocStore: refs before the magic, restored with the anchor; refs/eng_ep cleared by clear()",
+          before(functionBody(socCpp, "bool saveNow("), "putBytes(kRefs", "putUInt(kMagic")
+          && has(functionBody(socCpp, "bool applyTo("), "t.restoreRefused(snap_.refusedAs, snap_.refusedS);")
+          && has(socCpp, "kRefs, kEngEp,   // 0.34.0 (B4.7)")
+          && has(socCpp, "kRefs    = \"refs\"") && has(socCpp, "kEngEp   = \"eng_ep\""));
+    boolv("the old clip comment's direction is gone (a clipped |I| makes dV/dI read HIGH)",
+          !has(sampler, "computed from a clipped peak understates the internal resistance")
+          && has(sampler, "UNDERSTATES dI, SO dV/dI READS HIGH"));
+  }
 
   /* --------------------------------------------------------------------------
    * Audit item 17 (2026-10-09): every gated crank is compared with the
@@ -713,7 +789,8 @@ int main() {
           !has(ocvH, "The ADC is duty\n// cycled while resting") && has(ocvH, "Duty cycling is\n// disabled"));
     boolv("stale: 'k between 0.29 and 0.51' replaced by the 733a figures",
           !has(ocvH, "Every real rest measured so far had k between 0.29 and 0.51.")
-          && has(ocvH, "median d2/d1 is 1.27 (IQR 0.99-1.71)") && has(ocvH, "35 of 37"));
+          && has(ocvH, "median d2/d1 is 1.250 (quartiles 0.997 / 1.617") && has(ocvH, "35 of 37")
+          && !has(ocvH, "1.27 (IQR 0.99-1.71)") && has(ocvH, "above V2 on 28 of the 35 refusals"));
     boolv("stale: main.cpp no longer says every estimator treats NaN as 25 C",
           !has(mainCpp, "each estimator already treats NaN\n    // as \"use 25 C\" (socFromOcv, the Soc.h window, the learn step)."));
     // SocStore: the C8 restore, the anchor keys, the v2 gains migration and its backup.

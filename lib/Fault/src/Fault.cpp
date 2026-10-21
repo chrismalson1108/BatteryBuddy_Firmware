@@ -17,6 +17,7 @@ const char *faultName(FaultId id) {
     case FaultId::TempSense: return "temperature sensor";
     case FaultId::Ble:       return "bluetooth";
     case FaultId::Adc:       return "ADC";
+    case FaultId::CurrentSign: return "current sign reversed?";
     default:                 return "unknown";
   }
 }

@@ -108,6 +108,36 @@ inline float intervalAmps(double ampSeconds, double seconds, float fallback) {
   return fallback;
 }
 
+/**
+ * What one loop pass feeds Tracker::sample(), once the current guard has had its say (0.34.0, B4.7):
+ * `s`/`as` are the seconds and amp-seconds the guard ACCEPTED, `refusedS` the seconds it refused
+ * (Sampler::chargeInterval), `dt` the wall time of the pass.
+ *
+ *   - accepted time:     integrate as/s over dt x s / (s + refusedS) - the refused fraction of the pass is
+ *                        NOT filled with the accepted mean (the old dt would have credited a rail's 21 s
+ *                        with the drive's mean current instead);
+ *   - only refused time: integrate nothing (main.cpp notes the refusal instead);
+ *   - neither (the sampler did not run - a console diagnostic): the single latest conversion, as before,
+ *                        but only when the guard accepts it too (`fallbackAccepted`).
+ *
+ * integrate false means "do not call sample() this pass".
+ */
+struct PassCharge {
+  bool  integrate;
+  float amps;
+  float dt;
+};
+inline PassCharge passCharge(double as, double s, double refusedS, float fallback, bool fallbackAccepted,
+                             float dt) {
+  const bool refused = refusedS > 0.0 && isfinite(refusedS);
+  if (s > 0.0 && isfinite(as)) {
+    const float w = refused ? (float)((double)dt * s / (s + refusedS)) : dt;
+    return PassCharge{ true, (float)(as / s), w };
+  }
+  if (refused || !fallbackAccepted) return PassCharge{ false, 0.0f, 0.0f };
+  return PassCharge{ true, fallback, dt };
+}
+
 /* ------------------------------------------------------------------ *
  * The anchor: what kind of reading set the count, and how long ago
  * ------------------------------------------------------------------ */
@@ -307,6 +337,10 @@ class Tracker {
     msAgedOut_ = false;
     anchorEpoch_ = epoch;
     restored_ = false;
+    // A new anchor starts a new count: the holes the guard left in the old
+    // one are behind it (RawState CURRENT_REFUSED is "since the last anchor").
+    refusedAs_ = 0.0;
+    refusedSeconds_ = 0.0;
     ++anchorGen_;
   }
   /**
@@ -399,11 +433,55 @@ class Tracker {
   const Gains& gains() const  { return g_; }
   void setGains(const Gains& g) { g_ = g; }
 
-  /** Fold one sample in. dt in seconds. */
+  /* ---- current the plausibility guard refused (0.34.0, B4.7, SOC-2) ------- *
+   * main.cpp hands over what the sampler refused each pass (CurrentGuard.h):
+   * the amp-seconds and seconds of current the guard JUDGED implausible - a
+   * rail, a negative rail with no collapse, a charge the battery could not
+   * take - with the blanked conversions after a start already taken out. None
+   * of it is integrated and its time is not filled; this only remembers that
+   * the count since the anchor has holes, and how big. Reset by setSoc();
+   * persisted with the snapshot (SocStore key "refs") and restored with a
+   * restored anchor. */
+  void noteRefused(double refusedAs, double refusedS) {
+    if (!(refusedS > 0.0) || !isfinite(refusedS)) return;
+    refusedSeconds_ += refusedS;
+    if (isfinite(refusedAs)) refusedAs_ += refusedAs;
+  }
+  void restoreRefused(double refusedAs, double refusedS) {
+    refusedAs_ = isfinite(refusedAs) ? refusedAs : 0.0;
+    refusedSeconds_ = (isfinite(refusedS) && refusedS > 0.0) ? refusedS : 0.0;
+  }
+  double refusedAs() const      { return refusedAs_; }
+  double refusedSeconds() const { return refusedSeconds_; }
+  /** RawState byte 2 bit 6 (kRawCurrentRefused): more than kRefusedFlagS (1 s) refused since the anchor. */
+  bool currentRefused() const   { return refusedSeconds_ > kRefusedFlagS; }
+  static constexpr double kRefusedFlagS = 1.0;   // = iguard::kRefusedFlagS (pinned by a host vector)
+
+  /* ---- the board's own supply current (0.34.0, B4.7, SOC-5) ---------------- *
+   * ⚠️ ONLY ONCE MEASURED AND SHOWN TO BYPASS THE SHUNT (amendment C15, D32).
+   * main.cpp passes Calib.selfCurrentSet() ? Calib.selfCurrentA() : 0 - the
+   * flag needs both a `cal self <mA>` measurement and `--bypass`, the P7 path
+   * test's verdict. If the board's ground return runs through the shunt its
+   * draw is already in `amps`, and subtracting it again would double count; an
+   * unmeasured correction is an unguarded number. 0 = no subtraction. */
+  void setSelfCurrent(float amps) { selfA_ = (isfinite(amps) && amps > 0.0f) ? amps : 0.0f; }
+  float selfCurrent() const { return selfA_; }
+
+  /**
+   * Fold one sample in. dt in seconds.
+   *
+   * ⚠️ THE COUNT AND THE TRIP SEE THE BATTERY'S CURRENT; THE PARK SEES THE
+   * SHUNT'S. With a measured, bypassing self-current the battery delivers
+   * amps - selfA_ (the board's own draw never crosses the shunt), so the
+   * window and the trip sums take that. The park accumulators keep the raw
+   * shunt amps: the park figure is the CAR's draw, which is what a parasitic
+   * fault shows up in.
+   */
   void sample(float amps, float tempC, float dt) {
-    w_.add(amps, tempC, dt);
-    tripChg_ += (amps > 0.0f) ? (double)amps * dt : 0.0;
-    tripDsg_ += (amps < 0.0f) ? (double)amps * dt : 0.0;
+    const float batt = amps - selfA_;
+    w_.add(batt, tempC, dt);
+    tripChg_ += (batt > 0.0f) ? (double)batt * dt : 0.0;
+    tripDsg_ += (batt < 0.0f) ? (double)batt * dt : 0.0;
     if (tripOpen_) tripSeconds_ += dt;
 
     /* ---- the park accumulator ---------------------------------------- *
@@ -693,6 +771,9 @@ class Tracker {
   double parkSeconds_ = 0.0, parkRestSeconds_ = 0.0;
   bool   parkOpen_ = false, quiescent_ = false;
   float  socAtTripStart_ = 50.0f;
+  // 0.34.0 (B4.7): the guard's refusals since the anchor, and the subtracted self-current.
+  double refusedAs_ = 0.0, refusedSeconds_ = 0.0;
+  float  selfA_ = 0.0f;
 };
 
 }  // namespace soc

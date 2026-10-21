@@ -62,11 +62,17 @@ constexpr float kMinFirstStepV  = 0.004f;   // 4 mV across the first 20 minutes
 // ⚠️ 0.70, DOWN FROM 0.90 ON 2026-10-01 (cross:X-10, W2-006; Chris's call, a
 // tightening). The remaining travel past V2 is d2*k/(1-k): at 0.90 the fit may
 // sit NINE times the last step beyond the data, at 0.70 at most 2.33 times.
-// On 733a the post-drive median d2/d1 is 1.27 (IQR 0.99-1.71): the steps GROW
+// On 733a the post-drive median d2/d1 is 1.250 (quartiles 0.997 / 1.617, the
+// 37 first post-drive stretches, plan B2.4's measured set): the steps GROW
 // after a drive, so 35 of 37 post-drive stretches are refused, and the refused
-// values read 130-397 mV above V(12 h) on the 10 rests where a later 12-hour
-// value exists (DATA_REVIEW_2026-10-20, ocv-1). The guard is right; do not
-// loosen it. (This used to say every real rest had k between 0.29 and 0.51;
+// values read 130-397 mV above V(12 h) on the rests where a later 12-hour
+// value exists (DATA_REVIEW_2026-10-20, ocv-1; +129.7..+412.5 mV on B2.4's
+// stretch windows). ⚠️ NOT EVERY REFUSED VALUE IS ABOVE V2: the raw formula
+// lands above V2 on 28 of the 35 refusals (B2.4; 33 of 37 on B2.1's set). The
+// other 7 fall and decelerate, only too slowly (0.70 < k < 1), with the formula
+// BELOW V2 - the right side of a falling curve; the 0.70 cap alone refuses
+// them, and they are what a looser cap would publish. The guard is right; do
+// not loosen it. (This used to say every real rest had k between 0.29 and 0.51;
 // the 733a data contradicts that.)
 constexpr float kMaxDecayRatio  = 0.70f;    // step 2 must be meaningfully smaller
 // The settled branch's non-accelerating allowance: |d2| <= |d1| + this.

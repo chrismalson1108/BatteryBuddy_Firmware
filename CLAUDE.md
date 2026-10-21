@@ -101,6 +101,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.34.0 + B2.4 review fixes (host tests and scripts only, no src change; +0 B over B2.4, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
 | 0.34.0 + B3.6 carried fixes (B2.6 review notes: in-boot age, read-side allowance, clear() key by key; B2.4: raw-band refusal in evaluate(); -12 B over B2.4 review fixes) | 1,391,789 B | 88.5 % |
 | 0.34.0 + B3.6 FW-CAL (calibration provenance on the wire, `zero measure`, `cal self`, `cal shunt --ref`, calibratedAt, 256-frame BLE zero, zero hold; +3,912 B over the carried fixes, +3,900 B over B2.4 review fixes, +12,544 B over 0.33.0; 19,876 B under the C24 ceiling) | 1,395,701 B | 88.7 % |
+| 0.34.0 + B4.7 FW-SAMPLER (current plausibility guard on the SOC integrator, sign-aware crank gate + sign Fault, pre-trigger clip, crank stamps REST_8H / CAPTURE_REV / LOST_LOG2 with the engine clock, self-current subtraction gated on `--bypass`; +5,028 B over B3.6, +17,572 B over 0.33.0; 14,848 B under the C24 ceiling) | 1,400,729 B | 89.1 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -216,7 +217,7 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
-          CalibPolicy ZeroTemp
+          CalibPolicy ZeroTemp CurrentGuard
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
           BulkStage.h (the resumable bulk stager)   Fault   Log
 test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
@@ -224,6 +225,8 @@ test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
           (plan B2.4): the canonical rows of its __tests__/fixtures/shared/*.json. Never edit it by
           hand; each suite that runs one declares `kSharedSha`, and
           `python3 -I scripts/check_shared_vectors.py --app <app checkout>` compares both repos
+          fixtures/crank_<dev>_<seq>.csv - five REAL stored crank waveforms (t_us, mv, da) for
+          currentguard_vectors.cpp and crankanalysis_vectors.cpp (B4.7; in-sample pins)
           littlefs/ - the storage harness (build.sh, shims, store_harness.cpp)
           third_party/littlefs - littlefs v2.9.1, vendored on purpose (the board's)
 docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER STORAGE_POLICY
@@ -248,6 +251,14 @@ partitions_ota.csv   platformio.ini
   `src/BootLog` prints the title card first and the `[ OK ]/[WARN]/[FAIL]`
   summary last; a new subsystem gets a row there. Lines that only print later
   (a sync, a crank) keep the `Module: text` style.
+- **Bump `kCaptureRev` (src/CrankRecord.h) on ANY change to what a crank record
+  measures**: the trigger, the buckets, how v_rest / v_min / i_at_vmin are
+  chosen, the r_int arithmetic, or the crank temperature source (plan section
+  4.3: 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33, 4 from 0.34.0). Every
+  record carries it in flags bits 8-11, and the app splits resistance trends at
+  each revision; a change shipped under the old number pools two different
+  measurements as one. test/guardratchet_vectors.cpp pins it any-change, so the
+  bump is its own visible edit.
 - Any merge needs a version bump, even a console-only one:
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
@@ -323,6 +334,29 @@ set, an unusable temperature HOLDS the last corrected zero instead of snapping
 to the stamp (src/ZeroTemp.h); console `cal` prints the held seconds. Carried
 in the same package: evaluate() refuses a fit whose raw formula is outside
 10.5-13.5 V instead of publishing ocvExtrapolate's V2 fallback as Extrapolated.)
+B4.7 FW-SAMPLER, 2026-10-21: the SOC counter integrates only current the
+plausibility guard accepts (src/CurrentGuard.h: a positive rail >= 0.95 fs, a
+negative rail with no voltage collapse, a charge above max(5 A, (V - 11.6) /
+1 mOhm), and the first 8 conversions after a start or a failed frame are
+refused - their seconds too, so refused time is never filled with the mean;
+soc::passCharge). The 10-18 ground test's +1,200 A adds nothing now (it added
++11.9 points). Refusals since the anchor live in the tracker (NVS key `refs`)
+and set RawState byte 2 bit 6, kRawCurrentRefused (0x40), above 1 s; console
+`soc` prints them and the lifetime verdict counts. CrankGate refuses current
+INTO the battery first (Reject::ChargeNotDraw; NaN and +/-inf draws fail
+closed): over all 105 stored records exactly 733a #79-84 change, no real start
+is lost (test/crankgate_shared_vectors.cpp, app crankGateVectors.json); three
+in a row above 300 A latch FaultId::CurrentSign until a kept record. The clip
+flag is cleared BEFORE the pre-trigger scan (crank::scanPreTrigger, 0.98 of the
+clip in amps). Crank flags bits 7-15: REST_8H (8 h since max(last crank end,
+ENGINE_RUNNING states, |I| >= 5 A), on a synced clock, with the clock residual
+taken off both ends and a key-on episode younger than 120 s ignored; unknown -
+no evidence since a reboot with no NVS `eng_ep`, or activity on an unsynced
+clock - is clear), CAPTURE_REV 4, LOST_LOG2. The self-current is subtracted from
+the count and the trip sums (never the park) only under SELF_CURRENT_SET, i.e.
+`cal self <mA> --bypass` after P7's path test (C15). New NVS keys `refs`,
+`eng_ep`. The app decodes all of it (B1.4) and RAW_FLAG_034_PACKED.CURRENT_REFUSED
+is true from this change.
 0.33.0 (2026-10-20: a temperature that has not moved one
 LSB for 30 min of engine running or 3 h at any time is withheld - NaN to every
 consumer, no TEMP_VALID on cranks, INT16_MIN in telemetry and log rows - until

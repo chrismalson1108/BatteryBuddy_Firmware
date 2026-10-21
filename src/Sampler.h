@@ -94,7 +94,27 @@ class SamplerClass {
   // time the sampler actually covered - gaps of 100 ms or more are left out of
   // both, exactly as g_net_as leaves them out - and an interval the sampler
   // did not run at all reads seconds == 0 rather than "zero amps".
-  void chargeInterval(double *amp_seconds, double *seconds);
+  //
+  // ⚠️ 0.34.0 (B4.7, SOC-2): amp_seconds/seconds cover ONLY conversions the
+  // current guard accepted (CurrentGuard.h). refused_as/refused_s are the rest -
+  // a rail, a negative rail with no voltage collapse, a charge the battery
+  // could not accept, or a conversion blanked after a start or a failed frame -
+  // so the caller can leave that time unfilled instead of crediting it with
+  // the accepted mean (main.cpp). Any pointer may be null; all four drain
+  // together under one lock.
+  void chargeInterval(double *amp_seconds, double *seconds, double *refused_as, double *refused_s);
+  // The blanked part of the refused amp-seconds/seconds the LAST chargeInterval()
+  // returned (drained in the same critical section, so the two always agree).
+  // Blanked time is unfilled like any refusal, but it is the filter settling,
+  // not current the guard judged implausible, so CURRENT_REFUSED leaves it out.
+  void lastBlanked(double *amp_seconds, double *seconds) const;
+  // Conversions per iguard::IVerdict since boot (Accept, PosRail,
+  // NegRailNoCollapse, ChargeImplausible, Blanked) - the console's `soc`.
+  void guardCounts(uint32_t out[5]) const;
+  // The engine-run reference REST_8H is judged against (crank::EngineClock::
+  // refForCrankNow), published by main.cpp every pass; latched at a trigger.
+  // One 32-bit word: written by loopTask, read by the sampler task. 0 = unknown.
+  void setRestReference(uint32_t epoch);
   void resetWindow();          // clears min/max/mean, keeps the coulomb counter
   void anchorCoulomb(double amp_seconds = 0.0);
 

@@ -70,8 +70,17 @@ constexpr uint8_t kRawTempStuck     = 0x10;
 // then). Clear = the reading anchored, or firmware before 0.34. The app's
 // contract.ts RawFlag.OCV_UNANCHORED = 1 << 5 reads it (B1.4).
 constexpr uint8_t kRawOcvUnanchored = 0x20;
-// Byte 2 bit 6 is allocated to CURRENT_REFUSED (B4.7). Bit 7 is the last free
-// bit: the next flag after that needs a RawState frame growth, app first.
+// 0.34.0 (B4.7, plan 4.1): the current plausibility guard (src/CurrentGuard.h)
+// has refused more than 1 s of current since the last anchor - a rail, a
+// negative rail with no voltage collapse, or a charge the battery could not
+// accept - so the count since that anchor has holes in it (none of it was
+// integrated, and its time was not filled). The blanked conversions after a
+// start do not count. Persisted with the anchor (SocStore key refs), cleared by
+// the next anchor. Clear = no refusal, or firmware before 0.34. The app's
+// contract.ts RawFlag.CURRENT_REFUSED = 1 << 6 reads it (B1.4).
+constexpr uint8_t kRawCurrentRefused = 0x40;
+// Bit 7 is the last free bit: the next flag after that needs a RawState frame
+// growth, app first.
 
 /* ------------------------------------------------------------------ *
  * The RAW inputs those estimates were computed from.
@@ -192,6 +201,16 @@ struct RawState {
    */
   uint8_t  resting = 0;
   uint32_t restedS = 0;
+  /**
+   * NOT ON THE WIRE (0.34.0, B4.7) - for the console's `soc` only, which reads
+   * RawState through snapshotRaw(): the guard's refusals since the anchor
+   * (amp-seconds, non-blanked seconds) and the self-current the counter
+   * subtracts (0 = none: not measured, or not shown to bypass the shunt, C15).
+   * packRawState never reads them.
+   */
+  float    guardRefusedAs = 0.0f;
+  float    guardRefusedS  = 0.0f;
+  float    selfCurrentA   = 0.0f;
   /**
    * The seqlock. NOT ON THE WIRE. Odd while the loop task is inside a publish
    * block, even otherwise; advances by two per completed write.
