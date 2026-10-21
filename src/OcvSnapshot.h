@@ -156,28 +156,35 @@ inline Decode decode(const uint8_t *b, size_t n, Snapshot *out) {
   return Decode::Ok;
 }
 
-enum class Restore : uint8_t { Apply, Defer, RejectImplausible, RejectFuture };
+enum class Restore : uint8_t { Apply, Defer, RejectImplausible, RejectFuture, RejectUnsyncedStamp };
 
 inline const char *restoreName(Restore r) {
   switch (r) {
     case Restore::Apply:             return "restored";
     case Restore::Defer:             return "deferred until the app syncs the clock";
     case Restore::RejectImplausible: return "refused: epoch before 2020 or not a date";
+    case Restore::RejectUnsyncedStamp: return "refused: stamped on a clock the app had not synced";
     default:                         return "refused: epoch in the future";
   }
 }
 
 /**
- * May a decoded reading stamped `epoch` be published now? `nowEpoch` is the
- * board clock, `clockSynced` whether the app has synced it THIS boot.
+ * May a decoded reading stamped `epoch` be published now? `stampSynced` is the
+ * snapshot's own flag (the clock was synced on the boot that STAMPED it),
+ * `nowEpoch` the board clock, `clockSynced` whether the app has synced it THIS boot.
  *   1. epoch outside [2020-01-01, 2100-01-01) - never stamped, or garbage: refused;
- *   2. clock not synced this boot: deferred (asked again every pass);
- *   3. epoch after now: refused;
- *   4. otherwise: applied.
+ *   2. stamped on a boot whose clock the app never synced: refused. Its epoch
+ *      came from the floor clock (main.cpp stamps Store.epochNow() whatever the
+ *      clock state), which lacks the time the board was unpowered, so it reads
+ *      too early and would age the reading wrongly (B5.2 review);
+ *   3. clock not synced this boot: deferred (asked again every pass);
+ *   4. epoch after now: refused;
+ *   5. otherwise: applied.
  * No age limit: the reading keeps its own epoch and the app ages it.
  */
-inline Restore restoreDecision(uint32_t epoch, uint32_t nowEpoch, bool clockSynced) {
+inline Restore restoreDecision(uint32_t epoch, bool stampSynced, uint32_t nowEpoch, bool clockSynced) {
   if (epoch < clockmath::kEpochMin || epoch >= clockmath::kEpochMax) return Restore::RejectImplausible;
+  if (!stampSynced) return Restore::RejectUnsyncedStamp;
   if (!clockSynced || nowEpoch < clockmath::kEpochMin) return Restore::Defer;
   if (epoch > nowEpoch) return Restore::RejectFuture;
   return Restore::Apply;

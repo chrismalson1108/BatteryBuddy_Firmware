@@ -22,6 +22,9 @@
 #include "../src/CurrentGuard.h"   // B4.7: the plausibility guard on the integrator
 #include "../src/CrankAnalysis.h"  // B4.7: the pre-trigger clip fraction
 #include "../src/CrankRecord.h"    // B4.7: the REST_8H stamp and its engine clock
+#include "../src/ClockMath.h"      // B5.2: the plausible-epoch floor and ceiling the OCV restore refuses outside
+#include "../src/OcvSnapshot.h"    // B5.2: the volts band a restored OCV reading must sit in
+#include "../src/TempStuck.h"      // B5.2: the temperature age past which a zero is refused unless forced
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -108,6 +111,11 @@ int main() {
     {"crank.kPersistLagS",         720,       "lower",      crank::kPersistLagS,        ""},
     {"crank.kEngineEvidenceAmps",  5.0,       "higher",     crank::kEngineEvidenceAmps, ""},
     {"crank.kCaptureRev",          4,         "any-change", kCaptureRev,                ""},
+    {"clockmath.kEpochMin",        1577836800, "lower",     clockmath::kEpochMin,       ""},
+    {"clockmath.kEpochMax",        4102444800, "higher",    clockmath::kEpochMax,       ""},
+    {"ocvsnap.kMinVolts",          6.0,       "lower",      ocvsnap::kMinVolts,         ""},
+    {"ocvsnap.kMaxVolts",          20.0,      "higher",     ocvsnap::kMaxVolts,         ""},
+    {"tempstuck.kStampMaxAgeMs",   5000,      "higher",     tempstuck::kStampMaxAgeMs,  ""},
   };
   // B3.6 (CalibPolicy.h): `zero measure` implies an itc only across >= 10 degC (a narrower span divides the
   // offset noise by less); `cal self` accepts at most 200 mA; calibratedAt is stamped only from 2020 on.
@@ -120,12 +128,18 @@ int main() {
   // a higher pre-trigger clip fraction flags fewer clipped inrushes; a longer or larger sign-fault run stays
   // silent longer; a shorter 8 h, a longer key-on window or a shorter persistence lag claims more rested
   // starts, and so does a higher engine-evidence current (more driving passes as rest). The capture revision may only move in the commit that changes what a crank record measures.
-  const int kPinRows = 33;   // check_shared_vectors.py counts the rows it parsed against this too
+  // B5.2: a lower epoch floor or a higher ceiling lets the OCV restore republish a reading stamped by an unset
+  // or corrupt clock (the floor also gates the phone's SetTime and every calibration stamp); a wider 6-20 V
+  // band lets a corrupt snapshot's volts through as a reading (the CRC is the first fence, this the second); a
+  // longer stamp age lets a zero (and a crank) carry a temperature that is no longer current, so the drift
+  // correction runs from the wrong reference instead of the zero being refused.
+  const int kPinRows = 38;   // check_shared_vectors.py counts the rows it parsed against this too
   if ((int)(sizeof pins / sizeof pins[0]) != kPinRows) { fails++; std::printf("FAIL: pins[] has %d rows, kPinRows says %d\n", (int)(sizeof pins / sizeof pins[0]), kPinRows); }
   for (const Pin& p : pins) {
     if (std::strcmp(p.id, "crank.kMinCrankAmps") == 0) std::puts("\n-- CrankGate.h: is this a crank at all --------------------------------------------");
     if (std::strcmp(p.id, "est.kSohMinRestV") == 0) std::puts("\n-- Estimate.h: the SOH gate -------------------------------------------------------");
     if (std::strcmp(p.id, "calpol.kMinItcSpanC") == 0) std::puts("\n-- CalibPolicy.h: calibration provenance (B3.6) ----------------------------------");
+    if (std::strcmp(p.id, "clockmath.kEpochMin") == 0) std::puts("\n-- ClockMath.h / OcvSnapshot.h / TempStuck.h: restore and zero refusals (B5.2) ---");
     check(p);
   }
 

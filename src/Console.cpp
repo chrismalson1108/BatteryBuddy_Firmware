@@ -301,10 +301,11 @@ void ConsoleClass::dispatch(char *line) {
     }
     if (is(arg, "itc")) {
       if (!val) {
-        LOG("usage: cal itc 35    (ADC counts per degC of current-offset drift)");
-        LOG("  The MAX40056 drifts 500 nV/degC at its input, which is ~35 counts");
-        LOG("  per degC here. The SIGN is per-part and the datasheet does not");
-        LOG("  give it, so this defaults to 0 - no correction - and guessing the");
+        LOG("usage: cal itc <counts/degC>    (current-offset drift; measure it)");
+        LOG("  The datasheet's 500 nV/degC typical is ~35 counts/degC here; the two");
+        LOG("  boards MEASURED about 66-77 (9.4-11.0 mA/degC). The SIGN is per-part");
+        LOG("  and the datasheet does not give it, so this defaults to 0 - no");
+        LOG("  correction - and guessing the");
         LOG("  sign wrong doubles the error. To measure it: 'zero' cold, warm the");
         LOG("  board, 'read', and divide the apparent current drift by the");
         LOG("  temperature change. 0.143 mA of apparent current per degC is one");

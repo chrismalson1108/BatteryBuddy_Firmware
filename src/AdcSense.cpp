@@ -218,10 +218,14 @@ constexpr float kCsaGainVperV = 10.0f;
 //
 //    Cranking and charging are therefore easy - 0.05% of 400 A is 0.2 A. What
 //    is hard is parasitic draw, because a 10 degC change since the last zero
-//    is 50 mA, which is the whole signal. ⚠️ THE FIX IS ON THIS BOARD ALREADY:
-//    record TempSense.cachedCelsius() when zeroCurrent() runs and correct by
-//    5 mA/degC as the board drifts away from it. Without that, a parasitic
-//    reading is only trustworthy within a few degrees of the zero.
+//    is about 50 mA by the datasheet's typical figure but MEASURED about
+//    94-110 mA on the two boards (9.4-11.0 mA/degC) - more than the whole
+//    signal. ⚠️ THE FIX IS ON THIS BOARD ALREADY: record
+//    TempSense.cachedCelsius() when zeroCurrent() runs and correct by the
+//    per-board tempco ('cal itc', counts/degC, measured - its sign and size
+//    are per-part, so no fixed figure is applied) as the board drifts away
+//    from it. Without that, a parasitic reading is only trustworthy within a
+//    degree or so of the zero.
 //
 //    Power in the shunt is I^2 R: 16 W at 400 A, 36 W at 600 A. Brief, but the
 //    shunt must be rated for it and its tempco shows up as a gain error while
@@ -774,10 +778,12 @@ float AdcSenseClass::amps() const {
 
 int32_t AdcSenseClass::currentZeroCounts() const { return Calib.currentZeroCounts(); }
 
-// The amplifier's offset drifts at 500 nV/degC referred to its input, which is
-// 35 ADC counts per degree C whatever shunt is fitted. So a zero taken at one
-// temperature is wrong at another, and at 100 uOhm ten degrees is 50 mA -
-// which is the entire signal when hunting a parasitic drain.
+// The amplifier's offset drifts at 500 nV/degC referred to its input by the
+// datasheet's typical figure, which is 35 ADC counts per degree C whatever
+// shunt is fitted (about 50 mA per ten degrees at 100 uOhm). The two boards
+// MEASURED 9.4-11.0 mA/degC - about 66-77 counts/degC, 94-110 mA per ten
+// degrees. So a zero taken at one temperature is wrong at another by more
+// than the entire signal when hunting a parasitic drain.
 //
 // Called from poll() and refreshZeroForTemperature(), NOT from amps(): amps()
 // is a const accessor that callers use freely. Since 0.34.0 the temperature
@@ -1006,7 +1012,7 @@ void AdcSenseClass::poll() {
 
   if (!awake_) { Fault.set(FaultId::Adc, !online_); return; }
 
-  updateZeroForTemp();   // 1 Hz is plenty for a 5 mA/degC drift
+  updateZeroForTemp();   // 1 Hz is plenty for a ~10 mA/degC drift
   const bool fresh = online_ && sample();
 
   // A CRC-rejected frame is NOT an absent device: twelve bytes and a DRDY edge

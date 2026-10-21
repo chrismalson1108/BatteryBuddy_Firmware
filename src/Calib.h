@@ -93,7 +93,9 @@ class CalibClass {
   // Offset drift, in ADC COUNTS per degree C. Counts rather than amps on
   // purpose: the MAX40056's 500 nV/degC is referred to its input, so it scales
   // through the gain exactly as signal does and the counts figure is the same
-  // whatever shunt is fitted (500 nV * 10 / 143.05 nV = 35 counts/degC).
+  // whatever shunt is fitted (datasheet typical: 500 nV * 10 / 143.05 nV = 35
+  // counts/degC; MEASURED 9.4-11.0 mA/degC = about 66-77 counts/degC on the
+  // two boards).
   //
   // ⚠️ DEFAULT IS ZERO - no correction - and that is deliberate. The datasheet
   // gives the MAGNITUDE of the drift and not its SIGN, which is per-part. A

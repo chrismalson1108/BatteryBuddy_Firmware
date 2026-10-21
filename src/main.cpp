@@ -221,9 +221,9 @@ static bool            g_ocv_unanchored = false;
 static ocvsnap::Snapshot g_ocv_snap;
 static bool            g_ocv_snap_pending = false;
 // 0.34.0 (B5.2, OCV-11): when this boot last asked Store for a load-transition
-// row (logtrigger::shouldRequestRow's rate limit); invalid until the first.
-static uint32_t        g_load_row_ms = 0;
-static bool            g_load_row_valid = false;
+// row, what that row logged, and an edge the 10 s rate limit deferred
+// (logtrigger::EdgeLogger).
+static logtrigger::EdgeLogger g_load_rows;
 // 0.34.0 (B4.7, SOH-4/TEM-8, amendment C16): when the engine last ran, for the
 // crank records' REST_8H. Fed every estimator pass - Cranking, Charging and
 // RunningNotCharging (the ENGINE_RUNNING telemetry states), any |I| of 5 A or
@@ -827,11 +827,21 @@ static void applyFlashHold() {
  * after a reboot is judged exactly as it was before 0.34.0 (B5.2 build notes).
  *
  * Deferred while the clock is not synced this boot; refused for an epoch
- * before 2020 or after now. Decided once, then never again this boot.
+ * before 2020 or after now, or one stamped on a boot whose clock was never
+ * synced; dropped if `soc clear` removed the snapshot since boot. Decided
+ * once, then never again this boot.
  */
 static void pollOcvRestore() {
   if (!g_ocv_snap_pending) return;
-  const ocvsnap::Restore r = ocvsnap::restoreDecision(g_ocv_snap.epoch, Store.epochNow(), clockTrusted());
+  // A `soc clear` since boot removed the snapshot from NVS and from SocStore's
+  // copy: the copy taken at boot must not be published after it (B5.2 review).
+  if (socstore::ocvSnapshot(nullptr) != ocvsnap::Decode::Ok) {
+    g_ocv_snap_pending = false;
+    LOG("OCV: last reading from before the reboot - dropped: the snapshot was cleared");
+    return;
+  }
+  const ocvsnap::Restore r =
+      ocvsnap::restoreDecision(g_ocv_snap.epoch, g_ocv_snap.stampSynced, Store.epochNow(), clockTrusted());
   if (r == ocvsnap::Restore::Defer) return;
   g_ocv_snap_pending = false;
   if (r == ocvsnap::Restore::Apply) {
@@ -894,12 +904,10 @@ static void pollEstimators() {
     // ⚠️ A LOG ROW AT EVERY PARKED LOAD TRANSITION (0.34.0, B5.2, OCV-11). With
     // the engine off, Resting <-> ParkedActive/KeyOn asks Store for a row on
     // this pass's Store.poll(), whatever the cadence - a 53 s wake no longer
-    // falls between two 60 s rows. One request per 10 s at most. src/LogTrigger.h.
-    if (logtrigger::shouldRequestRow(prevSt, st, !g_car.engineOn(),
-                                     g_load_row_valid ? now - g_load_row_ms : logtrigger::kNever)) {
+    // falls between two 60 s rows. One request per 10 s at most; an edge inside
+    // the 10 s is deferred to the end of it, not dropped. src/LogTrigger.h.
+    if (g_load_rows.step(prevSt, st, !g_car.engineOn(), now)) {
       Store.requestRow();
-      g_load_row_ms = now;
-      g_load_row_valid = true;
     }
     // ⚠️ THE CACHED TEMPERATURE, NOT readCelsius(). That call is a blocking I2C
     // transaction; at loop rate it would put ~50 bus transactions a second

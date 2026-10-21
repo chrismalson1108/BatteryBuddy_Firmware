@@ -860,9 +860,11 @@ int main() {
           has(mainCpp, "#include \"LogTrigger.h\"") && has(mainCpp, "#include \"OcvSnapshot.h\""));
     boolv("the previous state is taken BEFORE g_car.update, the trigger asked AFTER it",
           before(pollB, "const car::State prevSt = st;", "st = g_car.update(a.volts, a.amps, dt);")
-          && before(pollB, "st = g_car.update(a.volts, a.amps, dt);", "logtrigger::shouldRequestRow(prevSt, st, !g_car.engineOn(),"));
-    boolv("...with the rate limit's clock (kNever until the first request) and Store.requestRow() under it",
-          has(pollB, "g_load_row_valid ? now - g_load_row_ms : logtrigger::kNever)) {\n      Store.requestRow();")
+          && before(pollB, "st = g_car.update(a.volts, a.amps, dt);", "g_load_rows.step(prevSt, st, !g_car.engineOn(), now)"));
+    boolv("...one per-boot logtrigger::EdgeLogger (rate limit + deferred edge), Store.requestRow() under its step()",
+          has(mainCpp, "static logtrigger::EdgeLogger g_load_rows;")
+          && has(pollB, "if (g_load_rows.step(prevSt, st, !g_car.engineOn(), now)) {\n      Store.requestRow();")
+          && count(mainCpp, "g_load_rows.step(") == 1
           && count(mainCpp, "Store.requestRow()") == 1);
     boolv("Store.h declares requestRow(); Store.cpp defines it as a flag",
           has(storeH, "void requestRow();") && has(storeCpp, "void StoreClass::requestRow() { row_requested_ = true; }"));
@@ -888,10 +890,16 @@ int main() {
     boolv("C9: still exactly one g_soc.setSoc( in main.cpp (the anchor block's)", count(mainCpp, "g_soc.setSoc(") == 1);
     boolv("the rest is not restored: no g_resting_since_ms, g_ocv., g_last_ocv_method in the restore",
           !has(restoreB, "g_resting_since_ms") && !has(restoreB, "g_ocv.") && !has(restoreB, "g_last_ocv_method"));
-    boolv("the decision is ocvsnap::restoreDecision on the board clock and clockTrusted() (synced THIS boot)",
-          has(restoreB, "ocvsnap::restoreDecision(g_ocv_snap.epoch, Store.epochNow(), clockTrusted());"));
+    boolv("the decision is ocvsnap::restoreDecision on the snapshot's stampSynced, the board clock and clockTrusted() (synced THIS boot)",
+          has(restoreB, "ocvsnap::restoreDecision(g_ocv_snap.epoch, g_ocv_snap.stampSynced, Store.epochNow(), clockTrusted());"));
+    boolv("a snapshot removed by `soc clear` since boot is dropped BEFORE the decision (never published)",
+          before(restoreB, "if (socstore::ocvSnapshot(nullptr) != ocvsnap::Decode::Ok) {", "ocvsnap::restoreDecision(")
+          && has(between(restoreB, "if (socstore::ocvSnapshot(nullptr) != ocvsnap::Decode::Ok) {", "ocvsnap::restoreDecision("),
+                 "g_ocv_snap_pending = false;")
+          && has(between(restoreB, "if (socstore::ocvSnapshot(nullptr) != ocvsnap::Decode::Ok) {", "ocvsnap::restoreDecision("),
+                 "return;"));
     boolv("Defer returns before the pending flag is cleared; any other verdict clears it (decided once)",
-          before(restoreB, "if (r == ocvsnap::Restore::Defer) return;", "g_ocv_snap_pending = false;"));
+          has(restoreB, "if (r == ocvsnap::Restore::Defer) return;\n  g_ocv_snap_pending = false;\n  if (r == ocvsnap::Restore::Apply) {"));
     boolv("the publish is seqlocked (one frame, one reading, bit 5 with it)",
           before(restoreB, "live::beginRawWrite(rs);", "ocvsnap::applyTo(g_ocv_snap, rs);")
           && before(restoreB, "ocvsnap::applyTo(g_ocv_snap, rs);", "live::endRawWrite(rs);"));

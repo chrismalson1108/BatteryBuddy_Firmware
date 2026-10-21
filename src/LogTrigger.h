@@ -22,6 +22,15 @@
 // kRestLogIntervalS (10 s), so a flapping load costs at most 360 rows an hour;
 // a normal night adds about 8 rows to 1,440 (+0.6 %). The row is a normal row
 // (format unchanged), written through Store's flash hold and its RAM queue.
+//
+// ⚠️ AN EDGE INSIDE THE RATE LIMIT IS DEFERRED, NOT DROPPED (B5.2 review). A
+// wake shorter than 10 s, or one whose current flaps around the classifier's
+// 0.5 A, would otherwise leave its END unlogged until the next periodic row
+// (up to 60 s later). EdgeLogger latches the suppressed edge and asks once the
+// 10 s have passed - if the state is still across it from what the last
+// requested row logged. So such an edge is logged within 10 s of the previous
+// request rather than within ~1 s; a flap that has come back costs no row; the
+// rate stays one request per 10 s.
 
 #pragma once
 #include <stdint.h>
@@ -57,12 +66,50 @@ inline bool isParkedLoad(car::State s) {
  * logs every 10 s, and Unknown -> Resting is the boot, which Store logs anyway
  * (its first-row-of-boot rule).
  */
+/** Resting -> {ParkedActive, KeyOn} or back: a parked load edge (engine state not considered). */
+inline bool isLoadEdge(car::State prev, car::State now) {
+  return (prev == car::State::Resting && isParkedLoad(now))
+      || (isParkedLoad(prev) && now == car::State::Resting);
+}
+
 inline bool shouldRequestRow(car::State prev, car::State now, bool engineOff, uint32_t msSinceLast) {
   if (!engineOff) return false;
-  const bool edge = (prev == car::State::Resting && isParkedLoad(now))
-                 || (isParkedLoad(prev) && now == car::State::Resting);
-  return edge && msSinceLast >= kMinRequestSpacingMs;
+  return isLoadEdge(prev, now) && msSinceLast >= kMinRequestSpacingMs;
 }
+
+/**
+ * A latched (rate-limited) edge, asked again on a later pass: due once the
+ * rate limit has passed, with the engine still off, and only while `now` is
+ * Resting or a parked load on the OTHER side from `lastRequested` (the state
+ * the last requested row logged). ParkedActive and KeyOn count as one side.
+ */
+inline bool deferredRowDue(bool latched, car::State now, car::State lastRequested, bool engineOff,
+                           uint32_t msSinceLast) {
+  if (!latched || !engineOff || msSinceLast < kMinRequestSpacingMs) return false;
+  if (now != car::State::Resting && !isParkedLoad(now)) return false;
+  return isParkedLoad(now) != isParkedLoad(lastRequested);
+}
+
+/**
+ * The per-boot trigger state main.cpp keeps: one step() per estimator pass,
+ * after the classifier's update. True = call Store.requestRow() now.
+ */
+struct EdgeLogger {
+  uint32_t   lastMs = 0;                          // when the last request was made
+  bool       valid = false;                       // any request yet this boot
+  bool       latched = false;                     // an edge was suppressed by the rate limit
+  car::State lastState = car::State::Unknown;     // the state the last request logged
+
+  bool step(car::State prev, car::State now, bool engineOff, uint32_t nowMs) {
+    if (!engineOff) { latched = false; return false; }   // the drive capture logs every 10 s
+    const uint32_t since = valid ? nowMs - lastMs : kNever;
+    bool fire = shouldRequestRow(prev, now, engineOff, since);
+    if (!fire && isLoadEdge(prev, now)) { latched = true; return false; }
+    if (!fire) fire = deferredRowDue(latched, now, lastState, engineOff, since);
+    if (fire) { lastMs = nowMs; valid = true; lastState = now; latched = false; }
+    return fire;
+  }
+};
 
 /**
  * May Store write a requested row on this pass? Only once a row is pending,

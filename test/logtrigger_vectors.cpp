@@ -4,7 +4,8 @@
 //
 // The rule itself, exhaustively; the real classifier driven through a wake and
 // a drive; and the miss model (a wake shorter than the cadence falls between
-// rows about max(0, 1 - d/c) of the time) with and without the request. The
+// rows about max(0, 1 - d/c) of the time) with and without the request; and
+// the deferred edge (an edge inside the 10 s rate limit asked at its end). The
 // real Store.cpp half - requestRow() through the flash hold and the RAM queue -
 // is in the storage harness (test/littlefs, scenario "request").
 
@@ -134,6 +135,89 @@ int main() {
       if (shouldRequestRow(prev, now, !c.engineOn(), valid ? ms - lastReq : kNever)) { ++n; lastReq = ms; valid = true; }
     }
     ok("a load flapping every 1 s for an hour: at most 360 requests (one per 10 s)", n <= 360 && n >= 350);
+  }
+
+  std::puts("\n-- an edge inside the rate limit is DEFERRED, not dropped (B5.2 review; logtrigger::EdgeLogger) --");
+  {
+    using logtrigger::deferredRowDue;
+    ok("nothing latched: never due", !deferredRowDue(false, State::Resting, State::ParkedActive, true, 60000));
+    ok("latched, 9,999 ms since the last request: waits", !deferredRowDue(true, State::Resting, State::ParkedActive, true, 9999));
+    ok("latched, 10 s, Resting after a ParkedActive row: due (the wake's end)",
+       deferredRowDue(true, State::Resting, State::ParkedActive, true, 10000));
+    ok("latched, 10 s, ParkedActive after a Resting row: due (a wake's start)",
+       deferredRowDue(true, State::ParkedActive, State::Resting, true, 10000));
+    ok("latched, but back on the logged side (ParkedActive / KeyOn after a ParkedActive row): not due",
+       !deferredRowDue(true, State::ParkedActive, State::ParkedActive, true, 10000)
+       && !deferredRowDue(true, State::KeyOn, State::ParkedActive, true, 10000)
+       && !deferredRowDue(true, State::Resting, State::Resting, true, 10000));
+    ok("latched, engine on: not due", !deferredRowDue(true, State::Resting, State::ParkedActive, false, 10000));
+    ok("latched, now Charging / Cranking / Unknown: not due",
+       !deferredRowDue(true, State::Charging, State::Resting, true, 10000)
+       && !deferredRowDue(true, State::Cranking, State::Resting, true, 10000)
+       && !deferredRowDue(true, State::Unknown, State::ParkedActive, true, 10000));
+  }
+  {
+    // The real classifier through a wake of every length from 1 to 60 s, 1 s passes. Before the latch a wake
+    // under 10 s got ONE request (its start); its end waited for the next periodic row.
+    int bad = 0, total = 0, spacingBad = 0;
+    for (int d = 1; d <= 60; ++d) {
+      car::Classifier c;
+      logtrigger::EdgeLogger lg;
+      std::vector<int> req;
+      for (int t = 1; t <= 900; ++t) {
+        const float amps = (t >= 600 && t < 600 + d) ? -0.6f : -0.05f;
+        const State prev = c.state();
+        const State now = c.update(12.60f, amps, 1.0f);
+        if (lg.step(prev, now, !c.engineOn(), (uint32_t)t * 1000u)) req.push_back(t);
+      }
+      total += (int)req.size();
+      for (size_t i = 1; i < req.size(); ++i) spacingBad += (req[i] - req[i - 1] < 10) ? 1 : 0;
+      const int endDue = 600 + d < 610 ? 610 : 600 + d;
+      const bool good = req.size() == 2 && req[0] == 600 && req[1] == endDue;
+      bad += good ? 0 : 1;
+    }
+    ok("1-60 s wakes: exactly two requests each - the start, and the end at max(end, start + 10 s)", bad == 0 && total == 120);
+    ok("...never two requests within 10 s", spacingBad == 0);
+  }
+  {
+    // A wake that flaps back to Resting for 1 s every 7 s for 70 s (current around the 0.5 A threshold), then ends.
+    car::Classifier c;
+    logtrigger::EdgeLogger lg;
+    std::vector<int> req;
+    for (int t = 1; t <= 900; ++t) {
+      const bool on = t >= 600 && t < 670 && ((t - 600) % 7) != 6;
+      const State prev = c.state();
+      const State now = c.update(12.60f, on ? -0.6f : -0.05f, 1.0f);
+      if (lg.step(prev, now, !c.engineOn(), (uint32_t)t * 1000u)) req.push_back(t);
+    }
+    int spacingBad = 0;
+    for (size_t i = 1; i < req.size(); ++i) spacingBad += (req[i] - req[i - 1] < 10) ? 1 : 0;
+    int lastBefore = 0, firstAfter = 0;
+    for (int t : req) { if (t < 670) lastBefore = t; else if (!firstAfter) firstAfter = t; }
+    ok("a flapping wake: the first request is its start", !req.empty() && req[0] == 600);
+    ok("...never two requests within 10 s", spacingBad == 0);
+    ok("...and its final end (t = 670) is logged within 10 s of the request before it (or at once)",
+       firstAfter == (lastBefore + 10 > 670 ? lastBefore + 10 : 670));
+  }
+  {
+    car::Classifier c;
+    logtrigger::EdgeLogger lg;
+    int n = 0;
+    for (int t = 1; t <= 3600; ++t) {
+      const State prev = c.state();
+      const State now = c.update(12.6f, (t % 2) ? -0.6f : -0.05f, 1.0f);
+      n += lg.step(prev, now, !c.engineOn(), (uint32_t)t * 1000u) ? 1 : 0;
+    }
+    ok("EdgeLogger, a load flapping every 1 s for an hour: still at most 360 requests", n <= 360 && n >= 300);
+  }
+  {
+    // The latch does not survive the engine: a suppressed edge, then a drive, gives no stale request.
+    logtrigger::EdgeLogger lg;
+    const bool a = lg.step(State::Resting, State::ParkedActive, true, 1000);
+    const bool b = lg.step(State::ParkedActive, State::Resting, true, 3000);   // suppressed, latched
+    const bool c = lg.step(State::Resting, State::Charging, false, 5000);      // engine on: latch cleared
+    const bool d = lg.step(State::Charging, State::Resting, true, 200000);     // not a load edge, latch gone
+    ok("a latched edge is cleared by the engine running (no stale request after a drive)", a && !b && !c && !d && !lg.latched);
   }
 
   std::puts("\n-- the miss model: a wake shorter than the cadence, over every phase of the 60 s grid --");

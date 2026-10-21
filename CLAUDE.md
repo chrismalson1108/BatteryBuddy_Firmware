@@ -103,6 +103,7 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.34.0 + B3.6 FW-CAL (calibration provenance on the wire, `zero measure`, `cal self`, `cal shunt --ref`, calibratedAt, 256-frame BLE zero, zero hold; +3,912 B over the carried fixes, +3,900 B over B2.4 review fixes, +12,544 B over 0.33.0; 19,876 B under the C24 ceiling) | 1,395,701 B | 88.7 % |
 | 0.34.0 + B4.7 FW-SAMPLER (current plausibility guard on the SOC integrator, sign-aware crank gate + sign Fault, pre-trigger clip, crank stamps REST_8H / CAPTURE_REV / LOST_LOG2 with the engine clock, self-current subtraction gated on `--bypass`; review round 1: engine clock fed only a synced clock, eng_ep-only restore, CRC blanking flagged; review round 2: refs saved on the CURRENT_REFUSED edge, atomic Fault bits; +5,392 B over B3.6, +17,936 B over 0.33.0; 14,484 B under the C24 ceiling) | 1,401,093 B | 89.1 % |
 | 0.34.0 + B5.2 FW-LOG (a log row at every parked load transition, the last OCV reading across a reboot - published, never anchored (C9) - and a zero with no usable temperature refused unless forced; +3,276 B over B4.7 review round 2, +21,212 B over 0.33.0; 11,208 B under the C24 ceiling) | 1,404,369 B | 89.3 % |
+| 0.34.0 + B5.2 review round 1 (an edge inside the 10 s rate limit deferred, not dropped (`logtrigger::EdgeLogger`); a restore stamped on an unsynced clock refused; a snapshot cleared since boot not published; the measured 9.4-11.0 mA/degC drift in the comments and `cal itc` help; +480 B over B5.2, +3,756 B over B4.7 review round 2, +21,692 B over 0.33.0; 10,728 B under the C24 ceiling) | 1,404,849 B | 89.3 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -365,7 +366,10 @@ is true from this change.
 B5.2 FW-LOG, 2026-10-21: with the engine off (classifier engineOn() false), a
 Resting <-> ParkedActive/KeyOn edge asks Store for a log row at once
 (`logtrigger::shouldRequestRow`, src/LogTrigger.h; `Store.requestRow()`), at
-most one per 10 s (kRestLogIntervalS), never in the same epoch second as the
+most one per 10 s (kRestLogIntervalS) - an edge inside the 10 s is latched and
+asked at the end of it if the state is still across it (`logtrigger::EdgeLogger`,
+review round 1), so a wake under 10 s has its end logged within 10 s of its
+start rather than within ~1 s - never in the same epoch second as the
 row before it, through the flash hold and BEHIND any queued rows; it restarts
 the cadence; nothing with the log off. Row format unchanged. The last OCV
 reading (lastOcv*, method, V0-V2, extrapolation) is saved on every published
@@ -373,8 +377,10 @@ reading to NVS key `ocvsnap` (one 44-byte blob, magic 'OCVS', version 1,
 CRC-32; src/OcvSnapshot.h; written by socstore::poll once the flash hold lifts,
 outside the SOC magic) and after a reboot is PUBLISHED again - never anchored
 (C9: no setSoc, RawState byte 2 bit 5 always set) - once the app has synced the
-clock this boot; an epoch before 2020 or after now is refused, and a reading
-taken this boot first supersedes it. The rest clock and windows are NOT
+clock this boot; an epoch before 2020 or after now is refused, so is a reading
+stamped on a boot whose clock the app never synced (its epoch is the floor
+clock's; review round 1), a snapshot `soc clear` removed since boot is dropped,
+and a reading taken this boot first supersedes it. The rest clock and windows are NOT
 restored, and g_last_ocv_method is not either (deviation from C9's text: it
 would silence the first post-reboot reading of the same method). A zero
 (console `zero` or BLE ZeroCurrent) with no stampable temperature (NaN, stuck,

@@ -126,25 +126,32 @@ int main() {
     ok("after all of those, the output still holds what the caller put there", same(out, sentinel));
   }
 
-  std::puts("\n-- the restore decision: floor, then the clock (deferred), then the future --");
+  std::puts("\n-- the restore decision: floor, then the stamp's own clock, then this boot's clock (deferred), then the future --");
   {
     using ocvsnap::Restore;
     ok("epoch 0 (never stamped): refused, even before the clock syncs",
-       ocvsnap::restoreDecision(0, 0, false) == Restore::RejectImplausible);
-    ok("epoch 1577836799 (one second before 2020): refused", ocvsnap::restoreDecision(1577836799u, E, true) == Restore::RejectImplausible);
+       ocvsnap::restoreDecision(0, true, 0, false) == Restore::RejectImplausible);
+    ok("epoch 1577836799 (one second before 2020): refused", ocvsnap::restoreDecision(1577836799u, true, E, true) == Restore::RejectImplausible);
     ok("epoch 1577836800 (2020-01-01, the floor) on a synced clock after it: applied",
-       ocvsnap::restoreDecision(1577836800u, E, true) == Restore::Apply);
-    ok("epoch 0xFFFFFFFF (an erased word): refused", ocvsnap::restoreDecision(0xFFFFFFFFu, E, true) == Restore::RejectImplausible);
-    ok("epoch 4102444800 (2100, the ceiling): refused", ocvsnap::restoreDecision(4102444800u, E, true) == Restore::RejectImplausible);
+       ocvsnap::restoreDecision(1577836800u, true, E, true) == Restore::Apply);
+    ok("epoch 0xFFFFFFFF (an erased word): refused", ocvsnap::restoreDecision(0xFFFFFFFFu, true, E, true) == Restore::RejectImplausible);
+    ok("epoch 4102444800 (2100, the ceiling): refused", ocvsnap::restoreDecision(4102444800u, true, E, true) == Restore::RejectImplausible);
     ok("a good epoch on a clock NOT synced this boot: deferred (the floor clock lacks the unpowered time)",
-       ocvsnap::restoreDecision(E, E + 600, false) == Restore::Defer);
+       ocvsnap::restoreDecision(E, true, E + 600, false) == Restore::Defer);
     ok("...deferred even when the unsynced clock reads BEHIND the epoch (could be a stale floor)",
-       ocvsnap::restoreDecision(E, E - 86400, false) == Restore::Defer);
-    ok("synced, but the clock reads 0: deferred", ocvsnap::restoreDecision(E, 0, true) == Restore::Defer);
-    ok("synced, epoch one second in the future: refused", ocvsnap::restoreDecision(E + 1, E, true) == Restore::RejectFuture);
-    ok("synced, epoch == now: applied", ocvsnap::restoreDecision(E, E, true) == Restore::Apply);
+       ocvsnap::restoreDecision(E, true, E - 86400, false) == Restore::Defer);
+    ok("synced, but the clock reads 0: deferred", ocvsnap::restoreDecision(E, true, 0, true) == Restore::Defer);
+    ok("synced, epoch one second in the future: refused", ocvsnap::restoreDecision(E + 1, true, E, true) == Restore::RejectFuture);
+    ok("synced, epoch == now: applied", ocvsnap::restoreDecision(E, true, E, true) == Restore::Apply);
     ok("synced, a reading 9 days old: applied - no age limit, the app ages it by its own epoch",
-       ocvsnap::restoreDecision(E, E + 9 * 86400, true) == Restore::Apply);
+       ocvsnap::restoreDecision(E, true, E + 9 * 86400, true) == Restore::Apply);
+    // B5.2 review: a reading stamped on a boot the app never synced carries a floor-clock epoch (too early).
+    ok("stamped on an UNSYNCED clock, now synced and after it: refused (its epoch is the floor clock's)",
+       ocvsnap::restoreDecision(E, false, E + 600, true) == Restore::RejectUnsyncedStamp);
+    ok("...refused at once, without waiting for this boot's sync (nothing a sync could fix)",
+       ocvsnap::restoreDecision(E, false, E + 600, false) == Restore::RejectUnsyncedStamp);
+    ok("...but an implausible epoch is still reported as implausible first",
+       ocvsnap::restoreDecision(0, false, E, true) == Restore::RejectImplausible);
   }
 
   std::puts("\n-- C9 on the wire: boot with a valid snapshot and an unanchored tracker --");
