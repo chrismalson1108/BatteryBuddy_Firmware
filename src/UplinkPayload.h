@@ -1,7 +1,8 @@
 // UplinkPayload - the body the wifi16 build POSTs to the device-ingest function.
 //
 // Pure, so test/uplinkpayload_vectors.cpp pins the exact bytes on a host and the
-// app repo's supabase/functions/_shared/uplink.test.ts parses the same string.
+// app repo's supabase/functions/_shared/uplink_golden.ts holds the same string
+// (uplink.test.ts parses it).
 //
 // ⚠️ THE FRAMES ARE THE BLE FRAMES, BYTE FOR BYTE. Telemetry (28 B), RawState
 // (124 B) and Status (40 B) go up base64-encoded exactly as packTelemetry /

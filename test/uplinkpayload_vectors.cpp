@@ -3,7 +3,8 @@
 //   c++ -std=c++17 -O1 -Wall -Wextra -I src -I lib -o /tmp/up test/uplinkpayload_vectors.cpp && /tmp/up
 //
 // ⚠️ kUplinkJson IS A SHARED LITERAL. The app repo's
-// supabase/functions/_shared/uplink.test.ts parses this exact string with the
+// supabase/functions/_shared/uplink_golden.ts holds this exact string, and
+// uplink.test.ts and __tests__/wifiUplinkCloud.test.ts parse it with the
 // edge function's own validator and asserts the decoded numbers below
 // (12.61 V, -0.12 A, 18.5 C, 82.4 %, crank 79). Change one side, change both.
 #include "../src/UplinkPayload.h"
