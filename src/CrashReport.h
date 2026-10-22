@@ -67,8 +67,14 @@ enum LoopPhase : uint8_t {
   LP_StatusLed    = 13,   // StatusLed.update
   LP_OtaHealth    = 14,   // ota::pollHealth (one NVS write when the image confirms)
   LP_Yield        = 15,   // the delay(20) at the end of the pass
+  // 0.35.0: wifi::poll - the uplink's decisions, NVS writes for new credentials
+  // and the hand-off to its own task. A stub on a 4 MB build, set all the same,
+  // so the step order and the phase values are one table for both builds.
+  // Called between StorePoll and StatusLed; the network I/O itself runs on the
+  // uplink task, never here.
+  LP_Wifi         = 16,
 };
-constexpr int kLoopPhaseCount = 16;
+constexpr int kLoopPhaseCount = 17;
 
 /**
  * Where the BLE stack was. One value set, two crumb bytes carry them:
@@ -112,8 +118,11 @@ enum BlePhase : uint8_t {
   BP_NotifyStatus    = 12,   // loopTask in g_status->notify()           (bleNotifyPhase)
   BP_NotifyBulk      = 13,   // loopTask in g_bulk->notify(), sendBulkFrame (bleNotifyPhase)
   BP_NotifyOta       = 14,   // g_ota_status->notify(), inside a command/OTA-data callback (blePhase)
+  // 0.35.0, wifi16 builds only.
+  BP_NotifyWifi      = 15,   // loopTask in g_wifi->notify()               (bleNotifyPhase)
+  BP_WifiRead        = 16,   // CHR_WIFI / CHR_WIFI_SCAN onRead (repack)   (blePhase)
 };
-constexpr int kBlePhaseCount = 15;
+constexpr int kBlePhaseCount = 17;
 
 /** The sampler task's step. Top = the feed at the head of a pass. */
 enum SamplerPhase : uint8_t {
@@ -369,6 +378,7 @@ inline const char *loopPhaseName(uint8_t p) {
     case LP_StatusLed:    return "StatusLed";
     case LP_OtaHealth:    return "OtaHealth";
     case LP_Yield:        return "Yield";
+    case LP_Wifi:         return "Wifi";
     default:              return "?";
   }
 }
@@ -389,6 +399,8 @@ inline const char *blePhaseName(uint8_t p) {
     case BP_NotifyStatus:    return "NotifyStatus";
     case BP_NotifyBulk:      return "NotifyBulk";
     case BP_NotifyOta:       return "NotifyOta";
+    case BP_NotifyWifi:      return "NotifyWifi";
+    case BP_WifiRead:        return "WifiRead";
     default:                 return "?";
   }
 }

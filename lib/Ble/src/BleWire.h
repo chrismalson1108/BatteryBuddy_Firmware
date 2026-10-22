@@ -516,6 +516,137 @@ inline void packStatus(const StatusInputs &in, uint8_t *b) {
 }
 
 // ---------------------------------------------------------------------------
+//  WiFi link, 84 bytes - CHR_WIFI (b0a7000c), READ | NOTIFY. 0.35.0, wifi16
+//  builds ONLY: the characteristic does not exist on a 4 MB build, and its
+//  presence is how the app knows the board can take WiFi at all.
+//
+//   0      version (1)              28-31  IPv4 of the last association,
+//   1      build variant (1=wifi16)        first octet in the low byte (as Status)
+//   2      state  (wifipol::State)  32-35  bytes in the running app slot - the
+//   3      result (wifipol::Result)        largest OTA image this board takes
+//   4      flags  (WLF_*)           36-39  free heap when the last attempt started
+//   5      rssi i8, last assoc.     40-43  lowest free heap seen during it
+//   6-7    last HTTP status         44-45  radio-on time of it, deciseconds
+//   8-11   s since last attempt     46     hold (wifipol::Hold)
+//   12-15  s since last success     47     SSID length, 0..32
+//   16-19  successes this boot      48-79  SSID, zero padded
+//   20-23  failures this boot       80-81  reserved, 0
+//   24-25  consecutive failures     82-83  CRC-16/CCITT-FALSE
+//   26-27  s to next attempt (0xFFFF none)
+//
+//  Ages are 0xFFFFFFFF for "not this boot". The password and the token are
+//  NEVER on this frame or any other read: a BLE central can set them, not read
+//  them back.
+// ---------------------------------------------------------------------------
+constexpr uint16_t SIZE_WIFI_LINK     = 84;
+constexpr uint8_t  WIFI_LINK_VERSION  = 1;
+constexpr uint8_t  kVariantWifi16     = 1;
+constexpr uint32_t kWifiAgeNever      = 0xFFFFFFFFu;
+constexpr uint16_t kWifiNextNone      = 0xFFFF;
+
+constexpr uint8_t WLF_SSID_SET     = 1 << 0;   // an SSID is stored
+constexpr uint8_t WLF_TOKEN_SET    = 1 << 1;   // an uplink token is stored
+constexpr uint8_t WLF_TEST_PENDING = 1 << 2;   // the app asked for an attempt; not finished
+constexpr uint8_t WLF_SCAN_READY   = 1 << 3;   // CHR_WIFI_SCAN holds a finished scan
+constexpr uint8_t WLF_ASSOCIATED   = 1 << 4;   // the radio is associated right now
+constexpr uint8_t WLF_UPLINK_BUILD = 1 << 5;   // always set: this image carries the uplink
+
+struct WifiLinkInputs {
+  uint8_t  variant;
+  uint8_t  state, result, flags;
+  int8_t   rssi;
+  uint16_t lastHttp;
+  uint32_t lastAttemptAgeS, lastSuccessAgeS;
+  uint32_t okCount, failCount;
+  uint16_t consecutiveFails, nextAttemptInS;
+  uint32_t ip, appSlotBytes, heapBefore, heapMin;
+  uint16_t lastDurationDs;
+  uint8_t  hold;
+  uint8_t  ssidLen;
+  uint8_t  ssid[32];
+};
+
+inline void packWifiLink(const WifiLinkInputs &in, uint8_t *b) {
+  memset(b, 0, SIZE_WIFI_LINK);
+  put_u8 (b, 0, WIFI_LINK_VERSION);
+  put_u8 (b, 1, in.variant);
+  put_u8 (b, 2, in.state);
+  put_u8 (b, 3, in.result);
+  put_u8 (b, 4, in.flags);
+  put_u8 (b, 5, (uint8_t)in.rssi);
+  put_u16(b, 6, in.lastHttp);
+  put_u32(b, 8, in.lastAttemptAgeS);
+  put_u32(b, 12, in.lastSuccessAgeS);
+  put_u32(b, 16, in.okCount);
+  put_u32(b, 20, in.failCount);
+  put_u16(b, 24, in.consecutiveFails);
+  put_u16(b, 26, in.nextAttemptInS);
+  put_u32(b, 28, in.ip);
+  put_u32(b, 32, in.appSlotBytes);
+  put_u32(b, 36, in.heapBefore);
+  put_u32(b, 40, in.heapMin);
+  put_u16(b, 44, in.lastDurationDs);
+  put_u8 (b, 46, in.hold);
+  const uint8_t n = in.ssidLen > 32 ? 32 : in.ssidLen;
+  put_u8 (b, 47, n);
+  memcpy(b + 48, in.ssid, n);
+  seal(b, SIZE_WIFI_LINK);               // CRC at 82..83
+}
+
+// ---------------------------------------------------------------------------
+//  WiFi scan, 184 bytes - CHR_WIFI_SCAN (b0a7000d), READ. 0.35.0, wifi16 only.
+//
+//   0     version (1)
+//   1     scan state: 0 never scanned, 1 scanning, 2 done, 3 failed
+//   2     entries packed below
+//   3     networks seen (named ones, after de-duplication), which may be more
+//   4..   entries, back to back: [rssi i8][auth u8][ssidLen u8][ssid ssidLen]
+//         strongest first, one per SSID, hidden networks left out; auth is
+//         ESP-IDF's wifi_auth_mode_t verbatim (0 open, 1 WEP, 2 WPA, 3 WPA2,
+//         4 WPA/WPA2, 5 WPA2-Enterprise, 6 WPA3, 7 WPA2/WPA3, 8 WAPI)
+//   ..181 zero padding
+//   182-183 CRC-16/CCITT-FALSE
+//
+//  184 = one ATT read at iOS's MTU of 185, so no long read is ever needed; a
+//  typical engine-bay scan of 5-8 named networks fits whole.
+// ---------------------------------------------------------------------------
+constexpr uint16_t SIZE_WIFI_SCAN    = 184;
+constexpr uint8_t  WIFI_SCAN_VERSION = 1;
+constexpr uint8_t  kScanNever = 0, kScanRunning = 1, kScanDone = 2, kScanFailed = 3;
+
+struct WifiScanItem {
+  int8_t  rssi;
+  uint8_t auth;
+  uint8_t ssidLen;
+  const uint8_t *ssid;
+};
+
+/** Packs items in order until the next would not fit. Returns how many were packed. */
+inline uint8_t packWifiScan(uint8_t scanState, const WifiScanItem *items, uint8_t n,
+                            uint8_t seen, uint8_t *b) {
+  memset(b, 0, SIZE_WIFI_SCAN);
+  put_u8(b, 0, WIFI_SCAN_VERSION);
+  put_u8(b, 1, scanState);
+  put_u8(b, 3, seen);
+  size_t o = 4;
+  uint8_t packed = 0;
+  for (uint8_t i = 0; i < n; ++i) {
+    const uint8_t l = items[i].ssidLen > 32 ? 32 : items[i].ssidLen;
+    if (l == 0 || !items[i].ssid) continue;
+    if (o + 3u + l > (size_t)SIZE_WIFI_SCAN - 2u) break;
+    put_u8(b, o, (uint8_t)items[i].rssi);
+    put_u8(b, o + 1, items[i].auth);
+    put_u8(b, o + 2, l);
+    memcpy(b + o + 3, items[i].ssid, l);
+    o += 3u + l;
+    ++packed;
+  }
+  put_u8(b, 2, packed);
+  seal(b, SIZE_WIFI_SCAN);               // CRC at 182..183
+  return packed;
+}
+
+// ---------------------------------------------------------------------------
 //  RawState, 124 bytes (codec.ts decodeRawState).
 //
 //  ⚠️ FLOATS ARE WRITTEN AS RAW WORDS, NOT ROUNDED TO A FIXED-POINT UNIT like

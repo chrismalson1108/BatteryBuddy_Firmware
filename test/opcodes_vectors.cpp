@@ -60,6 +60,12 @@ int main() {
   eq("SetAckedSeq",   CMD_SET_ACKED_SEQ,   0x0d);
   eq("SetDurableSeq", CMD_SET_DURABLE_SEQ, 0x0e);
   eq("ZeroCurrent",   CMD_ZERO_CURRENT,    0x10);
+  // 0.35.0, wifi16 builds (a 4 MB build still answers "unhandled command").
+  eq("StartWifiProv (scan)",  CMD_START_WIFI_PROV,  0x06);
+  eq("SetWifi",               CMD_SET_WIFI,         0x07);
+  eq("ForgetWifi",            CMD_FORGET_WIFI,      0x0f);
+  eq("SetUplinkToken",        CMD_SET_UPLINK_TOKEN, 0x11);
+  eq("WifiTestNow",           CMD_WIFI_TEST_NOW,    0x12);
   // The swap that passed every test on the app side until it pinned all
   // sixteen: finish and abort are adjacent and both end a transfer.
   yes("OtaFinish and OtaAbort are distinct and adjacent",
@@ -84,15 +90,22 @@ int main() {
   eq("3 = record failed validation",      BULK_ERR_RECORD_INVALID, 3);
   eq("4 = log ring moved under the read", BULK_ERR_LOG_MOVED,      4);
 
-  std::printf("\n-- the WiFi opcodes are deliberately absent ----------------------\n");
+  std::printf("\n-- the WiFi opcodes (0.35.0) ------------------------------------------\n");
   const std::string h = headerText();
   yes("Opcodes.h was found and read", !h.empty());
-  yes("no CMD_START_WIFI_PROV (0x06 is app-only)", h.find("CMD_START_WIFI_PROV") == std::string::npos);
-  yes("no CMD_SET_WIFI (0x07 is app-only)",        h.find("CMD_SET_WIFI") == std::string::npos);
-  yes("no CMD_FORGET_WIFI (0x0f is app-only)",     h.find("CMD_FORGET_WIFI") == std::string::npos);
-  // ...but the header says so in words, where the next reader will look.
-  yes("the header documents 0x06/0x07/0x0f as reserved", h.find("0x0F") != std::string::npos
-                                                        && h.find("0x06") != std::string::npos);
+  // ForgetWifi was once 0x0a = OtaBegin. No WiFi opcode may share a value with
+  // any other command - the exact collision that history warns about.
+  const unsigned wifi[] = { CMD_START_WIFI_PROV, CMD_SET_WIFI, CMD_FORGET_WIFI,
+                            CMD_SET_UPLINK_TOKEN, CMD_WIFI_TEST_NOW };
+  const unsigned other[] = { CMD_SET_TIME, CMD_ZERO_COULOMB, CMD_FORCE_OCV, CMD_REBOOT,
+                             CMD_FACTORY_RESET, CMD_CLEAR_CRANKS, CMD_SET_STREAM_RATE,
+                             CMD_OTA_BEGIN, CMD_OTA_FINISH, CMD_OTA_ABORT, CMD_SET_ACKED_SEQ,
+                             CMD_SET_DURABLE_SEQ, CMD_ZERO_CURRENT };
+  bool clash = false;
+  for (unsigned w : wifi) for (unsigned o : other) if (w == o) clash = true;
+  for (unsigned i = 0; i < 5; ++i) for (unsigned j = i + 1; j < 5; ++j) if (wifi[i] == wifi[j]) clash = true;
+  yes("no WiFi opcode collides with another command (ForgetWifi/OtaBegin)", !clash);
+  yes("the header says a 4 MB build does not handle them", h.find("wifi16 BUILD ONLY") != std::string::npos);
   yes("no Arduino include in Opcodes.h", h.find("Arduino.h") == std::string::npos);
 
   std::printf("\n%s (%d failures)\n", fails ? "FAILED" : "all ok", fails);

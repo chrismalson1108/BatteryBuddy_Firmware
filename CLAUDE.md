@@ -51,7 +51,8 @@ notices.
 ```bash
 scripts/run_host_tests.sh   # every test/*_vectors.cpp, the scripts/test_*.py, a gnu++11
                             # compile of each pure header, and the storage harness
-pio run                     # the real ESP32 build; watch the flash percentage
+pio run                     # the real ESP32 build (4 MB); watch the flash percentage
+pio run -e batterybuddy_wifi16   # the 16 MB WiFi-uplink build (0.35.0); CI builds both
 ```
 
 The storage harness (`test/littlefs/`, step 5, needs `gcc` as well as `g++`)
@@ -106,10 +107,15 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.34.0 + B5.2 review round 1 (an edge inside the 10 s rate limit deferred, not dropped (`logtrigger::EdgeLogger`); a restore stamped on an unsynced clock refused; a snapshot cleared since boot not published; the measured 9.4-11.0 mA/degC drift in the comments and `cal itc` help; +480 B over B5.2, +3,756 B over B4.7 review round 2, +21,692 B over 0.33.0; 10,728 B under the C24 ceiling) | 1,404,849 B | 89.3 % |
 | 0.34.0 + B5.2 review round 2 (`soc` prints the newest OCV reading queued this boot; a restore older than the commissioned install date dropped; a requested row waits 1.1 s after the last, not 1.0 s (5 % clock correction); ZERO_FORCED's second meaning - a zero forced with no usable temperature - in the comments; reason-neutral BLE zero log; setup's unsynced-stamp line; +920 B over round 1, +4,676 B over B4.7 review round 2, +22,612 B over 0.33.0; 9,808 B under the C24 ceiling) | 1,405,769 B | 89.4 % |
 | 0.34.0 + PR #29 folded in (GPIO27 driven HIGH before the sensors, enabling V2.8's analog LDO; L11 is unconnected on earlier boards; +20 B over B5.2 review round 2, +22,632 B over 0.33.0; 9,788 B under the C24 ceiling) | 1,405,789 B | 89.4 % |
+| 0.35.0 `batterybuddy` (4 MB; WiFi code compiled out; +556 B over 0.34.1's 1,405,817 B - console and crash-phase strings; static RAM unchanged at 85,076 B) | 1,406,373 B | 89.4 % |
+| 0.35.0 `batterybuddy_wifi16` (16 MB table, 3 MiB slots; WiFi + TLS + HTTPClient + uplink; static RAM 108,600 B, +23,524 B over the 4 MB build) | 1,999,933 B | 63.6 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
-So WiFi does not fit on a 4 MB part. U3 is a **socketed** `ESP32-DEVKITC-32D` in
+So WiFi does not fit on a 4 MB part. **From 0.35.0 it ships as a second build
+on a 16 MB module** - `batterybuddy_wifi16`, `partitions_wifi16.csv`, its own
+release channel; `docs/PLAN_WIFI_UPLINK.md` is the plan, the contract and the
+bench test. The 4 MB build compiles none of it (`BB_WIFI` 0). U3 is a **socketed** `ESP32-DEVKITC-32D` in
 two 19-pin `PPTC191LFBN-RC` headers, so a higher-flash DevKit drops in without a
 PCB revision. 0.19.0 reports `ESP.getFlashChipSize()` so the app can say which
 module is actually plugged in. Full analysis: `OPEN_WORK.md` section G in the
@@ -150,6 +156,12 @@ BLE central in range can issue every command (clear cranks, reboot, zero the
 current channel, set the clock) and can flash firmware. OTA integrity is a
 client-supplied CRC-32. That is integrity, not authenticity: the release row's
 sha256 is provenance, and nothing in the field checks it.
+
+**0.35.0 (wifi16) widens it:** SetWifi carries the user's WiFi password in clear
+over this link (a sniffer in range during setup can read it), and any central can
+re-point or forget the uplink. The password and token are never readable back
+over BLE, but OTA can dump NVS. Encrypting provisioning is follow-up F2 in
+docs/PLAN_WIFI_UPLINK.md - worth little before D2's signed OTA.
 
 The two hardenings that shipped stop a malformed client, not an attacker:
 `ota::begin` refuses `crc32 == 0`, and SetTime is refused outside 2020..2100.
@@ -199,7 +211,8 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
   esp-coredump --chip esp32 info_corefile --core coredump.bin --core-format raw firmware.elf
   ```
 
-  The ELF must be the exact build that crashed. Release CI keeps it as a run
+  On the wifi16 build (16 MB table) the partition is at **0x6F0000**, not
+  0x3F0000. The ELF must be the exact build that crashed. Release CI keeps it as a run
   artifact from 0.28.0; earlier releases kept only the .bin. Symbolise a PC
   with `xtensa-esp32-elf-addr2line -pfiaC -e firmware.elf <pcs>`; the summary's
   PCs are IDF's minus 3, the faulting one included.
@@ -222,6 +235,8 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
           CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot
+          WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink)
+          WifiLink (Arduino; its radio half compiles only with BB_WIFI=1)
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
           BulkStage.h (the resumable bulk stager)   Fault   Log
 test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
@@ -267,7 +282,27 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.34.0** (in progress on `feat/accuracy-0.34`, one commit per
+Current version: **0.35.0** (2026-10-22, branch `feat/wifi-uplink`, NOT FLASHED:
+the WiFi uplink on a 16 MB DevKit, docs/PLAN_WIFI_UPLINK.md. Two builds from one
+tree: `batterybuddy` (4 MB, unchanged behaviour - only the version, the `wifi`
+console reply and two crash-phase names differ from 0.34.1) and
+`batterybuddy_wifi16` (16 MB: dual 3 MiB slots, LittleFS still 896 KB at
+0x610000, core dump at 0x6F0000). wifi16 adds CHR_WIFI b0a7000c (84 B) and
+CHR_WIFI_SCAN b0a7000d (184 B), handles StartWifiProv 0x06 (scan), SetWifi 0x07,
+ForgetWifi 0x0F, SetUplinkToken 0x11 and WifiTestNow 0x12, and posts the sealed
+Telemetry/RawState/Status frames as JSON to the app repo's `device-ingest` edge
+function with a per-device bearer token - every 15 min parked, 60 s running,
+never with a phone connected (except the app's own test), never in key-on or a
+crank, never parked below 11.8 V, never under the PROVISIONAL heap thresholds
+(72 KB free / 20 KB block, `wifi heap` overrides). Radio OFF between attempts.
+TLS pinned to GTS R1/R4 + ISRG X1 (src/CaRoots.h). wifi16 also starts the BT
+controller BLE-only (classic memory released) and takes Store's 32.9 KB scratch
+at boot. Crash phases LP_Wifi 16, BP_NotifyWifi 15, BP_WifiRead 16 (the app's
+crashReport.ts names them). Releases: `stable-wifi16` / `beta-wifi16`, published
+only when the repo variable PUBLISH_WIFI16 is 'true'. Heap, power and range are
+UNMEASURED - bench steps B0-B11 in the plan.)
+
+0.34.x history: **0.34.0** (in progress on `feat/accuracy-0.34`, one commit per
 accuracy-plan package; B1.8 FW-TEMP, 2026-10-20: one reader, one value - poll()
 publishes the median of the last 3 good counts as `cachedCelsius()`, and the
 crank record, log rows, telemetry and the zero stamp all take it instead of

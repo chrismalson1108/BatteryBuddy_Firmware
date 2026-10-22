@@ -27,6 +27,10 @@
 #include "../../../src/AdcSense.h"
 #include "../../../src/Store.h"
 #include "../../../src/Clock.h"   // clk::secondsSinceSync, for TF_TIME_SYNCED
+#include "../../../src/WifiLink.h"   // wifi16 builds: the uplink behind CHR_WIFI and the WiFi opcodes (0.35.0)
+#if BB_WIFI
+#include <esp_bt.h>                  // the BLE-only controller, see Ble::begin
+#endif
 
 // ⚠️ THE BYTE LAYOUTS ARE NOT IN THIS FILE ANY MORE. Everything that decides
 // where a field sits on the wire is in BleWire.h, with no Arduino include, so a
@@ -51,6 +55,12 @@ static constexpr const char *CHR_STATUS       = BB_UUID("0008");   // READ|NOTIF
 static constexpr const char *CHR_OTA_DATA     = BB_UUID("0009");   // WRITE
 static constexpr const char *CHR_OTA_STATUS   = BB_UUID("000a");   // READ|NOTIFY
 static constexpr const char *CHR_RAW_STATE    = BB_UUID("000b");   // READ
+#if BB_WIFI
+// 0.35.0, wifi16 builds ONLY - their presence is how the app knows the board
+// can take WiFi (BleWire.h packWifiLink / packWifiScan for the layouts).
+static constexpr const char *CHR_WIFI         = BB_UUID("000c");   // READ|NOTIFY, 84 B
+static constexpr const char *CHR_WIFI_SCAN    = BB_UUID("000d");   // READ, 184 B
+#endif
 
 // ⚠️ OTA DATA IS ITS OWN CHARACTERISTIC AND NOT AN OPCODE ON CHR_COMMAND.
 // A command frame is opcode + argLen + arg + crc16, and argLen is ONE BYTE -
@@ -71,6 +81,10 @@ static volatile bool      g_need_adv   = false;
 static BLECharacteristic *g_bulk        = nullptr;
 static BLECharacteristic *g_ota_status  = nullptr;
 static BLECharacteristic *g_raw_state   = nullptr;
+#if BB_WIFI
+static BLECharacteristic *g_wifi        = nullptr;
+static BLECharacteristic *g_wifi_scan   = nullptr;
+#endif
 static void notifyOtaStatus();   // defined with the OTA block, below
 
 /* -------------------------------------------------------------------------- *
@@ -680,6 +694,33 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         LOG("BLE: reboot requested - queued for loop()");
         g_reboot_request = true;
         break;
+#if BB_WIFI
+      // ⚠️ COPIED AND QUEUED, NEVER APPLIED HERE (0.35.0). Each wifi::queue*
+      // copies under a spinlock and returns; loopTask writes NVS and starts
+      // radio work on its next poll. The same rule as every other command on
+      // this task: no flash work and nothing that waits on the Bluedroid task.
+      // ⚠️ AND NOTHING SECRET IS LOGGED: not the password, not the token.
+      case CMD_START_WIFI_PROV:
+        wifi::queueScan();
+        LOG("BLE: WiFi scan requested - queued for loop()");
+        break;
+      case CMD_SET_WIFI:
+        if (wifi::queueCredentials(arg, arglen)) LOG("BLE: WiFi network received - queued for loop()");
+        else LOG("BLE: SetWifi refused - SSID 1-32 bytes, password empty/8-63 printable/64 hex, no trailing bytes");
+        break;
+      case CMD_FORGET_WIFI:
+        wifi::queueForget();
+        LOG("BLE: forget WiFi requested - queued for loop()");
+        break;
+      case CMD_SET_UPLINK_TOKEN:
+        if (wifi::queueToken(arg, arglen)) LOG("BLE: uplink token received - queued for loop()");
+        else LOG("BLE: SetUplinkToken refused - it must be 32 bytes, not all zero; got", arglen);
+        break;
+      case CMD_WIFI_TEST_NOW:
+        wifi::queueTest();
+        LOG("BLE: WiFi test requested - queued for loop()");
+        break;
+#endif
       default:
         LOG("BLE: unhandled command", op);
         break;
@@ -823,6 +864,83 @@ static void publishStatus() {
   g_status->setValue(b, SIZE_STATUS);
 }
 
+bool Ble::bulkActive() const { return g_xfer.phase != BulkXfer::Phase::Idle; }
+
+#if BB_WIFI
+/* ---------------------------------------------------------------------- *
+ * WiFi, 0.35.0 - wifi16 builds only (docs/PLAN_WIFI_UPLINK.md).
+ *
+ * ⚠️ REPACK ON EVERY READ, like RawState: setValue() caches, and CHR_WIFI's
+ * state moves while nobody is notified (ages, the scan). WifiLink keeps the
+ * published copy under its own spinlock, so packing here never races loopTask.
+ * ---------------------------------------------------------------------- */
+class WifiReadCallbacks : public BLECharacteristicCallbacks {
+ public:
+  explicit WifiReadCallbacks(bool scan) : scan_(scan) {}
+  void onRead(BLECharacteristic *chr) override {
+    crash::BleScope scope(crash::BP_WifiRead);
+    if (scan_) {
+      uint8_t b[SIZE_WIFI_SCAN];
+      wifi::packScan(b);
+      chr->setValue(b, SIZE_WIFI_SCAN);
+    } else {
+      uint8_t b[SIZE_WIFI_LINK];
+      wifi::packLink(b);
+      chr->setValue(b, SIZE_WIFI_LINK);
+    }
+  }
+ private:
+  bool scan_;
+};
+
+/**
+ * The three frames the uplink posts. ⚠️ THE TELEMETRY PACKING MIRRORS
+ * notifyTelemetry ON PURPOSE AND CALLS THE SAME PURE HELPERS (telemetryFlags,
+ * packTelemetry, cachedCelsius) - only the volts/amps source differs: with no
+ * phone connected nobody drains Sampler::intervalMean, so WifiLink keeps a
+ * one-second mean and passes it in. notifyTelemetry itself is untouched, so a
+ * 4 MB build's telemetry is byte for byte what 0.34 sent.
+ */
+bool Ble::uplinkFrames(UplinkFrames *out, float idleVolts, float idleAmps) const {
+  if (!out) return false;
+  live::RawState snap;
+  if (!live::snapshotRaw(&snap)) return false;
+  packRawState(snap, out->raw);
+  out->reboots = snap.reboots;
+
+  const bool fromPhone = g_connected && g_telemetry && g_telemetry->getLength() == SIZE_TELEMETRY;
+  if (fromPhone) {
+    memcpy(out->tel, g_telemetry->getData(), SIZE_TELEMETRY);   // loopTask wrote it; loopTask reads it
+  } else {
+    const Aggregates a = Sampler.snapshot();
+    const float mv = isfinite(idleVolts) ? idleVolts : a.volts;
+    const float ma = isfinite(idleAmps)  ? idleAmps  : a.amps;
+    const live::Estimates& est = live::get();
+    TelemetryInputs in = {};
+    in.flags      = telemetryFlags(est.carState, mv, a.cranking,
+                                   isfinite(est.socPct), isfinite(est.sohPct),
+                                   clk::secondsSinceSync() != UINT32_MAX,
+                                   BLE.commissioned());
+    in.uptimeMs   = millis();
+    in.volts      = mv;
+    in.amps       = ma;
+    in.tempC      = TempSense.cachedCelsius();
+    in.socPct     = est.socPct;
+    in.sohPct     = est.sohPct;
+    in.netAs      = a.net_as;
+    in.crankCount = Sampler.crankCount();
+    packTelemetry(in, out->tel);
+  }
+
+  StatusInputs st = {};
+  st.resetReason = (uint16_t)esp_reset_reason();
+  st.uptimeMs    = millis();
+  st.freeHeap    = (uint32_t)esp_get_free_heap_size();
+  packStatus(st, out->st);
+  return true;
+}
+#endif
+
 uint16_t Ble::ratedCca()  const { return g_comm.rated_cca; }
 uint16_t Ble::ratedAh()   const { return g_comm.rated_ah; }
 uint32_t Ble::installedAt() const { return g_comm.installed_at; }
@@ -900,6 +1018,29 @@ void Ble::begin() {
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_BT);
 
+#if BB_WIFI
+  // ⚠️ THE CONTROLLER IN BLE-ONLY MODE, CLASSIC BLUETOOTH'S MEMORY RELEASED
+  // (wifi16 builds, 0.35.0). Arduino's btStart() brings the controller up in
+  // BTDM (dual) mode and never releases the BR/EDR controller's reserved
+  // DRAM, which this board has never used. WiFi plus one TLS session is the
+  // tightest heap this firmware has ever asked for (WifiPolicy.h kMinFreeHeap),
+  // so on the build that needs it the controller is started here, BLE-only,
+  // the way ESP-IDF's own GATT-server example does; btStart() inside
+  // BLEDevice::init then finds it ENABLED and returns. The heap it gives back
+  // is printed below, so the first boot measures it. A 4 MB build is untouched.
+  {
+    const uint32_t before = (uint32_t)esp_get_free_heap_size();
+    bool bleOnly = false;
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE
+        && esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT) == ESP_OK) {
+      esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+      cfg.mode = ESP_BT_MODE_BLE;
+      bleOnly = esp_bt_controller_init(&cfg) == ESP_OK && esp_bt_controller_enable(ESP_BT_MODE_BLE) == ESP_OK;
+    }
+    LOG.field("controller", bleOnly ? "BLE only - classic BT memory released" : "BLE-only start FAILED (dual mode)",
+              "| heap", before, "->", (uint32_t)esp_get_free_heap_size(), "B before the host starts");
+  }
+#endif
   BLEDevice::init(name_);
   BLEDevice::setMTU(247);          // telemetry is 28 B; the 23 B default is short
 
@@ -970,6 +1111,29 @@ void Ble::begin() {
       CHR_RAW_STATE, BLECharacteristic::PROPERTY_READ);
   g_raw_state->setCallbacks(new RawStateCallbacks());
   publishRawState();
+
+#if BB_WIFI
+  // Declared LAST, after the OTA pair and RawState, so that a handle budget
+  // ever running short loses the WiFi characteristics - which read to the app
+  // as "this firmware has no WiFi", the safe answer - rather than OTA. 12
+  // characteristics and 5 descriptors are 12*2 + 5 + 1 = 30 handles of 48.
+  g_wifi = svc->createCharacteristic(
+      CHR_WIFI, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  g_wifi->addDescriptor(new BLE2902());
+  g_wifi->setCallbacks(new WifiReadCallbacks(false));
+  {
+    uint8_t b[SIZE_WIFI_LINK];
+    wifi::packLink(b);
+    g_wifi->setValue(b, SIZE_WIFI_LINK);
+  }
+  g_wifi_scan = svc->createCharacteristic(CHR_WIFI_SCAN, BLECharacteristic::PROPERTY_READ);
+  g_wifi_scan->setCallbacks(new WifiReadCallbacks(true));
+  {
+    uint8_t b[SIZE_WIFI_SCAN];
+    wifi::packScan(b);
+    g_wifi_scan->setValue(b, SIZE_WIFI_SCAN);
+  }
+#endif
 
   // ---- DeviceInfo, static for the life of a boot (codec.ts offsets) --------
   {
@@ -1602,6 +1766,19 @@ void Ble::poll() {
 
   crash::loopPhase(crash::LP_BleBulk);
   serviceBulk();
+#if BB_WIFI
+  // CHR_WIFI changed (a result, a state, a scan): push it, so the setup
+  // screen follows a test without polling. Under LP_BleTelemetry, the step
+  // that owns the other notifies; its own crumb names the call.
+  if (g_wifi && wifi::takeLinkChanged()) {
+    crash::loopPhase(crash::LP_BleTelemetry);
+    uint8_t b[SIZE_WIFI_LINK];
+    wifi::packLink(b);
+    g_wifi->setValue(b, SIZE_WIFI_LINK);
+    crash::LoopNotifyScope scope(crash::BP_NotifyWifi);
+    g_wifi->notify();
+  }
+#endif
   if (stream_ms_ == 0) return;
 
   const uint32_t now = millis();

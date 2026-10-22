@@ -87,10 +87,11 @@ int main() {
   eq("LP_StatusLed",    LP_StatusLed,    13);
   eq("LP_OtaHealth",    LP_OtaHealth,    14);
   eq("LP_Yield",        LP_Yield,        15);
-  eq("kLoopPhaseCount", kLoopPhaseCount, 16);
+  eq("LP_Wifi (0.35.0)", LP_Wifi,         16);
+  eq("kLoopPhaseCount", kLoopPhaseCount, 17);
   yes("every LoopPhase has a name and 16 has none",
       std::strcmp(loopPhaseName(LP_Idle), "Idle") == 0 && std::strcmp(loopPhaseName(LP_StorePoll), "StorePoll") == 0
-      && std::strcmp(loopPhaseName(LP_Yield), "Yield") == 0 && std::strcmp(loopPhaseName(16), "?") == 0);
+      && std::strcmp(loopPhaseName(LP_Yield), "Yield") == 0 && std::strcmp(loopPhaseName(LP_Wifi), "Wifi") == 0 && std::strcmp(loopPhaseName(17), "?") == 0);
 
   std::printf("\n-- BlePhase values ------------------------------------------------------\n");
   eq("BP_None",            BP_None,            0);
@@ -108,10 +109,13 @@ int main() {
   eq("BP_NotifyStatus",    BP_NotifyStatus,    12);
   eq("BP_NotifyBulk",      BP_NotifyBulk,      13);
   eq("BP_NotifyOta",       BP_NotifyOta,       14);
-  eq("kBlePhaseCount",     kBlePhaseCount,     15);
-  yes("every BlePhase has a name and 15 has none",
+  eq("BP_NotifyWifi (0.35.0)", BP_NotifyWifi, 15);
+  eq("BP_WifiRead (0.35.0)",   BP_WifiRead,   16);
+  eq("kBlePhaseCount",     kBlePhaseCount,     17);
+  yes("every BlePhase has a name and 17 has none",
       std::strcmp(blePhaseName(BP_None), "None") == 0 && std::strcmp(blePhaseName(BP_NotifyBulk), "NotifyBulk") == 0
-      && std::strcmp(blePhaseName(15), "?") == 0);
+      && std::strcmp(blePhaseName(BP_NotifyWifi), "NotifyWifi") == 0 && std::strcmp(blePhaseName(BP_WifiRead), "WifiRead") == 0
+      && std::strcmp(blePhaseName(17), "?") == 0);
 
   std::printf("\n-- SamplerPhase values --------------------------------------------------\n");
   eq("SP_Top",         SP_Top,         0);

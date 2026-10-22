@@ -55,6 +55,7 @@
 #include "Monitor.h"        // the ~1 Hz status block on the console -> Monitor.poll()
 #include "CrashReport.h"    // why the board last reset, over BLE -> crash::bootReport(), the loop() crumbs
 #include "BootLog.h"        // the boot report's title card and closing summary
+#include "WifiLink.h"       // the wifi16 build's uplink; stubs on a 4 MB build (0.35.0)
 
 // ⚠️ Estimate.h COPIES the crank flag bits that disqualify a crank from SOH,
 // because it must stay free of Sampler.h to run on a host. This is the one
@@ -638,6 +639,15 @@ void setup() {
     rs.anchorKind    = g_soc.wireKindBit();
     rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());
     live::endRawWrite(rs);
+  }
+  // 0.35.0: the wifi16 build's uplink. After BLE.begin() (its frames are
+  // BLE's) and after the RawState fill (the reboot count goes up with every
+  // post); no radio activity here - the first attempt is 60 s away, so a phone
+  // that connects at boot gets the board first. Nothing at all on a 4 MB build.
+  if (wifi::kBuilt) {
+    LOG.section("WiFi");
+    wifi::begin();
+    wifi::bootFields();
   }
   LOG.section("Sensors");
   // ⚠️ ANALOG RAIL FIRST, BEFORE ANYTHING BELOW TALKS TO IT (V2.8 audit A2).
@@ -1452,6 +1462,28 @@ void loop() {
   applyFlashHold();      // may the log touch the flash this pass? Decided BEFORE poll()
   crash::loopPhase(crash::LP_StorePoll);
   Store.poll();          // one slow-log row every log interval (RAM while held)
+
+  // 0.35.0: the wifi16 uplink's decisions and hand-off (WifiLink.h). The radio
+  // work runs on the uplink's own task; this only samples, decides and
+  // starts it. Compiled out on a 4 MB build (wifi::kBuilt is a constant), but
+  // the phase is stamped on both so the step table is one table.
+  crash::loopPhase(crash::LP_Wifi);
+  if (wifi::kBuilt) {
+    const Aggregates a = Sampler.snapshot();
+    const car::State cs = static_cast<car::State>(live::get().carState);
+    const float rest = g_car.restVolts();
+    wifi::LoopInputs w;
+    w.bleConnected = BLE.isConnected();
+    w.otaActive    = ota::busy();
+    w.bulkActive   = BLE.bulkActive();
+    w.crankOrKeyOn = cs == car::State::KeyOn || cs == car::State::Cranking || a.cranking;
+    w.engineOn     = g_car.engineOn();
+    // The settled no-load level is the battery's state; a single conversion
+    // under a door-open load is not. NaN until the classifier has seen a rest.
+    w.volts        = isfinite(rest) ? rest : a.volts;
+    w.crankCount   = Sampler.crankCount();
+    wifi::poll(w);
+  }
 
   crash::loopPhase(crash::LP_StatusLed);
   if (!Console.ledOverride())

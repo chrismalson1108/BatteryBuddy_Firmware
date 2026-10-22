@@ -68,6 +68,7 @@ on:
       - 'scripts/**'
       - 'platformio.ini'
       - 'partitions_ota.csv'
+      - 'partitions_wifi16.csv'
       - '.github/workflows/firmware-release.yml'
       - '.github/workflows/firmware-test.yml'
   workflow_dispatch:
@@ -140,14 +141,50 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: python3 scripts/release_check.py
 
+      # !! 0.35.0: THE wifi16 BUILD (docs/PLAN_WIFI_UPLINK.md) PUBLISHES ONLY
+      # WHEN THE REPOSITORY VARIABLE PUBLISH_WIFI16 IS 'true' (Settings >
+      # Secrets and variables > Actions > Variables). Until Chris sets it a
+      # merge publishes the 4 MB build exactly as before and nothing else, so
+      # the migration that widens firmware_releases.channel and the app that
+      # reads the wifi16 channel can land first. Its channel is
+      # <channel>-wifi16, which no app that predates variants ever asks for -
+      # that is what keeps a 2 MB image away from a 1.5 MB slot.
+      # Checked BEFORE anything is built or published, like the 4 MB check, so
+      # a refused wifi16 version can never leave a half-published release.
+      - name: Refuse a wifi16 version that did not increment
+        if: vars.PUBLISH_WIFI16 == 'true'
+        env:
+          URL: ${{ secrets.SUPABASE_URL }}
+          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          CHANNEL: ${{ format('{0}-wifi16', inputs.channel || 'stable') }}
+          CODE: ${{ steps.ver.outputs.version_code }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: python3 scripts/release_check.py
+
       - name: Build
         run: pio run -e batterybuddy
+
+      - name: Build (wifi16)
+        run: pio run -e batterybuddy_wifi16
 
       - name: Publish
         env:
           URL: ${{ secrets.SUPABASE_URL }}
           KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           CHANNEL: ${{ inputs.channel || 'stable' }}
+          CODE: ${{ steps.ver.outputs.version_code }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          GIT_SHA: ${{ github.sha }}
+          NOTES: ${{ github.event.head_commit.message }}
+        run: python3 scripts/release_publish.py
+
+      - name: Publish (wifi16)
+        if: vars.PUBLISH_WIFI16 == 'true'
+        env:
+          URL: ${{ secrets.SUPABASE_URL }}
+          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          VARIANT: wifi16
+          CHANNEL: ${{ format('{0}-wifi16', inputs.channel || 'stable') }}
           CODE: ${{ steps.ver.outputs.version_code }}
           VERSION: ${{ steps.ver.outputs.version }}
           GIT_SHA: ${{ github.sha }}
@@ -170,4 +207,6 @@ jobs:
           path: |
             .pio/build/batterybuddy/firmware.bin
             .pio/build/batterybuddy/firmware.elf
+            .pio/build/batterybuddy_wifi16/firmware.bin
+            .pio/build/batterybuddy_wifi16/firmware.elf
           if-no-files-found: error

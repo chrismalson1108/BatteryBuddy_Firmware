@@ -30,10 +30,12 @@ enum : uint8_t {
   // socstore::clear() stays uncalled. Wiring it is a product decision recorded
   // in the app repo's OPEN_WORK.md, not a firmware edit.
   CMD_FACTORY_RESET   = 0x05,
-  // 0x06 StartWifiProv and 0x07 SetWifi exist on the app side only. This
-  // firmware has no WiFi (it does not fit the 1.5 MB app slot - CLAUDE.md) and
-  // deliberately defines no name for either byte: they fall to "unhandled
-  // command" in the dispatch, which is the honest answer.
+  // ⚠️ THE WIFI OPCODES ARE HANDLED BY THE wifi16 BUILD ONLY (0.35.0). On a
+  // 4 MB build they still fall to "unhandled command" - it has no radio code
+  // (WiFi does not fit its 1.5 MB slot, CLAUDE.md) and says so honestly. The
+  // app sends them only when CHR_WIFI exists, i.e. only to a wifi16 build.
+  CMD_START_WIFI_PROV = 0x06,   // no arg: scan; results on CHR_WIFI_SCAN
+  CMD_SET_WIFI        = 0x07,   // u8 ssidLen, ssid, u8 pskLen, psk (wifipol::parseSetWifi)
   CMD_CLEAR_CRANKS    = 0x08,
   CMD_SET_STREAM_RATE = 0x09,   // u16 ms; 0 stops the telemetry stream
   // OTA control. The IMAGE travels on CHR_OTA_DATA; only begin/finish/abort
@@ -47,8 +49,12 @@ enum : uint8_t {
   // Store::setDurableSeq - the device cannot see the cloud, so it is told.
   CMD_SET_ACKED_SEQ   = 0x0D,   // u32 seq: the phone has received up to here
   CMD_SET_DURABLE_SEQ = 0x0E,   // u32 seq: the cloud has it; waveforms may be reused
-  // 0x0F is ForgetWifi on the app side and is deliberately not handled here.
+  CMD_FORGET_WIFI     = 0x0F,   // no arg: erase SSID, password and token; radio off (wifi16)
   CMD_ZERO_CURRENT    = 0x10,
+  // 0.35.0, wifi16 builds. The token is minted by the app's device-uplink-token
+  // edge function for (owner, device) and only its SHA-256 is kept server side.
+  CMD_SET_UPLINK_TOKEN = 0x11,  // 32 raw bytes
+  CMD_WIFI_TEST_NOW    = 0x12,  // no arg: one attempt now, even with a phone connected
 };
 
 // ---- CHR_BULK_CTRL request ops (contract.ts BulkOp) -------------------------
