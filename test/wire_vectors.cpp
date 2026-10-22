@@ -116,6 +116,14 @@ static const char* kRawStateCurrentRefused =  // firmware_vectors.json rawStateC
   "01fd410100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c000001003482";
 static const char* kCurrentGuard =            // firmware_vectors.json currentGuard
   "3333733f6f12833a9a9939419a9951410000a0409a99993f0000204108";
+// 0.35.0: EMITTED BY THIS FIRMWARE (packWifiLink / packWifiScan, layouts new in
+// 0.35.0) and copied verbatim into the app's firmware_vectors.json.
+static const char* kWifiLinkOk =
+  "0101010123c1c8007d0000007d000000070000000200000000000703c0a8015700003000523d0100a07500003400000a496d70756c73654c6162000000000000000000000000000000000000000000000000a5f3";
+static const char* kWifiLinkUnconfigured =
+  "0101000020000000ffffffffffffffff00000000000000000000ffff00000000000030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000020be";
+static const char* kWifiScan3 =
+  "01020303c90304486f6d65b9070a436166c3a92057694669b004094e65696768626f75720000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000daed";
 static const char* kSocRestoreMaxAge = "c0a80000";   // uint32 43200 = 12 h: estimation.ts MAX_OCV_SEED_AGE_S
 static const char* kChargingVolts    = "33335341";   // float32 13.2: trips.ts / contract.ts CHARGING_VOLTS
 
@@ -1054,11 +1062,15 @@ int main() {
     yes("notifyOtaStatus: BleScope(BP_NotifyOta) before g_ota_status->notify() (it runs inside a callback)",
         nos.find("crash::BleScope scope(crash::BP_NotifyOta);") != std::string::npos
         && nos.find("crash::BleScope scope(crash::BP_NotifyOta);") < nos.find("g_ota_status->notify()"));
-    yes("every ->notify() in Ble.cpp has a scope: 4 notify sites, 4 notify phases",
-        countOf(s, "->notify()") == 4 && countOf(s, "BP_Notify") == 4);
-    yes("the three loopTask notify sites are the ONLY LoopNotifyScopes, and they hold no BleScope",
-        countOf(s, "crash::LoopNotifyScope") == 3
-        && countOf(tel, "crash::LoopNotifyScope") == 1 && countOf(poll, "crash::LoopNotifyScope") == 1
+    // 0.35.0 added the fifth site: CHR_WIFI's notify in Ble::poll (wifi16 builds).
+    yes("poll: LoopNotifyScope(BP_NotifyWifi) immediately before g_wifi->notify() (0.35.0)",
+        poll.find("crash::LoopNotifyScope scope(crash::BP_NotifyWifi);") != std::string::npos
+        && poll.find("crash::LoopNotifyScope scope(crash::BP_NotifyWifi);") < poll.find("g_wifi->notify()"));
+    yes("every ->notify() in Ble.cpp has a scope: 5 notify sites, 5 notify phases",
+        countOf(s, "->notify()") == 5 && countOf(s, "BP_Notify") == 5);
+    yes("the four loopTask notify sites are the ONLY LoopNotifyScopes, and they hold no BleScope",
+        countOf(s, "crash::LoopNotifyScope") == 4
+        && countOf(tel, "crash::LoopNotifyScope") == 1 && countOf(poll, "crash::LoopNotifyScope") == 2
         && countOf(sbf, "crash::LoopNotifyScope") == 1
         && countOf(tel, "crash::BleScope") == 0 && countOf(poll, "crash::BleScope") == 0 && countOf(sbf, "crash::BleScope") == 0);
     yes("no callback class touches loopTask's byte",
@@ -1140,6 +1152,80 @@ int main() {
     const std::string h = hex(b, sizeof b);
     hexeq("currentGuard (firmware-emitted constants)", h, kCurrentGuard);
     emit("currentGuard", h);
+  }
+
+  std::printf("\n-- 0.35.0: CHR_WIFI (84 B) and CHR_WIFI_SCAN (184 B), wifi16 builds only ----------\n");
+  {
+    // EMITTED BY THIS FIRMWARE, like the B4.7 vectors above: the layouts are new
+    // in 0.35.0, so the firmware packs them first and the app's codec.ts
+    // decodeWifiLink / decodeWifiScan must read these exact strings.
+    WifiLinkInputs in = {};
+    in.variant = kVariantWifi16; in.state = 1; in.result = 1;
+    in.flags = WLF_SSID_SET | WLF_TOKEN_SET | WLF_UPLINK_BUILD;
+    in.rssi = -63; in.lastHttp = 200;
+    in.lastAttemptAgeS = 125; in.lastSuccessAgeS = 125; in.okCount = 7; in.failCount = 2;
+    in.consecutiveFails = 0; in.nextAttemptInS = 775;
+    in.ip = 0x5701A8C0u;                  // 192.168.1.87, first octet in the low byte
+    in.appSlotBytes = 0x300000u; in.heapBefore = 81234; in.heapMin = 30112;
+    in.lastDurationDs = 52; in.hold = 0;
+    const char* ssid = "ImpulseLab";
+    in.ssidLen = (uint8_t)std::strlen(ssid); std::memcpy(in.ssid, ssid, in.ssidLen);
+    uint8_t b[SIZE_WIFI_LINK];
+    packWifiLink(in, b);
+    const std::string h = hex(b, sizeof b);
+    hexeq("wifiLinkOk", h, kWifiLinkOk);
+    eq("version 1 at byte 0", b[0], 1);
+    eq("rssi -63 as i8 at byte 5", (int8_t)b[5], -63);
+    eq("IPv4 low byte is the first octet (192)", b[28], 192);
+    uint32_t slot; std::memcpy(&slot, b + 32, 4);
+    eq("app slot 3 MiB at 32-35", (long)slot, 0x300000);
+    eq("SSID length at 47", b[47], 10);
+    yes("SSID at 48, zero padded to 79", std::memcmp(b + 48, ssid, 10) == 0 && b[58] == 0 && b[79] == 0);
+    yes("bytes 80-81 reserved zero", b[80] == 0 && b[81] == 0);
+    yes("CRC at 82-83", crc16_ccitt(b, 82) == (uint16_t)(b[82] | (b[83] << 8)));
+    emit("wifiLinkOk", h);
+
+    WifiLinkInputs u = {};
+    u.variant = kVariantWifi16; u.flags = WLF_UPLINK_BUILD;
+    u.lastAttemptAgeS = kWifiAgeNever; u.lastSuccessAgeS = kWifiAgeNever;
+    u.nextAttemptInS = kWifiNextNone; u.appSlotBytes = 0x300000u;
+    packWifiLink(u, b);
+    hexeq("wifiLinkUnconfigured", hex(b, sizeof b), kWifiLinkUnconfigured);
+    emit("wifiLinkUnconfigured", hex(b, sizeof b));
+
+    WifiLinkInputs l = in;
+    l.ssidLen = 40;                       // a caller bug: clamped, never read past 32
+    packWifiLink(l, b);
+    eq("an over-long SSID length is clamped to 32", b[47], 32);
+  }
+  {
+    const uint8_t home[] = "Home", cafe[] = "Caf\xc3\xa9 WiFi", nb[] = "Neighbour";
+    WifiScanItem it[3] = {
+      { -55, 3, 4, home }, { -71, 7, 10, cafe }, { -80, 4, 9, nb },
+    };
+    uint8_t b[SIZE_WIFI_SCAN];
+    const uint8_t n = packWifiScan(kScanDone, it, 3, 3, b);
+    const std::string h = hex(b, sizeof b);
+    eq("three entries packed", n, 3);
+    hexeq("wifiScan3", h, kWifiScan3);
+    eq("state done at byte 1", b[1], kScanDone);
+    eq("count at byte 2", b[2], 3);
+    eq("first entry rssi -55", (int8_t)b[4], -55);
+    yes("first entry is [rssi][auth][len][ssid]", b[5] == 3 && b[6] == 4 && std::memcmp(b + 7, "Home", 4) == 0);
+    yes("second entry starts right after the first", (int8_t)b[11] == -71 && b[12] == 7 && b[13] == 10);
+    yes("CRC at 182-183", crc16_ccitt(b, 182) == (uint16_t)(b[182] | (b[183] << 8)));
+    emit("wifiScan3", h);
+
+    uint8_t s32[32]; std::memset(s32, 'N', sizeof s32);
+    WifiScanItem many[12];
+    for (int i = 0; i < 12; ++i) many[i] = WifiScanItem{ (int8_t)(-50 - i), 3, 32, s32 };
+    const uint8_t m = packWifiScan(kScanDone, many, 12, 12, b);
+    eq("five 32-byte SSIDs fit 178 bytes (35 each)", m, 5);
+    eq("count says 5", b[2], 5);
+    eq("seen still says 12", b[3], 12);
+    WifiScanItem hidden[2] = { { -40, 0, 0, s32 }, { -60, 3, 4, home } };
+    eq("a hidden entry is skipped, not packed empty", packWifiScan(kScanDone, hidden, 2, 1, b), 1);
+    eq("never scanned packs an empty list", packWifiScan(kScanNever, nullptr, 0, 0, b), 0);
   }
 
   std::printf("\n-- JSON (for diffing against __tests__/fixtures/firmware_vectors.json) --\n{\n");

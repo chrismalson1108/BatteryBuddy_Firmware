@@ -39,6 +39,38 @@ BIN = Path(".pio/build/batterybuddy/firmware.bin")
 # flashed, and finding out on the device wastes a whole BLE transfer.
 APP_PARTITION_BYTES = 0x180000
 
+# !! TWO BUILDS FROM ONE TREE SINCE 0.35.0 (docs/PLAN_WIFI_UPLINK.md). The 4 MB
+# build is the default above and needs no new variable, so the existing publish
+# step is unchanged. The wifi16 step sets VARIANT=wifi16, and with it:
+#   - its own .bin (the batterybuddy_wifi16 env),
+#   - its own slot size (0x300000, partitions_wifi16.csv),
+#   - its own object name (batterybuddy-wifi16-<version>-<sha>.bin),
+#   - and its own CHANNEL (stable-wifi16 / beta-wifi16), set by the workflow.
+# The channel is what keeps a wifi16 image away from a 4 MB board: an app that
+# predates variants only ever asks for 'stable'. A VARIANT whose CHANNEL does
+# not carry its suffix is refused, so the two can never be crossed.
+VARIANTS = {
+    "": {"bin": BIN, "slot": APP_PARTITION_BYTES, "stem": "batterybuddy"},
+    "wifi16": {"bin": Path(".pio/build/batterybuddy_wifi16/firmware.bin"), "slot": 0x300000,
+               "stem": "batterybuddy-wifi16"},
+}
+
+
+def variant_config(env) -> dict:
+    """The bin, slot size and object stem for env VARIANT, checked against CHANNEL."""
+    variant = (env.get("VARIANT") or "").strip()
+    if variant not in VARIANTS:
+        raise SystemExit(f"release_publish.py: unknown VARIANT {variant!r} (known: 4 MB default, 'wifi16')")
+    channel = env.get("CHANNEL", "")
+    if variant and not channel.endswith(f"-{variant}"):
+        raise SystemExit(
+            f"release_publish.py: VARIANT {variant} must publish to a '-{variant}' channel, not {channel!r}. "
+            "An app that predates variants asks for 'stable' only - that is the whole protection.")
+    if not variant and "-" in channel:
+        raise SystemExit(
+            f"release_publish.py: the 4 MB build must not publish to {channel!r} - set VARIANT for a variant channel.")
+    return VARIANTS[variant]
+
 
 def post(url: str, key: str, path: str, body: bytes, content_type: str, extra=None):
     headers = {
@@ -64,10 +96,12 @@ def main() -> None:
     git_sha = os.environ["GIT_SHA"]
     notes = (os.environ.get("NOTES") or "").strip()[:2000]
 
-    if not BIN.is_file():
-        raise SystemExit(f"release_publish.py: {BIN} does not exist - did the build run?")
+    cfg = variant_config(os.environ)
+    bin_path, slot = cfg["bin"], cfg["slot"]
+    if not bin_path.is_file():
+        raise SystemExit(f"release_publish.py: {bin_path} does not exist - did the build run?")
 
-    blob = BIN.read_bytes()
+    blob = bin_path.read_bytes()
     digest = hashlib.sha256(blob).hexdigest()
     # CRC-32/IEEE, the check the DEVICE performs. binascii.crc32 is the same
     # algorithm as crc32Update() in src/Ota.cpp - verified against it on the
@@ -75,10 +109,10 @@ def main() -> None:
     # `integer` is signed and a high bit would arrive negative.
     crc = binascii.crc32(blob) & 0xFFFFFFFF
 
-    if len(blob) > APP_PARTITION_BYTES:
+    if len(blob) > slot:
         raise SystemExit(
             f"release_publish.py: firmware is {len(blob)} bytes, over the "
-            f"{APP_PARTITION_BYTES}-byte app partition. It cannot be flashed. "
+            f"{slot}-byte app partition. It cannot be flashed. "
             "Refusing here rather than letting a device discover it after a "
             "multi-minute BLE transfer."
         )
@@ -86,7 +120,7 @@ def main() -> None:
     # Path carries the version AND the sha, so two builds of one version can
     # never collide on a stale object - and the object name alone identifies
     # exactly which bytes it is.
-    obj = f"{channel}/batterybuddy-{version}-{digest[:12]}.bin"
+    obj = f"{channel}/{cfg['stem']}-{version}-{digest[:12]}.bin"
 
     print(f"release_publish.py: {len(blob)} bytes, sha256 {digest}, crc32 {crc}")
     print(f"release_publish.py: -> firmware/{obj}")
@@ -132,7 +166,7 @@ def main() -> None:
     if (gh := os.environ.get("GITHUB_STEP_SUMMARY")):
         Path(gh).write_text(
             f"### Firmware {version} published to `{channel}`\n\n"
-            f"- **{len(blob):,} bytes** ({len(blob)/APP_PARTITION_BYTES:.0%} of the app partition)\n"
+            f"- **{len(blob):,} bytes** ({len(blob)/slot:.0%} of the app partition)\n"
             f"- `sha256:{digest}`\n"
             f"- commit `{git_sha[:12]}`\n\n"
             "The app will offer this to any board reporting a lower version.\n",

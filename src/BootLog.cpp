@@ -1,6 +1,7 @@
 // BootLog - see BootLog.h.
 
 #include "BootLog.h"
+#include "WifiLink.h"   // the wifi16 row (0.35.0); absent on a 4 MB build
 
 #include <Arduino.h>
 #include <Ble.h>
@@ -198,6 +199,12 @@ void summary(float socPct, bool socAnchored) {
   else
     row(b, Tag::Fail, "sampler", AdcSense.isOnline() ? "did not start - no cranks can be recorded"
                                                      : "not started (no ADC) - no cranks can be recorded");
+
+  if (wifi::kBuilt) {
+    bool ok = false;
+    const char *w = wifi::summaryText(&ok);
+    row(b, ok ? Tag::Ok : Tag::Warn, "wifi", w);
+  }
 
   const float soh = live::get().sohPct;
   int n = snprintf(t, sizeof(t), "SOC %.1f %% %s", socPct,
