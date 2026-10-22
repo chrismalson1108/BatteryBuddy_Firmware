@@ -1239,7 +1239,15 @@ static bool pumpBulk() {
         if (g_xfer.kind == BulkXfer::Kind::Metas) {
           if (g_xfer.idx >= g_xfer.n_entries) {
             g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * SIZE_CRANK_RECORD);
-            g_xfer.idx    = 0;
+            // From the first in-window entry, not 0: see BulkXfer::first_in_window.
+            // seq increases monotonically oldest -> newest in this ring (guarded
+            // by metaRingStillAt() refusing the whole transfer if a crank lands
+            // mid-listing), so every entry the Probe counted sits at or past it -
+            // the ListCranks twin of Samples' first_in_window. Without this, Send
+            // re-walked every entry from 0 only to discard everything <= since,
+            // a second full ring walk with no BLE frames going out, silent long
+            // enough past ~100 summaries to trip the app's inter-frame timeout.
+            g_xfer.idx    = g_xfer.in_window ? (uint16_t)g_xfer.first_in_window : g_xfer.n_entries;
             g_xfer.chunk  = 0;
             g_xfer.phase  = BulkXfer::Phase::Header;
             LOG("BLE: bulk ListCranks ->", g_xfer.in_window, "records (oldest first, newer than seq",
@@ -1248,10 +1256,14 @@ static bool pumpBulk() {
           }
           if (g_xfer.reads_this_pass >= kMetasPerPass) return true;   // budget: next pass
           ++g_xfer.reads_this_pass;
-          const uint16_t i = (uint16_t)(g_xfer.n_entries - 1 - g_xfer.idx);
+          const uint16_t cur = g_xfer.idx;
+          const uint16_t i = (uint16_t)(g_xfer.n_entries - 1 - cur);
           ++g_xfer.idx;
           CrankMeta m;
-          if (loadListEntry(i, &m) && m.seq > g_xfer.since) ++g_xfer.in_window;
+          if (loadListEntry(i, &m) && m.seq > g_xfer.since) {
+            if (!g_xfer.in_window) g_xfer.first_in_window = cur;
+            ++g_xfer.in_window;
+          }
           break;
         }
         if (g_xfer.row < g_xfer.rows_total) {
@@ -1429,6 +1441,9 @@ static void serviceBulk() {
       g_xfer.n_order      = Store.slotOrder(g_xfer.order);
       g_xfer.n_entries    = g_xfer.n_order ? g_xfer.n_order : Sampler.cranksStored();
     }
+    // Nothing in the window leaves the Send pass already drained (same
+    // sentinel convention as BULK_SAMPLES below).
+    g_xfer.first_in_window = g_xfer.n_entries;
     g_xfer.phase = BulkXfer::Phase::Probe;
     ++g_xfer_id;
     return;
