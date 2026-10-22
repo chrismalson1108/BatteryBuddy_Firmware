@@ -42,6 +42,7 @@ std::string g_nvs_path;
 uint32_t g_ms = 1000;
 uint32_t g_puts = 0;
 uint32_t g_cut_after = 0;   // 0 = no power cut this boot
+std::string g_refuse_key;   // a key whose every write fails (returns 0, stores nothing)
 std::string g_log;
 int g_fails = 0;
 
@@ -71,6 +72,7 @@ void loadNvs() {
   fclose(f);
 }
 size_t put(const std::string &ns, const char *k, const void *p, size_t n) {
+  if (!g_refuse_key.empty() && g_refuse_key == k) return 0;   // NVS refused it: nothing written
   g_nvs[ns][k] = std::vector<uint8_t>((const uint8_t *)p, (const uint8_t *)p + n);
   if (g_cut_after && ++g_puts == g_cut_after) {   // the power goes, this write kept
     saveNvs();
@@ -78,6 +80,18 @@ size_t put(const std::string &ns, const char *k, const void *p, size_t n) {
     _exit(77);
   }
   return n;
+}
+// A remove commits on its own like a put, so it counts towards a power cut too
+// (B3.6: clear() removes key by key and must survive a cut after any one).
+bool erase(const std::string &ns, const char *k) {
+  if (!g_refuse_key.empty() && g_refuse_key == k) return false;   // NVS refused it: nothing removed
+  if (!g_nvs[ns].erase(k)) return false;                          // ESP32: absent key -> false
+  if (g_cut_after && ++g_puts == g_cut_after) {
+    saveNvs();
+    fflush(stdout);
+    _exit(77);
+  }
+  return true;
 }
 template <class T> T get(const std::string &ns, const char *k, T def) {
   auto &m = g_nvs[ns];
@@ -94,7 +108,16 @@ HarnessLog LOG;
 std::string &harnessLog() { return g_log; }
 
 bool Preferences::begin(const char *ns, bool) { ns_ = ns; g_nvs[ns_]; return true; }
-bool Preferences::clear() { g_nvs[ns_].clear(); return true; }
+// A whole-namespace erase also commits on its own; counted as one write, so a
+// cut can land straight after it (SocStore no longer calls it - B3.6 - but a
+// return to clear()-then-put would be caught by the clear() cut boots below).
+bool Preferences::clear() {
+  g_nvs[ns_].clear();
+  if (g_cut_after && ++g_puts == g_cut_after) { saveNvs(); fflush(stdout); _exit(77); }
+  return true;
+}
+bool Preferences::remove(const char *k) { return erase(ns_, k); }
+bool Preferences::isKey(const char *k) { return g_nvs[ns_].count(k) != 0; }
 uint32_t Preferences::getUInt(const char *k, uint32_t d) { return get<uint32_t>(ns_, k, d); }
 size_t Preferences::putUInt(const char *k, uint32_t v) { return put(ns_, k, &v, sizeof v); }
 float Preferences::getFloat(const char *k, float d) { return get<float>(ns_, k, d); }
@@ -168,6 +191,73 @@ int boot(const char *title, const std::function<void()> &body, uint32_t cutAfter
 
 int failures = 0;
 void expectOk(int st) { if (st != 0) { failures++; printf("    ^ boot exited %d\n", st); } }
+
+/** A boot whose power cut can land inside socstore::begin() (the gains migration runs there). */
+int bootCutInBegin(const char *title, uint32_t cutAfter, const std::function<void()> &body = [] {}) {
+  fflush(stdout);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    loadNvs();
+    g_fails = 0;
+    printf("  boot: %s\n", title);
+    g_puts = 0;
+    g_cut_after = cutAfter;   // counts begin()'s own writes: boots, then the migration
+    socstore::begin();
+    g_cut_after = 0;
+    body();
+    saveNvs();
+    fflush(stdout);
+    _exit(g_fails ? 1 : 0);
+  }
+  int st = 0;
+  waitpid(pid, &st, 0);
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 2;
+}
+
+template <class T> void putRaw(const char *k, const T &v) {
+  g_nvs["bbsoc"][k].assign((const uint8_t *)&v, (const uint8_t *)&v + sizeof(T));
+}
+std::vector<uint8_t> nvsKey(const char *k) {
+  auto &m = g_nvs["bbsoc"];
+  auto it = m.find(k);
+  return it == m.end() ? std::vector<uint8_t>() : it->second;
+}
+// A v1 table as 0.33 could leave it. chg[3] 0.848 is 733a's real learned value
+// (0.880 -> 0.848, plan SOC-4; its only learned gain in estimator_state.json).
+// dsg[2] 0.97 is SYNTHETIC - 733a's gains_dsg are [1,1,1,1] in all 605 non-null
+// reads - so the dsg half of the gains_v1 copy is checked byte for byte too.
+const float kV1Chg[4] = { 0.70f, 0.80f, 0.90f, 0.848f };
+const float kV1Dsg[4] = { 1.00f, 1.00f, 0.97f, 1.00f };
+const uint32_t kSavedAt = kT0 + 10 * kDay - 600;   // ten minutes before pollStore's clock
+
+/** NVS as firmware 0.33.0 left it: an anchored SOC, learned v1 gains, no gver / anc_k / anc_ep keys. */
+void seed033() {
+  g_nvs.clear();
+  putRaw("magic", (uint32_t)0x534F4301);
+  putRaw("soc", 83.3f);
+  putRaw("anch", (uint8_t)1);
+  g_nvs["bbsoc"]["chg"].assign((const uint8_t *)kV1Chg, (const uint8_t *)kV1Chg + 16);
+  g_nvs["bbsoc"]["dsg"].assign((const uint8_t *)kV1Dsg, (const uint8_t *)kV1Dsg + 16);
+  putRaw("tripc", 1200.0);
+  putRaw("tripd", -300.0);
+  putRaw("at", kSavedAt);
+  putRaw("boots", (uint32_t)40);
+  saveNvs();
+}
+bool isSeeds(const soc::Gains &g) {
+  const float c[4] = { 0.70f, 0.80f, 0.90f, 0.88f };
+  for (int i = 0; i < 4; i++) if (g.chg[i] != c[i] || g.dsg[i] != 1.0f) return false;
+  return true;
+}
+bool backupIsV1() {
+  const std::vector<uint8_t> b = nvsKey("gains_v1");
+  return b.size() == 32 && memcmp(b.data(), kV1Chg, 16) == 0 && memcmp(b.data() + 16, kV1Dsg, 16) == 0;
+}
+bool nvsGainsAreSeeds() {
+  soc::Gains g;
+  const std::vector<uint8_t> c = nvsKey("chg"), d = nvsKey("dsg");
+  return c.size() == 16 && d.size() == 16 && memcmp(c.data(), g.chg, 16) == 0 && memcmp(d.data(), g.dsg, 16) == 0;
+}
 
 /** NVS as firmware 0.31.0 left it: the old battery, crank #2 latched a +30 % jump, no rininst key. */
 void seed031() {
@@ -369,6 +459,555 @@ int main(int argc, char **argv) {
       check("either the new seed (4.2 mOhm) or none yet", std::isnan(b.r25) || fabsf(b.r25 - 0.0042f) < 1e-7f);
     }));
   }
+
+  /* ================================================================== *
+   * 0.34.0 B2.6: gains-blob version 2 (D8, C28), the anchor keys, C8
+   * ================================================================== */
+  printf("\n-- 0.34.0: a v1 gains blob loads as the seeds, and is kept in gains_v1 --\n");
+  seed033();
+  expectOk(boot("first 0.34.0 boot over 0.33.0's NVS", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("the snapshot restores (83.3 %, anchored)", socstore::restored() && s.anchored && fabsf(s.soc - 83.3f) < 1e-4f);
+    check("gains version at boot read as 1 (no gver key)", s.gainsVersion == 1);
+    check("the learned v1 gains (chg[3] 0.848) load as the SEEDS", isSeeds(s.gains) && s.gainsReset);
+    check("NVS gains_v1 holds the v1 chg[4] + dsg[4] byte for byte (C28)", backupIsV1());
+    check("NVS chg/dsg now hold the seeds", nvsGainsAreSeeds());
+    check("NVS gver = 2", nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+    check("the discarded values are LOGged (chg 0.848)", harnessLog().find("0.848") != std::string::npos);
+    check("no anc_k / anc_ep in a 0.33 snapshot: kind None, epoch 0", s.anchorKind == 0 && s.anchorEpoch == 0);
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes it (saved 10 min ago)", socstore::applyTo(g_tracker, kT0 + 10 * kDay));
+    check("...reported as restored: kind bit 0 (C8)", g_tracker.anchorRestored() && g_tracker.wireKindBit() == 0);
+    check("...age unknown (no anc_ep): code 63 even with a synced clock",
+          g_tracker.wireAgeCode(5000u, kT0 + 10 * kDay, true) == 63);
+    check("...the tracker counts with the seeds", isSeeds(g_tracker.gains()));
+    harnessLog().clear();
+    socstore::printStatus(kT0 + 10 * kDay);
+    check("console `soc` prints the gains_v1 backup", harnessLog().find("gains_v1 backup chg") != std::string::npos
+          && harnessLog().find("0.848") != std::string::npos);
+  }));
+  expectOk(boot("reboot: v2 now, nothing reset again", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("gains version at boot 2, not reset", s.gainsVersion == 2 && !s.gainsReset);
+    check("the seeds read back as v2", isSeeds(s.gains));
+    check("gains_v1 is still the v1 values", backupIsV1());
+  }));
+
+  printf("\n-- 0.34.0: a v2 blob is untouched, and gets no backup --\n");
+  seed033();
+  putRaw("gver", (uint8_t)2);
+  saveNvs();
+  expectOk(boot("a v2 blob holding non-seed gains", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("not reset: chg[3] is still 0.848", !s.gainsReset && s.gains.chg[3] == 0.848f && s.gains.dsg[2] == 0.97f);
+    check("no gains_v1 key written", nvsKey("gains_v1").empty());
+  }));
+
+  printf("\n-- 0.34.0: the gains_v1 backup write FAILS: nothing migrates, and the next boot retries --\n");
+  // The review's case: putBytes(gains_v1) refused (a nearly full NVS) while the
+  // smaller writes succeed. saveNow() used to write gver = 2 over the still-v1
+  // chg/dsg, so the next boot kept 0.848 for ever with no backup.
+  seed033();
+  g_refuse_key = "gains_v1";
+  expectOk(boot("0.34.0 boot over 0.33.0, NVS refuses gains_v1; applyTo, saveNow, poll", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("gains version at boot 1, NOT reset", s.gainsVersion == 1 && !s.gainsReset);
+    check("the v1 gains stay in use (chg[3] 0.848, dsg[2] 0.97)", s.gains.chg[3] == 0.848f && s.gains.dsg[2] == 0.97f);
+    check("no gains_v1 key", nvsKey("gains_v1").empty());
+    check("the failure is LOGged", harnessLog().find("backup to gains_v1 failed") != std::string::npos);
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes it", socstore::applyTo(g_tracker, kT0 + 10 * kDay));
+    check("...counting with the v1 gains", g_tracker.gains().chg[3] == 0.848f);
+    check("saveNow lands", socstore::saveNow(g_tracker, kT0 + 10 * kDay));
+    g_ms += socstore::kSaveIntervalMs + 1;
+    g_tracker.setSoc(70.0f, soc::AnchorKind::Rested12h, millis(), kT0 + 10 * kDay);   // moves SOC: poll saves
+    socstore::poll(g_tracker, kT0 + 10 * kDay + 601);
+    check("...and the periodic save landed too", socstore::lastSaveEpoch() == kT0 + 10 * kDay + 601);
+    check("after both saves: NO gver in NVS (the next boot must migrate)", nvsKey("gver").empty());
+    check("...and NVS chg/dsg still hold the v1 bytes, untouched",
+          nvsKey("chg").size() == 16 && memcmp(nvsKey("chg").data(), kV1Chg, 16) == 0
+          && nvsKey("dsg").size() == 16 && memcmp(nvsKey("dsg").data(), kV1Dsg, 16) == 0);
+    harnessLog().clear();
+    socstore::printStatus(kT0 + 10 * kDay);
+    check("console `soc` says the v1 gains were KEPT, not reset", harnessLog().find("v1 KEPT") != std::string::npos);
+  }));
+  g_refuse_key.clear();
+  expectOk(boot("healthy reboot: the migration retries and lands", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("gains version at boot read as 1 again, and reset this time", s.gainsVersion == 1 && s.gainsReset);
+    check("the seeds are active", isSeeds(s.gains));
+    check("gains_v1 holds the v1 chg[4] + dsg[4] byte for byte", backupIsV1());
+    check("NVS chg/dsg are the seeds and gver is 2",
+          nvsGainsAreSeeds() && nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+  }));
+  expectOk(boot("reboot: v2, not reset again; a bench clear() keeps gains_v1", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("gains version at boot 2, not reset", s.gainsVersion == 2 && !s.gainsReset && isSeeds(s.gains));
+    check("clear() succeeds", socstore::clear());
+    check("...the snapshot is gone (no magic, no gver)", nvsKey("magic").empty() && nvsKey("gver").empty());
+    check("...but gains_v1 is still the v1 values (C28)", backupIsV1());
+  }));
+
+  // The same refusal, but a save from a tracker that never had applyTo (it holds
+  // the seeds): the un-backed-up v1 blob is the ONLY copy, so it must not be
+  // overwritten - with seeds or anything else.
+  seed033();
+  g_refuse_key = "gains_v1";
+  expectOk(boot("NVS refuses gains_v1; saveNow from a tracker that holds the seeds", [] {
+    soc::Tracker fresh;
+    check("the fresh tracker holds the seeds", isSeeds(fresh.gains()));
+    socstore::saveNow(fresh, kT0 + 10 * kDay);
+    check("NVS chg/dsg still hold the v1 bytes - never the seeds without a backup",
+          nvsKey("chg").size() == 16 && memcmp(nvsKey("chg").data(), kV1Chg, 16) == 0
+          && nvsKey("dsg").size() == 16 && memcmp(nvsKey("dsg").data(), kV1Dsg, 16) == 0);
+    check("...and no gver", nvsKey("gver").empty());
+  }));
+  g_refuse_key.clear();
+  expectOk(boot("healthy reboot: the real v1 values reach gains_v1", [] {
+    check("gains_v1 holds the v1 chg[4] + dsg[4] byte for byte", backupIsV1());
+    check("the seeds are active and gver is 2",
+          isSeeds(socstore::snapshot().gains) && nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+  }));
+
+  printf("\n-- 0.34.0 (B2.6 review): clear() never deletes un-backed-up v1 gains --\n");
+  // gains_v2_ false (the boot's gains_v1 write failed): chg/dsg are the only
+  // copy. The old clear() wiped them, and the next boot wrote the seeds as v2.
+  seed033();
+  g_refuse_key = "gains_v1";
+  expectOk(boot("NVS still refuses gains_v1: clear() refuses and clears nothing", [] {
+    harnessLog().clear();
+    check("clear() returns false", !socstore::clear());
+    check("...the refusal is LOGged", harnessLog().find("clear REFUSED") != std::string::npos);
+    check("...the snapshot is still there (magic kept)", !nvsKey("magic").empty());
+    check("...and chg/dsg still hold the v1 bytes",
+          nvsKey("chg").size() == 16 && memcmp(nvsKey("chg").data(), kV1Chg, 16) == 0
+          && nvsKey("dsg").size() == 16 && memcmp(nvsKey("dsg").data(), kV1Dsg, 16) == 0);
+  }));
+  expectOk(boot("boot-time backup failed, NVS healthy again by the clear: clear() backs up first", [] {
+    check("the boot kept v1 (gains_v1 refused at begin)", !socstore::snapshot().gainsReset && nvsKey("gains_v1").empty());
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes it, counting with the v1 gains",
+          socstore::applyTo(g_tracker, kT0 + 10 * kDay) && g_tracker.gains().chg[3] == 0.848f);
+    g_refuse_key.clear();   // in this boot only (the child)
+    check("clear() succeeds", socstore::clear());
+    check("...gains_v1 now holds the v1 chg[4] + dsg[4] byte for byte", backupIsV1());
+    check("...the snapshot is gone", nvsKey("magic").empty() && nvsKey("chg").empty() && nvsKey("gver").empty());
+    check("a save from the tracker still holding v1 gains writes no chg/dsg/gver",
+          socstore::saveNow(g_tracker, kT0 + 10 * kDay) && nvsKey("chg").empty() && nvsKey("gver").empty());
+  }));
+  g_refuse_key.clear();
+  expectOk(boot("the next boot: seeds as v2, the v1 values safe in gains_v1", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("reset to the seeds (no chg/dsg saved)", s.gainsReset && isSeeds(s.gains));
+    check("gver 2", nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+    check("gains_v1 is still the v1 values", backupIsV1());
+    check("the boot LOG names gains_v1, which does hold a copy",
+          harnessLog().find("kept in NVS gains_v1") != std::string::npos);
+  }));
+  // A snapshot with no chg/dsg and no gains_v1 (nothing learned was ever saved):
+  // the LOG must not claim a copy in gains_v1.
+  seed033();
+  g_nvs["bbsoc"].erase("chg");
+  g_nvs["bbsoc"].erase("dsg");
+  saveNvs();
+  expectOk(boot("a snapshot with no chg/dsg: nothing to keep, and the LOG says so", [] {
+    check("reset to the seeds, gver 2", socstore::snapshot().gainsReset && nvsKey("gver").size() == 1);
+    check("no gains_v1 written", nvsKey("gains_v1").empty());
+    check("the LOG says there was nothing to keep, not 'kept in NVS gains_v1'",
+          harnessLog().find("none saved, nothing to keep") != std::string::npos
+          && harnessLog().find("kept in NVS gains_v1") == std::string::npos);
+  }));
+
+  printf("\n-- 0.34.0 (B2.6 review notes, B3.6): a power cut inside clear() never removes gains_v1 --\n");
+  // clear() used to be prefs.clear() then a put of gains_v1: a cut between the
+  // two lost the only copy of the learned v1 gains. It now removes the snapshot
+  // keys one by one, magic first, and never gains_v1. Cut after each removal of
+  // a clear over a migrated board (gains_v1 = the v1 values, chg/dsg = seeds,
+  // gver 2, a Rin baseline), then boot again.
+  {
+    auto seedMigrated = [] {
+      seed033();
+      g_nvs["bbsoc"]["gains_v1"].assign((const uint8_t *)kV1Chg, (const uint8_t *)kV1Chg + 16);
+      g_nvs["bbsoc"]["gains_v1"].insert(g_nvs["bbsoc"]["gains_v1"].end(), (const uint8_t *)kV1Dsg, (const uint8_t *)kV1Dsg + 16);
+      soc::Gains seeds;
+      g_nvs["bbsoc"]["chg"].assign((const uint8_t *)seeds.chg, (const uint8_t *)seeds.chg + 16);
+      g_nvs["bbsoc"]["dsg"].assign((const uint8_t *)seeds.dsg, (const uint8_t *)seeds.dsg + 16);
+      putRaw("gver", (uint8_t)2);
+      putRaw("anc_k", (uint8_t)2);
+      putRaw("anc_ep", (uint32_t)(kT0 + 9 * kDay));
+      putRaw("rinr", 0.005f);
+      putRaw("rinseq", (uint32_t)7);
+      putRaw("rinat", (uint32_t)(kT0 + 9 * kDay));
+      putRaw("rincca", kCca);
+      putRaw("rinjump", (float)NAN);
+      putRaw("rininst", kNew);
+      saveNvs();
+    };
+    uint32_t k = 1;
+    for (; k <= 40; k++) {
+      seedMigrated();
+      char t[96];
+      snprintf(t, sizeof t, "clear() on a migrated board, power cut after removal %u", k);
+      const int st = boot(t, [] { (void)socstore::clear(); }, k);
+      if (st == 0) break;                        // clear() finished before the k-th write: every cut covered
+      if (st != 77) { failures++; printf("    ^ expected a power cut, boot exited %d\n", st); break; }
+      cuts++;
+      snprintf(t, sizeof t, "clear cut %u: recovery boot", k);
+      expectOk(boot(t, [] {
+        check("gains_v1 is still the v1 values, byte for byte", backupIsV1());
+        check("no snapshot restored (the magic went first)", !socstore::restored() && nvsKey("magic").empty());
+        const rintrend::Baseline b = socstore::rinBaseline();
+        check("the Rin baseline is whole or gone, never half-cleared",
+              !std::isfinite(b.r25) || (b.r25 == 0.005f && b.seq == 7u));
+      }));
+    }
+    if (!(k >= 18 && k <= 40)) { failures++; printf("    ^ the cut loop stopped at %u, before the end of clear()\n", k); }
+    else printf("    the cut loop covered every one of clear()'s %u writes                     ok\n", k - 1);
+    seedMigrated();
+    expectOk(boot("clear() on a migrated board, no cut", [] {
+      check("clear() succeeds", socstore::clear());
+      bool onlyV1 = nvsKey("gains_v1").size() == 32;
+      for (auto &kv : g_nvs["bbsoc"]) onlyV1 = onlyV1 && kv.first == "gains_v1";
+      check("...NVS holds gains_v1 and nothing else", onlyV1 && backupIsV1());
+    }));
+    // A magic that will not go: the clear refuses and removes nothing.
+    seedMigrated();
+    g_refuse_key = "magic";
+    expectOk(boot("NVS refuses to remove the magic: clear() refuses, nothing removed", [] {
+      harnessLog().clear();
+      const size_t before = g_nvs["bbsoc"].size();
+      check("clear() returns false", !socstore::clear());
+      check("...the refusal is LOGged", harnessLog().find("clear REFUSED") != std::string::npos);
+      check("...every key is still there", g_nvs["bbsoc"].size() == before && !nvsKey("magic").empty());
+    }));
+    g_refuse_key.clear();
+  }
+
+  printf("\n-- 0.34.0: a virgin board's first save is version 2 at once --\n");
+  g_nvs.clear();
+  saveNvs();
+  expectOk(boot("virgin board: no snapshot; saveNow", [] {
+    check("nothing restored", !socstore::restored());
+    check("saveNow lands", socstore::saveNow(g_tracker, kT0 + 10 * kDay));
+    check("NVS chg/dsg are the seeds and gver is 2",
+          nvsGainsAreSeeds() && nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+    check("no gains_v1 (nothing to keep)", nvsKey("gains_v1").empty());
+  }));
+  expectOk(boot("reboot: v2, nothing to migrate", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("gains version at boot 2, not reset", s.gainsVersion == 2 && !s.gainsReset && isSeeds(s.gains));
+  }));
+
+  printf("\n-- 0.34.0: the migration cut by a power loss after each NVS write --\n");
+  // begin()'s writes on this NVS: boots, gains_v1, chg, dsg, gver.
+  for (uint32_t k = 1; k <= 5; k++) {
+    seed033();
+    char t[80];
+    snprintf(t, sizeof t, "0.34.0 boot over 0.33.0, power cut after write %u", k);
+    const int st = bootCutInBegin(t, k);
+    if (st != 77) { failures++; printf("    ^ expected a power cut, boot exited %d\n", st); continue; }
+    cuts++;
+    snprintf(t, sizeof t, "migration cut %u: recovery boot", k);
+    expectOk(boot(t, [] {
+      check("the backup is the v1 values - never the seeds", backupIsV1());
+      check("the active gains are the seeds", isSeeds(socstore::snapshot().gains));
+      check("chg/dsg in NVS are the seeds and gver is 2",
+            nvsGainsAreSeeds() && nvsKey("gver").size() == 1 && nvsKey("gver")[0] == 2);
+    }));
+  }
+
+  printf("\n-- 0.34.0: the anchor keys round-trip; a restored 12 h anchor reports kind 0 (C8) --\n");
+  seed033();
+  expectOk(boot("0.34.0 anchors from a 12-hour reading and saves", [] {
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kT0 + 10 * kDay);
+    g_tracker.setSoc(86.0f, soc::AnchorKind::Rested12h, millis(), kT0 + 10 * kDay - 3600);
+    check("anchored this boot: kind bit 1", g_tracker.wireKindBit() == 1);
+    check("saveNow lands", socstore::saveNow(g_tracker, kT0 + 10 * kDay));
+  }));
+  expectOk(boot("reboot", [] {
+    const socstore::Snapshot &s = socstore::snapshot();
+    check("anc_k = 12 h (2) came back", s.anchorKind == (uint8_t)soc::AnchorKind::Rested12h);
+    check("anc_ep came back", s.anchorEpoch == kT0 + 10 * kDay - 3600);
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes it", socstore::applyTo(g_tracker, kT0 + 10 * kDay));
+    check("C8: restore with anc_k = 12 h gives byte 1 bit 1 = 0", g_tracker.wireKindBit() == 0);
+    check("...the console still knows it was a 12-hour anchor", g_tracker.anchorKind() == soc::AnchorKind::Rested12h);
+    check("...age from anc_ep once the clock is synced: 1 h + 60 s -> code 2",
+          g_tracker.wireAgeCode(1000u, kT0 + 10 * kDay + 60, true) == 2);
+    check("...and 63 before the app syncs the clock", g_tracker.wireAgeCode(1000u, kT0 + 10 * kDay + 60, false) == 63);
+  }));
+
+  printf("\n-- 0.34.0: a new anchor makes the periodic save due even at the same percentage --\n");
+  seed033();
+  expectOk(boot("anchor at the same SOC, then poll", [] {
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kT0 + 10 * kDay);
+    socstore::saveNow(g_tracker, kT0 + 10 * kDay);       // the cadence starts here
+    g_ms += socstore::kSaveIntervalMs + 1;
+    check("before: anc_k in NVS is the restored snapshot's (none = 0)", nvsKey("anc_k").size() == 1 && nvsKey("anc_k")[0] == 0);
+    g_tracker.setSoc(83.3f, soc::AnchorKind::Rested12h, millis(), kT0 + 10 * kDay);   // same 83.3 %
+    socstore::poll(g_tracker, kT0 + 10 * kDay + 601);
+    check("poll saved although SOC moved < 0.1 %: anc_k = 12 h (2), at = the poll's epoch",
+          nvsKey("anc_k").size() == 1 && nvsKey("anc_k")[0] == 2 && socstore::lastSaveEpoch() == kT0 + 10 * kDay + 601);
+    g_ms += socstore::kSaveIntervalMs + 1;
+    socstore::poll(g_tracker, kT0 + 10 * kDay + 1202);
+    check("...and not again with nothing new (at unchanged)", socstore::lastSaveEpoch() == kT0 + 10 * kDay + 601);
+  }));
+
+  printf("\n-- 0.34.0 B4.7: the guard's refusals (refs) and the engine epoch (eng_ep) survive a reboot --\n");
+  seed033();
+  expectOk(boot("0.33 snapshot: no refs key restores as no refusals; no eng_ep is unknown (0)", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes the anchor", socstore::applyTo(g_tracker, kT0 + 10 * kDay));
+    check("...with no refusals recorded", g_tracker.refusedSeconds() == 0.0 && !g_tracker.currentRefused());
+    check("eng_ep absent -> engineEpoch() 0 (REST_8H clear)", socstore::engineEpoch() == 0u);
+    // Anchor now, then the guard refuses 21.5 s of rail, and the engine stopped at E.
+    g_tracker.setSoc(80.0f, soc::AnchorKind::Rested12h, millis(), kT0 + 10 * kDay);
+    g_tracker.noteRefused(25800.0, 21.5);
+    socstore::saveNow(g_tracker, kT0 + 10 * kDay);
+    check("refs written as two doubles", nvsKey("refs").size() == 16);
+    socstore::noteEngineEpoch(kT0 + 10 * kDay - 3600);
+    pollStore();
+    check("eng_ep written by poll() (no flash hold)", nvsKey("eng_ep").size() == 4);
+  }));
+  expectOk(boot("reboot: the refusals come back with the restored anchor; eng_ep is read", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes the anchor", socstore::applyTo(g_tracker, kT0 + 10 * kDay));
+    check("...and its 21.5 s of refusals: CURRENT_REFUSED still set", g_tracker.refusedSeconds() == 21.5 && g_tracker.currentRefused());
+    check("...and the amp-seconds", g_tracker.refusedAs() == 25800.0);
+    check("eng_ep = the saved engine epoch", socstore::engineEpoch() == kT0 + 10 * kDay - 3600);
+    g_tracker.setSoc(78.0f, soc::AnchorKind::Rested12h, millis(), kT0 + 10 * kDay);
+    check("a new anchor clears them", !g_tracker.currentRefused());
+    check("clear() succeeds", socstore::clear());
+    check("...and removes refs and eng_ep", nvsKey("refs").empty() && nvsKey("eng_ep").empty());
+  }));
+  expectOk(boot("reboot after clear(): eng_ep unknown", [] {
+    check("engineEpoch() 0", socstore::engineEpoch() == 0u);
+  }));
+
+  // B4.7 review round 2. Refused current is never integrated, so a refusal at rest does not move the SOC;
+  // poll() used to skip the save unless the SOC moved 0.1 % or the anchor changed, refs never reached NVS,
+  // and a reboot restored "nothing refused" - RawState CURRENT_REFUSED clear, which 0.34.0 packs and the
+  // app reads as a statement. Every boot here ends WITHOUT an explicit saveNow(): only poll() writes.
+  printf("\n-- 0.34.0 B4.7 (review round 2): a refusal at rest reaches NVS through poll() alone --\n");
+  static const auto refsInNvs = [](double &as, double &sec) {
+    const std::vector<uint8_t> v = nvsKey("refs");
+    if (v.size() != 16) return false;
+    memcpy(&as, v.data(), 8); memcpy(&sec, v.data() + 8, 8);
+    return true;
+  };
+  static const uint32_t kE = kT0 + 10 * kDay;
+  seed033();
+  expectOk(boot("anchor, poll saves; the rail is refused at rest (SOC unchanged); poll() only", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kE);
+    g_tracker.setSoc(80.0f, soc::AnchorKind::Rested12h, millis(), kE);
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    double as = -1, sec = -1;
+    check("the anchor's save: refs = 0 As over 0 s", refsInNvs(as, sec) && as == 0.0 && sec == 0.0);
+    g_tracker.noteRefused(25800.0, 21.5);           // the 10-18 rail: 21.5 s refused, the SOC does not move
+    check("CURRENT_REFUSED is set in RAM, the SOC has not moved", g_tracker.currentRefused() && g_tracker.soc() == 80.0f);
+    g_ms += 61000; socstore::poll(g_tracker, kE + 61);
+    check("61 s later (inside the 10-min cadence) poll() saved it: refs = 25800 As over 21.5 s",
+          refsInNvs(as, sec) && as == 25800.0 && sec == 21.5);
+    check("...stamped with that poll's epoch", socstore::lastSaveEpoch() == kE + 61);
+    for (int i = 1; i <= 5; i++) { g_ms += 700000; socstore::poll(g_tracker, kE + 61 + 700 * i); }
+    check("five polls 700 s apart with nothing new: no further write", socstore::lastSaveEpoch() == kE + 61);
+  }));
+  expectOk(boot("reboot: CURRENT_REFUSED survives", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes the anchor", socstore::applyTo(g_tracker, kE + 3600));
+    check("...with 21.5 s refused: CURRENT_REFUSED still set", g_tracker.refusedSeconds() == 21.5 && g_tracker.currentRefused());
+    check("...and 25800 As", g_tracker.refusedAs() == 25800.0);
+  }));
+
+  seed033();
+  expectOk(boot("refusals below the 1 s flag, then past it: each reaches NVS through poll()", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kE);
+    g_tracker.setSoc(80.0f, soc::AnchorKind::Rested12h, millis(), kE);
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    double as = -1, sec = -1;
+    g_tracker.noteRefused(600.0, 0.5);              // below kRefusedFlagS: no flag, no edge
+    g_ms += 61000; socstore::poll(g_tracker, kE + 61);
+    check("0.5 s refused (no flag): not saved at once (cadence not due)", refsInNvs(as, sec) && sec == 0.0);
+    g_ms += socstore::kSaveIntervalMs; socstore::poll(g_tracker, kE + 661);
+    check("...saved at the next periodic pass: more refused time is a change (0.5 s)", refsInNvs(as, sec) && sec == 0.5 && as == 600.0);
+    g_tracker.noteRefused(700.0, 0.6);              // 1.1 s: past the flag
+    g_ms += 61000; socstore::poll(g_tracker, kE + 722);
+    check("1.1 s: the flag's first pass saves at once (refs 1300 As over 1.1 s)",
+          refsInNvs(as, sec) && fabs(sec - 1.1) < 1e-12 && as == 1300.0 && g_tracker.currentRefused());
+  }));
+  expectOk(boot("reboot: the 1.1 s survive, CURRENT_REFUSED set", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    check("applyTo resumes the anchor", socstore::applyTo(g_tracker, kE + 1200));
+    check("...CURRENT_REFUSED set", g_tracker.currentRefused() && fabs(g_tracker.refusedSeconds() - 1.1) < 1e-12);
+    g_ms += 1000; socstore::poll(g_tracker, kE + 1200);   // the boot's first pass saves (as it always has)
+    const uint32_t at = socstore::lastSaveEpoch();
+    g_ms += 61000; socstore::poll(g_tracker, kE + 1261);
+    check("a restored flag is not a new edge: no write 61 s later", socstore::lastSaveEpoch() == at);
+  }));
+
+  seed033();
+  expectOk(boot("the edge save waits for the flash hold, then lands", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kE);
+    g_tracker.setSoc(80.0f, soc::AnchorKind::Rested12h, millis(), kE);
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    double as = -1, sec = -1;
+    g_tracker.noteRefused(25800.0, 21.5);
+    Store.held = true;
+    g_ms += 61000; socstore::poll(g_tracker, kE + 61);
+    check("held (a crank is plausible): refs not written", refsInNvs(as, sec) && sec == 0.0);
+    Store.held = false;
+    g_ms += 1000; socstore::poll(g_tracker, kE + 62);
+    check("released: the next pass writes it (21.5 s)", refsInNvs(as, sec) && sec == 21.5);
+  }));
+
+  // A refusing NVS: the edge save fails, is not retried on every 50 ms pass, and is retried after a minute.
+  seed033();
+  g_refuse_key = "refs";
+  expectOk(boot("NVS refuses refs: the edge save is retried at most once a minute", [] {
+    g_tracker = soc::Tracker{};
+    g_tracker.setCapacity(640.0f, 50.0f);
+    socstore::applyTo(g_tracker, kE);
+    g_tracker.setSoc(80.0f, soc::AnchorKind::Rested12h, millis(), kE);
+    g_ms += 1000; socstore::poll(g_tracker, kE);    // fails (refs refused): logged once
+    static const auto fails = [] {
+      size_t n = 0, at = 0; const std::string &l = harnessLog();
+      while ((at = l.find("save FAILED - estimator", at)) != std::string::npos) { n++; at++; }
+      return n;
+    };
+    const size_t f0 = fails();
+    g_tracker.noteRefused(25800.0, 21.5);
+    g_ms += 61000; socstore::poll(g_tracker, kE + 61);
+    check("the edge attempts a save, which fails (one more FAILED line)", fails() == f0 + 1);
+    for (int i = 0; i < 20; i++) { g_ms += 50; socstore::poll(g_tracker, kE + 61); }
+    check("...not retried on the next 20 passes (1 s)", fails() == f0 + 1);
+    g_ms += 60000; socstore::poll(g_tracker, kE + 122);
+    check("...retried a minute later", fails() == f0 + 2);
+  }));
+  g_refuse_key.clear();
+
+  // ---- 0.34.0 B5.2 (OCV-12): the last OCV reading, NVS key ocvsnap ----------------------------------
+  // 733a's 12-hour reading of 2026-10-03 (estimator_state.json), as the float32 words it published.
+  static const auto reading = [](uint32_t epoch) {
+    ocvsnap::Snapshot r;
+    r.volts = 12.5317649841309f; r.tempC = 26.375f; r.epoch = epoch; r.restedS = 43200u; r.method = 2;
+    r.v0 = 12.6513061523438f; r.v1 = 12.6403760910034f; r.v2 = 12.6295938491821f; r.extrapolated = NAN;
+    r.unanchored = false; r.stampSynced = true;
+    return r;
+  };
+  static const auto sameReading = [](const ocvsnap::Snapshot &a, const ocvsnap::Snapshot &b) {
+    uint8_t x[ocvsnap::kBytes], y[ocvsnap::kBytes];
+    ocvsnap::encode(a, x); ocvsnap::encode(b, y);
+    return memcmp(x, y, sizeof(x)) == 0;
+  };
+  seed033();
+  expectOk(boot("B5.2: a 0.33 NVS has no ocvsnap; a reading is queued and waits for the flash hold", [] {
+    ocvsnap::Snapshot out;
+    check("no key: Absent", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent);
+    socstore::noteOcvReading(reading(kE));
+    Store.held = true;
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    check("held (a crank is plausible): not written", nvsKey("ocvsnap").empty());
+    Store.held = false;
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    check("released: written, one 44-byte blob", nvsKey("ocvsnap").size() == ocvsnap::kBytes);
+  }));
+  expectOk(boot("reboot: the reading comes back bit for bit (Ok); a newer one replaces it", [] {
+    ocvsnap::Snapshot out;
+    check("decoded Ok, identical to what was queued",
+          socstore::ocvSnapshot(&out) == ocvsnap::Decode::Ok && sameReading(out, reading(kE)));
+    socstore::noteOcvReading(reading(kE + 100));
+    socstore::noteOcvReading(reading(kE + 200));     // two readings before the write: only the newest is kept
+    g_ms += 1000; socstore::poll(g_tracker, kE + 300);
+  }));
+  expectOk(boot("reboot: only the newest reading is in NVS", [] {
+    ocvsnap::Snapshot out;
+    check("epoch kE + 200, not kE + 100", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Ok && out.epoch == kE + 200);
+  }));
+  // The SOC's "never unanchored over anchored" guard must not keep a READING out of NVS.
+  seed033();
+  expectOk(boot("B5.2: an unanchored tracker over an anchored snapshot still saves the reading", [] {
+    g_tracker = soc::Tracker{};                       // applyTo never called: unanchored
+    socstore::noteOcvReading(reading(kE));
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    check("the SOC save is held back by its guard, the reading is written",
+          nvsKey("ocvsnap").size() == ocvsnap::kBytes && socstore::lastSaveEpoch() == kSavedAt);
+  }));
+  // A refusing NVS: logged, not retried on every pass, retried a minute later.
+  seed033();
+  g_refuse_key = "ocvsnap";
+  expectOk(boot("B5.2: NVS refuses ocvsnap: retried at most once a minute", [] {
+    static const auto fails = [] {
+      size_t n = 0, at = 0; const std::string &l = harnessLog();
+      while ((at = l.find("OCV snapshot save FAILED", at)) != std::string::npos) { n++; at++; }
+      return n;
+    };
+    socstore::noteOcvReading(reading(kE));
+    g_ms += 1000; socstore::poll(g_tracker, kE);
+    check("the first attempt fails and says so", fails() == 1);
+    for (int i = 0; i < 20; i++) { g_ms += 50; socstore::poll(g_tracker, kE); }
+    check("...not retried on the next 20 passes", fails() == 1);
+    g_ms += 60000; socstore::poll(g_tracker, kE + 61);
+    check("...retried a minute later", fails() == 2);
+  }));
+  g_refuse_key.clear();
+  // Damaged blobs are refused at boot, never restored.
+  {
+    uint8_t b[ocvsnap::kBytes];
+    ocvsnap::encode(reading(kE), b);
+    seed033();
+    b[20] ^= 0x01;   // the rest seconds: the CRC no longer matches
+    g_nvs["bbsoc"]["ocvsnap"].assign(b, b + sizeof(b));
+    saveNvs();
+    expectOk(boot("B5.2: a blob with one flipped bit: BadCrc, nothing restored", [] {
+      ocvsnap::Snapshot out; out.epoch = 7;
+      check("BadCrc, output untouched", socstore::ocvSnapshot(&out) == ocvsnap::Decode::BadCrc && out.epoch == 7);
+    }));
+    seed033();
+    g_nvs["bbsoc"]["ocvsnap"].assign(b, b + 40);
+    saveNvs();
+    expectOk(boot("B5.2: a short blob: BadLength", [] {
+      ocvsnap::Snapshot out;
+      check("BadLength", socstore::ocvSnapshot(&out) == ocvsnap::Decode::BadLength);
+    }));
+  }
+  // A power cut straight after the one write: the blob is whole (NVS writes a key atomically).
+  seed033();
+  {
+    const int st = boot("B5.2: power cut straight after the ocvsnap write", [] {
+      socstore::noteOcvReading(reading(kE));
+      g_ms += 1000; socstore::poll(g_tracker, kE);
+    }, 1);
+    if (st != 77) { failures++; printf("    ^ expected a cut (77), got %d\n", st); }
+    cuts++;
+    expectOk(boot("reboot after the cut: the reading is there, whole", [] {
+      ocvsnap::Snapshot out;
+      check("Ok and identical", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Ok && sameReading(out, reading(kE)));
+    }));
+  }
+  // A bench clear() forgets it (with refs and eng_ep, B4.7).
+  expectOk(boot("B5.2: clear() removes ocvsnap", [] {
+    check("clear() succeeds", socstore::clear());
+    check("ocvsnap gone from NVS", nvsKey("ocvsnap").empty());
+    ocvsnap::Snapshot out;
+    check("...and this boot no longer offers it", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent);
+  }));
+  expectOk(boot("reboot after clear(): Absent", [] {
+    ocvsnap::Snapshot out;
+    check("Absent", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent);
+  }));
 
   printf("\n%s (%d failing boots, %d power cuts exercised)\n",
          failures ? "SOCSTORE RIN HARNESS: FAIL" : "SOCSTORE RIN HARNESS: PASS", failures, cuts);

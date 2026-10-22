@@ -4,6 +4,8 @@
 
 #include <Preferences.h>
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 #include <Arduino.h>
 #include <Log.h>
 #include "Store.h"   // Store.flashHeld() - the crank-plausible flash hold poll() honours
@@ -42,6 +44,22 @@ constexpr const char *kRinAt   = "rinat";
 constexpr const char *kRinCca  = "rincca";
 constexpr const char *kRinJump = "rinjump";   // float pct; NaN = not jumped
 constexpr const char *kRinInst = "rininst";   // u32, 0.31.1: install date it was built under
+// 0.34.0 (B2.6). Inside the SOC magic like the rest of the snapshot; a 0.33
+// snapshot has none of them and restores as: anchor kind None, epoch 0 (age
+// unknown), gains version 1 (reset to the seeds, backed up to gains_v1).
+constexpr const char *kAncK    = "anc_k";     // u8 soc::AnchorKind of the anchor
+constexpr const char *kAncEp   = "anc_ep";    // u32 epoch of the anchor, 0 = clock not trusted then
+constexpr const char *kGver    = "gver";      // u8 gains-blob version; absent = 1
+constexpr const char *kGainsV1 = "gains_v1";  // blob, 8 floats: the v1 chg[4] then dsg[4] (C28)
+// 0.34.0 (B4.7). refs: the current guard's refusals since the anchor, blob of 2 doubles (As, s), part of
+// the snapshot (written before the magic, restored only with a restored anchor). eng_ep: when the engine
+// last ran (crank::EngineClock), u32 epoch already moved later by its clock residual, 0xFFFFFFFF = unknown;
+// independent of the snapshot's magic, like the Rin keys.
+constexpr const char *kRefs    = "refs";
+constexpr const char *kEngEp   = "eng_ep";
+// 0.34.0 (B5.2): the last OCV reading, one blob with its own magic/version/CRC (src/OcvSnapshot.h);
+// independent of the snapshot's magic, like eng_ep.
+constexpr const char *kOcvSnap = "ocvsnap";
 
 constexpr uint32_t kMagicV1 = 0x534F4301;    // 'SOC\1'
 
@@ -55,12 +73,43 @@ float    last_saved_soc_ = NAN;
 // The stamp of the last SUCCESSFUL save, for the wire. Deliberately not a
 // field of snap_ - see lastSaveEpoch() in the header.
 uint32_t last_save_epoch_ = 0;
+// The tracker's anchorGeneration() at the last successful save: a new anchor
+// makes the periodic save due even when the percentage did not move.
+uint32_t last_saved_anchor_gen_ = 0;
+// The guard's refusals (B4.7, key refs) at the last SUCCESSFUL save: seconds, and whether they were past
+// soc::Tracker::kRefusedFlagS (RawState CURRENT_REFUSED). Refused current is never integrated, so a
+// refusal at rest leaves the SOC where it was; without these the "only when SOC moved" skip in poll()
+// kept refs out of NVS and a reboot restored "nothing refused" (B4.7 review round 2).
+double   last_saved_refused_s_ = 0.0;
+bool     last_saved_refused_flag_ = false;
+// May saveNow() write chg/dsg and gver = 2? Only once the gains are KNOWN to be
+// version 2: NVS held gver >= 2 at boot, or there was no snapshot to migrate,
+// or begin() backed the v1 gains up to gains_v1 and put the seeds in. ⚠️ FALSE
+// WHILE A v1 BLOB IS NOT BACKED UP. saveNow() used to write gver = 2 on every
+// save, so a gains_v1 write that failed once (a nearly full NVS) left the
+// learned v1 gains labelled v2 after the first periodic save: the next boot
+// kept them for ever and no backup existed. With this false, saveNow() leaves
+// chg, dsg and gver exactly as 0.33 wrote them and the next boot migrates again.
+bool gains_v2_ = false;
 
 rintrend::Baseline rin_;
 bool rin_stored_finite_ = false;   // does NVS hold a finite r25 (see saveRin)
 bool rin_clear_pending_ = false;   // a cleared baseline was noted and not yet saved
 bool rin_dirty_ = false;
 uint32_t rin_try_ms_ = 0;
+
+// eng_ep, queued by noteEngineEpoch() and written by poll() once Store's flash hold lifts.
+uint32_t eng_ep_ = 0;
+bool     eng_dirty_ = false;
+uint32_t eng_try_ms_ = 0;
+
+// ocvsnap (B5.2): what NVS held at boot, decoded once; and the newest reading queued for NVS.
+ocvsnap::Decode   ocv_boot_dc_ = ocvsnap::Decode::Absent;
+ocvsnap::Snapshot ocv_boot_;
+uint8_t  ocv_q_[ocvsnap::kBytes];
+bool     ocv_dirty_ = false;
+uint32_t ocv_try_ms_ = 0;
+bool     ocv_noted_ = false;   // a reading was queued this boot (ocv_q_ holds it), for printStatus
 
 bool saveRin() {
   // r25 last: it is what restore keys on, so a brownout part-way leaves the
@@ -108,6 +157,19 @@ void begin() {
   snap_.reboots = prefs.getUInt(kBoots, 0) + 1;
   prefs.putUInt(kBoots, snap_.reboots);
 
+  // eng_ep is independent of the snapshot too: a board with no SOC snapshot can still know when the engine
+  // last ran. Absent = 0 = unknown, so REST_8H stays clear until the engine runs again (B4.7).
+  eng_ep_ = prefs.isKey(kEngEp) ? prefs.getUInt(kEngEp, 0) : 0u;
+  snap_.engineEpoch = eng_ep_;
+
+  // The last OCV reading (B5.2), independent of the snapshot too. Read into a buffer one byte longer than
+  // the blob, so a longer (newer-format) blob reads as the wrong length instead of being truncated to fit.
+  if (prefs.isKey(kOcvSnap)) {
+    uint8_t b[ocvsnap::kBytes + 1];
+    const size_t n = prefs.getBytes(kOcvSnap, b, sizeof(b));
+    ocv_boot_dc_ = n ? ocvsnap::decode(b, n, &ocv_boot_) : ocvsnap::Decode::BadLength;
+  }
+
   // The Rin baseline is independent of the SOC snapshot's magic - see kRinR.
   // ⚠️ seq, epoch and the install date come back WITHOUT an r25 too. A
   // baseline recommission() cleared is "no baseline, but the last crank folded
@@ -129,6 +191,11 @@ void begin() {
   }
 
   if (prefs.getUInt(kMagic, 0) != kMagicV1) {
+    // No snapshot: nothing was ever restored from chg/dsg, so there is no v1
+    // table to keep (0.33 wrote the magic last, so a magic-less chg/dsg is at
+    // most a first save torn part-way, never restored by any firmware). The
+    // tracker counts with the seeds and the first save writes them as v2.
+    gains_v2_ = true;
     LOG.field("saved state", "none yet - this is boot", snap_.reboots);
     return;
   }
@@ -138,6 +205,21 @@ void begin() {
   snap_.tripChg  = prefs.getDouble(kTripC, 0.0);
   snap_.tripDsg  = prefs.getDouble(kTripD, 0.0);
   snap_.savedAtEpoch = prefs.getUInt(kAt, 0);
+  // 0.34.0. Absent (a 0.33 snapshot): kind None and epoch 0 - age unknown. An
+  // out-of-range kind byte is None too: it is only ever a label. isKey() first
+  // on every key a 0.33 snapshot lacks: reading an absent key logs a
+  // Preferences NOT_FOUND error on the UART (Clock.cpp, Ota.cpp do the same).
+  {
+    const uint8_t k = prefs.isKey(kAncK) ? prefs.getUChar(kAncK, 0) : 0;
+    snap_.anchorKind  = k <= (uint8_t)soc::AnchorKind::Rested12h ? k : 0;
+    snap_.anchorEpoch = prefs.isKey(kAncEp) ? prefs.getUInt(kAncEp, 0) : 0u;
+    // 0.34.0 (B4.7): the guard's refusals since that anchor. Absent or short = none recorded.
+    double r[2] = {0.0, 0.0};
+    if (prefs.isKey(kRefs) && prefs.getBytes(kRefs, r, sizeof(r)) == sizeof(r)) {
+      snap_.refusedAs = isfinite(r[0]) ? r[0] : 0.0;
+      snap_.refusedS  = (isfinite(r[1]) && r[1] > 0.0) ? r[1] : 0.0;
+    }
+  }
   // Until this boot saves, the last save IS the restored one.
   last_save_epoch_ = snap_.savedAtEpoch;
 
@@ -159,6 +241,61 @@ void begin() {
     else LOG("SocStore: stored gains are out of range - keeping defaults");
   } else if (nc || nd) {
     LOG("SocStore: gain blob is the wrong size - keeping defaults");
+  }
+
+  /* ---- gains-blob version 2: the seeds back, the learned values kept ------ *
+   * See kGainsVersion in the header. ⚠️ THE BACKUP FIRST, AND ONLY INTO AN
+   * EMPTY KEY. Every put() commits on its own, so a cut after the seeds are
+   * written but before gver leaves this to run again on the next boot - and by
+   * then chg/dsg already hold the seeds. Copying again would replace the real
+   * v1 values with seeds; testing the key first means the first copy wins.
+   * The raw bytes are copied (a short blob leaves 0xFF = NaN in the gap), so
+   * even a blob the sanity check refused is kept as it was.
+   *
+   * ⚠️ A FAILED BACKUP LEAVES ALL OF chg, dsg AND gver UNTOUCHED UNTIL A LATER
+   * BOOT SUCCEEDS. The v1 gains stay in use this boot, gains_v2_ stays false so
+   * saveNow() writes none of the three, and the next boot finds the same v1
+   * blob and no gver - and retries. See gains_v2_.
+   * ----------------------------------------------------------------------- */
+  snap_.gainsVersion = prefs.isKey(kGver) ? prefs.getUChar(kGver, 1) : 1;
+  const GainsLoad gl = migrateGains(snap_.gainsVersion, snap_.gains);
+  if (!gl.reset) gains_v2_ = true;
+  if (gl.reset) {
+    if ((nc || nd) && !prefs.isKey(kGainsV1)) {
+      uint8_t raw[32];
+      memset(raw, 0xFF, sizeof(raw));
+      if (nc) prefs.getBytes(kChg, raw, 16);
+      if (nd) prefs.getBytes(kDsg, raw + 16, 16);
+      if (prefs.putBytes(kGainsV1, raw, sizeof(raw)) != sizeof(raw))
+        LOG("SocStore: could not back up the v1 gains - chg/dsg/gver left as they are; the next boot retries");
+    }
+    // Only once the backup is there (or there was nothing to back up) are the
+    // seeds written: losing the learned values is the one thing this must not do.
+    const bool backedUp = !(nc || nd) || prefs.isKey(kGainsV1);
+    gains_v2_ = backedUp;
+    if (backedUp) {
+      snap_.gains = gl.gains;
+      snap_.gainsReset = true;
+      bool ok = prefs.putBytes(kChg, gl.gains.chg, sizeof(gl.gains.chg)) == sizeof(gl.gains.chg);
+      ok &= prefs.putBytes(kDsg, gl.gains.dsg, sizeof(gl.gains.dsg)) == sizeof(gl.gains.dsg);
+      if (ok) ok &= prefs.putUChar(kGver, kGainsVersion) > 0;
+      char v[120];
+      snprintf(v, sizeof(v), "v1 reset to the seeds (learning is off, D8); was chg %.3f %.3f %.3f %.3f",
+               g.chg[0], g.chg[1], g.chg[2], g.chg[3]);
+      LOG.field("gains", v);
+      // "kept" only when gains_v1 really holds a copy: with no v1 chg/dsg saved
+      // (nc == nd == 0) there was nothing to keep.
+      snprintf(v, sizeof(v), "dsg %.3f %.3f %.3f %.3f - %s%s",
+               g.dsg[0], g.dsg[1], g.dsg[2], g.dsg[3],
+               prefs.isKey(kGainsV1) ? "kept in NVS gains_v1" : "none saved, nothing to keep",
+               ok ? "" : " (seed write FAILED - retried next boot)");
+      LOG.field("gains", v);
+    } else {
+      // Keep using what was loaded: no backup, no overwrite - and gains_v2_ is
+      // false, so no save this boot writes chg, dsg or gver either. The next
+      // boot reads the same v1 blob with no gver and retries the backup.
+      LOG.field("gains", "v1 KEPT - backup to gains_v1 failed; not reset, the next boot retries");
+    }
   }
 
   restored_ = true;
@@ -218,9 +355,17 @@ bool applyTo(soc::Tracker &t, uint32_t nowEpoch) {
     return false;
   }
 
-  t.setSoc(snap_.soc);
-  char v[48];
-  snprintf(v, sizeof(v), "resumed at %.1f %%, saved %ld s ago", snap_.soc, (long)age);
+  // C8: restored, so the wire kind is 0 whatever anc_k says; anc_ep gives the age.
+  t.restoreSoc(snap_.soc, (soc::AnchorKind)snap_.anchorKind, snap_.anchorEpoch);
+  t.restoreRefused(snap_.refusedAs, snap_.refusedS);   // the holes in the count since that anchor (B4.7)
+  // ...which is what NVS holds now, so restoring them is not itself a change worth a write.
+  last_saved_refused_s_ = t.refusedSeconds();
+  last_saved_refused_flag_ = t.currentRefused();
+  char v[96];
+  snprintf(v, sizeof(v), "resumed at %.1f %%, saved %ld s ago (anchor %s, reported as restored)",
+           snap_.soc, (long)age,
+           snap_.anchorKind == (uint8_t)soc::AnchorKind::Rested12h ? "12h"
+           : snap_.anchorKind == (uint8_t)soc::AnchorKind::Rested65 ? "65min" : "of unknown kind");
   LOG.field("SOC", v);
   return true;
 }
@@ -236,17 +381,36 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
   // Calib.cpp orders its writes the same way for the same reason.
   bool ok = prefs.putFloat(kSoc, t.soc()) > 0;
   ok &= prefs.putUChar(kAnch, t.anchored() ? 1 : 0) > 0;
-  ok &= prefs.putBytes(kChg, g.chg, sizeof(g.chg)) == sizeof(g.chg);
-  ok &= prefs.putBytes(kDsg, g.dsg, sizeof(g.dsg)) == sizeof(g.dsg);
+  // ⚠️ THE GAINS AND THEIR VERSION ONLY WHEN THEY ARE KNOWN TO BE v2 (gains_v2_).
+  // While a v1 blob has no gains_v1 backup, NVS chg/dsg are its only copy and
+  // gver must stay absent so the next boot migrates it: none of the three is
+  // written. Learning is off (Tracker::kLearnEnabled), so nothing newer is lost.
+  if (gains_v2_) {
+    ok &= prefs.putBytes(kChg, g.chg, sizeof(g.chg)) == sizeof(g.chg);
+    ok &= prefs.putBytes(kDsg, g.dsg, sizeof(g.dsg)) == sizeof(g.dsg);
+  }
   ok &= prefs.putDouble(kTripC, t.tripChargeAs()) > 0;
   ok &= prefs.putDouble(kTripD, t.tripDischargeAs()) > 0;
   ok &= prefs.putUInt(kAt, nowEpoch) > 0;
+  // 0.34.0: the anchor's provenance and the gains-blob version, before the magic.
+  ok &= prefs.putUChar(kAncK, (uint8_t)t.anchorKind()) > 0;
+  ok &= prefs.putUInt(kAncEp, t.anchored() ? t.anchorEpoch() : 0u) > 0;
+  {
+    const double r[2] = { t.refusedAs(), t.refusedSeconds() };   // 0.34.0 (B4.7)
+    ok &= prefs.putBytes(kRefs, r, sizeof(r)) == sizeof(r);
+  }
+  if (gains_v2_) ok &= prefs.putUChar(kGver, kGainsVersion) > 0;
   if (ok) ok &= prefs.putUInt(kMagic, kMagicV1) > 0;
 
   if (!ok) LOG("SocStore: save FAILED - estimator state will not survive a reboot");
   // Only a save that landed moves the stamp: a failed write must not advertise
   // itself as a fresh snapshot to the app.
-  if (ok) last_save_epoch_ = nowEpoch;
+  if (ok) {
+    last_save_epoch_ = nowEpoch;
+    last_saved_anchor_gen_ = t.anchorGeneration();
+    last_saved_refused_s_ = t.refusedSeconds();
+    last_saved_refused_flag_ = t.currentRefused();
+  }
   last_save_ms_ = millis();
   last_saved_soc_ = t.soc();
   return ok;
@@ -264,12 +428,43 @@ static void pollRin(uint32_t now) {
   if (saveRin()) { rin_dirty_ = false; rin_try_ms_ = 0; }
 }
 
+/** eng_ep on the same terms as the Rin baseline: once the flash hold lifts, retried at most once a minute. */
+static void pollEngine(uint32_t now) {
+  if (!eng_dirty_ || Store.flashHeld()) return;
+  if (eng_try_ms_ && (now - eng_try_ms_) < 60000u) return;
+  eng_try_ms_ = now;
+  if (prefs.putUInt(kEngEp, eng_ep_) > 0) { eng_dirty_ = false; eng_try_ms_ = 0; }
+  else LOG("SocStore: eng_ep save FAILED - REST_8H after a reboot will use the older value moved later");
+}
+
+/** ocvsnap on the same terms: once the flash hold lifts, retried at most once a minute (B5.2). */
+static void pollOcv(uint32_t now) {
+  if (!ocv_dirty_ || Store.flashHeld()) return;
+  if (ocv_try_ms_ && (now - ocv_try_ms_) < 60000u) return;
+  ocv_try_ms_ = now;
+  if (prefs.putBytes(kOcvSnap, ocv_q_, sizeof(ocv_q_)) == sizeof(ocv_q_)) { ocv_dirty_ = false; ocv_try_ms_ = 0; }
+  else LOG("SocStore: OCV snapshot save FAILED - the last reading will not survive a reboot; retrying");
+}
+
+ocvsnap::Decode ocvSnapshot(ocvsnap::Snapshot *out) {
+  if (ocv_boot_dc_ == ocvsnap::Decode::Ok && out) *out = ocv_boot_;
+  return ocv_boot_dc_;
+}
+void noteOcvReading(const ocvsnap::Snapshot &s) {
+  ocvsnap::encode(s, ocv_q_); ocv_dirty_ = true; ocv_try_ms_ = 0; ocv_noted_ = true;
+}
+
+void noteEngineEpoch(uint32_t epoch) { eng_ep_ = epoch; eng_dirty_ = true; eng_try_ms_ = 0; }
+uint32_t engineEpoch() { return snap_.engineEpoch; }
+
 void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   if (!open_) return;
   const uint32_t now = millis();
 
   // Ahead of the SOC guards below: the Rin baseline does not depend on the anchor.
   pollRin(now);
+  pollEngine(now);
+  pollOcv(now);   // B5.2: the last OCV reading, whatever the counter's state
 
   // WARNING: NEVER WRITE AN UNANCHORED STATE OVER AN ANCHORED SNAPSHOT.
   // On a fresh boot last_save_ms_ is 0 and last_saved_soc_ is NAN, so BOTH
@@ -290,13 +485,31 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   // is not this path and is not gated.
   if (Store.flashHeld()) return;
 
+  // ⚠️ THE PASS THAT FIRST SETS CURRENT_REFUSED SAVES AT ONCE (B4.7 review round 2). The bit says "the
+  // count has holes since the anchor"; the app reads it clear as "nothing refused". A refusal at rest (a
+  // rail while parked - 2026-10-18's rows sat inside a boot burst on a board that resets) does not move
+  // the SOC, so neither the ten-minute cadence nor the 0.1 % rule would ever write it, and a reboot
+  // restored refs = 0. This edge happens at most once per anchor (a new anchor clears the refusals), so
+  // it costs nothing against the wear budget; it still waits for the flash hold above, and a save that
+  // failed is retried at most once a minute (kRefusedRetryMs), not on every pass.
+  if (t.currentRefused() && !last_saved_refused_flag_
+      && (!last_save_ms_ || (now - last_save_ms_) >= kRefusedRetryMs)) {
+    saveNow(t, nowEpoch);
+    return;
+  }
+
   if (last_save_ms_ && (now - last_save_ms_) < kSaveIntervalMs) return;
 
   // ⚠️ ONLY WHEN IT HAS ACTUALLY MOVED. A parked car sits at the same state of
   // charge for days; rewriting the identical value every ten minutes spends
   // the wear budget on nothing. 0.1% is below anything the app displays, so a
   // skipped write cannot lose a visible change.
-  if (isfinite(last_saved_soc_) && fabsf(t.soc() - last_saved_soc_) < 0.1f) {
+  // A new anchor (0.34.0) is a change worth a write even at the same percentage, and so is more refused
+  // time (B4.7: refs keeps the amp-seconds and seconds the count is missing; while a rail persists this
+  // is at most one write per kSaveIntervalMs, the cadence the budget above already allows).
+  if (isfinite(last_saved_soc_) && fabsf(t.soc() - last_saved_soc_) < 0.1f
+      && t.anchorGeneration() == last_saved_anchor_gen_
+      && t.refusedSeconds() == last_saved_refused_s_) {
     last_save_ms_ = now;      // re-arm, so this is not re-evaluated every loop
     return;
   }
@@ -305,7 +518,56 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
 
 bool clear() {
   if (!open_) return false;
-  const bool ok = prefs.clear();
+  // ⚠️ UN-BACKED-UP v1 GAINS ARE BACKED UP FIRST, OR NOTHING IS CLEARED (B2.6
+  // review, C28). While gains_v2_ is false the boot's gains_v1 copy failed, so
+  // NVS chg/dsg are the ONLY copy of the learned v1 gains. Putting chg/dsg back
+  // after the wipe would not save them: with no magic the next boot treats
+  // chg/dsg as a torn first save and writes the seeds over them as v2. So the
+  // copy into gains_v1 is tried here, exactly as begin() does it (raw bytes,
+  // only into an empty key), and a clear that cannot make it refuses.
+  if (!gains_v2_ && !prefs.isKey(kGainsV1)) {
+    const bool hc = prefs.isKey(kChg), hd = prefs.isKey(kDsg);
+    if (hc || hd) {
+      uint8_t raw[32];
+      memset(raw, 0xFF, sizeof(raw));
+      if (hc) prefs.getBytes(kChg, raw, 16);
+      if (hd) prefs.getBytes(kDsg, raw + 16, 16);
+      if (prefs.putBytes(kGainsV1, raw, sizeof(raw)) != sizeof(raw)) {
+        LOG("SocStore: clear REFUSED - the v1 gains are not backed up and the gains_v1 write failed; nothing cleared");
+        return false;
+      }
+    }
+  }
+  // C28: gains_v1 is kept for ever, so a bench clear NEVER TOUCHES IT. gains_v2_
+  // is left as it is: the tracker may still hold the v1 gains in RAM, and the
+  // next save must not label them v2. (After this clear such a save writes no
+  // chg/dsg/gver; the next boot finds none and writes the seeds as v2, with the
+  // v1 values safe in gains_v1.)
+  //
+  // ⚠️ KEY BY KEY, MAGIC FIRST - NOT prefs.clear() (B2.6 review notes, B3.6).
+  // clear() then a put of gains_v1 left a power-cut window between the two in
+  // which the only backup of the learned v1 gains was gone. Each remove commits
+  // on its own, so the order is the protection: the magic goes first (a cut
+  // after it leaves "no snapshot", which begin() already treats as a fresh
+  // board), and gains_v1 is never in the list. rinr goes before the other Rin
+  // keys, so a cut mid-way leaves "no baseline" rather than a half-cleared one.
+  // A magic that will not go refuses the clear with nothing removed.
+  static const char *const kClearKeys[] = {
+    kMagic, kSoc, kAnch, kChg, kDsg, kTripC, kTripD, kAt, kAncK, kAncEp, kGver, kBoots,
+    kRinR, kRinSeq, kRinAt, kRinCca, kRinJump, kRinInst,
+    kRefs, kEngEp,   // 0.34.0 (B4.7)
+    kOcvSnap,        // 0.34.0 (B5.2)
+  };
+  bool ok = true;
+  for (const char *k : kClearKeys) {
+    if (!prefs.isKey(k)) continue;           // ESP32 remove() of an absent key returns false
+    const bool gone = prefs.remove(k);
+    if (!gone && k == kMagic) {
+      LOG("SocStore: clear REFUSED - the snapshot magic could not be removed; nothing cleared");
+      return false;
+    }
+    ok &= gone;
+  }
   restored_ = false;
   snap_ = Snapshot{};
   rin_ = rintrend::Baseline{};
@@ -313,8 +575,13 @@ bool clear() {
   rin_clear_pending_ = false;
   rin_dirty_ = false;
   rin_try_ms_ = 0;
+  eng_ep_ = 0; eng_dirty_ = false; eng_try_ms_ = 0;
+  ocv_boot_dc_ = ocvsnap::Decode::Absent; ocv_dirty_ = false; ocv_try_ms_ = 0; ocv_noted_ = false;
   last_saved_soc_ = NAN;
   last_save_epoch_ = 0;
+  last_saved_anchor_gen_ = 0;
+  last_saved_refused_s_ = 0.0;
+  last_saved_refused_flag_ = false;
   return ok;
 }
 
@@ -328,6 +595,48 @@ void printStatus(uint32_t nowEpoch) {
         snap_.gains.chg[2], snap_.gains.chg[3]);
     LOG("  gains dsg", snap_.gains.dsg[0], snap_.gains.dsg[1],
         snap_.gains.dsg[2], snap_.gains.dsg[3]);
+    LOG("  gains blob version at boot", snap_.gainsVersion,
+        snap_.gainsReset ? "(v1: reset to the seeds this boot)"
+        : snap_.gainsVersion < kGainsVersion ? "(v1 KEPT: the gains_v1 backup failed - not reset, retried next boot)"
+        : "");
+    LOG("  restored anchor kind", snap_.anchorKind, "(0 none, 1 65-min, 2 12h) at epoch",
+        snap_.anchorEpoch, "- reported on the wire as restored");
+    LOG("  restored guard refusals since that anchor", snap_.refusedAs, "As over", snap_.refusedS, "s");
+  }
+  if (!open_) return;
+  if (ocv_boot_dc_ == ocvsnap::Decode::Ok)
+    LOG("  last OCV at boot (ocvsnap):", ocv_boot_.volts, "V method", ocv_boot_.method, "epoch", ocv_boot_.epoch,
+        "rested", ocv_boot_.restedS, "s, V0-V2", ocv_boot_.v0, ocv_boot_.v1, ocv_boot_.v2,
+        ocv_boot_.unanchored ? "(did not anchor)" : "(anchored)",
+        ocv_boot_.stampSynced ? "stamped on a synced clock" : "stamped on an UNSYNCED clock",
+        ocv_dirty_ ? "- newer reading queued" : "");
+  else
+    LOG("  last OCV at boot (ocvsnap):", ocvsnap::decodeName(ocv_boot_dc_), ocv_dirty_ ? "- newer reading queued" : "");
+  // ⚠️ "AT BOOT" IS THE PREVIOUS BOOT'S READING. ocv_boot_ is decoded once in
+  // begin() and never moves, so after this boot's own 65-minute reading the
+  // line above still names the older one. This line names the reading THIS
+  // boot queued - the one a reboot will restore - so an operator checking the
+  // restore notes it here before rebooting (B5.2 review round 2).
+  if (ocv_noted_) {
+    ocvsnap::Snapshot q;
+    if (ocvsnap::decode(ocv_q_, sizeof(ocv_q_), &q) == ocvsnap::Decode::Ok)
+      LOG("  newest OCV this boot:", q.volts, "V method", q.method, "epoch", q.epoch,
+          "V0-V2", q.v0, q.v1, q.v2,
+          q.stampSynced ? "stamped on a synced clock" : "stamped on an UNSYNCED clock (a reboot will refuse it)",
+          ocv_dirty_ ? "- queued, not yet in NVS" : "- written to NVS");
+  } else {
+    LOG("  newest OCV this boot: none yet");
+  }
+  LOG("  engine last ran (eng_ep, NVS)", eng_ep_, eng_dirty_ ? "(newer value queued)" : "",
+      "- 0 = none, 4294967295 = unknown; either way REST_8H clear until the engine runs on a synced clock");
+  // C28: the learned v1 gains this firmware set aside, kept for ever.
+  float b[8];
+  const size_t n = prefs.isKey(kGainsV1) ? prefs.getBytes(kGainsV1, b, sizeof(b)) : 0;
+  if (n == sizeof(b)) {
+    LOG("  gains_v1 backup chg", b[0], b[1], b[2], b[3]);
+    LOG("  gains_v1 backup dsg", b[4], b[5], b[6], b[7]);
+  } else {
+    LOG("  gains_v1 backup: none", n ? "(wrong size)" : "");
   }
 }
 

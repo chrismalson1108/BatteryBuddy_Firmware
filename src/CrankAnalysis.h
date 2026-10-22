@@ -21,6 +21,48 @@ constexpr int16_t  kPlateauMinDrawDa = -500;   // deci-amps: a draw of more than
 // Fewer points than this is a glimpse of a plateau, not a measurement of one.
 constexpr uint16_t kPlateauMinPoints = 50;
 
+/* ---- the pre-trigger scan and its clip test (0.34.0, plan B4.7 SOH-2) ----------------------------------- */
+
+// The ADC's clip, in counts of its signed 24-bit output (moved here from Sampler.cpp so the host can see
+// it): a reading at or past +/-8,380,000 of 8,388,608 is pinned at the rail.
+constexpr int32_t kAdcClipCounts = 8380000;
+constexpr int32_t kAdcFullCounts = 8388608;
+/**
+ * The pre-trigger clip threshold as a fraction of full scale: 0.98 x the clip. The pre-trigger history is
+ * stored as buckets (deci-amps, the current of each bucket's voltage minimum), not raw counts, so the clip
+ * has to be judged in amps there. 0.98 covers the offset and the 0.1 A quantisation of the stored points:
+ * 1,174.8 A at 100 uOhm. The largest real pre-trigger draw on record is 902.2 A (733a #11), and 0 of the
+ * 89 real 733a starts reach the threshold.
+ */
+constexpr float kPreClipFrac = 0.98f * (float)kAdcClipCounts / (float)kAdcFullCounts;
+
+/**
+ * Fold the pre-trigger history (the first `pre` points of `w`, seeded from the pre-ring) into the record's
+ * extremes, exactly as the sampler did inline, and flag a clipped current.
+ *
+ * ⚠️ THE PEAK CURRENT COMES BEFORE THE TRIGGER, SO THE CLIP TEST MUST LOOK THERE TOO. On 91 of the 92 real starts
+ * on record (733a 89, 7402 3) t_ipeak_ms is negative - the peak draw is in the pre-trigger history (the
+ * detector fires ~80 ms into the fall); the 92nd (733a #16, 0.28/0.29) reads 0, and the sampler's
+ * g_clipped_this_crank was reset AT the trigger, after this scan - so a genuinely clipped inrush was never
+ * flagged CURRENT_CLIPPED. The caller now clears the flag BEFORE calling this; this only ever sets it.
+ *
+ * Point k is at (k - pre) x bucketUs microseconds from the trigger; times are multiplied before they are
+ * divided (a 256 us bucket in whole milliseconds is 0).
+ */
+inline void scanPreTrigger(const WaveformPoint *w, uint16_t pre, uint32_t bucketUs, float clipAmps,
+                           CrankMeta *m, bool *clipped) {
+  for (uint16_t k = 0; k < pre; ++k) {
+    const float pv = w[k].v_mv / 1000.0f;
+    const float pa = w[k].i_da / 10.0f;
+    const int32_t pt = (int32_t)(((int64_t)k - (int64_t)pre) * (int64_t)bucketUs / 1000);
+    if (pv < m->v_min) { m->v_min = pv; m->i_at_vmin = pa; m->t_vmin_ms = pt; }
+    if (pv > m->v_max)  m->v_max = pv;
+    if (pa < m->i_peak) { m->i_peak = pa; m->t_ipeak_ms = pt; }
+    if (pa > m->i_max)   m->i_max = pa;
+    if (fabsf(pa) >= clipAmps) *clipped = true;
+  }
+}
+
 /**
  * The battery's resistance from the starter's steady PLATEAU, as a second and
  * separately labelled figure beside r_int's inrush dV/dI.

@@ -92,6 +92,20 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.31.1 (local build, espressif32 7.1.3) | 1,375,617 B | 87.5 % |
 | 0.31.2 (local build, espressif32 7.1.3) | 1,375,893 B | 87.5 % |
 | 0.32.0 (local build, espressif32 7.1.3) | 1,375,929 B | 87.5 % |
+| 0.33.0 (local build, espressif32 7.1.3) | 1,383,157 B | 87.9 % |
+| 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +3,164 B over 0.33.0, incl. +552 B from the three review rounds; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,386,321 B | 88.1 % |
+| 0.34.0 + B2.6 FW-ANCHOR (local build, espressif32 7.1.3; +4,856 B over B1.8, +8,020 B over 0.33.0; 24,400 B under the C24 ceiling) | 1,391,177 B | 88.4 % |
+| 0.34.0 + B2.6 review fixes (gains_v2_ guard, isKey reads, stamp-trust; +272 B over B2.6, +5,128 B over B1.8, +8,292 B over 0.33.0; 24,128 B under the C24 ceiling) | 1,391,449 B | 88.5 % |
+| 0.34.0 + B2.6 review fixes 2 (one-section anchor publish, age latch + clock allowance, clear() backup; +352 B over review fixes 1, +5,480 B over B1.8, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
+| 0.34.0 + B2.4 SHARED-VEC (host tests and scripts only, no src change; +0 B over B2.6 review fixes 2, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
+| 0.34.0 + B2.4 review fixes (host tests and scripts only, no src change; +0 B over B2.4, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
+| 0.34.0 + B3.6 carried fixes (B2.6 review notes: in-boot age, read-side allowance, clear() key by key; B2.4: raw-band refusal in evaluate(); -12 B over B2.4 review fixes) | 1,391,789 B | 88.5 % |
+| 0.34.0 + B3.6 FW-CAL (calibration provenance on the wire, `zero measure`, `cal self`, `cal shunt --ref`, calibratedAt, 256-frame BLE zero, zero hold; +3,912 B over the carried fixes, +3,900 B over B2.4 review fixes, +12,544 B over 0.33.0; 19,876 B under the C24 ceiling) | 1,395,701 B | 88.7 % |
+| 0.34.0 + B4.7 FW-SAMPLER (current plausibility guard on the SOC integrator, sign-aware crank gate + sign Fault, pre-trigger clip, crank stamps REST_8H / CAPTURE_REV / LOST_LOG2 with the engine clock, self-current subtraction gated on `--bypass`; review round 1: engine clock fed only a synced clock, eng_ep-only restore, CRC blanking flagged; review round 2: refs saved on the CURRENT_REFUSED edge, atomic Fault bits; +5,392 B over B3.6, +17,936 B over 0.33.0; 14,484 B under the C24 ceiling) | 1,401,093 B | 89.1 % |
+| 0.34.0 + B5.2 FW-LOG (a log row at every parked load transition, the last OCV reading across a reboot - published, never anchored (C9) - and a zero with no usable temperature refused unless forced; +3,276 B over B4.7 review round 2, +21,212 B over 0.33.0; 11,208 B under the C24 ceiling) | 1,404,369 B | 89.3 % |
+| 0.34.0 + B5.2 review round 1 (an edge inside the 10 s rate limit deferred, not dropped (`logtrigger::EdgeLogger`); a restore stamped on an unsynced clock refused; a snapshot cleared since boot not published; the measured 9.4-11.0 mA/degC drift in the comments and `cal itc` help; +480 B over B5.2, +3,756 B over B4.7 review round 2, +21,692 B over 0.33.0; 10,728 B under the C24 ceiling) | 1,404,849 B | 89.3 % |
+| 0.34.0 + B5.2 review round 2 (`soc` prints the newest OCV reading queued this boot; a restore older than the commissioned install date dropped; a requested row waits 1.1 s after the last, not 1.0 s (5 % clock correction); ZERO_FORCED's second meaning - a zero forced with no usable temperature - in the comments; reason-neutral BLE zero log; setup's unsynced-stamp line; +920 B over round 1, +4,676 B over B4.7 review round 2, +22,612 B over 0.33.0; 9,808 B under the C24 ceiling) | 1,405,769 B | 89.4 % |
+| 0.34.0 + PR #29 folded in (GPIO27 driven HIGH before the sensors, enabling V2.8's analog LDO; L11 is unconnected on earlier boards; +20 B over B5.2 review round 2, +22,632 B over 0.33.0; 9,788 B under the C24 ceiling) | 1,405,789 B | 89.4 % |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -151,6 +165,20 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
   `{0,0}` always; the original is kept as `dutyForWhenProven()`. `AdcSense`
   carries a watchdog that reinits after `kZeroFramesBeforeReinit` polls of both
   channels reading exactly zero. **Diagnose from data before theorising.**
+- **A temperature that never changes is a stuck sensor, not a stable car.**
+  Board 441d644f733a read exactly 19.625 C (raw 0x13A0) for 55 h from
+  2026-10-18 11:08Z, through drives, every reading published valid. The
+  library's `read_r16()` returns an uninitialised buffer when the data phase
+  fails, and `ping()` only checks the address ACK - so all register access is
+  `src/I2cRegs.h` now, which reports failure, and `src/TempStuck.h` withholds
+  a raw value unchanged for 30 min of engine running or 3 h at any time
+  (natural max on that board: 16 min, 70 s charging) and re-writes Conf. It
+  un-sticks only after 3 readings in a row move off the value (one glitch is
+  not a recovery), and it survives an ESP32 reset in RTC memory (the sensor is
+  not power-cycled by one). The estimators drop a dead sensor's last value
+  after 60 s instead of holding it for ever. The cause of that freeze is NOT
+  proven: `temp conf` shows the SD bit, and a `TempSense: re-init` log line
+  says what Conf held when it tripped.
 - **Seven of eight cranks were false.** `finishCrank()` gates at the top, before
   `++g_seq`: `kMinCrankAmps`, `kMaxCrankRestV`, `kMinCrankVminV`.
 - `AdcSense::begin()` had to become `reinit()` - ADL resolves `begin()` to
@@ -192,10 +220,17 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           PURE (host-tested, gnu++11-checked): Estimate OcvWindows RestWindow
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
-          Live CrashReport.h Version FlashLayout
+          Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
+          CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
           BulkStage.h (the resumable bulk stager)   Fault   Log
 test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
+          shared_vectors.h - GENERATED by the app repo's scripts/backtest/emit-firmware-vectors.mjs
+          (plan B2.4): the canonical rows of its __tests__/fixtures/shared/*.json. Never edit it by
+          hand; each suite that runs one declares `kSharedSha`, and
+          `python3 -I scripts/check_shared_vectors.py --app <app checkout>` compares both repos
+          fixtures/crank_<dev>_<seq>.csv - five REAL stored crank waveforms (t_us, mv, da) for
+          currentguard_vectors.cpp and crankanalysis_vectors.cpp (B4.7; in-sample pins)
           littlefs/ - the storage harness (build.sh, shims, store_harness.cpp)
           third_party/littlefs - littlefs v2.9.1, vendored on purpose (the board's)
 docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER STORAGE_POLICY
@@ -220,11 +255,157 @@ partitions_ota.csv   platformio.ini
   `src/BootLog` prints the title card first and the `[ OK ]/[WARN]/[FAIL]`
   summary last; a new subsystem gets a row there. Lines that only print later
   (a sync, a crank) keep the `Module: text` style.
+- **Bump `kCaptureRev` (src/CrankRecord.h) on ANY change to what a crank record
+  measures**: the trigger, the buckets, how v_rest / v_min / i_at_vmin are
+  chosen, the r_int arithmetic, or the crank temperature source (plan section
+  4.3: 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33, 4 from 0.34.0). Every
+  record carries it in flags bits 8-11, and the app splits resistance trends at
+  each revision; a change shipped under the old number pools two different
+  measurements as one. test/guardratchet_vectors.cpp pins it any-change, so the
+  bump is its own visible edit.
 - Any merge needs a version bump, even a console-only one:
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.32.0** (2026-10-20: a crank whose r_int is NaN - no usable dip dI or
+Current version: **0.34.0** (in progress on `feat/accuracy-0.34`, one commit per
+accuracy-plan package; B1.8 FW-TEMP, 2026-10-20: one reader, one value - poll()
+publishes the median of the last 3 good counts as `cachedCelsius()`, and the
+crank record, log rows, telemetry and the zero stamp all take it instead of
+reading the sensor themselves; a crank gets TEMP_VALID only for a finite,
+not-stuck value at most 5 s old (`tempstuck::stampable`), so cranks from 0.34.0
+are capture revision 4; a read more than 2 C from both reads before it is a
+glitch that neither extends nor ends a stuck run (but while stuck, a read
+equal to the stuck value always resets the recovery streak, glitch or not -
+the 0.33.0 rule, so 0.34.0 never recovers earlier than 0.33.0 would); every 10 min Conf is read
+back, and SD = 1 or a Conf that is not the last value written holds the reading
+stuck at once (reason `conf`) and re-initialises the part - including the boot
+look, where SD = 1 trips at once (`tempstuck::tripConfAtBoot`; if the restart
+write fails, the latch is held on the frozen Temp value read at boot) and the
+first poll() runs the periodic check rather than waiting 10 min; `temp` prints the
+reason. KNOWN LIMIT of the median: any two consecutive bad reads on the same
+side of the true value are published (the second is the median), identical or
+not, even when each is flagged a glitch. No wire change. ACCEPTED TRADE-OFF: one Conf byte trips it, unconfirmed
+- this bus has delivered an ACKed garbage transfer (the 41.25 C read), so one
+corrupted Conf read also withholds the temperature until 3 moved reads, which
+at a steady parked temperature can take many minutes (natural one-count runs
+reached 16 min). That is the safe direction (a value withheld, never one
+published), so it was kept as specified rather than adding a confirming
+second read. A Conf latch taken before a boot's first good reading
+(count = `kNoCount`) survives a reset like any other.
+B2.6 FW-ANCHOR, 2026-10-20: which rested readings move the coulomb count -
+`est::ocvAnchorDecision` (src/OcvAnchor.h): every reading is published to
+RawState lastOcv*, but it anchors only with a measured temperature (NaN is
+refused, never read as 25 C), and a 65-minute result (Extrapolated or
+SettledTerminal) anchors only a counter with no anchor yet; RawState byte 2
+bit 5, `kRawOcvUnanchored` (0x20), says the last reading did not anchor.
+RawState byte 1 = anchored | kind << 1 | ageCode << 2 (kind 1 = a 12-hour
+anchor taken THIS boot; a restored one is 0 whatever NVS says, C8; age code
+1-31 h, then 4 h steps to 155 h, 63 = older or unknown, rounded up; 63 for a
+restored anchor until the app has synced the clock this boot - an anchor
+taken this boot ages from millis() alone, latched at 63 once past 155 h so the
+49.7-day wrap cannot read small (the epoch age is consulted only after that
+latch or for a restored anchor), and the wall-clock ends are widened by the
+clock residual since the last sync: the stamp by 10 % (`soc::clockAllowanceS`),
+the read by f/(1-f) = 11.1 % (`soc::clockAllowanceReadS`)); 0x00 exactly when
+unanchored.
+`learn()` is off (`soc::Tracker::kLearnEnabled = false`, D8) and the trip
+window closes without learning; SocStore gains-blob version 2 resets v1
+gains to the seeds after copying them to NVS key `gains_v1` (console `soc`
+prints it; if that backup write fails nothing migrates, no save writes chg,
+dsg or gver, and the next boot retries); new NVS keys `anc_k`, `anc_ep`,
+`gver`, `gains_v1`. anc_ep is stamped only on a clock synced within a day
+(Fresh/Good, `clockTrustedToStamp`), moved earlier by that allowance, else 0
+(age 63 after a reboot). socstore::clear() keeps gains_v1; while the v1 gains are not yet backed up it
+first copies chg/dsg into gains_v1, and if that write fails it refuses and
+clears nothing. (It removes the other keys one by one, magic first, never
+prefs.clear(), so a power cut inside it cannot take gains_v1 - B3.6.) The log's soc
+is written only when anchored AND a capacity is set (as est.socPct). The app
+decodes all of it since B1.4; flip `RAW_FLAG_034_PACKED.OCV_UNANCHORED` landed
+with the vectors.
+B3.6 FW-CAL, 2026-10-20: calibration provenance on the wire, in Config's last
+spare capacity - byte 30 bit 2 (ITC_REPORTED, always set by 0.34), bytes 36-37
+= itc as int16 in 0.1 count/degC, byte 28 bit 3 SHUNT_VERIFIED (only `cal shunt
+<ohm> --ref`; a plain `cal shunt` clears it), bit 4 ZERO_FORCED (a zero stored
+only by `zero force`; the next unforced zero clears it), bit 5 SELF_CURRENT_SET
+(a `cal self <mA>` measurement AND `--bypass`, the P7 path test - amendment
+C15; B4.7 then made 0.34.0 subtract it from the count and trip sums, never the
+park, only under this bit). New NVS keys shver, izforce, iself,
+ibypass (absent = false/0). calibratedAt is stamped by every successful `cal
+volts`, zero (console or BLE), `cal shunt` and `cal itc`, and is 0 (no date)
+while the clock has not been synced since power-on (src/CalibPolicy.h).
+`zero measure [n]` (default 1024) prints the offset and the implied itc and
+STORES NOTHING. The BLE zero averages 256 frames like the console. With itc
+set, an unusable temperature HOLDS the last corrected zero instead of snapping
+to the stamp (src/ZeroTemp.h); console `cal` prints the held seconds. Carried
+in the same package: evaluate() refuses a fit whose raw formula is outside
+10.5-13.5 V instead of publishing ocvExtrapolate's V2 fallback as Extrapolated.)
+B4.7 FW-SAMPLER, 2026-10-21: the SOC counter integrates only current the
+plausibility guard accepts (src/CurrentGuard.h: a positive rail >= 0.95 fs, a
+negative rail with no voltage collapse, a charge above max(5 A, (V - 11.6) /
+1 mOhm), and the first 8 conversions after a start or a failed frame are
+blanked - refused, their seconds too, and only the start/re-init blanking is
+kept out of the flag below, so refused time is never filled with the mean;
+soc::passCharge). The 10-18 ground test's +1,200 A adds nothing now (it added
++11.9 points). Refusals since the anchor live in the tracker (NVS key `refs`)
+and set RawState byte 2 bit 6, kRawCurrentRefused (0x40), above 1 s; console
+`soc` prints them and the lifetime verdict counts. CrankGate refuses current
+INTO the battery first (Reject::ChargeNotDraw; NaN and +/-inf draws fail
+closed): over all 105 stored records exactly 733a #79-84 change, no real start
+is lost (test/crankgate_shared_vectors.cpp, app crankGateVectors.json); three
+in a row above 300 A latch FaultId::CurrentSign until a kept record. The clip
+flag is cleared BEFORE the pre-trigger scan (crank::scanPreTrigger, 0.98 of the
+clip in amps). Crank flags bits 7-15: REST_8H (8 h since max(last crank end,
+ENGINE_RUNNING states, |I| >= 5 A), on a synced clock, with the clock residual
+taken off both ends and a key-on episode younger than 120 s ignored; unknown -
+no evidence since a reboot with no NVS `eng_ep` or one older than the newest
+crank (a crank's epoch is a run's START and never stands in), or activity while
+the clock was not synced THIS boot (the restored floor clock is not synced) -
+is clear), CAPTURE_REV 4, LOST_LOG2. The self-current is subtracted from
+the count and the trip sums (never the park) only under SELF_CURRENT_SET, i.e.
+`cal self <mA> --bypass` after P7's path test (C15). New NVS keys `refs`,
+`eng_ep`. The app decodes all of it (B1.4) and RAW_FLAG_034_PACKED.CURRENT_REFUSED
+is true from this change.
+B5.2 FW-LOG, 2026-10-21: with the engine off (classifier engineOn() false), a
+Resting <-> ParkedActive/KeyOn edge asks Store for a log row at once
+(`logtrigger::shouldRequestRow`, src/LogTrigger.h; `Store.requestRow()`), at
+most one per 10 s (kRestLogIntervalS) - an edge inside the 10 s is latched and
+asked at the end of it if the state is still across it (`logtrigger::EdgeLogger`,
+review round 1), so a wake under 10 s has its end logged within 10 s of its
+start rather than within ~1 s - never in the same epoch second as the
+row before it (it waits 1.1 s after the last row: 1.0 s of millis can be 0.95 s
+of the 5 %-corrected epoch, review round 2), through the flash hold and BEHIND any queued rows; it restarts
+the cadence; nothing with the log off. Row format unchanged. The last OCV
+reading (lastOcv*, method, V0-V2, extrapolation) is saved on every published
+reading to NVS key `ocvsnap` (one 44-byte blob, magic 'OCVS', version 1,
+CRC-32; src/OcvSnapshot.h; written by socstore::poll once the flash hold lifts,
+outside the SOC magic) and after a reboot is PUBLISHED again - never anchored
+(C9: no setSoc, RawState byte 2 bit 5 always set) - once the app has synced the
+clock this boot; an epoch before 2020 or after now is refused, so is a reading
+stamped on a boot whose clock the app never synced (its epoch is the floor
+clock's; review round 1), a snapshot `soc clear` removed since boot is dropped,
+so is one older than BLE.installedAt() (a battery swap power-cycles the board;
+review round 2),
+and a reading taken this boot first supersedes it. The rest clock and windows are NOT
+restored, and g_last_ocv_method is not either (deviation from C9's text: it
+would silence the first post-reboot reading of the same method). A zero
+(console `zero` or BLE ZeroCurrent) with no stampable temperature (NaN, stuck,
+older than 5 s) is REFUSED; `zero force` stores it unstamped with ZERO_FORCED
+set (`calpol::zeroTempVerdict`). ZERO_FORCED (Config byte 28 bit 4) therefore
+has TWO meanings from 0.34.0: forced past the offset band, OR stored unstamped
+with no usable temperature (T0 byte 29 = 0x80 beside it); the app's
+contract.ts CalFlag.ZERO_FORCED and Diagnostics "Zero forced" text describe
+only the first (hand-off to B5.3, review round 2). Console `soc` prints "last
+OCV at boot" (the PREVIOUS boot's snapshot, decoded once) and "newest OCV this
+boot" (what a reboot will restore). New NVS key `ocvsnap` (in `clear()`'s list).
+No wire change.
+0.33.0 (2026-10-20: a temperature that has not moved one
+LSB for 30 min of engine running or 3 h at any time is withheld - NaN to every
+consumer, no TEMP_VALID on cranks, INT16_MIN in telemetry and log rows - until
+3 readings in a row move off it (held across resets in RTC memory), and
+RawState byte 2 bit 4, `kRawTempStuck`, says why; the app must add
+`RawFlag.TEMP_STUCK = 1 << 4` to show it. A failed I2C data phase is NaN, not
+the library's uninitialised buffer. `temp conf` / `temp reinit` on the console).
+0.32.0 (2026-10-20: a crank whose r_int is NaN - no usable dip dI or
 dV, e.g. the current amp clipped at the 1200 A rail - goes out as 0xFFFFFFFF,
 `kRintNotMeasured`, on CrankRecord bytes 28-31 instead of 0 ohms; the app must decode it
 to null). 0.31.2 (2026-10-09: a battery swap also clears the board's SOH

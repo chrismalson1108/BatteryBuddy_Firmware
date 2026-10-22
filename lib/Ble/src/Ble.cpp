@@ -322,6 +322,11 @@ static void publishConfig() {
   in.reinits         = AdcSense.reinits();
   in.crcBad          = AdcSense.crcBadCount();
   in.zeroCounts      = Calib.currentZeroCounts();
+  in.itcReported     = true;                     // 0.34.0: byte 30 bit 2, always
+  in.itcCountsPerC   = Calib.currentTcCountsPerC();
+  in.shuntVerified   = Calib.shuntVerified();
+  in.zeroForced      = Calib.zeroForced();
+  in.selfCurrentSet  = Calib.selfCurrentSet();
   uint8_t b[SIZE_CONFIG];
   packConfig(in, b);
   chr->setValue(b, SIZE_CONFIG);
@@ -1014,7 +1019,9 @@ void Ble::notifyTelemetry() {
   // through a 100 uOhm shunt. See Sampler::intervalMean.
   float mv = a.volts, ma = a.amps; uint32_t mn = 0;
   Sampler.intervalMean(&mv, &ma, &mn);
-  const float t = TempSense.readCelsius();
+  // The one published value (0.34.0): poll()'s median - no bus traffic, and the
+  // same number the log row and the crank record carry.
+  const float t = TempSense.cachedCelsius();
 
   // ⚠️ THE FLAGS COME FROM THE CAR CLASSIFIER, NOT FROM `volts > 13.2`. Both
   // ENGINE_RUNNING and CHARGING used to be derived from that one threshold, so
@@ -1541,9 +1548,11 @@ static void servicePending() {
     g_zero_request = false;
     const bool was = Sampler.running();
     if (was) Sampler.stop();
-    const bool ok = AdcSense.zeroCurrent(64);
+    // 256 frames, as the console's `zero` (0.34.0, B3.6; it was 64): 65 ms at
+    // 3906 SPS, 0.33 mA rms of noise left in the zero instead of 0.67 mA.
+    const bool ok = AdcSense.zeroCurrent(256);
     if (was) Sampler.start();
-    LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (load still on the shunt?)");
+    LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (reason in the AdcSense / Calib lines above; none = ADC offline)");
   }
   if (g_reboot_request) {
     g_reboot_request = false;

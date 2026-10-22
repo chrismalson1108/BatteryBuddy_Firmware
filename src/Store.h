@@ -233,6 +233,15 @@ class StoreClass {
    */
   void setFlashHold(bool held);
   bool flashHeld() const { return flash_hold_; }
+  /**
+   * Write one row on the next poll(), whatever log_interval_s_ says (0.34.0,
+   * B5.2): main.cpp calls it at every parked load transition (LogTrigger.h).
+   * The flash hold and the RAM queue still apply, a row never shares an epoch
+   * second with the one before it, and the row format is unchanged. With the
+   * log off (interval 0) nothing is written.
+   */
+  void requestRow();
+  bool rowRequested() const { return row_requested_; }
   /** Rows waiting in RAM for the hold to lift - for the console's `store`. */
   uint8_t heldRows() const { return held_.count; }
   void setLogInterval(uint16_t seconds);
@@ -369,6 +378,7 @@ class StoreClass {
   bool     first_row_written_ = false;   // see the note in Store::poll
   bool     floor_saved_this_boot_ = false;   // the first synced poll advances the floor once
   bool     flash_hold_ = false;          // see setFlashHold
+  bool     row_requested_ = false;       // see requestRow (B5.2)
   store::HeldRows held_{};               // rows sampled while held; reset in begin()
   /** Sample one row now. False when there is nothing worth writing. */
   bool buildRow(LogSample *out) const;

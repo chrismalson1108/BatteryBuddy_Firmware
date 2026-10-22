@@ -38,8 +38,9 @@ constexpr float kMinCrankVminV = 4.0f;
 
 // Why a finished record was refused, in the order the tests are applied - the
 // FIRST failing test is the one reported, so a record failing several names
-// the earliest. None means it is a crank.
-enum class Reject : uint8_t { None, NoStarter, EngineRunning, ImpossibleVmin };
+// the earliest. None means it is a crank. ChargeNotDraw is TESTED first but
+// numbered last (0.34.0, plan B4.7 SOH-1), so every earlier value keeps its number.
+enum class Reject : uint8_t { None, NoStarter, EngineRunning, ImpossibleVmin, ChargeNotDraw };
 
 /**
  * The gate, on the three numbers that decide it: the current from the same
@@ -57,9 +58,20 @@ enum class Reject : uint8_t { None, NoStarter, EngineRunning, ImpossibleVmin };
  *    drops every conversion with a non-finite current before it reaches the
  *    record, so that branch was unreachable - but a gate that would publish an
  *    unmeasured draw as a starter's is written to fail closed here.
+ *
+ * ⚠️ CURRENT INTO THE BATTERY IS NOT A START (0.34.0, plan B4.7 SOH-1). The draw test was `fabsf(i) >= 50`,
+ * sign-blind, so on 2026-10-18 the ground test's +1,200 A rail - the front end pinned at full scale with
+ * the battery at rest - passed it, and records #79-84 were stored as six cranks at 11.8 V (dataset fault
+ * 2). A starter DRAWS: on this board's convention (+ = into the battery) every real start has i_at_vmin
+ * <= -50 A (733a: -794.7 to -902.2 A over 89 starts; 7402: -570.4 to -606.1 A). So a finite i_at_vmin of
+ * +50 A or more is ChargeNotDraw, tested FIRST because it names the actual fault, and the draw test is
+ * written `!(isfinite(i) && i <= -50)` so a NaN - and now an infinite draw, which the old
+ * `fabsf(i) >= 50` admitted - still fails closed. Over the 105 stored records (733a 95, 7402 10) this
+ * rejects exactly #79-84 and loses no real start (test/crankgate_shared_vectors.cpp).
  */
 inline Reject gate(float iAtVmin, float vRest, float vMin) {
-  if (!(fabsf(iAtVmin) >= kMinCrankAmps))            return Reject::NoStarter;
+  if (isfinite(iAtVmin) && iAtVmin >= kMinCrankAmps) return Reject::ChargeNotDraw;
+  if (!(isfinite(iAtVmin) && iAtVmin <= -kMinCrankAmps)) return Reject::NoStarter;   // NaN and +/-inf fail closed
   if (isfinite(vRest) && vRest > kMaxCrankRestV)      return Reject::EngineRunning;
   if (!isfinite(vMin) || vMin < kMinCrankVminV)       return Reject::ImpossibleVmin;
   return Reject::None;
@@ -72,8 +84,39 @@ inline const char* rejectName(Reject r) {
     case Reject::NoStarter:      return "draw";
     case Reject::EngineRunning:  return "engine was running";
     case Reject::ImpossibleVmin: return "impossible v_min";
+    case Reject::ChargeNotDraw:  return "current into battery";
   }
   return "?";
 }
+
+/**
+ * A board whose current sense reads backwards stops recording starts - every one is ChargeNotDraw - and
+ * says nothing. So three ChargeNotDraw records IN A ROW, each above kSignFaultAmps, latch a Fault
+ * ("current sign reversed?", FaultId::CurrentSign), and only a record the gate KEEPS - a real draw, proof
+ * the sign is right - clears it. Any other outcome (a small ChargeNotDraw, NoStarter, EngineRunning,
+ * ImpossibleVmin) breaks the run without clearing a latched fault.
+ *
+ * 300 A is a third of the smallest real 733a draw and half the Falcon's: no accessory load or alternator
+ * surge reaches it, so the run is starter-sized current flowing the wrong way. The 10-18 ground test
+ * (#79-84, six in 56 s at +1,200 A) would have raised it at #81.
+ */
+constexpr uint8_t kSignFaultRun  = 3;
+constexpr float   kSignFaultAmps = 300.0f;
+
+struct SignWatch {
+  uint8_t run = 0;
+  bool    latched = false;
+  /** Feed every finished record's verdict; returns whether the fault is up afterwards. */
+  bool note(Reject r, float iAtVmin) {
+    if (r == Reject::None) { run = 0; latched = false; return false; }
+    if (r == Reject::ChargeNotDraw && fabsf(iAtVmin) > kSignFaultAmps) {
+      if (run < 255) ++run;
+      if (run >= kSignFaultRun) latched = true;
+    } else {
+      run = 0;
+    }
+    return latched;
+  }
+};
 
 }  // namespace crank

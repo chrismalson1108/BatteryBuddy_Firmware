@@ -50,11 +50,11 @@ constexpr uint32_t kW2EndMs  = 65u * 60u * 1000u;
 // voltage IS the open-circuit voltage.
 constexpr uint32_t kTrueRestMs = 12u * 3600u * 1000u;
 
-// ⚠️ A WINDOW WITH ALMOST NOTHING IN IT IS NOT AN AVERAGE. The ADC is duty
-// cycled while resting and the board can be asleep or busy, so a window can
-// close having seen a handful of samples. Twenty minutes should contribute
-// thousands; below this the mean is noise and the extrapolation built on it is
-// worse than no answer.
+// ⚠️ A WINDOW WITH ALMOST NOTHING IN IT IS NOT AN AVERAGE. Duty cycling is
+// disabled (CarState.h dutyFor returns {0,0} in every state); a window can
+// still be thin after a reboot or a busy loop, so it can close having seen a
+// handful of samples. Twenty minutes should contribute thousands; below this
+// the mean is noise and the extrapolation built on it is worse than no answer.
 constexpr uint32_t kMinSamplesPerWindow = 60;
 
 // See Windows::looksLikeRelaxation.
@@ -62,7 +62,19 @@ constexpr float kMinFirstStepV  = 0.004f;   // 4 mV across the first 20 minutes
 // ⚠️ 0.70, DOWN FROM 0.90 ON 2026-10-01 (cross:X-10, W2-006; Chris's call, a
 // tightening). The remaining travel past V2 is d2*k/(1-k): at 0.90 the fit may
 // sit NINE times the last step beyond the data, at 0.70 at most 2.33 times.
-// Every real rest measured so far had k between 0.29 and 0.51.
+// On 733a the post-drive median d2/d1 is 1.250 (quartiles 0.997 / 1.617, the
+// 37 first post-drive stretches, plan B2.4's measured set): the steps GROW
+// after a drive, so 35 of 37 post-drive stretches are refused, and the refused
+// values read 130-397 mV above V(12 h) on 10 of the 11 rests where a later
+// 12-hour value exists (DATA_REVIEW_2026-10-20, ocv-1; +129.7..+412.5 mV on
+// B2.4's stretch windows) - the 11th has an out-of-band formula (8.70 V,
+// which falls back to V2). ⚠️ NOT EVERY REFUSED VALUE IS ABOVE V2: the raw formula
+// lands above V2 on 28 of the 35 refusals (B2.4; 33 of 37 on B2.1's set). The
+// other 7 fall and decelerate, only too slowly (0.70 < k < 1), with the formula
+// BELOW V2 - the right side of a falling curve; the 0.70 cap alone refuses
+// them, and they are what a looser cap would publish. The guard is right; do
+// not loosen it. (This used to say every real rest had k between 0.29 and 0.51;
+// the 733a data contradicts that.)
 constexpr float kMaxDecayRatio  = 0.70f;    // step 2 must be meaningfully smaller
 // The settled branch's non-accelerating allowance: |d2| <= |d1| + this.
 constexpr float kSettledGrowthV = 0.0005f;  // half a millivolt
@@ -184,7 +196,16 @@ class Windows {
     r.v2 = n2_ ? (float)(s2_ / n2_) : NAN;
 
     if (windowsComplete()) {
-      const float e = est::ocvExtrapolate(r.v0, r.v1, r.v2);
+      // ⚠️ THE BAND IS APPLIED TO THE RAW FORMULA (B3.6; found by B2.4). e is
+      // exactly est::ocvExtrapolate, whose out-of-band fallback is V2 - a
+      // measured terminal voltage. That V2 used to reach the branch below, pass
+      // the 10-14 V band (V2 in 10.0-10.5 or 13.5-14.0 V) and the wrong-side
+      // test (e == V2), and go out as Extrapolated: 11.00 / 10.75 / 10.60 V
+      // published 10.600 V as a fit whose true value is 10.375 V. `fit` refuses
+      // it, as the app's own cdrWorkings ('band') and boardVerdict do.
+      const float raw = est::ocvFormula(r.v0, r.v1, r.v2);
+      const bool  fit = est::ocvFormulaInBand(raw);
+      const float e   = fit ? raw : r.v2;
       // ⚠️ A PLAUSIBILITY BAND IS NOT A VALIDITY TEST, and this used to be only
       // `e > 10 && e < 14`. Measured on a real overnight rest, 2026-09-26:
       //
@@ -228,7 +249,7 @@ class Windows {
           r.extrapolated = r.v2;
           settled = true;
         }
-      } else if (isfinite(e) && e > 10.0f && e < 14.0f
+      } else if (fit && isfinite(e) && e > 10.0f && e < 14.0f
                  && looksLikeRelaxation(r.v0, r.v1, r.v2, e)) {
         r.extrapolated = e;
       }

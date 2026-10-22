@@ -26,6 +26,8 @@
 #include "../lib/Ble/src/BleWire.h"
 #include "../src/LogCodec.h"
 #include "../src/SocStore.h"   // socstore::kMaxRestoreAgeS, a constant the app mirrors
+#include "../src/OcvWindows.h" // B3.6: evaluate()'s refused band cases, packed into RawState 72-91
+#include "../src/CurrentGuard.h" // B4.7: the guard's constants, a shared literal with the app
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -67,8 +69,31 @@ static const char* kRawState =
   "0101010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100418e";
 static const char* kRawStateStoreHealth =   // firmware_vectors.json rawStateStoreHealth (0.30.0)
   "0100070200000000000000000000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f0000c07f000000000000000000000000b80100000000c07f000000340000c07f0000c07f0000c07f0000c07f000c0203000000000000000000000000000000000000000000000000003d7673";
+// 0.34.0 B2.6: RawState byte 1 = anchored | kind << 1 | ageCode << 2, and byte 2
+// bit 5 (kRawOcvUnanchored). EMITTED BY THIS PACKER (rawState124's fields with
+// only those bytes changed) and copied verbatim into the app's
+// __tests__/fixtures/firmware_vectors.json, whose decoder (B1.4) must read them.
+static const char* kRawStateAnchor12h =        // byte 1 = 0x0F: 12 h anchor, at most 3 h old
+  "010f010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100a212";
+static const char* kRawStateAnchorRestored =   // byte 1 = 0xFD: 65-minute/restored, age unknown (63)
+  "01fd010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100bff8";
+static const char* kRawStateOcvUnanchored =    // byte 1 = 0xFD, byte 2 = 0x21: the reading did not anchor
+  "01fd210100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c00000100ea4d";
+// 0.34.0 B3.6: evaluate()'s Result for a relaxation whose raw fit is outside 10.5-13.5 V (method None,
+// extrapolated NaN), packed over rawState124's fields; app firmware_vectors.json holds the same literals.
+static const char* kRawStateOcvBandRefusedLow =    // 11.00 / 10.75 / 10.60 V, raw fit 10.375 V
+  "0101010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c44003200000000304100002c419a9929410000c07f010000003c0f000040e20100000070c34c1d0000000034c3201c000001006094";
+static const char* kRawStateOcvBandRefusedHigh =   // 13.00 / 13.30 / 13.45 V, raw fit 13.600 V
+  "0101010100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c440032000000005041cdcc5441333357410000c07f010000003c0f000040e20100000070c34c1d0000000034c3201c00000100e6a1";
 static const char* kConfig =
   "0201ee0248008c000097f1626400000024fafffffc0800000097f1620780830205002afd00006fcc";
+// 0.34.0 B3.6: Config with the calibration provenance (byte 28 bits 3-5, byte 30
+// bit 2, itc at 36-37). EMITTED BY THIS PACKER over config028's inputs; the app's
+// firmware_vectors.json holds the identical literals.
+static const char* kConfig034Itc77 =          // itc 77.0, SHUNT_VERIFIED, SELF_CURRENT_SET
+  "0201ee0248008c000097f1626400000024fafffffc0800000097f1622f80870205002afd020345e6";
+static const char* kConfig034ItcNegForced =   // itc -65.7, ZERO_FORCED
+  "0201ee0248008c000097f1626400000024fafffffc0800000097f1621780870205002afd6ffd3272";
 static const char* kStatus =
   "0200000000000000000000000000000000000000000000000000000006000c300000905f01009c2b";
 static const char* kTelemetry =
@@ -83,11 +108,19 @@ static const char* kLogSamplesSoc =
 static const char* kLogSampleTempSentinel = "ac3cb16ac0305cfe0080ffff";
 // Constants the app restates, as little-endian bytes, so an edit on either side
 // fails a test on that side (the same rule as the packet goldens).
+// 0.34.0 (B4.7): EMITTED BY THIS FIRMWARE (packCrank over stampFlags, packRawState with kRawCurrentRefused,
+// the CurrentGuard.h constants as float32) and copied verbatim into the app's firmware_vectors.json.
+static const char* kCrankRecord034Stamped =   // firmware_vectors.json crankRecord034Stamped
+  "0200000040e20100efb7b56aa85ebc0008b86c00e0fd7ddb7a0500001a220000630292095f15c624087a5858db00e01bfa04f06d57dc45ff35ff2b038903bf8e";
+static const char* kRawStateCurrentRefused =  // firmware_vectors.json rawStateCurrentRefused
+  "01fd410100a4964500889dc43333333fcdcc4c3fc3f5683fae47613f7b146e3f3333733fec51783fa4707d3fcdcc48410000ac4150a8b56a201c000008b4b56a0f00000000401c4403320000583944416abc4441c3f5444168224541010000003c0f000040e20100000070c34c1d0000000034c3201c000001003482";
+static const char* kCurrentGuard =            // firmware_vectors.json currentGuard
+  "3333733f6f12833a9a9939419a9951410000a0409a99993f0000204108";
 static const char* kSocRestoreMaxAge = "c0a80000";   // uint32 43200 = 12 h: estimation.ts MAX_OCV_SEED_AGE_S
 static const char* kChargingVolts    = "33335341";   // float32 13.2: trips.ts / contract.ts CHARGING_VOLTS
 
 struct Emitted { const char* name; std::string hex; };
-static Emitted g_out[24];
+static Emitted g_out[40];
 static int g_nout = 0;
 static void emit(const char* name, const std::string& h) { g_out[g_nout++] = { name, h }; }
 
@@ -212,6 +245,35 @@ int main() {
     eq("byte 40 = bucket_us / 64", b[40], 8);
     eq("byte 41 = pre_points / 4", b[41], 122);
     emit("crankRecord2", h);
+  }
+  {
+    // 0.34.0 (B4.7, plan 4.1): crankRecord2's record with the three stamps a 0.34 board writes - REST_8H,
+    // capture revision 4 and the lost-sample class (3 lost -> class 2) - so flags 0x0046 -> 0x24C6. Spare
+    // bits of the same u16 at byte 38: every other byte is crankRecord2's, and an app before 0.34 reads the
+    // low bits exactly as before.
+    CrankMeta c; std::memset(&c, 0, sizeof c);
+    c.seq = 2; c.uptime_ms = 123456; c.epoch_s = 1790293999;
+    c.v_rest = 12.345f; c.v_min = 7.125f; c.v_max = 14.375f;
+    c.i_peak = -612.5f; c.i_max = 83.5f; c.i_at_vmin = -598.25f;
+    c.duration_ms = 1402; c.r_int = 0.00873f; c.cca_est = 611;
+    c.temp_c = 24.5f; c.sample_count = 5471;
+    c.lost_samples = 3;
+    c.flags = stampFlags(kCflagWaveformStored | kCflagTempValid | kCflagSamplesLost, true, kCaptureRev, c.lost_samples);
+    c.bucket_us = 512; c.pre_points = 488;
+    c.t_vmin_ms = -187; c.t_ipeak_ms = -203; c.t_recover_ms = 811; c.t_catch_ms = 905;
+    eq("stamped flags == 0x24C6 (REST_8H | rev 4 | lost class 2 | 0x46)", c.flags, 0x24C6);
+    uint8_t b[SIZE_CRANK_RECORD];
+    packCrank(c, b);
+    const std::string h = hex(b, sizeof b);
+    hexeq("crankRecord034Stamped (firmware-emitted)", h, kCrankRecord034Stamped);
+    uint16_t fl; std::memcpy(&fl, b + 38, 2);
+    eq("bytes 38-39 carry 0x24C6", fl, 0x24C6);
+    bool rest = true;
+    const std::string two(kCrank2);
+    for (size_t k = 0; k < SIZE_CRANK_RECORD - 2; ++k)
+      if (k != 38 && k != 39 && h.substr(2 * k, 2) != two.substr(2 * k, 2)) rest = false;
+    yes("...every byte but 38-39 (and the CRC) is crankRecord2's", rest);
+    emit("crankRecord034Stamped", h);
   }
   {
     // The NaN sentinels of the v2 tail: a migrated record has no v_max.
@@ -352,6 +414,156 @@ int main() {
     yes("every byte but 2 and the CRC is unchanged", std::memcmp(b, c, SIZE_RAW_STATE - 2) == 0);
   }
   {
+    // 0.33.0: kRawTempStuck is byte 2 bit 4 and moves nothing else - the same
+    // spare-bit pattern as kRawRinJump. The app's contract.ts RawFlag must add
+    // TEMP_STUCK: 1 << 4 to read it; an older app masks it away. No golden hex
+    // changes: no existing vector sets it.
+    eq("kRawTempStuck is 0x10", live::kRawTempStuck, 0x10);
+    eq("...and collides with no earlier bit",
+       live::kRawTempStuck & (live::kRawEstimatorsRan | live::kRawParkRestIsNet |
+                              live::kRawStoreHealth | live::kRawRinJump), 0);
+    live::RawState r;
+    r.flags = live::kRawParkRestIsNet | live::kRawTempStuck;
+    uint8_t b[SIZE_RAW_STATE];
+    packRawState(r, b);
+    eq("byte 2 carries kRawTempStuck", b[2], 0x12);
+    live::RawState base;
+    uint8_t c[SIZE_RAW_STATE];
+    packRawState(base, c);
+    c[2] = 0x12;   // the only difference, and the CRC follows from it
+    yes("every byte but 2 and the CRC is unchanged", std::memcmp(b, c, SIZE_RAW_STATE - 2) == 0);
+  }
+  {
+    // 0.34.0 B2.6: RawState byte 1 carries the anchor's kind and age; byte 2
+    // bit 5 says the last reading did not anchor. Spare bits only: no offset
+    // moves, the frame stays 124 bytes, and an older app still reads byte 1
+    // !== 0 as "anchored" correctly (bit 0 is set whenever any bit is).
+    eq("kRawOcvUnanchored is 0x20", live::kRawOcvUnanchored, 0x20);
+    eq("...and collides with no earlier bit",
+       live::kRawOcvUnanchored & (live::kRawEstimatorsRan | live::kRawParkRestIsNet | live::kRawStoreHealth |
+                                  live::kRawRinJump | live::kRawTempStuck), 0);
+    auto base124 = [](live::RawState& r) {   // rawState124's fields, exactly
+      r.flags = 0x01; r.carState = 1; r.anchored = 1;
+      r.tripChgAs = 4820.5f; r.tripDsgAs = -1260.25f;
+      const float gc[4] = { 0.7f, 0.8f, 0.91f, 0.88f }, gd[4] = { 0.93f, 0.95f, 0.97f, 0.99f };
+      for (int i = 0; i < 4; ++i) { r.gainsChg[i] = gc[i]; r.gainsDsg[i] = gd[i]; }
+      r.lastOcvVolts = 12.55f; r.lastOcvTempC = 21.5f; r.lastOcvEpoch = 1790290000;
+      r.lastOcvRestedS = 7200; r.stateSavedAt = 1790293000; r.reboots = 15; r.ratedCca = 625.0f;
+      r.ocvMethod = 3; r.capacityAh = 50;
+      r.ocvV0 = 12.264f; r.ocvV1 = 12.296f; r.ocvV2 = 12.310f; r.ocvExtrapolated = 12.3209f;
+      r.resting = 1; r.restedS = 3900; r.minFreeHeap = 123456;
+      r.parkAs = -240.0f; r.parkSeconds = 7500; r.parkRestAs = -180.0f; r.parkRestSeconds = 7200;
+      r.parkOpen = 1;
+    };
+    uint8_t ref[SIZE_RAW_STATE];
+    { live::RawState r; base124(r); packRawState(r, ref); }
+    yes("base124 reproduces the rawState124 golden (kind 0, age 0 -> byte 1 = 0x01)", hex(ref, sizeof ref) == kRawState);
+    auto onlyBytes = [&](const uint8_t* b, int i, int j) {   // every byte but i, j and the CRC equals rawState124's
+      for (int k = 0; k < (int)SIZE_RAW_STATE - 2; ++k) if (k != i && k != j && b[k] != ref[k]) return false;
+      return true;
+    };
+    {
+      live::RawState r; base124(r);
+      r.anchorKind = 1; r.anchorAgeCode = 3;
+      uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("rawStateAnchor12h", h, kRawStateAnchor12h);
+      eq("byte 1 = 0x0F (anchored, 12 h, at most 3 h)", b[1], 0x0F);
+      yes("...only byte 1 and the CRC differ from rawState124", onlyBytes(b, 1, 1));
+      emit("rawStateAnchor12h", h);
+    }
+    {
+      live::RawState r; base124(r);
+      r.anchorKind = 0; r.anchorAgeCode = 63;
+      uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("rawStateAnchorRestored", h, kRawStateAnchorRestored);
+      eq("byte 1 = 0xFD (anchored, 65-minute/restored, age unknown)", b[1], 0xFD);
+      yes("...only byte 1 and the CRC differ from rawState124", onlyBytes(b, 1, 1));
+      emit("rawStateAnchorRestored", h);
+    }
+    {
+      live::RawState r; base124(r);
+      r.anchorKind = 0; r.anchorAgeCode = 63;
+      r.flags = 0x01 | live::kRawOcvUnanchored;
+      uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("rawStateOcvUnanchored", h, kRawStateOcvUnanchored);
+      eq("byte 2 = 0x21 (estimatorsRan | OCV_UNANCHORED)", b[2], 0x21);
+      yes("...only bytes 1, 2 and the CRC differ from rawState124", onlyBytes(b, 1, 2));
+      emit("rawStateOcvUnanchored", h);
+    }
+    {
+      // 0.34.0 (B4.7): byte 2 bit 6, kRawCurrentRefused - the guard refused more than 1 s of current since
+      // the anchor. rawStateAnchorRestored plus the bit, so byte 2 = 0x41. EMITTED by packRawState.
+      eq("kRawCurrentRefused is 0x40", live::kRawCurrentRefused, 0x40);
+      eq("...and collides with no earlier bit",
+         live::kRawCurrentRefused & (live::kRawEstimatorsRan | live::kRawParkRestIsNet | live::kRawStoreHealth |
+                                     live::kRawRinJump | live::kRawTempStuck | live::kRawOcvUnanchored), 0);
+      live::RawState r; base124(r);
+      r.anchorKind = 0; r.anchorAgeCode = 63;
+      r.flags = 0x01 | live::kRawCurrentRefused;
+      r.guardRefusedAs = 18980.0f; r.guardRefusedS = 15.8f; r.selfCurrentA = 0.02f;   // console only: not packed
+      uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("rawStateCurrentRefused (firmware-emitted)", h, kRawStateCurrentRefused);
+      eq("byte 2 = 0x41 (estimatorsRan | CURRENT_REFUSED)", b[2], 0x41);
+      yes("...only bytes 1, 2 and the CRC differ from rawState124 (the console fields are not packed)", onlyBytes(b, 1, 2));
+      emit("rawStateCurrentRefused", h);
+    }
+    {
+      // C8: unanchored is 0x00 EXACTLY, whatever kind and age were left over -
+      // an app before 0.34 reads byte 1 !== 0 as anchored.
+      live::RawState r; base124(r);
+      r.anchored = 0; r.anchorKind = 1; r.anchorAgeCode = 3;
+      uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+      eq("C8: anchored 0 with kind 1 / age 3 left over -> byte 1 == 0x00", b[1], 0x00);
+      live::RawState z; base124(z);
+      z.anchored = 0;
+      uint8_t c[SIZE_RAW_STATE]; packRawState(z, c);
+      yes("...the whole frame equals the one with kind and age 0", std::memcmp(b, c, SIZE_RAW_STATE) == 0);
+    }
+    {
+      // 0.34.0 B3.6 (found by B2.4): a relaxation whose RAW fit is outside 10.5-13.5 V is refused, wherever V2
+      // sits. ocvExtrapolate's fallback is V2, and before this fix evaluate() published that V2 as method 1
+      // (Extrapolated) when it lay in 10-14 V. EMITTED BY THIS PACKER from evaluate()'s own Result for the
+      // windows (method, V0-V2, extrapolated into bytes 72 and 76-91, over rawState124's fields) and copied
+      // verbatim into the app's firmware_vectors.json, whose boardVerdict must refuse the same V0-V2 ('band').
+      // ⚠️ A RESULT ON THE WIRE LAYOUT, NOT A FRAME SENT AT THAT MOMENT: main.cpp publishes a Result only when
+      // its method changes, so a refusal (None) is not sent - the last published reading stays. This pins
+      // what evaluate() answers, in the bytes the app decodes.
+      struct Case { const char* name; const char* lit; float v0, v1, v2; };
+      const Case cases[] = {
+        {"rawStateOcvBandRefusedLow",  kRawStateOcvBandRefusedLow,  11.00f, 10.75f, 10.60f},   // raw fit 10.375 V
+        {"rawStateOcvBandRefusedHigh", kRawStateOcvBandRefusedHigh, 13.00f, 13.30f, 13.45f},   // raw fit 13.600 V
+      };
+      for (const Case& cs : cases) {
+        ocvw::Windows w;
+        for (uint32_t t = 0; t <= 3960; t += 10) {
+          const uint32_t ms = t * 1000u;
+          w.add(ms, ms < ocvw::kW0EndMs ? cs.v0 : ms < ocvw::kW1EndMs ? cs.v1 : cs.v2);
+        }
+        const ocvw::Result res = w.evaluate(cs.v2);
+        live::RawState r; base124(r);
+        r.ocvMethod = (uint8_t)res.method;
+        r.ocvV0 = res.v0; r.ocvV1 = res.v1; r.ocvV2 = res.v2;
+        r.ocvExtrapolated = res.extrapolated;
+        uint8_t b[SIZE_RAW_STATE]; packRawState(r, b);
+        const std::string h = hex(b, sizeof b);
+        hexeq(cs.name, h, cs.lit);
+        eq("...method None (was Extrapolated at V2 before B3.6)", b[72], 0);
+        uint32_t ex; std::memcpy(&ex, b + 88, 4);
+        yes("...extrapolated is NaN", std::isnan(res.extrapolated) && (ex & 0x7f800000u) == 0x7f800000u && (ex & 0x007fffffu) != 0);
+        yes("...V0-V2 are the windows exactly", res.v0 == cs.v0 && res.v1 == cs.v1 && res.v2 == cs.v2);
+        bool rest = true;
+        for (int k = 0; k < (int)SIZE_RAW_STATE - 2; ++k)
+          if (k != 72 && !(k >= 76 && k < 92) && b[k] != ref[k]) rest = false;
+        yes("...only bytes 72, 76-91 and the CRC differ from rawState124", rest);
+        emit(cs.name, h);
+      }
+    }
+  }
+  {
     // The initialiser Live.h gives the struct: byte 2 is never 0 on 0.28.
     live::RawState r;
     uint8_t b[SIZE_RAW_STATE];
@@ -398,6 +610,81 @@ int main() {
     in.adcCrcProven = false; in.adcCrcEnforced = false; packConfig(in, b);
     eq("byte 30 keeps bit 7 even with nothing proven: fields ARE present", b[30], 0x80);
     eq("bytes 36-37 stay 0", b[36] | b[37], 0);
+  }
+  {
+    // 0.34.0 B3.6: calibration provenance in Config's last spare capacity
+    // (allocation 4.1). itcReported false packs the 0.28-0.33 shape EXACTLY -
+    // that is what keeps config028 byte-identical - and Ble.cpp sets it on
+    // every 0.34 board. EMITTED BY THIS PACKER and copied verbatim into the
+    // app's firmware_vectors.json, whose decoder (B1.4) must read them.
+    auto base028 = [](ConfigInputs& in) {   // config028's inputs, exactly
+      in = ConfigInputs{};
+      in.chemistry = 1; in.ratedCca = 750; in.ratedAh = 72; in.reserveMin = 140;
+      in.installedAt = 1660000000;
+      in.shuntOhms = 100e-6f; in.voltGain = 1.0f - 1500e-6f; in.voltOffset = 2300e-6f;
+      in.calibratedAt = 1660000000;
+      in.voltsCalibrated = true; in.hasZero = true; in.complete = true;
+      in.zeroTempC = NAN;
+      in.adcCrcProven = true; in.adcCrcEnforced = true;
+      in.reinits = 2; in.crcBad = 5; in.zeroCounts = -726;
+    };
+    uint8_t ref[SIZE_CONFIG];
+    { ConfigInputs in; base028(in); packConfig(in, ref); }
+    yes("base028 reproduces the config028 golden", hex(ref, sizeof ref) == kConfig);
+    {
+      // Provenance set but not reported: nothing moves (a pre-0.34 shape cannot carry it).
+      ConfigInputs in; base028(in);
+      in.itcCountsPerC = 77.0f; in.shuntVerified = true; in.zeroForced = true; in.selfCurrentSet = true;
+      uint8_t b[SIZE_CONFIG]; packConfig(in, b);
+      yes("itcReported false: byte for byte config028 whatever the provenance says", std::memcmp(b, ref, SIZE_CONFIG) == 0);
+    }
+    auto onlyCfg = [&](const uint8_t* b) {   // every byte but 28, 30, 36, 37 and the CRC equals config028's
+      for (int k = 0; k < (int)SIZE_CONFIG - 2; ++k)
+        if (k != 28 && k != 30 && k != 36 && k != 37 && b[k] != ref[k]) return false;
+      return true;
+    };
+    {
+      ConfigInputs in; base028(in);
+      in.itcReported = true; in.itcCountsPerC = 77.0f; in.shuntVerified = true; in.selfCurrentSet = true;
+      uint8_t b[SIZE_CONFIG]; packConfig(in, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("config034Itc77", h, kConfig034Itc77);
+      eq("byte 28 = 0x2F: 0x07 | SHUNT_VERIFIED 0x08 | SELF_CURRENT_SET 0x20", b[28], 0x2F);
+      eq("byte 30 = 0x87: 0x83 | ITC_REPORTED 0x04", b[30], 0x87);
+      eq("bytes 36-37 = 0x02, 0x03 (770 = 77.0 x 10, little-endian)", b[36] | (b[37] << 8), 0x0302);
+      yes("...only bytes 28, 30, 36-37 and the CRC differ from config028", onlyCfg(b));
+      emit("config034Itc77", h);
+    }
+    {
+      // A negative itc (the sign is per part; -65.7 counts/degC is the 9.4
+      // mA/degC board's magnitude) and a FORCED zero, shunt not verified.
+      ConfigInputs in; base028(in);
+      in.itcReported = true; in.itcCountsPerC = -65.7f; in.zeroForced = true;
+      uint8_t b[SIZE_CONFIG]; packConfig(in, b);
+      const std::string h = hex(b, sizeof b);
+      hexeq("config034ItcNegForced", h, kConfig034ItcNegForced);
+      eq("byte 28 = 0x17: 0x07 | ZERO_FORCED 0x10", b[28], 0x17);
+      int16_t itc; std::memcpy(&itc, b + 36, 2);
+      eq("bytes 36-37 = -657 (0xFD6F)", itc, -657);
+      yes("...only bytes 28, 30, 36-37 and the CRC differ from config028", onlyCfg(b));
+      emit("config034ItcNegForced", h);
+    }
+    {
+      // itc 0 reported is "no correction", distinct from not reported.
+      ConfigInputs in; base028(in);
+      in.itcReported = true; in.itcCountsPerC = 0.0f;
+      uint8_t b[SIZE_CONFIG]; packConfig(in, b);
+      eq("cal itc 0: byte 30 = 0x87 and bytes 36-37 = 0 - reported, zero", (b[30] << 16) | b[36] | (b[37] << 8), 0x870000);
+      eq("...byte 28 = 0x07 (nothing verified, forced or set)", b[28], 0x07);
+    }
+    // calpol::itcWire: rounding, the clamp, NaN.
+    eq("itcWire(77.0) = 770", calpol::itcWire(77.0f), 770);
+    eq("itcWire(-65.7) = -657", calpol::itcWire(-65.7f), -657);
+    eq("itcWire(0.04) = 0, itcWire(0.05) = 1 (round half away)", calpol::itcWire(0.04f) * 10 + calpol::itcWire(0.05f), 1);
+    eq("itcWire(1000) = 10000 (Calib's bound)", calpol::itcWire(1000.0f), 10000);
+    eq("itcWire(4000) clamps to 32767", calpol::itcWire(4000.0f), 32767);
+    eq("itcWire(-4000) clamps to -32768", calpol::itcWire(-4000.0f), -32768);
+    eq("itcWire(NaN) = 0", calpol::itcWire(NAN), 0);
   }
 
   std::printf("\n-- Status, 40 bytes, reset reason at 28-29 -------------------------\n");
@@ -838,6 +1125,21 @@ int main() {
     yes("bytes 16-29 are the report, verbatim", std::memcmp(b + 16, want, 14) == 0);
     eq("byte 17 bit0 (REPORT_PRESENT) set", b[17] & 0x01, 1);
     emit("deviceInfoDeath", hex(b, sizeof b));
+  }
+
+  std::printf("\n-- 0.34.0 B4.7: the current guard's constants, as float32 (the app's CURRENT_GUARD) --\n");
+  {
+    // railFrac, rFloorOhm, ocvFloorV, ocvCeilV, noiseA, adcFsrV, ampGain as little-endian float32, then
+    // kBlankConversions as one byte: 29 bytes. The app's plausibility.test decodes it and requires each
+    // float to equal Math.fround of its own CURRENT_GUARD value, so the two copies cannot drift apart.
+    const float k[7] = { iguard::kRailFrac, iguard::kRFloorOhm, iguard::kOcvFloorV, iguard::kOcvCeilV,
+                         iguard::kNoiseA, iguard::kAdcFsrV, iguard::kAmpGainVperV };
+    uint8_t b[29];
+    std::memcpy(b, k, sizeof k);
+    b[28] = iguard::kBlankConversions;
+    const std::string h = hex(b, sizeof b);
+    hexeq("currentGuard (firmware-emitted constants)", h, kCurrentGuard);
+    emit("currentGuard", h);
   }
 
   std::printf("\n-- JSON (for diffing against __tests__/fixtures/firmware_vectors.json) --\n{\n");

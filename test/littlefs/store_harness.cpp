@@ -744,6 +744,74 @@ void scenarioProbe() {
         "refilled after the clear: exact");
 }
 
+/**
+ * 0.34.0 B5.2 (OCV-11): requestRow() through the REAL Store::poll - a row before
+ * the cadence is due, never two in one epoch second, the cadence restarted,
+ * the flash hold and the RAM queue honoured in order, nothing with the log off.
+ */
+void scenarioRequest() {
+  std::printf("== request: a row at a parked load transition (requestRow, B5.2)\n");
+  shim::formatFlash();
+  check(bootStore(), "Store.begin() on a blank partition");
+  const uint32_t E = 1792500000u;
+  uint32_t e = E;
+  auto newest = [](uint32_t *ep) {
+    LogSample last{};
+    const uint32_t n = Store.logRows();
+    const bool got = n > 0 && Store.readLog(n - 1, &last, 1) == 1;
+    if (ep) *ep = got ? last.epoch_s : 0;
+    return n;
+  };
+  auto pass = [&](uint32_t ms) { shim::advanceMs(ms); e += (ms + 500) / 1000; shim::setEpoch(e); Store.poll(); };
+  shim::setSampler(12.60f, -0.1f);
+  shim::setEpoch(e);
+  Store.setLogInterval(60);
+  pass(1000);
+  uint32_t ep = 0;
+  check(newest(&ep) == 1, "the boot's first row (Store's own rule)");
+  pass(5000);
+  check(newest(nullptr) == 1, "5 s later, at a 60 s cadence: no row");
+  Store.requestRow();
+  check(Store.rowRequested(), "requestRow() marks one pending");
+  pass(50);
+  check(newest(&ep) == 2 && ep == e && !Store.rowRequested(), "requested: written on the next poll, at once (6 s after the last)");
+  Store.requestRow();
+  pass(500);
+  check(newest(nullptr) == 2 && Store.rowRequested(), "requested 0.5 s after a row: waits (one row per epoch second)");
+  pass(600);
+  check(newest(&ep) == 3 && ep == e, "...written 1.1 s after the row before it");
+  pass(58000);
+  check(newest(nullptr) == 3, "the cadence restarted at the requested row: nothing 58 s later");
+  pass(2000);
+  check(newest(nullptr) == 4, "...the periodic row a full interval after it");
+
+  Store.setFlashHold(true);
+  Store.requestRow();
+  pass(2000);
+  check(newest(nullptr) == 4 && Store.heldRows() == 1, "flash held: the requested row goes to the RAM queue, not the flash");
+  pass(60000);
+  check(Store.heldRows() == 2, "...a periodic row joins the queue behind it");
+  Store.requestRow();
+  pass(2000);
+  check(Store.heldRows() == 3, "...and a second request queues BEHIND the periodic row");
+  Store.setFlashHold(false);
+  uint32_t e1 = 0, e2 = 0, e3 = 0;
+  pass(50);  newest(&e1);
+  pass(50);  newest(&e2);
+  pass(50);  newest(&e3);
+  check(newest(nullptr) == 7 && Store.heldRows() == 0, "released: one queued row per pass, all three land");
+  check(e1 < e2 && e2 < e3, "...oldest first, the order intact");
+  Store.requestRow();
+  pass(1100);
+  check(newest(nullptr) == 8, "a request with nothing queued and no hold: written directly");
+
+  Store.setLogInterval(0);
+  Store.requestRow();
+  pass(5000);
+  check(newest(nullptr) == 8, "log off (interval 0): a request writes nothing");
+  Store.setLogInterval(60);
+}
+
 int main(int argc, char **argv) {
   std::signal(SIGFPE, onDivideByZero);
 #ifdef _WIN32
@@ -753,11 +821,11 @@ int main(int argc, char **argv) {
   const std::map<std::string, void (*)()> all = {
       {"board", scenarioBoard},   {"migrate", scenarioMigrate},   {"steady", scenarioSteady},
       {"powercut", scenarioPowercut}, {"full", scenarioFull},     {"rollback", scenarioRollback},
-      {"torn", scenarioTorn},     {"probe", scenarioProbe},
+      {"torn", scenarioTorn},     {"probe", scenarioProbe},   {"request", scenarioRequest},
   };
   std::vector<std::string> run;
   for (int i = 1; i < argc; ++i) run.push_back(argv[i]);
-  if (run.empty()) run = {"board", "migrate", "steady", "full", "torn", "rollback", "probe", "powercut"};
+  if (run.empty()) run = {"board", "migrate", "steady", "full", "torn", "rollback", "probe", "request", "powercut"};
   for (const auto &name : run) {
     auto it = all.find(name);
     if (it == all.end()) { std::printf("unknown scenario %s\n", name.c_str()); return 2; }
