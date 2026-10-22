@@ -322,6 +322,11 @@ static void publishConfig() {
   in.reinits         = AdcSense.reinits();
   in.crcBad          = AdcSense.crcBadCount();
   in.zeroCounts      = Calib.currentZeroCounts();
+  in.itcReported     = true;                     // 0.34.0: byte 30 bit 2, always
+  in.itcCountsPerC   = Calib.currentTcCountsPerC();
+  in.shuntVerified   = Calib.shuntVerified();
+  in.zeroForced      = Calib.zeroForced();
+  in.selfCurrentSet  = Calib.selfCurrentSet();
   uint8_t b[SIZE_CONFIG];
   packConfig(in, b);
   chr->setValue(b, SIZE_CONFIG);
@@ -820,6 +825,7 @@ static void publishStatus() {
 
 uint16_t Ble::ratedCca()  const { return g_comm.rated_cca; }
 uint16_t Ble::ratedAh()   const { return g_comm.rated_ah; }
+uint32_t Ble::installedAt() const { return g_comm.installed_at; }
 uint8_t  Ble::chemistry() const { return g_comm.chemistry; }
 bool     Ble::commissioned() const { return g_comm.rated_cca > 0; }
 
@@ -1013,7 +1019,9 @@ void Ble::notifyTelemetry() {
   // through a 100 uOhm shunt. See Sampler::intervalMean.
   float mv = a.volts, ma = a.amps; uint32_t mn = 0;
   Sampler.intervalMean(&mv, &ma, &mn);
-  const float t = TempSense.readCelsius();
+  // The one published value (0.34.0): poll()'s median - no bus traffic, and the
+  // same number the log row and the crank record carry.
+  const float t = TempSense.cachedCelsius();
 
   // ⚠️ THE FLAGS COME FROM THE CAR CLASSIFIER, NOT FROM `volts > 13.2`. Both
   // ENGINE_RUNNING and CHARGING used to be derived from that one threshold, so
@@ -1231,7 +1239,17 @@ static bool pumpBulk() {
         if (g_xfer.kind == BulkXfer::Kind::Metas) {
           if (g_xfer.idx >= g_xfer.n_entries) {
             g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * SIZE_CRANK_RECORD);
-            g_xfer.idx    = 0;
+            // From the first in-window entry, not 0: see BulkXfer::first_in_window.
+            // seq only increases oldest -> newest in this ring (seeded from the
+            // highest seq on flash, never dropping below the clear floor - see
+            // Sampler.cpp), so every entry the Probe counted sits at or past it -
+            // the ListCranks twin of Samples' first_in_window. Without this, Send
+            // re-walked every entry from 0 only to discard everything <= since,
+            // a second full ring walk with no BLE frames going out, silent long
+            // enough past ~100 summaries to trip the app's inter-frame timeout.
+            // metaRingStillAt() is a separate guard - it catches a crank landing
+            // mid-listing, not ordering.
+            g_xfer.idx    = g_xfer.in_window ? (uint16_t)g_xfer.first_in_window : g_xfer.n_entries;
             g_xfer.chunk  = 0;
             g_xfer.phase  = BulkXfer::Phase::Header;
             LOG("BLE: bulk ListCranks ->", g_xfer.in_window, "records (oldest first, newer than seq",
@@ -1240,10 +1258,14 @@ static bool pumpBulk() {
           }
           if (g_xfer.reads_this_pass >= kMetasPerPass) return true;   // budget: next pass
           ++g_xfer.reads_this_pass;
-          const uint16_t i = (uint16_t)(g_xfer.n_entries - 1 - g_xfer.idx);
+          const uint16_t cur = g_xfer.idx;
+          const uint16_t i = (uint16_t)(g_xfer.n_entries - 1 - cur);
           ++g_xfer.idx;
           CrankMeta m;
-          if (loadListEntry(i, &m) && m.seq > g_xfer.since) ++g_xfer.in_window;
+          if (loadListEntry(i, &m) && m.seq > g_xfer.since) {
+            if (!g_xfer.in_window) g_xfer.first_in_window = cur;
+            ++g_xfer.in_window;
+          }
           break;
         }
         if (g_xfer.row < g_xfer.rows_total) {
@@ -1421,6 +1443,9 @@ static void serviceBulk() {
       g_xfer.n_order      = Store.slotOrder(g_xfer.order);
       g_xfer.n_entries    = g_xfer.n_order ? g_xfer.n_order : Sampler.cranksStored();
     }
+    // Nothing in the window leaves the Send pass already drained (same
+    // sentinel convention as BULK_SAMPLES below).
+    g_xfer.first_in_window = g_xfer.n_entries;
     g_xfer.phase = BulkXfer::Phase::Probe;
     ++g_xfer_id;
     return;
@@ -1540,9 +1565,11 @@ static void servicePending() {
     g_zero_request = false;
     const bool was = Sampler.running();
     if (was) Sampler.stop();
-    const bool ok = AdcSense.zeroCurrent(64);
+    // 256 frames, as the console's `zero` (0.34.0, B3.6; it was 64): 65 ms at
+    // 3906 SPS, 0.33 mA rms of noise left in the zero instead of 0.67 mA.
+    const bool ok = AdcSense.zeroCurrent(256);
     if (was) Sampler.start();
-    LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (load still on the shunt?)");
+    LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (reason in the AdcSense / Calib lines above; none = ADC offline)");
   }
   if (g_reboot_request) {
     g_reboot_request = false;

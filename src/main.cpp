@@ -41,9 +41,14 @@
 #include "Ota.h"
 #include "Clock.h"
 #include "Estimate.h"
+#include "CurrentGuard.h"     // the SOC counter's plausibility guard: the fallback conversion is judged too (B4.7)
 #include "Soc.h"
 #include "SocStore.h"
+#include "RinTrend.h"         // a sharp Rin rise between cranks (audit item 17)
 #include "OcvWindows.h"
+#include "OcvAnchor.h"        // est::ocvAnchorDecision - which readings may anchor the count (0.34.0)
+#include "OcvSnapshot.h"      // the last OCV reading across a reboot - published, never anchored (0.34.0, B5.2)
+#include "LogTrigger.h"       // a log row at every parked load transition (0.34.0, B5.2)
 #include "Store.h"          // LittleFS persistence for cranks and the slow log
 #include "StorePolicy.h"    // store::flashHold - when the slow log may touch the flash
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
@@ -78,7 +83,7 @@ static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncerta
 //   L8  GPIO33                        R8  GPIO19   ADC_MISO
 //   L9  GPIO25  ADC_CLKIN             R9  GPIO18   ADC_SCLK
 //   L10 GPIO26  LED_R                 R10 GPIO5    ADC_CS   (boot-strap: HIGH)
-//   L11 GPIO27                        R11 GPIO17
+//   L11 GPIO27  ANALOG_LDO_EN         R11 GPIO17
 //   L12 GPIO14                        R12 GPIO16   LED_B
 //   L13 GPIO12  (boot-strap: LOW)     R13 GPIO4    ADC_READY
 //   L14 GND                           R14 GPIO0    (BOOT btn, boot-strap)
@@ -122,6 +127,13 @@ constexpr uint8_t PIN_ADC_CS    =  5;   // R10, net ADC_CS    (10k pull-up to 3V
 constexpr uint8_t PIN_ADC_READY =  4;   // R13, net "GPIO 4 (ADC Ready)"
 constexpr uint8_t PIN_ADC_CLKIN = 25;   // L9,  net ADC_CLKIN (33R series)
 
+// -- U4 (TPS78433B) analog-rail LDO enable, new in V2.8 --
+//    EN moved off IN onto this GPIO, with R25 (10k) pulling it to GND, so
+//    +5V_ANALOG_IN -> +3.3V (ADS131M02, P3T1755, MAX40056) is OFF at reset
+//    until firmware drives this pin high (V2.8 audit A2; TPS784-Q1 SBVS387C
+//    Table 5-1: "Do not float this pin"). L11 was unused on earlier boards.
+constexpr uint8_t PIN_ANALOG_LDO_EN = 27;   // L11, net ANALOG_LDO_EN / EN_LDO
+
 // =====================================================================
 //  configuration
 // =====================================================================
@@ -159,6 +171,7 @@ static uint32_t        g_last_estimate_ms = 0;
 static uint32_t        g_window_started_ms = 0;
 static car::State      g_last_state = car::State::Unknown;
 static float           g_temp_c = NAN;       // refreshed ~1 Hz by the monitor poll
+static uint32_t        g_temp_live_ms = 0;   // when TempSense last gave a live value (tempstuck::estimatorTemp)
 static uint32_t        g_duty_mark_ms = 0;
 static bool            g_adc_parked = false;
 // The newest crank seq SOH has been evaluated for - see evaluateCrankForSoh.
@@ -200,6 +213,80 @@ static bool            g_trip_open = false;
 static float           g_last_rest_temp = NAN;
 static ocvw::Windows   g_ocv;
 static ocvw::Method    g_last_ocv_method = ocvw::Method::None;
+// 0.34.0 (B2.6): the reading now in RawState lastOcv* did not re-anchor the
+// counter (est::ocvAnchorDecision refused it). Published as kRawOcvUnanchored
+// until the next reading replaces it. A clear bit means something only beside
+// a finite lastOcvVolts.
+// 0.34.0 (B5.2, amendment C9): a reading RESTORED after a reboot always sets it
+// (pollOcvRestore), whatever the reading did before the reboot - it did not
+// anchor THIS boot's counter, and the app must not count it as a re-anchor.
+static bool            g_ocv_unanchored = false;
+// 0.34.0 (B5.2, OCV-12): the last reading NVS held at boot (SocStore key
+// ocvsnap), waiting for the restore rule - deferred until the app syncs the
+// clock this boot. Cleared once decided, and by any reading taken this boot
+// first (a newer reading always wins). See pollOcvRestore.
+static ocvsnap::Snapshot g_ocv_snap;
+static bool            g_ocv_snap_pending = false;
+// 0.34.0 (B5.2, OCV-11): when this boot last asked Store for a load-transition
+// row, what that row logged, and an edge the 10 s rate limit deferred
+// (logtrigger::EdgeLogger).
+static logtrigger::EdgeLogger g_load_rows;
+// 0.34.0 (B4.7, SOH-4/TEM-8, amendment C16): when the engine last ran, for the
+// crank records' REST_8H. Fed every estimator pass - Cranking, Charging and
+// RunningNotCharging (the ENGINE_RUNNING telemetry states), any |I| of 5 A or
+// more (the app's RESTART_AMPS: a smart-alternator car at 12.8-13.0 V never
+// classifies as Charging, but it moves current), and every finished crank.
+// Restored from NVS eng_ep at boot (crank::engineRestoreValue); published to
+// the sampler each pass. The 5 A is crank::kEngineEvidenceAmps (ratchet-pinned).
+// ⚠️ FED ONLY A CLOCK SYNCED THIS BOOT (crank::engineEvidenceEpoch with
+// clockTrusted() below): evidence on the restored floor clock is undatable and
+// makes the reference unknown, never a stale stamp a later start is judged by.
+static crank::EngineClock g_engine;
+
+/**
+ * Is the wall clock good enough to count an anchor's age from (and, with the
+ * extra day limit of clockTrustedToStamp() below, to stamp one with)?
+ *
+ * ⚠️ SYNCED SINCE POWER-ON, NOT MERELY NON-ZERO. After a reset clk::begin()
+ * restores the NVS floor (or carries the RTC through a soft reset) and the
+ * clock reads plausibly - but it lacks every second the board was unpowered,
+ * so an age counted from it would be SHORT, and an anchor age must never be
+ * under-reported. Confidence::Never until the app's first SetTime this boot.
+ */
+static bool clockTrusted() { return clk::confidence() != clk::Confidence::Never; }
+
+/**
+ * Is the wall clock good enough to STAMP a new anchor's epoch (anc_ep) with?
+ * clockTrusted() AND synced within the last day: Fresh or Good, not Stale.
+ *
+ * ⚠️ STRICTER THAN clockTrusted() BECAUSE THE STAMP OUTLIVES THE BOOT. The RTC
+ * runs off an RC oscillator (Clock.h: up to ~30 min a day before the measured
+ * correction), so an epoch stamped more than a day after the last sync can sit
+ * minutes AHEAD of the truth, and every later cross-boot age (now - anc_ep)
+ * would come out short by that much. Unstamped (0), a restored anchor's age is
+ * 63 (unknown) - the honest direction; an anchor taken this boot still ages
+ * from millis(). The age side keeps clockTrusted(): within a boot the age is
+ * millis() alone until it latches past 155 h (Soc.h anchorAgeS; the epoch age
+ * is consulted only after that latch or for a restored anchor), and after a
+ * reboot the clock is synced this boot. The clock's own residual is covered at
+ * both ends by anchorStampNow() / anchorAgeNow() below.
+ */
+static bool clockTrustedToStamp() {
+  const clk::Confidence c = clk::confidence();
+  return c == clk::Confidence::Fresh || c == clk::Confidence::Good;
+}
+
+/**
+ * The two wall-clock ends of an anchor's age, each widened by the clock's
+ * worst-case residual since the last sync (B2.6 review): the stamp by
+ * soc::clockAllowanceS (10 % of the interval the board counted), "now" by
+ * soc::clockAllowanceReadS (f/(1-f), 11.1 %, because a slow clock under-counts
+ * the interval itself). The stamp moves EARLIER and "now" moves LATER, so a clock running
+ * fast at the stamp or slow at the read over-reports the age, never shortens
+ * it. Within a Good clock (<= 24 h since sync) the stamp moves at most 2.4 h.
+ */
+static uint32_t anchorStampNow() { return soc::anchorStampEpoch(Store.epochNow(), clk::secondsSinceSync()); }
+static uint32_t anchorAgeNow()   { return soc::anchorAgeNowEpoch(Store.epochNow(), clk::secondsSinceSync()); }
 
 static float           g_r0_smoothed = NAN;
 // ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
@@ -238,6 +325,65 @@ static void refreshCapacity() {
              ah > 0.0f ? "(rated)" : "(CCA/10 - no rated Ah commissioned)");
     LOG.field("SOC/SOH scale", v);
   }
+}
+
+/**
+ * Clear the Rin trend baseline the moment the app commissions a different
+ * battery - called beside refreshCapacity(), so from setup() and every pass.
+ *
+ * ⚠️ AT ONCE, NOT AT THE NEXT GATED CRANK. Until 0.31.0 a swap reached the
+ * baseline only through fold()'s CCA rebase, so kRawRinJump - the old
+ * battery's "sharp rise" - kept warning about a battery already replaced, and
+ * a swap to the same rating never rebased at all. rintrend::recommission takes
+ * the install date as the swap signal. See RinTrend.h.
+ */
+static uint32_t g_rin_inst_seen = 0;    // the date the last pass read
+static bool     g_rin_inst_valid = false;
+
+static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq = 0) {
+  // ⚠️ ONLY A DATE TWO PASSES HAVE READ ALIKE. ConfigCallbacks writes it byte by
+  // byte on the BLE host task (core 0) while this runs on loopTask, so one read
+  // can catch it half-written - and a torn 0 -> D would adopt a garbage date
+  // and clear a good baseline on the next pass. A write is microseconds; two
+  // passes are tens of milliseconds apart. At boot no phone can have connected
+  // yet, so setup's call acts on its one read.
+  const uint32_t installedAt = BLE.installedAt();
+  const bool settled = atBoot || (g_rin_inst_valid && installedAt == g_rin_inst_seen);
+  g_rin_inst_seen = installedAt;
+  g_rin_inst_valid = true;
+  if (!settled) return;
+  // The newest crank the board has taken: the sampler's counter, the last one
+  // the estimator saw, and at boot the newest on flash (the sampler may not
+  // have started - no ADC - and the counter is seeded from the rings anyway).
+  uint32_t newestSeq = Sampler.lastSeq();
+  if (g_last_soh_seq > newestSeq) newestSeq = g_last_soh_seq;
+  if (bootCrankSeq > newestSeq) newestSeq = bootCrankSeq;
+  rintrend::Baseline b = socstore::rinBaseline();
+  if (atBoot && rintrend::renumbered(b, newestSeq)) {
+    socstore::noteRinBaseline(b);
+    LOG("Rin trend: crank numbering restarted below the cleared baseline's mark - lowered to", newestSeq);
+  }
+  const bool wasJumped = b.jumped;
+  const bool hadBaseline = isfinite(b.r25);
+  // g_battery_cca, not BLE.ratedCca(): the rating refreshCapacity() latched for
+  // this pass is the one fold() seeds with, so a write landing between the two
+  // cannot seed under one rating and clear under the other.
+  const rintrend::Recommission c = rintrend::recommission(b, g_battery_cca, installedAt, newestSeq);
+  if (c == rintrend::Recommission::Same) return;
+  socstore::noteRinBaseline(b);
+  if (c == rintrend::Recommission::Cleared) {
+    // ⚠️ THE SOH ESTIMATE DESCRIBED THE OLD BATTERY TOO. g_r0_smoothed carried
+    // its R0 at 0.75 weight into the new battery's first figure, and the
+    // published sohPct went on reporting the battery in the bin - a wrong
+    // number that looks right. NaN is "not valid" on the wire (TF_SOH_VALID
+    // clear) until this battery's first gated crank.
+    g_r0_smoothed = NAN;
+    live::get().sohPct = NAN;
+  }
+  if (c != rintrend::Recommission::Cleared || !(hadBaseline || wasJumped)) return;
+  LOG(wasJumped ? "Rin trend: battery re-commissioned - baseline and sharp-rise flag cleared;"
+                : "Rin trend: battery re-commissioned - baseline cleared;",
+      "the next gated crank seeds a new one");
 }
 
 /**
@@ -290,6 +436,41 @@ static uint16_t capacityAhForWire() {
 }
 
 /**
+ * Compare a gated crank's R25 with the persisted Rin baseline, fold it in, and
+ * say what the step was (audit item 17). The verdict reaches the app as
+ * live::kRawRinJump in RawState byte 2; the numbers, and the est::dR0PerDay /
+ * est::daysToEol trend, are on the console. See RinTrend.h.
+ *
+ * Called with the boot-time re-evaluation of the newest crank too: fold()
+ * recognises a record it already holds (seq + epoch) and changes nothing.
+ */
+static void noteRinTrend(const CrankMeta& m, float r25, float rNew) {
+  rintrend::Baseline b = socstore::rinBaseline();
+  const rintrend::Result r = rintrend::fold(b, r25, m.seq, m.epoch_s, g_battery_cca);
+  if (r.v == rintrend::Verdict::Duplicate) return;
+  socstore::noteRinBaseline(b);
+  char v[112];
+  if (r.v == rintrend::Verdict::Seeded) {
+    snprintf(v, sizeof(v), "crank #%lu: R25 %.2f mOhm - baseline seeded",
+             (unsigned long)m.seq, r25 * 1000.0f);
+  } else {
+    snprintf(v, sizeof(v), "crank #%lu: R25 %.2f mOhm vs baseline %.2f (%+.1f %%) - %s",
+             (unsigned long)m.seq, r25 * 1000.0f, r.prevR25 * 1000.0f, r.deltaPct,
+             rintrend::verdictName(r.v));
+  }
+  LOG.field("Rin trend", v);
+  if (isfinite(r.perDay)) {
+    const float eol = est::daysToEol(b.r25, rNew, r.perDay);
+    if (isfinite(eol))
+      snprintf(v, sizeof(v), "dR0 %+.4f mOhm/day; SOH 0 in ~%.0f days at that rate",
+               r.perDay * 1000.0f, eol);
+    else
+      snprintf(v, sizeof(v), "dR0 %+.4f mOhm/day - not degrading", r.perDay * 1000.0f);
+    LOG.field("", v);
+  }
+}
+
+/**
  * Run one crank record through the SOH gate and, when it passes, publish SOH.
  *
  * ⚠️ FAIL CLOSED, ON THE RECORD'S OWN CONDITIONS (cross:X-02). The gate this
@@ -309,6 +490,21 @@ static uint16_t capacityAhForWire() {
  * CDR's 0.25/0.75 smoothed R25.
  */
 static void evaluateCrankForSoh(const CrankMeta& m) {
+  // ⚠️ NOT A CRANK THE PREVIOUS BATTERY TOOK. After a re-commission the Rin
+  // baseline names the newest crank of the old battery (rintrend::recommission)
+  // until this battery's first gated crank seeds it. The boot-time evaluation
+  // used to publish SOH from the old battery's last crank against the new
+  // rating, on every reboot until the new battery cranked.
+  {
+    const rintrend::Baseline& rb = socstore::rinBaseline();
+    if (!isfinite(rb.r25) && rb.seq && m.seq <= rb.seq) {
+      char v[96];
+      snprintf(v, sizeof(v), "crank #%lu was the previous battery's - this battery's first start sets SOH",
+               (unsigned long)m.seq);
+      LOG.field("SOH", v);
+      return;
+    }
+  }
   const float   cca       = g_battery_cca;   // refreshCapacity() keeps it current
   const uint8_t chem      = commissionedChemistry();
   const bool    tempValid = (m.flags & kCflagTempValid) != 0;
@@ -325,6 +521,7 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
   const float r25  = est::normaliseR0(m.r_int, m.temp_c);
   const float rNew = est::rNewRuleOfThumb(cca);
   g_r0_smoothed    = est::smoothR0(r25, g_r0_smoothed);
+  noteRinTrend(m, r25, rNew);
   live::Estimates& est = live::get();
   est.sohPct = est::sohRatioPct(g_r0_smoothed, rNew);
   char v[96];
@@ -380,6 +577,37 @@ void setup() {
   // that was perfectly good ten minutes ago.
   socstore::begin();
   socstore::applyTo(g_soc, Store.epochNow());
+  // The last OCV reading (B5.2). Only LOADED here: the clock has not been
+  // synced this boot, so whether its epoch is in the future cannot be judged
+  // yet - pollOcvRestore() decides once the app's SetTime has landed.
+  {
+    const ocvsnap::Decode dc = socstore::ocvSnapshot(&g_ocv_snap);
+    g_ocv_snap_pending = (dc == ocvsnap::Decode::Ok);
+    char v[128];
+    // A reading stamped on an unsynced clock is refused by restoreDecision
+    // (RejectUnsyncedStamp), so do not promise to publish it.
+    if (g_ocv_snap_pending)
+      snprintf(v, sizeof(v), "%.3f V by %s, epoch %lu - %s",
+               g_ocv_snap.volts, ocvMethodName((ocvw::Method)g_ocv_snap.method), (unsigned long)g_ocv_snap.epoch,
+               g_ocv_snap.stampSynced ? "published once the app syncs the clock"
+                                      : "will be refused: stamped on an unsynced clock");
+    else
+      snprintf(v, sizeof(v), "none restored (%s)", ocvsnap::decodeName(dc));
+    LOG.field("last OCV", v);
+  }
+  // REST_8H's engine reference across the reboot: NVS eng_ep, moved later by
+  // the persistence lag, and ONLY when it is a recorded value at least as new
+  // as the newest crank on flash. A crank's epoch is when a run STARTED, so it
+  // never stands in: absent eng_ep (the first 0.34.0 boot), an explicit
+  // unknown, or an eng_ep older than the newest crank restores UNKNOWN, and
+  // REST_8H stays clear until the engine is next seen on a synced clock.
+  {
+    CrankMeta m{};
+    const uint32_t saved = socstore::engineEpoch();
+    const uint32_t crankEp = Store.loadCrankMeta(0, &m) ? m.epoch_s : 0u;
+    g_engine.restore(crank::engineRestoreValue(saved, crankEp));
+    Sampler.setRestReference(g_engine.refForCrankNow(crank::engineEvidenceEpoch(clockTrusted(), Store.epochNow())));
+  }
   LOG.section("Bluetooth");
   BLE.begin();   // name and UUIDs come from the app contract, not from us
 
@@ -406,9 +634,20 @@ void setup() {
     rs.ratedCca     = g_battery_cca > 0.0f ? g_battery_cca : NAN;
     rs.capacityAh   = capacityAhForWire();
     rs.anchored     = g_soc.anchored() ? 1 : 0;
+    // A restored anchor: kind 0 (C8), and age 63 until the app syncs the clock.
+    rs.anchorKind    = g_soc.wireKindBit();
+    rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());
     live::endRawWrite(rs);
   }
   LOG.section("Sensors");
+  // ⚠️ ANALOG RAIL FIRST, BEFORE ANYTHING BELOW TALKS TO IT (V2.8 audit A2).
+  // R25 pulls U4's EN low by default, so +3.3V to the ADS131M02, P3T1755 and
+  // MAX40056 is off at reset; TempSense/AdcSense would otherwise probe a dead
+  // rail and look offline. The delay is a conservative settling margin, not a
+  // datasheet-cited turn-on time (TI's TPS784-Q1 sheet does not state one).
+  pinMode(PIN_ANALOG_LDO_EN, OUTPUT);
+  digitalWrite(PIN_ANALOG_LDO_EN, HIGH);
+  delay(10);
   TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
 
   AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
@@ -425,12 +664,18 @@ void setup() {
       LOG.field("current zero", "NEVER zeroed - run 'zero' with no current flowing"
                 " before trusting an amp reading");
 
-    // Take over the ADC and start consuming EVERY conversion. Until this
-    // existed, poll() read one frame a second and binned the other 3905 - and
-    // a crank dip bottoms out in 15-20 ms, so the event this product is for
-    // would simply never appear in the data.
-    Sampler.begin();
   }
+  // Take over the ADC and start consuming EVERY conversion. Until this
+  // existed, poll() read one frame a second and binned the other 3905 - and
+  // a crank dip bottoms out in 15-20 ms, so the event this product is for
+  // would simply never appear in the data.
+  // ⚠️ OUTSIDE THE isOnline() BLOCK. Sampler.begin() seeds the crank counter
+  // from flash BEFORE its own ADC gate, so a board booted without the analog
+  // PCB still reports the cranks it holds (crankCount is the app's only "is
+  // there anything to fetch" signal) - but only if it is called. Inside this
+  // block it was not, and that board reported 0. It refuses to start the
+  // task itself when the ADC is offline.
+  Sampler.begin();
 
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
 
@@ -447,7 +692,12 @@ void setup() {
    * ----------------------------------------------------------------------- */
   {
     CrankMeta m{};
-    if (Store.loadCrankMeta(0, &m)) evaluateCrankForSoh(m);
+    const bool haveCrank = Store.loadCrankMeta(0, &m);
+    // The Rin commissioning check BEFORE this crank is judged: a re-commission
+    // still pending at boot (saved by BLE, not yet by SocStore) clears the old
+    // baseline first and names this crank, the old battery's, as already taken.
+    refreshRinCommissioning(true, haveCrank ? m.seq : 0);
+    if (haveCrank) evaluateCrankForSoh(m);
     else LOG.field("SOH", "no crank on flash yet - measured at the next engine start");
     g_last_soh_seq = Store.highestCrankSeq();
   }
@@ -573,9 +823,73 @@ static void applyFlashHold() {
   Store.setFlashHold(store::flashHold(g_last_state, sinceLeft, inKey));
 }
 
+/**
+ * Publish the reading NVS held at boot, once the restore rule allows it
+ * (0.34.0, B5.2, OCV-12; src/OcvSnapshot.h). Called every pass, after the
+ * anchor block (so a reading taken this pass has already superseded it) and
+ * before the per-pass publish (which then ORs bit 5 from g_ocv_unanchored).
+ *
+ * ⚠️ A PUBLISH, NEVER AN ANCHOR (amendment C9). No est::ocvAnchorDecision, no
+ * setSoc, no restoreSoc: the counter's own state came back through
+ * socstore::applyTo alone, and an hours-old reading taken before the reboot
+ * must not move it. g_ocv_unanchored is set, so RawState byte 2 bit 5 says so.
+ *
+ * ⚠️ AND NOT THE REST. g_resting_since_ms, g_ocv (the windows) and
+ * g_last_ocv_method are this boot's rest and are not touched: a reboot ends
+ * the rest, and the next reading is a new rest's. C9 also asked for
+ * g_last_ocv_method to be set to the restored method; that is deliberately
+ * NOT done. The anchor block compares the LIVE windows' result with it, the
+ * restored reading never enters those windows, and the classifier returns
+ * Resting on its first quiet update - so a restored Extrapolated would have
+ * silenced this boot's own first 65-minute reading (published nor anchored)
+ * and a restored TrueRested its 12-hour one. Left at None, the first reading
+ * after a reboot is judged exactly as it was before 0.34.0 (B5.2 build notes).
+ *
+ * Deferred while the clock is not synced this boot; refused for an epoch
+ * before 2020 or after now, or one stamped on a boot whose clock was never
+ * synced; dropped if `soc clear` removed the snapshot since boot. Decided
+ * once, then never again this boot.
+ */
+static void pollOcvRestore() {
+  if (!g_ocv_snap_pending) return;
+  // A `soc clear` since boot removed the snapshot from NVS and from SocStore's
+  // copy: the copy taken at boot must not be published after it (B5.2 review).
+  if (socstore::ocvSnapshot(nullptr) != ocvsnap::Decode::Ok) {
+    g_ocv_snap_pending = false;
+    LOG("OCV: last reading from before the reboot - dropped: the snapshot was cleared");
+    return;
+  }
+  // A reading older than the commissioned install date belongs to the battery
+  // that was swapped out (a swap power-cycles the board): never republished
+  // under the new one (B5.2 review round 2; ocvsnap::predatesInstall).
+  if (ocvsnap::predatesInstall(g_ocv_snap.epoch, BLE.installedAt())) {
+    g_ocv_snap_pending = false;
+    LOG("OCV: last reading from before the reboot - dropped: it predates the commissioned install date",
+        BLE.installedAt());
+    return;
+  }
+  const ocvsnap::Restore r =
+      ocvsnap::restoreDecision(g_ocv_snap.epoch, g_ocv_snap.stampSynced, Store.epochNow(), clockTrusted());
+  if (r == ocvsnap::Restore::Defer) return;
+  g_ocv_snap_pending = false;
+  if (r == ocvsnap::Restore::Apply) {
+    g_ocv_unanchored = true;
+    live::RawState& rs = live::raw();
+    live::beginRawWrite(rs);   // one frame describes one reading, bit 5 included
+    ocvsnap::applyTo(g_ocv_snap, rs);
+    live::endRawWrite(rs);
+  }
+  LOG("OCV: last reading from before the reboot", g_ocv_snap.volts, "V epoch", g_ocv_snap.epoch, "-",
+      ocvsnap::restoreName(r), r == ocvsnap::Restore::Apply ? "(published, not anchored)" : "");
+}
+
 static void pollEstimators() {
   const uint32_t now = millis();
-  if (!g_last_estimate_ms) { g_last_estimate_ms = g_window_started_ms = now; return; }
+  if (!g_last_estimate_ms) {
+    g_last_estimate_ms = g_window_started_ms = now;
+    Sampler.chargeInterval(nullptr, nullptr, nullptr, nullptr);   // boot-time charge belongs to no pass
+    return;
+  }
   const float dt = (now - g_last_estimate_ms) / 1000.0f;
   if (dt < 0.05f) return;
 
@@ -608,9 +922,21 @@ static void pollEstimators() {
     // The log stamps whatever the estimator last knew. Anchored-or-not travels
     // with it, because an unanchored number must still be written as the
     // "not computed" sentinel rather than as a percentage - see Store::setSoc.
-    Store.setSoc(g_soc.soc(), g_soc.anchored());
+    // ⚠️ THE SAME PREDICATE AS est.socPct BELOW (0.34.0, O5): anchored AND a
+    // capacity. Anchored at capacity 0 the counter cannot move, and the log
+    // wrote that frozen number as a measurement while the wire said NaN.
+    Store.setSoc(g_soc.soc(), g_soc.anchored() && g_soc.capacityAh() > 0.0f);
 
+    const car::State prevSt = st;   // g_car.state() before this pass's reading
     st = g_car.update(a.volts, a.amps, dt);
+    // ⚠️ A LOG ROW AT EVERY PARKED LOAD TRANSITION (0.34.0, B5.2, OCV-11). With
+    // the engine off, Resting <-> ParkedActive/KeyOn asks Store for a row on
+    // this pass's Store.poll(), whatever the cadence - a 53 s wake no longer
+    // falls between two 60 s rows. One request per 10 s at most; an edge inside
+    // the 10 s is deferred to the end of it, not dropped. src/LogTrigger.h.
+    if (g_load_rows.step(prevSt, st, !g_car.engineOn(), now)) {
+      Store.requestRow();
+    }
     // ⚠️ THE CACHED TEMPERATURE, NOT readCelsius(). That call is a blocking I2C
     // transaction; at loop rate it would put ~50 bus transactions a second
     // alongside the sampler's SPI traffic to feed a value that moves over
@@ -643,7 +969,49 @@ static void pollEstimators() {
     // as Resting, which is exactly where it needs to be counted.
     g_soc.setQuiescent(st == car::State::Resting);
 
-    g_soc.sample(a.amps, g_temp_c, dt);
+    // ⚠️ THE FULL-RATE MEAN OVER THIS PASS, NOT a.amps (audit item 18). a.amps
+    // is one 256 us conversion; the sampler integrated every conversion since
+    // the last pass into its own accumulator. See soc::intervalAmps.
+    //
+    // ⚠️ AND ONLY WHAT THE CURRENT GUARD ACCEPTED (0.34.0, B4.7, SOC-2). The
+    // refused amp-seconds are never counted, and their time is not filled:
+    // soc::passCharge scales the pass's dt to the accepted fraction, and a pass
+    // with only refused current calls no sample() at all. The refusal is noted
+    // instead (minus the blanking after a start or re-init), and RawState byte 2
+    // bit 6 says so while more than 1 s has been refused since the anchor. The
+    // park accumulators and the trip sums are inside sample(), so they get the
+    // same filtered amps. The 10-18 ground test (+1,200 A for 21-24 s) added
+    // +11.9 points of charge that never flowed; it adds nothing now.
+    double passAs = 0.0, passSeconds = 0.0, refusedAs = 0.0, refusedS = 0.0;
+    Sampler.chargeInterval(&passAs, &passSeconds, &refusedAs, &refusedS);
+    double blankedAs = 0.0, blankedS = 0.0;
+    Sampler.lastBlanked(&blankedAs, &blankedS);
+    if (refusedS > 0.0) g_soc.noteRefused(refusedAs - blankedAs, refusedS - blankedS);
+    // SOC-5: the board's own draw is subtracted only once it is measured AND the
+    // P7 path test recorded that it bypasses the shunt (Calib selfCurrentSet,
+    // amendment C15). Otherwise 0, and the band carries it (app bands.ts).
+    g_soc.setSelfCurrent(Calib.selfCurrentSet() ? Calib.selfCurrentA() : 0.0f);
+    {
+      const float fs = iguard::fullScaleAmps(Calib.shuntOhms());
+      const bool fallbackOk = iguard::currentVerdict(a.volts, a.amps, fs) == iguard::IVerdict::Accept;
+      const soc::PassCharge pc = soc::passCharge(passAs, passSeconds, refusedS, a.amps, fallbackOk, dt);
+      if (pc.integrate) g_soc.sample(pc.amps, g_temp_c, pc.dt);
+    }
+
+    // REST_8H's engine clock (C16): ENGINE_RUNNING states or 5 A either way this
+    // pass (refused current included - more evidence can only make REST_8H
+    // rarer). Stamps move later by the clock residual; activity on an unsynced
+    // clock makes the reference unknown. Queued for NVS at each episode's end
+    // and every 10 min during one; the sampler latches the reference at a trigger.
+    {
+      const float allA = soc::intervalAmps(passAs + refusedAs, passSeconds + refusedS, a.amps);
+      const bool engine = (car::telemetryFlags(st) & car::kTfEngineRunning) != 0
+                          || fabsf(allA) >= crank::kEngineEvidenceAmps;
+      const uint32_t ep = crank::engineEvidenceEpoch(clockTrusted(), Store.epochNow());
+      g_engine.note(engine, ep, soc::clockAllowanceReadS(clk::secondsSinceSync()));
+      if (g_engine.dirty) { socstore::noteEngineEpoch(g_engine.persistValue()); g_engine.markQueued(ep); }
+      Sampler.setRestReference(g_engine.refForCrankNow(ep));
+    }
 
     // The CDR reports SOC every minute; the window close is what applies it.
     if (now - g_window_started_ms >= 60000u) {
@@ -656,6 +1024,7 @@ static void pollEstimators() {
   // - re-read every pass, finite reading or not, because a re-commission is a
   // configuration event rather than a measurement. See refreshCapacity().
   refreshCapacity();
+  refreshRinCommissioning();
 
   /* ---- anchor and learn, on a true rest --------------------------------- *
    * Resting is the only state where terminal voltage is open-circuit voltage,
@@ -686,8 +1055,9 @@ static void pollEstimators() {
 
     // ⚠️ FED EVERY PASS, WHICH IS WHAT MAKES THE WINDOW AVERAGES MEAN
     // ANYTHING. Each of the CDR's windows is twenty minutes; at this loop rate
-    // that is tens of thousands of samples, so the mean is not sensitive to
-    // the ADC being duty cycled or to the odd busy pass.
+    // that is tens of thousands of samples. Duty cycling is disabled
+    // (CarState.h dutyFor); a window can still be thin after a reboot or a
+    // busy loop, which is what kMinSamplesPerWindow refuses.
     g_ocv.add(restedMs, a.volts);
 
     const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts());
@@ -699,35 +1069,59 @@ static void pollEstimators() {
       // the board and the phone disagreed by 10-20 points from the SAME anchor
       // and nobody could tell method drift from coulomb drift. g_temp_c is the
       // temperature the voltage was read at - the same value rs.lastOcvTempC
-      // records - and socFromOcv treats NaN as 25 C, never as 0 C.
+      // records. ⚠️ socFromOcv treats NaN as 25 C, so on a NaN temperature this
+      // figure is for the console line only: the decision below refuses to
+      // anchor on it (0.34.0, decision D6 - never assume 25 C).
       const float socTrue = est::socFromOcv(ocv.volts, commissionedChemistry(), g_temp_c);
 
-      // ⚠️ LEARN BEFORE RE-ANCHORING - see the note below - but only once per
-      // rest. g_trip_open is the latch; without it every pass after 65 minutes
-      // would call learn() again against the same trip and drive the gains
-      // with the same evidence over and over.
+      // ⚠️ CLOSE THE TRIP BEFORE RE-ANCHORING, and only once per rest.
+      // g_trip_open is the latch; without it every pass after 65 minutes
+      // would close (or learn from) the same trip again.
+      // ⚠️ LEARNING IS OFF (soc::Tracker::kLearnEnabled, decision D8): one
+      // trip's evidence moves a gain by more than the seed's own uncertainty
+      // (Soc.h learn()). The window is closed without learning so the trip
+      // totals keep their meaning. Were learning re-enabled, it still never
+      // runs on an unmeasured temperature (no 25 C default).
       if (g_trip_open && g_soc.anchored()) {
-        const float tAvg = isfinite(g_last_rest_temp) ? g_last_rest_temp
-                         : (isfinite(g_temp_c) ? g_temp_c : 25.0f);
-        LOG("SOC: trip ended - counter", g_soc.soc(), "% vs OCV", socTrue,
-            "% (", ocv.volts, "V by",
-            ocvMethodName(ocv.method), "); learning");
-        g_soc.learn(socTrue, tAvg);
+        if (soc::Tracker::kLearnEnabled && isfinite(g_temp_c)) {
+          const float tAvg = isfinite(g_last_rest_temp) ? g_last_rest_temp : g_temp_c;
+          LOG("SOC: trip ended - counter", g_soc.soc(), "% vs OCV", socTrue,
+              "% (", ocv.volts, "V by",
+              ocvMethodName(ocv.method), "); learning");
+          g_soc.learn(socTrue, tAvg);
+          // An NVS write on loopTask: named in the crumbs so a watchdog death
+          // here reads SocStore, not Estimators (CrashReport.h).
+          crash::loopPhase(crash::LP_SocStore);
+          socstore::saveNow(g_soc, Store.epochNow());
+          crash::loopPhase(crash::LP_Estimators);
+        } else {
+          LOG("SOC: trip ended - counter", g_soc.soc(), "% vs OCV", socTrue,
+              "% (", ocv.volts, "V by", ocvMethodName(ocv.method), "); learning is off");
+          g_soc.closeTrip();
+        }
         g_trip_open = false;
-        // An NVS write on loopTask: named in the crumbs so a watchdog death
-        // here reads SocStore, not Estimators (CrashReport.h).
-        crash::loopPhase(crash::LP_SocStore);
-        socstore::saveNow(g_soc, Store.epochNow());
-        crash::loopPhase(crash::LP_Estimators);
       }
 
-      // ⚠️ RE-ANCHOR WHENEVER THE ANSWER IMPROVES, NOT ONCE PER REST. The
-      // extrapolation lands at 65 minutes and the direct reading supersedes it
-      // at 12 hours; taking only the first would throw away the better
-      // measurement, and taking every pass would re-anchor thousands of times
-      // on the same number.
+      // ⚠️ ONCE PER METHOD CHANGE, NOT ONCE PER PASS. The extrapolation lands
+      // at 65 minutes and the direct reading supersedes it at 12 hours; each
+      // is considered once, and g_last_ocv_method is set whatever the
+      // decision, so a refused reading is not retried every pass on the same
+      // number.
       if (ocv.method != g_last_ocv_method) {
-        g_soc.setSoc(socTrue);
+        // ⚠️ WHICH READINGS MAY MOVE THE COUNT (0.34.0, B2.6; src/OcvAnchor.h).
+        // Every reading is published below. It anchors only with a measured
+        // temperature, and a 65-minute result anchors only a counter that has no
+        // anchor yet: on 733a those read 17-186 mV high, and 5 of 9 ended at
+        // exactly 100 % (recounted from the log rows, app DATA_REVIEW).
+        const est::OcvAnchorDecision d = est::ocvAnchorDecision(ocv.method, ocv.volts, g_temp_c, g_soc.anchored());
+        if (d.anchor) {
+          // The epoch only when the clock is trustworthy: it is what the age is
+          // counted from after a reboot, and a guessed one makes a stale anchor
+          // look fresh. Moved earlier by the clock's residual (anchorStampNow).
+          // millis() gives the exact age within this boot.
+          g_soc.setSoc(socTrue, d.kind, millis(), clockTrustedToStamp() ? anchorStampNow() : 0u);
+        }
+        g_ocv_unanchored = !d.anchor;
         g_last_ocv_method = ocv.method;
         g_last_rest_temp = g_temp_c;
 
@@ -736,6 +1130,9 @@ static void pollEstimators() {
         // another core; V0/V1/V2 and the method describe ONE reading and a copy
         // landing between two of these stores pairs this rest's V0 with the
         // last one's V2. Live.h explains why the helpers, and never `seq++`.
+        // ⚠️ PUBLISHED WHETHER OR NOT IT ANCHORED. The reading is a measurement;
+        // only the anchor is refused. lastOcvTempC may be NaN, and is then the
+        // reason (kRawOcvUnanchored in byte 2 says it did not anchor).
         live::beginRawWrite(rs);
         rs.lastOcvVolts   = ocv.volts;
         rs.lastOcvTempC   = g_temp_c;
@@ -750,10 +1147,25 @@ static void pollEstimators() {
         // CDR's 0.3% into something measurable on this battery rather than
         // cited from a slide.
         rs.ocvExtrapolated = ocv.extrapolated;
+        // ⚠️ THE ANCHOR FIELDS GO IN THE SAME SECTION AS THE READING (B2.6
+        // review). The per-pass block below writes them too, but the LOG below
+        // can block on serial; a BLE copy taken in that gap would pair THIS
+        // reading with the LAST one's bit 5, kind and age. Written here, one
+        // frame always describes one reading. The per-pass writes stay.
+        rs.flags = (uint8_t)((rs.flags & ~live::kRawOcvUnanchored) | (d.anchor ? 0 : live::kRawOcvUnanchored));
+        rs.anchored      = g_soc.anchored() ? 1 : 0;
+        rs.anchorKind    = g_soc.wireKindBit();
+        rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());
         live::endRawWrite(rs);
+        // B5.2 (OCV-12): this reading is the one a reboot must not lose - queued
+        // for NVS exactly as published (SocStore writes it when the flash hold
+        // lifts) - and it supersedes any reading still waiting to be restored.
+        g_ocv_snap_pending = false;
+        socstore::noteOcvReading(ocvsnap::fromRaw(rs, !d.anchor, clockTrusted()));
 
         LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
-            ocvMethodName(ocv.method), "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ")");
+            ocvMethodName(ocv.method), "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ") -",
+            est::anchorReasonName(d.reason));
       }
     }
   } else {
@@ -779,6 +1191,9 @@ static void pollEstimators() {
     // stop the capture, exactly as before.
     if (!isDriveCapture(st)) Store.endRestCapture();
   }
+
+  // The reading from before the reboot, once the clock allows (B5.2, C9: never an anchor).
+  pollOcvRestore();
 
   // Publish what BLE reports. Written as whole words; see Live.h.
   live::Estimates& est = live::get();
@@ -812,6 +1227,13 @@ static void pollEstimators() {
     // Both bits stated explicitly: bit 1 is the parkRestAs semantics this
     // firmware uses (Live.h), bit 0 is whether a finite reading has been seen.
     rs.flags = live::kRawParkRestIsNet | (g_estimators_ran ? live::kRawEstimatorsRan : 0);
+    if (socstore::rinBaseline().jumped) rs.flags |= live::kRawRinJump;   // audit item 17
+    if (TempSense.stuck()) rs.flags |= live::kRawTempStuck;   // 0.33.0: why the temperature is null
+    if (g_ocv_unanchored) rs.flags |= live::kRawOcvUnanchored; // 0.34.0: lastOcv* did not anchor
+    if (g_soc.currentRefused()) rs.flags |= live::kRawCurrentRefused; // 0.34.0 (B4.7): > 1 s refused since the anchor
+    rs.guardRefusedAs = (float)g_soc.refusedAs();        // console only, not on the wire
+    rs.guardRefusedS  = (float)g_soc.refusedSeconds();
+    rs.selfCurrentA   = g_soc.selfCurrent();
     rs.tripChgAs = (float)g_soc.tripChargeAs();
     rs.tripDsgAs = (float)g_soc.tripDischargeAs();
     rs.parkAs           = (float)g_soc.parkAs();
@@ -828,6 +1250,13 @@ static void pollEstimators() {
     rs.ratedCca     = g_battery_cca > 0.0f ? g_battery_cca : NAN;
     rs.capacityAh   = capacityAhForWire();   // bytes 73-74: the Ah the counter divides by
     rs.anchored     = g_soc.anchored() ? 1 : 0;
+    // Byte 1 bits 1-7 (0.34.0, B2.6): the anchor's kind - 1 only for a 12-hour
+    // reading taken this boot, never a restored one (C8) - and its age code.
+    // Not short: rounded up, the millis() age latched past 155 h (Soc.h), and
+    // both clock ends widened by the residual (anchorAgeNow). packRawState
+    // sends 0x00 when unanchored whatever these hold.
+    rs.anchorKind    = g_soc.wireKindBit();
+    rs.anchorAgeCode = g_soc.wireAgeCode(millis(), anchorAgeNow(), clockTrusted());
     // Bytes 100-103: the heap's low-water mark since boot. The free heap in
     // DeviceInfo is the figure at the instant of the read, which a 32.9 KB
     // scratch allocation or a Bluedroid burst can move by tens of KB between
@@ -881,6 +1310,11 @@ static void pollEstimators() {
     if (Sampler.takeFinishedCrank(&m) && m.seq > g_last_soh_seq) {
       g_last_soh_seq = m.seq;
       evaluateCrankForSoh(m);
+      // C16: a crank's end is engine evidence (the sampler also keeps it for a
+      // re-crank before this pass sees it). Unsynced: 0, so the reference goes unknown.
+      const uint32_t ep = crank::engineEvidenceEpoch(clockTrusted(), Store.epochNow());
+      g_engine.note(true, ep, soc::clockAllowanceReadS(clk::secondsSinceSync()));
+      if (g_engine.dirty) { socstore::noteEngineEpoch(g_engine.persistValue()); g_engine.markQueued(ep); }
     }
   }
 
@@ -961,15 +1395,35 @@ void loop() {
    * through setVerbose(); the fault is raised either way.
    * ----------------------------------------------------------------------- */
   TempSense.setVerbose(Console.monitorEnabled());
+  // The stuck-reading detector's 30-minute rule counts engine-running time
+  // only (TempStuck.h). live::get().carState is what pollEstimators() wrote
+  // above, this pass.
+  TempSense.setEngineRunning(tempstuck::engineRunning(static_cast<car::State>(live::get().carState)));
   TempSense.poll();      // ~1 Hz sensor read + fault reporting; prints only when verbose
   {
     // The value poll() just fetched, not a second bus round trip. See
-    // TempSense::cachedCelsius. Kept at its last finite value rather than
-    // following a transient NaN: Soc.h's window averages count a NaN sample
-    // in the divisor, so one dropped I2C ping would bias a minute's
-    // temperature average toward zero.
-    const float t = TempSense.cachedCelsius();
-    if (isfinite(t)) g_temp_c = t;   // cached for the estimators, see pollEstimators
+    // TempSense::cachedCelsius. Kept at its last live value through a short
+    // run of failed reads: one dropped I2C read should not move the
+    // estimators' temperature.
+    //
+    // WARNING: BUT NOT FOR EVER, AND NOT THROUGH A STUCK SENSOR (0.33.0). This
+    // used to hold the last finite value with no limit, which kept a FROZEN
+    // value - board 441d644f733a's 19.625 C would have stayed the estimators'
+    // temperature through a 55 h drive-and-park cycle, whether the freeze
+    // showed as a stuck reading or (after the I2cRegs.h fix) as reads that
+    // fail every time. Stuck: NaN at once. Failing: NaN after 60 s.
+    // tempstuck::estimatorTemp (host-tested). What each estimator does with
+    // NaN (corrected 0.34.0 - this comment used to say all three "use 25 C"):
+    //   - the OCV anchor: REFUSED (est::ocvAnchorDecision); the reading is
+    //     still published and kRawOcvUnanchored says why it did not anchor;
+    //   - the Soc.h window: a NaN sample is left out of the temperature mean
+    //     AND its divisor (Window::tempN); only a minute with no finite
+    //     temperature at all closes at the 25 C capacity factor and gain band;
+    //   - learn(): off (kLearnEnabled), and gated on a finite temperature.
+    const float    t     = TempSense.cachedCelsius();
+    const uint32_t nowMs = millis();
+    if (isfinite(t)) g_temp_live_ms = nowMs;
+    g_temp_c = tempstuck::estimatorTemp(g_temp_c, t, TempSense.stuck(), nowMs - g_temp_live_ms);
   }
   // ⚠️ THE CURRENT ZERO'S TEMPERATURE CORRECTION, EVERY PASS, FROM THE CACHED
   // VALUE (W1-054, FW-06). This too lived under `mon`, and it is as

@@ -17,7 +17,7 @@
 namespace fwver {
 
 constexpr uint8_t kMajor = 0;
-constexpr uint8_t kMinor = 30;
+constexpr uint8_t kMinor = 34;
 constexpr uint8_t kPatch = 1;
 
 /** Compile date, so a flashed board can be told apart from its own source. */

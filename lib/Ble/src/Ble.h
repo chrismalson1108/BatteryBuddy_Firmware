@@ -51,6 +51,7 @@ class Ble {
    * ------------------------------------------------------------------------ */
   uint16_t ratedCca() const;
   uint16_t ratedAh() const;
+  uint32_t installedAt() const;   // epoch s; 0 = uncommissioned. The swap signal for rintrend::recommission
   uint8_t  chemistry() const;
   bool     commissioned() const;
   void printStatus() const;

@@ -13,6 +13,7 @@
 #include "CrankLayouts.h"
 #include "FsOps.h"
 #include "LogCodec.h"
+#include "LogTrigger.h"   // requestRow(): a row at a parked load transition (0.34.0, B5.2)
 #include "Clock.h"
 
 #include <LittleFS.h>
@@ -194,8 +195,18 @@ class SegRing {
     khi_[seg] = hi;
     kok_[seg] = true;
   }
-  /** Read segment `seg`'s `n` records from `f` (just past the header) into its bounds. */
-  void boundFromFile(uint32_t seg, File &f, uint32_t n);
+  /**
+   * Read segment `seg`'s `n` records from `f` (just past the header) into its bounds.
+   *
+   * ⚠️ NOINLINE, AND CALLED ONLY FOR A KEYED RING - IT IS A STACK QUESTION. Its
+   * 768-byte buffer, inlined, became part of load()'s frame (400 B -> 1200 B in
+   * 0.30.1), and load() also runs for the UNKEYED summary ring on the SAMPLER
+   * task's 4 KB stack: saveCrank -> appendMeta -> appendMany's "not the size
+   * the ring expects" branch. That is the crank-save path, already the deepest
+   * point on that task. Kept out of line, the buffer exists only while the log
+   * ring - loop task only - is being read.
+   */
+  __attribute__((noinline)) void boundFromFile(uint32_t seg, File &f, uint32_t n);
 
   const char *dir_;
   uint32_t magic_;
@@ -216,6 +227,7 @@ void SegRing::boundFromFile(uint32_t seg, File &f, uint32_t n) {
   // a handful of sequential reads per segment, once per boot.
   uint8_t buf[768];
   const uint32_t per = (uint32_t)sizeof(buf) / g_.recBytes;
+  if (!per) return;   // a record larger than the buffer: unknown, never a loop that cannot advance
   bool fresh = true;
   for (uint32_t done = 0; done < n;) {
     const uint32_t take = (n - done < per) ? n - done : per;
@@ -246,14 +258,15 @@ void SegRing::load() {
     const size_t sz = f.size();
     const bool hdr = f.read((uint8_t *)&h, sizeof(h)) == sizeof(h);
     const uint32_t n = hdr && sz >= sizeof(h) ? (uint32_t)((sz - sizeof(h)) / g_.recBytes) : 0;
+    // Ours: our magic, and where its own header says it belongs. Decided once,
+    // so the bounds and the ring can never disagree about which files count.
     const bool mine = hdr && h.magic == magic_ && sz >= sizeof(h) && h.base % g_.perSeg == 0
                       && flash::segOf(g_, h.base) == i && n <= g_.perSeg;
-    // The keys of its records, read now while the file is open (keyed rings only).
-    if (mine) boundFromFile(i, f, n);
+    // The keys of its records, read now while the file is open - keyed rings only
+    // (see boundFromFile: the summary ring never pays for the buffer).
+    if (mine && keyOff_ >= 0) boundFromFile(i, f, n);
     f.close();
-    if (!hdr || h.magic != magic_ || sz < sizeof(h)) continue;
-    // A segment that is not where its own header says it belongs is not ours.
-    if (h.base % g_.perSeg != 0 || flash::segOf(g_, h.base) != i || n > g_.perSeg) continue;
+    if (!mine) continue;
     // ⚠️ A PART-RECORD TAIL IS CUT OFF HERE, OR THE RING WEDGES. Appends check
     // that the file is exactly the size total_ implies; a tail that is not a
     // whole record would fail that check on every append, for ever. Our own
@@ -384,6 +397,7 @@ void SegRing::truncateTo(uint32_t t) {
   load();
 }
 
+static_assert(sizeof(LogSample) <= 768, "boundFromFile reads whole log rows into a 768-byte buffer");
 SegRing g_log(kLogDir, kLogSegMagic, flash::kLogGeom, (int)offsetof(LogSample, epoch_s));
 SegRing g_meta(kMetaDir, kMetaSegMagic, flash::kMetaGeom);
 
@@ -438,6 +452,7 @@ bool StoreClass::begin() {
   g_log.load();
   scanSlots();
   held_.reset();
+  row_requested_ = false;
 
   // ⚠️ THE CLOCK FLOOR IS clk::begin()'s, NOT STORE'S. Store used to restore
   // its own "last_epoch" into a RAM member here; clk::begin reads that legacy
@@ -1197,6 +1212,26 @@ void StoreClass::poll() {
   if (!mounted_ || log_interval_s_ == 0) return;
   const uint32_t now = millis();
 
+  // ⚠️ A REQUESTED ROW (0.34.0, B5.2): main.cpp asks for one at every parked
+  // load transition (src/LogTrigger.h), so a wake shorter than the cadence is
+  // never lost between two rows. Written REGARDLESS OF log_interval_s_ but
+  // through the same two gates as every row: while the flash is held it goes to
+  // the RAM queue, and while rows are still queued it goes BEHIND them (one
+  // write per pass, oldest first, the order intact). Never in the same epoch
+  // second as the row before it - the cloud keeps one row per second - so it
+  // waits up to 1 s for that. It restarts the cadence: the next periodic row
+  // is a full interval later, not a second later.
+  if (logtrigger::requestedRowDue(row_requested_, first_row_written_, now - last_log_ms_)) {
+    row_requested_ = false;
+    LogSample s{};
+    if (buildRow(&s)) {
+      first_row_written_ = true;
+      last_log_ms_ = now;
+      if (!flash_hold_ && !held_.count) { writeRow(s); return; }
+      held_.push(s);
+    }
+  }
+
   // WARNING: ONE ROW AT THE FIRST POLL OF EVERY BOOT, UNCONDITIONALLY.
   // A REBOOT LOOP USED TO ERASE ITS OWN EVIDENCE. log_interval_s_ initialises
   // to 60 and last_log_ms_ to 0, and the 10 s drive interval is set only once
@@ -1247,7 +1282,9 @@ void StoreClass::setFlashHold(bool held) {
 bool StoreClass::buildRow(LogSample *out) const {
   const Aggregates a = Sampler.snapshot();
   if (!isfinite(a.volts)) return false;
-  const float t = TempSense.readCelsius();
+  // The one published value (0.34.0): poll()'s median, NaN on a failed read,
+  // while stuck, or while the window cannot say - never a fresh bus read here.
+  const float t = TempSense.cachedCelsius();
 
   LogSample &s = *out;
   s.epoch_s = epochNow();
@@ -1287,7 +1324,10 @@ void StoreClass::syncClock(uint32_t nowEpoch) {
 // How fast to log while the OCV windows are open, and for how long. 10 s over
 // 70 minutes is 420 rows - enough to plot the recovery and to re-derive V0, V1
 // and V2 from the raw data rather than trusting the board's arithmetic.
-constexpr uint16_t kRestLogIntervalS = 10;
+// The same number rate-limits the load-transition rows (LogTrigger.h), so it lives there.
+constexpr uint16_t kRestLogIntervalS = logtrigger::kRestLogIntervalS;
+
+void StoreClass::requestRow() { row_requested_ = true; }
 
 void StoreClass::setSoc(float pct, bool anchored) {
   soc_pct_      = pct;

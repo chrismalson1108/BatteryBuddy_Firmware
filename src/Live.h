@@ -45,6 +45,45 @@ constexpr uint8_t kRawParkRestIsNet = 0x02;   // parkRestAs is a signed net inte
 // 0.30.0: RawState bytes 75, 93-95 and 121 carry the board's storage health
 // (Store::health). Clear = older firmware, or Store not mounted - the app shows nothing.
 constexpr uint8_t kRawStoreHealth   = 0x04;
+// 0.31.0 (audit item 17): the most recent crank that passed the SOH gate read a
+// temperature-normalised R25 more than rintrend::kJumpPct ABOVE the board's
+// persisted Rin baseline - a sharp internal-resistance rise, the early sign of
+// a failing cell or connection. Latched until the next gated crank, persisted
+// across reboots (SocStore). Clear = no jump, or firmware before 0.31. The
+// size of the step is on the console only: RawState has no spare byte left.
+constexpr uint8_t kRawRinJump       = 0x08;
+// 0.33.0: the board's temperature sensor is held STUCK (src/TempStuck.h) - its
+// raw reading has not moved one LSB for 30 min of engine running or 3 h at any
+// time, so every temperature is withheld (telemetry and log rows carry the
+// INT16_MIN "no reading" value, crank records go out without TEMP_VALID) until
+// it moves. This bit is WHY the temperature is null; without it the app cannot
+// tell a frozen sensor from a disconnected one. Clear = live, or firmware
+// before 0.33. A spare bit: no byte moves, an older app ignores it, and the
+// app's contract.ts RawFlag must add TEMP_STUCK: 1 << 4 to read it.
+constexpr uint8_t kRawTempStuck     = 0x10;
+// 0.34.0 (B2.6, plan 4.1): the reading in lastOcv* did NOT re-anchor the coulomb
+// counter - its temperature was not measured (NaN: stuck, failed, absent), or it
+// was a 65-minute result while the counter already had an anchor
+// (est::ocvAnchorDecision, src/OcvAnchor.h). The reading is still published;
+// this bit says the percentage did not move to it. Set with the reading and
+// held until the next one replaces it. After a reboot lastOcv* is empty until
+// the last reading is RESTORED from NVS (B5.2, src/OcvSnapshot.h, once the app
+// has synced the clock), and a restored reading ALWAYS carries this bit
+// (amendment C9: it did not anchor this boot's counter, whatever it did
+// before). Clear = the reading anchored this boot, or firmware before 0.34.
+// The app's contract.ts RawFlag.OCV_UNANCHORED = 1 << 5 reads it (B1.4).
+constexpr uint8_t kRawOcvUnanchored = 0x20;
+// 0.34.0 (B4.7, plan 4.1): the current plausibility guard (src/CurrentGuard.h)
+// has refused more than 1 s of current since the last anchor - a rail, a
+// negative rail with no voltage collapse, or a charge the battery could not
+// accept - so the count since that anchor has holes in it (none of it was
+// integrated, and its time was not filled). The blanked conversions after a
+// start do not count. Persisted with the anchor (SocStore key refs), cleared by
+// the next anchor. Clear = no refusal, or firmware before 0.34. The app's
+// contract.ts RawFlag.CURRENT_REFUSED = 1 << 6 reads it (B1.4).
+constexpr uint8_t kRawCurrentRefused = 0x40;
+// Bit 7 is the last free bit: the next flag after that needs a RawState frame
+// growth, app first.
 
 /* ------------------------------------------------------------------ *
  * The RAW inputs those estimates were computed from.
@@ -136,7 +175,19 @@ struct RawState {
   float    ocvV0 = NAN, ocvV1 = NAN, ocvV2 = NAN;
   /** The extrapolation, kept even after a 12-hour reading supersedes it. */
   float    ocvExtrapolated = NAN;
+  /**
+   * Byte 1 on the wire, with the two fields below (0.34.0, B2.6):
+   *   anchored | anchorKind << 1 | anchorAgeCode << 2
+   * packRawState writes 0x00 EXACTLY when anchored is 0, whatever the other
+   * two hold (C8): every app before 0.34 reads the whole byte as a bool
+   * (codec.ts `byte !== 0`), so a non-zero byte with bit 0 clear would read as
+   * anchored there.
+   */
   uint8_t  anchored = 0;
+  /** 1 = a TrueRested (12 h) anchor taken this boot; 0 = 65-minute or restored (C8). */
+  uint8_t  anchorKind = 0;
+  /** soc::anchorAgeCode: 1-31 h, then 4 h steps to 155 h (62), 63 = older or unknown. */
+  uint8_t  anchorAgeCode = 0;
   /**
    * The board's OWN rest timer, and whether it is running.
    *
@@ -153,6 +204,16 @@ struct RawState {
    */
   uint8_t  resting = 0;
   uint32_t restedS = 0;
+  /**
+   * NOT ON THE WIRE (0.34.0, B4.7) - for the console's `soc` only, which reads
+   * RawState through snapshotRaw(): the guard's refusals since the anchor
+   * (amp-seconds, non-blanked seconds) and the self-current the counter
+   * subtracts (0 = none: not measured, or not shown to bypass the shunt, C15).
+   * packRawState never reads them.
+   */
+  float    guardRefusedAs = 0.0f;
+  float    guardRefusedS  = 0.0f;
+  float    selfCurrentA   = 0.0f;
   /**
    * The seqlock. NOT ON THE WIRE. Odd while the loop task is inside a publish
    * block, even otherwise; advances by two per completed write.

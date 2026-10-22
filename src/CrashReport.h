@@ -123,7 +123,7 @@ enum SamplerPhase : uint8_t {
   SP_Sample      = 3,    // AdcSense.sampleNoWait (SPI frame)
   SP_Accumulate  = 4,    // the per-conversion arithmetic and the crank state machine
   SP_FinishCrank = 5,    // finishCrank entered
-  SP_CrankTemp   = 6,    //   TempSense.readCelsius inside it (blocking I2C)
+  SP_CrankTemp   = 6,    //   the crank temperature (blocking I2C before 0.34.0; the cached median since)
   SP_SaveCrank   = 7,    //   Store.saveCrank inside it (32.9 KB to LittleFS)
 };
 constexpr int kSamplerPhaseCount = 8;

@@ -29,11 +29,28 @@
 //     and never while Store.flashHeld() (a crank is plausible); the first
 //     pass after the hold releases makes the save it skipped
 //   - immediate: after learn(), because a learned gain is expensive to
-//     re-acquire and rare enough that the write costs nothing
+//     re-acquire and rare enough that the write costs nothing (learn() is off
+//     since 0.34.0 - Tracker::kLearnEnabled - so today this never happens)
+//   - a NEW ANCHOR (0.34.0) also makes the next periodic save due even when the
+//     percentage did not move 0.1 %, so the anchor's kind and epoch (anc_k,
+//     anc_ep) reach NVS within kSaveIntervalMs; so does MORE REFUSED TIME
+//     (B4.7, key refs), which a refusal at rest adds without moving the SOC
+//   - at once (still not while flashHeld()): the pass on which the guard's
+//     refusals first set CURRENT_REFUSED (Tracker::currentRefused()), at most
+//     once per anchor; a failed save is retried at most every kRefusedRetryMs
+//   - the last OCV reading (0.34.0, B5.2, key ocvsnap): once per published
+//     reading (a few a day), queued and written when the flash hold lifts
+//
+// ⚠️ TRIP TOTALS ARE SAVED BUT NOT RESTORED, ON PURPOSE (decision D33). A
+// reboot loses up to kSaveIntervalMs of integration, so a restored trip would
+// be a confident wrong number; the trip restarts at the next crank instead.
+// tripChg/tripDsg stay in the snapshot for the console only.
 
 #pragma once
 #include <stdint.h>
 #include "Soc.h"
+#include "RinTrend.h"
+#include "OcvSnapshot.h"   // the last OCV reading across a reboot (0.34.0, B5.2)
 
 namespace socstore {
 
@@ -52,12 +69,59 @@ namespace socstore {
 struct Snapshot {
   float    soc = 0.0f;
   bool     anchored = false;
+  /**
+   * The anchor's kind and wall-clock time (0.34.0, keys anc_k / anc_ep). A
+   * snapshot saved by 0.33 or earlier has neither: kind None, epoch 0, so it
+   * restores with its age unknown (code 63). Used for the console and the age
+   * code ONLY - a restored anchor goes out as kind 0 whatever this says (C8).
+   */
+  uint8_t  anchorKind = 0;     // soc::AnchorKind
+  uint32_t anchorEpoch = 0;
   soc::Gains gains{};
+  /** The gains-blob version NVS held at boot: 1 = no gver key (0.33 and before). */
+  uint8_t  gainsVersion = 0;
+  /** True when this boot reset version-1 gains to the seeds (and backed them up). */
+  bool     gainsReset = false;
   double   tripChg = 0.0;
   double   tripDsg = 0.0;
   uint32_t savedAtEpoch = 0;
   uint32_t reboots = 0;        // how many times this board has come up
+  /** 0.34.0 (B4.7), key refs: the current guard's refusals since the anchor (As, non-blanked s). */
+  double   refusedAs = 0.0;
+  double   refusedS = 0.0;
+  /** 0.34.0 (B4.7), key eng_ep: when the engine last ran, as saved (0 = no key, 0xFFFFFFFF = unknown). Not part of the magic. */
+  uint32_t engineEpoch = 0;
 };
+
+/* ---- the gains-blob version (0.34.0, decision D8, plan SOC-4) ------------ *
+ * Version 1 is every blob written before 0.34.0 (no "gver" key): gains that
+ * learn() moved on 65-minute anchors that read high - on 733a chg[3] went
+ * 0.880 -> 0.848, an artefact. Version 2 is written by 0.34.0, which no longer
+ * learns. Loading a version below 2 puts the seeds back, writes them, and
+ * KEEPS the discarded values: they are copied to NVS key "gains_v1" (chg[4]
+ * then dsg[4], 32 bytes) before anything is overwritten, only if that key is
+ * empty, so a power cut part-way can never replace the backup with seeds
+ * (amendment C28: never delete data). The console's `soc` prints it.
+ *
+ * ⚠️ IF THE gains_v1 WRITE FAILS, NOTHING IS MIGRATED THIS BOOT: the v1 gains
+ * stay in use, and no save writes chg, dsg or gver until a boot has backed
+ * them up - so the next boot sees the same v1 blob and retries. (saveNow()
+ * used to write gver = 2 regardless, which would have labelled the un-backed-
+ * up v1 gains v2 for ever.) The console's `soc` says "v1 KEPT" meanwhile.
+ * ------------------------------------------------------------------------- */
+constexpr uint8_t kGainsVersion = 2;
+
+/** The gains a stored blob of `storedVersion` loads as: kept from v2, the seeds below it. */
+struct GainsLoad {
+  soc::Gains gains;
+  bool reset;
+};
+inline GainsLoad migrateGains(uint8_t storedVersion, const soc::Gains &stored) {
+  GainsLoad r;
+  r.reset = storedVersion < kGainsVersion;
+  r.gains = r.reset ? soc::Gains{} : stored;
+  return r;
+}
 
 /** Opens NVS and loads whatever is there. Safe to call before the clock is set. */
 void begin();
@@ -102,6 +166,10 @@ int32_t restoredAgeSeconds(uint32_t nowEpoch);
  * the SOC is restored as UNANCHORED - the gains are still taken, because those
  * are properties of the battery rather than of the moment, and re-learning
  * them costs cycles.
+ *
+ * ⚠️ AN ANCHOR IT DOES RESTORE IS REPORTED AS RESTORED (C8): Tracker::
+ * restoreSoc, so RawState byte 1 bit 1 is 0 even when anc_k says TrueRested.
+ * anc_ep gives the age once the clock is synced; until then the age is 63.
  */
 bool applyTo(soc::Tracker &t, uint32_t nowEpoch);
 
@@ -111,13 +179,68 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch);
 /** Write immediately - after learn(), and before a deliberate reboot. */
 bool saveNow(const soc::Tracker &t, uint32_t nowEpoch);
 
-/** Forget everything. `cal reset`-style, for the bench. */
+/**
+ * The internal-resistance trend baseline (RinTrend.h, audit item 17), restored
+ * at begin(). r25 NaN when there is none - a virgin board, or one cleared.
+ */
+const rintrend::Baseline& rinBaseline();
+
+/**
+ * Queue the baseline for NVS. ⚠️ QUEUED, NOT WRITTEN: this is called from the
+ * crank evaluation, seconds after the starter let go and with a re-crank
+ * plausible, so the write waits in poll() for Store.flashHeld() to release -
+ * the same hold the SOC save honours. Six small keys, once per gated crank
+ * and twice per re-commission (the clear, then the date adopted on the next
+ * pass): nothing against the wear budget above.
+ */
+void noteRinBaseline(const rintrend::Baseline &b);
+
+/**
+ * When the engine last ran (crank::EngineClock, B4.7 REST_8H), for the next boot. ⚠️ QUEUED, NOT
+ * WRITTEN, like the Rin baseline: poll() writes it once Store.flashHeld() releases. main.cpp queues it at
+ * the end of each engine episode and at most every 10 minutes during one (crank::kPersistEveryS), so a
+ * reboot loses at most that much - and EngineClock::restore moves the saved value later by that lag.
+ * crank::kEngineUnknown (0xFFFFFFFF) = unknown (activity seen on an unsynced clock).
+ */
+void noteEngineEpoch(uint32_t epoch);
+/** The eng_ep NVS held at boot (0 = no key, crank::kEngineUnknown = recorded as unknown). */
+uint32_t engineEpoch();
+
+/**
+ * The last OCV reading, across a reboot (0.34.0, B5.2, OCV-12; src/OcvSnapshot.h).
+ * NVS key "ocvsnap", one 44-byte blob with its own magic, version and CRC -
+ * independent of the SOC snapshot's magic, like eng_ep: a reading is a
+ * measurement, whatever became of the counter.
+ *
+ * ocvSnapshot(): what NVS held at boot, decoded; anything but Ok leaves *out
+ * alone. main.cpp decides whether and when to publish it (restoreDecision) and
+ * never anchors from it (C9).
+ *
+ * noteOcvReading(): ⚠️ QUEUED, NOT WRITTEN, like the Rin baseline and eng_ep -
+ * poll() writes it once Store.flashHeld() releases, retried at most once a
+ * minute. main.cpp queues every reading it publishes (each method change: the
+ * 65-minute result, then the 12-hour one), a few writes a day. A newer reading
+ * queued before the write lands replaces the older one; only the newest is kept.
+ */
+ocvsnap::Decode ocvSnapshot(ocvsnap::Snapshot *out);
+void noteOcvReading(const ocvsnap::Snapshot &s);
+
+/**
+ * Forget everything. `cal reset`-style, for the bench.
+ *
+ * Except NVS gains_v1 (C28), which is put back. While the v1 gains are not yet
+ * backed up (the boot's gains_v1 write failed), clear() first makes that copy,
+ * and returns false having cleared NOTHING if it cannot: chg/dsg are then the
+ * only copy of the learned values.
+ */
 bool clear();
 
 void printStatus(uint32_t nowEpoch);
 
 // Ten minutes: see the wear budget above.
 constexpr uint32_t kSaveIntervalMs = 600000u;
+// The CURRENT_REFUSED edge save above: at most one attempt a minute while it keeps failing.
+constexpr uint32_t kRefusedRetryMs = 60000u;
 
 // Below this, a restored SOC is close enough to carry on from. Twelve hours is
 // chosen against the parasitic draw this product measures: at the 50 mA a

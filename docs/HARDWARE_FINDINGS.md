@@ -61,7 +61,10 @@ firmware's default is `kDefaultShuntOhms = 0.000100f` in `src/Calib.h`, chosen
 Check it against a clamp meter with a known steady load before believing any
 current. Every amp and amp-hour figure carries this uncertainty, **and** the
 uncertainty of the amplifier offset, until `zero` has been run with the vehicle
-cable off the busbar (the current channel has never been zeroed on hardware).
+cable off the busbar. The bench board was documented as zeroed on 2026-10-01;
+Luke's installed board remains unverified. Use the safe physical isolation
+and verification procedure in [the field checklist](DATA_REVIEW_2026-10-07.md);
+engine-off is not zero current, and zero does not verify the shunt gain.
 
 ## 3. The analog front end is sound
 

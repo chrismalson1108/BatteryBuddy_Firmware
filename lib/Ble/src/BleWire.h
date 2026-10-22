@@ -36,6 +36,7 @@
 #include "../../../src/CrankRecord.h"   // CrankMeta, kCflag*
 #include "../../../src/Live.h"          // live::RawState
 #include "../../../src/CarState.h"      // car::State, car::telemetryFlags
+#include "../../../src/CalibPolicy.h"   // calpol::itcWire, Config bytes 36-37 (0.34.0)
 
 namespace wire {
 
@@ -51,6 +52,9 @@ constexpr uint8_t  CONTRACT_VERSION = 2;
 // and a duration and nothing about the shape of the event. 64 bytes carries
 // them; bytes 40-41 keep the time axis they already had.
 constexpr size_t   SIZE_CRANK_RECORD = 64;
+// CrankRecord bytes 28-31 (r_int, micro-ohms): "not measured". Never 0 - see
+// packCrank. The app (codec.ts decodeCrankEvent) must read it as "no value".
+constexpr uint32_t kRintNotMeasured  = 0xFFFFFFFFu;
 constexpr uint16_t SIZE_DEVICE_INFO  = 32;
 constexpr uint16_t SIZE_TELEMETRY    = 28;
 constexpr uint16_t SIZE_CONFIG       = 40;
@@ -141,6 +145,11 @@ inline void seal(uint8_t *b, size_t len) {
 
 // Saturating conversion to the contract's micro-units. A NaN reading must not
 // become a large negative integer that the app renders as a real measurement.
+// It becomes 0 here, which is only safe on the fields where 0 is not a
+// believable reading of their own (a 0 V rest, a 0 V trough). Where 0 IS a
+// believable reading, the field carries a reserved "not measured" value
+// instead - INT32_MIN on the v2 tail, kRintNotMeasured on r_int - the same way
+// t_recover_ms / t_catch_ms = 0 means "never happened".
 inline int32_t micros_of(float v) {
   if (!isfinite(v)) return 0;
   const double u = (double)v * 1e6;
@@ -153,6 +162,15 @@ inline int32_t micros_of(float v) {
   // correctness win and it makes the firmware/app round-trip test exact
   // instead of approximately right.
   return (int32_t)llround(u);
+}
+
+// r_int (ohms) to CrankRecord bytes 28-31 (micro-ohms, unsigned). Non-finite
+// or <= 0 is kRintNotMeasured; a finite value never reaches it.
+inline uint32_t rint_micros(float r) {
+  if (!isfinite(r) || r <= 0.0f) return kRintNotMeasured;
+  const double u = (double)r * 1e6;
+  if (u >= (double)(kRintNotMeasured - 1u)) return kRintNotMeasured - 1u;
+  return (uint32_t)llround(u);
 }
 
 // ---------------------------------------------------------------------------
@@ -178,7 +196,17 @@ inline void packCrank(const CrankMeta &c, uint8_t *b) {
   put_u32(b, 24, c.duration_ms);
   // Same rounding as micros_of, for the same reason - this one is the headline
   // measurement, so a systematic downward bias is the worst place for it.
-  put_u32(b, 28, isfinite(c.r_int) ? (uint32_t)llround((double)c.r_int * 1e6) : 0);
+  // ⚠️ A NaN r_int IS 0xFFFFFFFF (kRintNotMeasured), NOT 0. dipResistance()
+  // returns NaN when the dip has no usable dI or dV - e.g. the current amp
+  // clipped at the 1200 A rail on both samples (kCflagCurrentClipped). This
+  // packed 0, and 0 ohms reached the app and Supabase as a real-looking
+  // measurement of a battery that cannot have one (device 441d644f733a, crank
+  // seq 80). 4294.97 ohms is not a value any 12 V battery can produce, and a
+  // finite value is clamped below the sentinel so it cannot collide with one:
+  // <= 0 is not a resistance (and a cast of -1 would BE 0xFFFFFFFF), and
+  // anything past the field's range saturates at 0xFFFFFFFE instead of wrapping
+  // to a small plausible number.
+  put_u32(b, 28, rint_micros(c.r_int));
   put_u16(b, 32, c.cca_est);
   put_i16(b, 34, (c.flags & kCflagTempValid) ? (int16_t)lroundf(c.temp_c * 100.0f) : 0);
   put_u16(b, 36, c.sample_count);
@@ -372,11 +400,19 @@ struct ConfigInputs {
   uint8_t  reinits;                     // AdcSense.reinits(), already saturating
   uint32_t crcBad;                      // AdcSense.crcBadCount(); saturates to u16 here
   int32_t  zeroCounts;                  // Calib.currentZeroCounts(); clamps to i16 here
+  // Calibration provenance (0.34.0, B3.6; allocation 4.1). Ble.cpp sets
+  // itcReported on every 0.34 board; false packs the 0.28-0.33 shape exactly
+  // (bytes 36-37 zero, byte 28 bits 3-5 and byte 30 bit 2 clear), which is
+  // what keeps every existing golden byte-identical.
+  bool     itcReported;
+  float    itcCountsPerC;               // Calib.currentTcCountsPerC(); 0 = no correction
+  bool     shuntVerified, zeroForced, selfCurrentSet;
 };
 
 /**
  * Byte 29: the temperature the current zero was taken at, as a signed byte.
- * The offset drifts ~5 mA per degree C, so how far the board is from its zero
+ * The offset drifts with temperature - datasheet ~5 mA/degC; measured
+ * 9.4-11.0 mA/degC on the two boards - so how far the board is from its zero
  * temperature bounds how much a parasitic reading can be trusted.
  *
  * ⚠️ NaN -> 0x80 (-128), THE SENTINEL THE APP ALREADY DECODES AS "UNKNOWN".
@@ -408,9 +444,17 @@ inline void packConfig(const ConfigInputs &in, uint8_t *b) {
   // plausible readings, which is the worst kind of wrong. Byte 28 is the flag
   // set the app gates commissioning on; bytes 24-27 say when.
   put_u32(b, 24, in.calibratedAt);
+  // Bits 3-5 (0.34.0, B3.6): SHUNT_VERIFIED (`cal shunt --ref`), ZERO_FORCED
+  // (the zero rests on `zero force`: past the offset band, or - B5.2 - stored
+  // unstamped with no usable board temperature), SELF_CURRENT_SET (a measured self-current whose path test confirmed it
+  // bypasses the shunt, C15). Meaningful only with byte 30 bit 2.
+  const bool p = in.itcReported;
   put_u8 (b, 28, (uint8_t)((in.voltsCalibrated ? 0x01 : 0)
                          | (in.hasZero         ? 0x02 : 0)
-                         | (in.complete        ? 0x04 : 0)));
+                         | (in.complete        ? 0x04 : 0)
+                         | (p && in.shuntVerified  ? 0x08 : 0)
+                         | (p && in.zeroForced     ? 0x10 : 0)
+                         | (p && in.selfCurrentSet ? 0x20 : 0)));
   put_u8 (b, 29, configZeroTempByte(in.zeroTempC));
   // ---- bytes 30-37, zero on every firmware before 0.28 (FW-08) --------------
   // ⚠️ BIT 7 OF BYTE 30 SAYS "THESE BYTES MEAN SOMETHING". A 0.22-0.27 board
@@ -420,7 +464,11 @@ inline void packConfig(const ConfigInputs &in, uint8_t *b) {
   // Whether frame-CRC enforcement is armed, and how many frames failed it, is
   // the difference between a CRC-verified reading and an unverified one, and
   // until now it lived on a serial console nobody was watching (W1-056).
-  put_u8 (b, 30, (uint8_t)(0x80 | (in.adcCrcProven ? 0x01 : 0) | (in.adcCrcEnforced ? 0x02 : 0)));
+  // Bit 2 (0.34.0, B3.6), ITC_REPORTED: bytes 36-37 and byte 28 bits 3-5 mean
+  // something. Set by every 0.34 board, so an app reads "itc 0" from a board
+  // that said so, never from one that sent nothing.
+  put_u8 (b, 30, (uint8_t)(0x80 | (in.adcCrcProven ? 0x01 : 0) | (in.adcCrcEnforced ? 0x02 : 0)
+                               | (p ? 0x04 : 0)));
   put_u8 (b, 31, in.reinits);
   put_u16(b, 32, (uint16_t)(in.crcBad > 0xFFFFu ? 0xFFFFu : in.crcBad));
   // The zero in ADC counts, clamped: the worst-case offset is about +/-2000
@@ -428,7 +476,11 @@ inline void packConfig(const ConfigInputs &in, uint8_t *b) {
   // reading real current, not offset - and Calib refuses such a zero anyway.
   const int32_t zc = in.zeroCounts > 32767 ? 32767 : (in.zeroCounts < -32768 ? -32768 : in.zeroCounts);
   put_i16(b, 34, (int16_t)zc);
-  // 36-37 stay 0.
+  // 36-37 (0.34.0, B3.6): the current-offset tempco, int16 in 0.1 count/degC
+  // (calpol::itcWire: round(itc x 10), clamped). The measured itc is about 77
+  // counts/degC (11.0 mA/degC / 143.05 uA per count); Calib bounds it to
+  // +/-1000, inside the int16's +/-3276.7. THE LAST CONFIG SPARE BYTES.
+  put_i16(b, 36, p ? calpol::itcWire(in.itcCountsPerC) : (int16_t)0);
   seal(b, SIZE_CONFIG);
 }
 
@@ -477,10 +529,24 @@ inline void packStatus(const StatusInputs &in, uint8_t *b) {
 //  only meaningful together, and a packer reading the live struct could pair
 //  the previous park's amp-seconds with the new park's seconds (W2-016).
 // ---------------------------------------------------------------------------
+/**
+ * RawState byte 1 (0.34.0, B2.6, plan 4.1): anchored | kind << 1 | ageCode << 2.
+ *
+ * ⚠️ 0x00 EXACTLY WHEN UNANCHORED (C8). Firmware before 0.34 wrote the bool
+ * into the whole byte and every app before 0.34 reads `byte !== 0` as
+ * anchored, so kind or age bits left over from an old anchor must never reach
+ * the wire with bit 0 clear. With bit 0 set an older app still reads
+ * "anchored" correctly; a 0.34 app reads bit 0, the kind and the age.
+ */
+inline uint8_t rawStateAnchorByte(const live::RawState &r) {
+  if (!r.anchored) return 0;
+  return (uint8_t)(0x01u | ((r.anchorKind & 0x01u) << 1) | ((r.anchorAgeCode & 0x3Fu) << 2));
+}
+
 inline void packRawState(const live::RawState &r, uint8_t *b) {
   memset(b, 0, SIZE_RAW_STATE);
   put_u8 (b, 0, 1);                 // packet version
-  put_u8 (b, 1, r.anchored);
+  put_u8 (b, 1, rawStateAnchorByte(r));
   // Bytes 2 and 3 were padding on 0.21-0.27 and always 0. The app reads byte
   // 2 == 0 as "firmware before 0.28, flags unknown" (B02) - Live.h's
   // initialiser keeps a 0.28 byte 2 non-zero - and byte 3 == 0 as Unknown.

@@ -173,7 +173,11 @@ void summary(float socPct, bool socAnchored) {
     row(b, Tag::Ok, "clock", t);
   }
 
-  if (TempSense.isOnline()) {
+  if (TempSense.isOnline() && TempSense.stuck()) {
+    // Only after a reset: the detector needs 30 min to trip, and this boot
+    // resumed it from RTC memory (TempStuck.h).
+    row(b, Tag::Warn, "temperature", "P3T1755 reading STUCK since before the reset - withheld");
+  } else if (TempSense.isOnline()) {
     const float c = TempSense.cachedCelsius();
     if (isnan(c)) snprintf(t, sizeof(t), "P3T1755 answering");
     else          snprintf(t, sizeof(t), "%.1f C", c);

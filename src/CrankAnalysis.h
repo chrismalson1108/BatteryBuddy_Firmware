@@ -21,6 +21,48 @@ constexpr int16_t  kPlateauMinDrawDa = -500;   // deci-amps: a draw of more than
 // Fewer points than this is a glimpse of a plateau, not a measurement of one.
 constexpr uint16_t kPlateauMinPoints = 50;
 
+/* ---- the pre-trigger scan and its clip test (0.34.0, plan B4.7 SOH-2) ----------------------------------- */
+
+// The ADC's clip, in counts of its signed 24-bit output (moved here from Sampler.cpp so the host can see
+// it): a reading at or past +/-8,380,000 of 8,388,608 is pinned at the rail.
+constexpr int32_t kAdcClipCounts = 8380000;
+constexpr int32_t kAdcFullCounts = 8388608;
+/**
+ * The pre-trigger clip threshold as a fraction of full scale: 0.98 x the clip. The pre-trigger history is
+ * stored as buckets (deci-amps, the current of each bucket's voltage minimum), not raw counts, so the clip
+ * has to be judged in amps there. 0.98 covers the offset and the 0.1 A quantisation of the stored points:
+ * 1,174.8 A at 100 uOhm. The largest real pre-trigger draw on record is 902.2 A (733a #11), and 0 of the
+ * 89 real 733a starts reach the threshold.
+ */
+constexpr float kPreClipFrac = 0.98f * (float)kAdcClipCounts / (float)kAdcFullCounts;
+
+/**
+ * Fold the pre-trigger history (the first `pre` points of `w`, seeded from the pre-ring) into the record's
+ * extremes, exactly as the sampler did inline, and flag a clipped current.
+ *
+ * ⚠️ THE PEAK CURRENT COMES BEFORE THE TRIGGER, SO THE CLIP TEST MUST LOOK THERE TOO. On 91 of the 92 real starts
+ * on record (733a 89, 7402 3) t_ipeak_ms is negative - the peak draw is in the pre-trigger history (the
+ * detector fires ~80 ms into the fall); the 92nd (733a #16, 0.28/0.29) reads 0, and the sampler's
+ * g_clipped_this_crank was reset AT the trigger, after this scan - so a genuinely clipped inrush was never
+ * flagged CURRENT_CLIPPED. The caller now clears the flag BEFORE calling this; this only ever sets it.
+ *
+ * Point k is at (k - pre) x bucketUs microseconds from the trigger; times are multiplied before they are
+ * divided (a 256 us bucket in whole milliseconds is 0).
+ */
+inline void scanPreTrigger(const WaveformPoint *w, uint16_t pre, uint32_t bucketUs, float clipAmps,
+                           CrankMeta *m, bool *clipped) {
+  for (uint16_t k = 0; k < pre; ++k) {
+    const float pv = w[k].v_mv / 1000.0f;
+    const float pa = w[k].i_da / 10.0f;
+    const int32_t pt = (int32_t)(((int64_t)k - (int64_t)pre) * (int64_t)bucketUs / 1000);
+    if (pv < m->v_min) { m->v_min = pv; m->i_at_vmin = pa; m->t_vmin_ms = pt; }
+    if (pv > m->v_max)  m->v_max = pv;
+    if (pa < m->i_peak) { m->i_peak = pa; m->t_ipeak_ms = pt; }
+    if (pa > m->i_max)   m->i_max = pa;
+    if (fabsf(pa) >= clipAmps) *clipped = true;
+  }
+}
+
 /**
  * The battery's resistance from the starter's steady PLATEAU, as a second and
  * separately labelled figure beside r_int's inrush dV/dI.
@@ -59,6 +101,30 @@ constexpr uint16_t kPlateauMinPoints = 50;
  * one that caught almost at once), or a plateau voltage at or above rest,
  * which is not a resistance of anything.
  */
+/**
+ * r_int: the dip's dV/dI, (vRest - vMin) / |iAtVmin - preAmps|, or NAN.
+ *
+ * ⚠️ dI IS MEASURED FROM THE PRE-CRANK CURRENT, NOT FROM ZERO (audit item 12,
+ * 2026-10-09). vRest is the mean terminal voltage over the pre-trigger window
+ * while the car was already drawing preAmps (key-on modules, a fuel pump
+ * priming - typically -0.5 to -3 A), so it is the voltage AT that current,
+ * not an open-circuit voltage. The step the dip measures is therefore from
+ * preAmps to iAtVmin; dividing by |iAtVmin| alone credited the battery with
+ * the pre-existing draw it had already dropped voltage for, and read r_int
+ * about 0.25-1 % LOW. The fix belongs here, in dI - NOT in swapping vRest for
+ * a "truer" OCV, which would fold relaxation and surface charge into the
+ * resistance.
+ *
+ * preAmps NaN (no pre-trigger window: the record fell back to the filter's
+ * rest) keeps the old zero reference, since there is nothing to subtract.
+ * Refuses a step under 1 A or a non-positive dip, as finishCrank always has.
+ */
+inline float dipResistance(float vRest, float vMin, float iAtVmin, float preAmps) {
+  const float dv = vRest - vMin;
+  const float di = fabsf(iAtVmin - (isfinite(preAmps) ? preAmps : 0.0f));
+  return (di > 1.0f && dv > 0.0f) ? (dv / di) : NAN;
+}
+
 inline bool plateauResistance(const WaveformPoint *w, uint16_t n, uint16_t prePoints,
                               uint32_t bucketUs, float vRest,
                               float *rOut, uint16_t *nUsed) {

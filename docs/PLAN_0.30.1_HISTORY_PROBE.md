@@ -95,3 +95,18 @@ summaries, one file open each, at 16 per loop pass - but the ring holds tens of
 summaries today, not 512, and it is written from the sampler task, so bounds
 there need their own concurrency story. Recorded here so it is done before the
 summary ring fills (a few months at three cranks a day).
+
+## 0.30.2 - the follow-up review's one should-fix
+
+A read-only review after the 0.30.1 merge found no correctness problem and
+one stack problem: `boundFromFile`'s 768-byte buffer was inlined into
+`SegRing::load()`, growing its frame from 400 B to 1200 B (`entry a1, 0x4b0`
+in firmware.elf) - for BOTH rings, though only the log uses it. `load()` also
+runs for the summary ring on the sampler task's 4 KB stack, through
+`saveCrank -> appendMeta -> appendMany`'s size-mismatch branch, which is the
+crank-save path. 0.30.2 marks `boundFromFile` noinline and calls it only for
+a keyed ring: `load()` is back to `entry a1, 0x190` (400 B), and the 848 B
+frame exists only while the log ring is read, on the loop task. Also: a
+record larger than the buffer leaves the bounds unknown instead of looping,
+pinned by a static_assert, and "is this segment ours" is decided once.
+

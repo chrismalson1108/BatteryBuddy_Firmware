@@ -160,6 +160,12 @@ class Classifier {
 
   State state() const { return s_; }
   float restedSeconds() const { return rested_; }
+  /**
+   * Has the engine run within the last 120 s of quiet (a crank or a charging
+   * voltage, not yet cleared by the stall rule below)? The load-transition log
+   * rows (LogTrigger.h, 0.34.0 B5.2) fire only when this is false.
+   */
+  bool engineOn() const { return engine_on_; }
   /** The settled no-load level a dip is measured against. NaN until known. */
   float restVolts() const { return rest_v_; }
 

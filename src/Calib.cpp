@@ -3,6 +3,7 @@
 #include "Calib.h"
 
 #include "VoltScale.h"   // the historical scales and migratedVoltTrim()
+#include "Clock.h"       // stampNow(): synced since power-on, and the epoch
 
 #include <Preferences.h>
 #include <math.h>
@@ -27,6 +28,13 @@ constexpr const char *kKeyZeroed = "izset";
 constexpr const char *kKeyMagic  = "magic";
 constexpr const char *kKeyCalAt  = "calat";   // epoch of the last full calibration
 constexpr const char *kKeyVCal   = "vcal";    // has voltage ever been calibrated
+// 0.34.0 (B3.6). Same magic: a store from 0.33 has none of them and reads as
+// not verified, not forced, no self-current - the true state of every board
+// calibrated before these were recorded.
+constexpr const char *kKeyShVer  = "shver";   // bool: `cal shunt --ref`
+constexpr const char *kKeyZForce = "izforce"; // bool: the zero rests on `zero force` (band or no temperature)
+constexpr const char *kKeyISelf  = "iself";   // float A, 0..0.2: `cal self`, 0 = not measured
+constexpr const char *kKeyIBypas = "ibypass"; // bool: P7's path test says it bypasses the shunt (C15)
 
 // Bumped only if the stored layout changes meaning. A board carrying an older
 // magic is reset to defaults rather than reinterpreted, because silently
@@ -87,9 +95,16 @@ void CalibClass::load() {
   i_zero_   = prefs.getInt  (kKeyIZero,  i_zero_);
   i_zero_c_ = prefs.getFloat(kKeyIZeroC, i_zero_c_);
   i_tc_     = prefs.getFloat(kKeyITc,    i_tc_);
-  cal_at_        = prefs.getUInt(kKeyCalAt, 0);
+  prov_.calAt    = prefs.getUInt(kKeyCalAt, 0);
   v_calibrated_  = prefs.getBool(kKeyVCal, false);
   zeroed_   = prefs.getUChar(kKeyZeroed, 0) != 0;
+  // isKey() first: a 0.33 store lacks these, and reading an absent key logs a
+  // NOT_FOUND error on the UART. Absent = false / 0.
+  prov_.shuntVerified = prefs.isKey(kKeyShVer)  && prefs.getBool(kKeyShVer, false);
+  prov_.zeroForced    = prefs.isKey(kKeyZForce) && prefs.getBool(kKeyZForce, false);
+  prov_.selfBypass    = prefs.isKey(kKeyIBypas) && prefs.getBool(kKeyIBypas, false);
+  const float self    = prefs.isKey(kKeyISelf) ? prefs.getFloat(kKeyISelf, 0.0f) : 0.0f;
+  prov_.selfA = calpol::selfCurrentOk(self) ? self : 0.0f;
 
   if (migrating) migrateStoredTrim(magic);
   else           repairMigratedDefault();
@@ -220,8 +235,12 @@ bool CalibClass::save() {
          && prefs.putFloat(kKeyIZeroC, i_zero_c_)
          && prefs.putFloat(kKeyITc,    i_tc_)
          && prefs.putUChar(kKeyZeroed, zeroed_ ? 1 : 0)
-         && prefs.putUInt (kKeyCalAt,  cal_at_)
-         && prefs.putBool (kKeyVCal,   v_calibrated_);
+         && prefs.putUInt (kKeyCalAt,  prov_.calAt)
+         && prefs.putBool (kKeyVCal,   v_calibrated_)
+         && prefs.putBool (kKeyShVer,  prov_.shuntVerified)
+         && prefs.putBool (kKeyZForce, prov_.zeroForced)
+         && prefs.putFloat(kKeyISelf,  prov_.selfA)
+         && prefs.putBool (kKeyIBypas, prov_.selfBypass);
 
   // Read one value back before stamping the magic. A commit can report success
   // and still not land; this costs a single NVS read on a path that only runs
@@ -251,7 +270,7 @@ bool CalibClass::reset() {
   // fitted trim (now that setVoltGain() sets the flag) and a calibration date
   // it no longer has.
   v_calibrated_ = false;
-  cal_at_       = 0;
+  prov_         = calpol::Provenance{};   // no date, nothing verified, forced or measured
   // A failed clear followed by a successful magic is the worst of both, so
   // both halves are checked.
   const bool cleared = prefs.clear();
@@ -266,9 +285,8 @@ bool CalibClass::reset() {
 // reads as safer and is not: the one thing a person does after calibrating is
 // unplug the board, and a calibration that has to be confirmed is a
 // calibration that gets lost. Every change says so in the log instead.
-bool CalibClass::setCalibratedAt(uint32_t epoch) {
-  cal_at_ = epoch;
-  return save();
+uint32_t CalibClass::stampNow() const {
+  return calpol::stampEpoch(clk::confidence() != clk::Confidence::Never, clk::epochNow());
 }
 
 bool CalibClass::setVoltGain(float g) {
@@ -285,6 +303,7 @@ bool CalibClass::setVoltGain(float g) {
   // every board said "voltage never calibrated" for ever and the app's
   // commissioning gate could not be reached.
   v_calibrated_ = true;
+  calpol::onTrim(prov_, stampNow());
   const bool ok = save();
   LOG("Calib: voltage gain =", v_gain_, ok ? "(saved)" : "(NOT SAVED)");
   return ok;
@@ -301,22 +320,33 @@ bool CalibClass::setVoltOffset(float v) {
   return ok;
 }
 
-bool CalibClass::setShuntOhms(float r) {
+bool CalibClass::setShuntOhms(float r, bool verified) {
   if (!isfinite(r) || !(r > 0.0f) || r > 1.0f) {
     LOG("Calib: refusing a shunt of", r, "ohm - expected something like 0.0001");
     return false;
   }
   shunt_ = r;
+  calpol::onShunt(prov_, verified, stampNow());
   const bool ok = save();
   LOG("Calib: shunt =", r * 1e6f, ok ? "uOhm (saved)" : "uOhm (NOT SAVED)",
       "- full scale is now", 1.2f / (10.0f * r), "A");
   return ok;
 }
 
+bool CalibClass::setSelfCurrent(float amps, bool bypassConfirmed) {
+  if (!calpol::onSelf(prov_, amps, bypassConfirmed)) {
+    LOG("Calib: refusing a self-current of", amps * 1000.0f, "mA - expected 0..200");
+    return false;
+  }
+  const bool ok = save();
+  LOG("Calib: self-current", ok ? "saved" : "NOT SAVED - see 'cal'");
+  return ok;
+}
+
 // The one setter that had no validation at all, guarding the one number this
 // whole module exists to protect. A zero far outside the amplifier's possible
 // offset is not an offset - it is current flowing while somebody typed `zero`.
-bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force) {
+bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool forcedNoTemp) {
   const zeroguard::Verdict v = zeroguard::judge(counts, force);
   if (v == zeroguard::Verdict::RefuseCeiling) {
     LOG("Calib: refusing a current zero of", counts, "counts - past even the forced");
@@ -341,6 +371,8 @@ bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force) {
   // outside the automotive range is recorded as "no stamp" instead.
   i_zero_c_ = (isfinite(tempC) && tempC > -45.0f && tempC < 130.0f) ? tempC : NAN;
   zeroed_   = true;            // separate from the stamp, deliberately
+  // ZERO_FORCED for AcceptForced, and for a zero forced past a missing temperature (B5.2).
+  calpol::onZeroStored(prov_, v, stampNow(), forcedNoTemp);
   return save();
 }
 
@@ -350,6 +382,7 @@ bool CalibClass::setCurrentTcCountsPerC(float c) {
     return false;
   }
   i_tc_ = c;
+  calpol::onTrim(prov_, stampNow());
   const bool ok = save();
   LOG("Calib: current tempco =", i_tc_,
       ok ? "counts/degC (saved)" : "counts/degC (NOT SAVED)");
@@ -386,4 +419,11 @@ void CalibClass::print() const {
     LOG.field("current tempco", "off - offset drift is NOT corrected, see 'cal itc'");
   else
     LOG.field("current tempco", i_tc_, "counts/degC");
+  // 0.34.0 (B3.6): what the values rest on. Utc(0) prints "never": no date, or
+  // the clock was not synced when the last step ran.
+  LOG.field("provenance", prov_.shuntVerified ? "shunt verified (--ref)" : "shunt NOT verified",
+            prov_.zeroForced ? "| zero FORCED" : "");
+  LOG.field("self-current mA", prov_.selfA * 1000.0f,
+            selfCurrentSet() ? "bypass confirmed (P7)" : "- not used (unmeasured or path unconfirmed)");
+  LOG.field("calibrated at", Utc(prov_.calAt));
 }

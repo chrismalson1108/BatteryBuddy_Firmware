@@ -176,7 +176,7 @@ Aggregates SamplerClass::snapshot() const {
 bool SamplerClass::inCrank() const { return g_in_crank; }
 
 TempSenseClass TempSense;
-float TempSenseClass::readCelsius() { return 24.5f; }
+float TempSenseClass::cachedCelsius() const { return 24.5f; }
 
 bool ota::busy() { return false; }
 

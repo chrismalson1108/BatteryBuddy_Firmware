@@ -92,6 +92,19 @@ class AdcSenseClass {
   int32_t currentZeroCounts() const;        // as stored
   int32_t effectiveZeroCounts() const { return zeroNow_; }   // temp-corrected
 
+  // `zero measure [n]` (0.34.0, B3.6): average n raw frames and PRINT the
+  // offset - counts, mA at the current shunt, the cached median temperature,
+  // counts relative to the stored zero, and the itc it implies when the board
+  // is 10 degC or more from the zero's stamp. ⚠️ STORES NOTHING: no Calib
+  // setter, no zeroNow_, no NVS. It is how the offset is read at a second
+  // temperature without overwriting the zero (plan P6).
+  bool  measureZero(uint16_t n);
+
+  // Seconds the temperature correction has HELD the last corrected zero on an
+  // unusable temperature since boot (ZeroTemp.h), and whether it holds now.
+  uint32_t zeroHeldS() const { return zeroHeldMs_ / 1000u; }
+  bool     zeroHolding() const { return zeroHolding_; }
+
   // One-point voltage gain trim. Apply a KNOWN voltage to the battery input,
   // pass it in, and the measured error becomes Calib's gain. Averages n frames.
   // ⚠️ Only worth doing against a reference BETTER than the divider, which is
@@ -112,8 +125,8 @@ class AdcSenseClass {
   // sensor (a ping plus a read, on a bus whose mutex is taken with
   // portMAX_DELAY), and calling it every loop pass put back ~100 I2C
   // transactions a second - the load TempSense.cpp's poll() comment records
-  // removing - to track a value that moves over minutes. Same -45..130 C bound
-  // and the same fallback to the uncorrected zero for NAN or out-of-range.
+  // removing - to track a value that moves over minutes. Same -45..130 C bound;
+  // NAN or out-of-range HOLDS the last corrected zero (0.34.0, ZeroTemp.h).
   void  refreshZeroForTemperature(float cachedCelsius) {
     updateZeroForTempAt(cachedCelsius);
   }
@@ -203,12 +216,15 @@ class AdcSenseClass {
   uint16_t zeroRunFast_ = 0;   // the same run, counted on the sampler path
   uint16_t reinits_ = 0;
   bool    haveData_ = false;
-  void    updateZeroForTemp();    // re-derive zeroNow_ from Calib + a sensor read
+  void    updateZeroForTemp();    // re-derive zeroNow_ from Calib + TempSense.cachedCelsius() (no bus traffic)
   void    updateZeroForTempAt(float celsius);   // ... from a temperature given
   bool    zeroTempCorrectionOn() const;         // tempco set AND a stamp recorded
 
   int32_t raw_i_ = 0, raw_v_ = 0;
   int32_t zeroNow_ = 0;           // Calib's zero, corrected for temperature drift
+  uint32_t zeroHeldMs_ = 0;       // time spent holding zeroNow_ on an unusable temperature
+  uint32_t zeroLastMs_ = 0;       // millis() at the last correction
+  bool     zeroHolding_ = false;  // the last correction held
   uint16_t crcPoly_     = 0x1021; // CCITT; probeCrc() may adopt ANSI
   uint8_t  crcCover_    = 9;      // bytes of the frame the CRC covers
   bool     crcEnforce_  = false;  // armed ONLY by a frame the part actually sent

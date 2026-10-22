@@ -35,6 +35,7 @@
 
 #include "Calib.h"
 #include "TempSense.h"
+#include "ZeroTemp.h"   // the drift correction and its hold (0.34.0, host-tested)
 
 AdcSenseClass AdcSense;   // the shared instance declared in AdcSense.h
 
@@ -210,15 +211,21 @@ constexpr float kCsaGainVperV = 10.0f;
 //    500 nV/degC. At 100 uOhm that is
 //
 //      offset before zeroing   +/-50 mA typ, +/-200 mA worst case
-//      drift after zeroing     5 mA per degC
+//      drift after zeroing     5 mA per degC (datasheet typical; MEASURED
+//                              9.4-11.0 mA/degC on the two boards, about
+//                              twice that - BleWire.h, plan B1.5/B3.6)
 //      gain error              0.05% typ, under 0.5% over -40..+125 degC
 //
 //    Cranking and charging are therefore easy - 0.05% of 400 A is 0.2 A. What
 //    is hard is parasitic draw, because a 10 degC change since the last zero
-//    is 50 mA, which is the whole signal. ⚠️ THE FIX IS ON THIS BOARD ALREADY:
-//    record TempSense.readCelsius() when zeroCurrent() runs and correct by
-//    5 mA/degC as the board drifts away from it. Without that, a parasitic
-//    reading is only trustworthy within a few degrees of the zero.
+//    is about 50 mA by the datasheet's typical figure but MEASURED about
+//    94-110 mA on the two boards (9.4-11.0 mA/degC) - more than the whole
+//    signal. ⚠️ THE FIX IS ON THIS BOARD ALREADY: record
+//    TempSense.cachedCelsius() when zeroCurrent() runs and correct by the
+//    per-board tempco ('cal itc', counts/degC, measured - its sign and size
+//    are per-part, so no fixed figure is applied) as the board drifts away
+//    from it. Without that, a parasitic reading is only trustworthy within a
+//    degree or so of the zero.
 //
 //    Power in the shunt is I^2 R: 16 W at 400 A, 36 W at 600 A. Brief, but the
 //    shunt must be rated for it and its tempco shows up as a gain error while
@@ -771,41 +778,82 @@ float AdcSenseClass::amps() const {
 
 int32_t AdcSenseClass::currentZeroCounts() const { return Calib.currentZeroCounts(); }
 
-// The amplifier's offset drifts at 500 nV/degC referred to its input, which is
-// 35 ADC counts per degree C whatever shunt is fitted. So a zero taken at one
-// temperature is wrong at another, and at 100 uOhm ten degrees is 50 mA -
-// which is the entire signal when hunting a parasitic drain.
+// The amplifier's offset drifts at 500 nV/degC referred to its input by the
+// datasheet's typical figure, which is 35 ADC counts per degree C whatever
+// shunt is fitted (about 50 mA per ten degrees at 100 uOhm). The two boards
+// MEASURED 9.4-11.0 mA/degC - about 66-77 counts/degC, 94-110 mA per ten
+// degrees. So a zero taken at one temperature is wrong at another by more
+// than the entire signal when hunting a parasitic drain.
 //
 // Called from poll() and refreshZeroForTemperature(), NOT from amps(): amps()
-// is a const accessor that callers use freely, and reading the temperature
-// costs an I2C transaction. Putting it here also keeps zeroCurrent()'s
-// 256-frame loop from doing 256 I2C reads.
+// is a const accessor that callers use freely. Since 0.34.0 the temperature
+// is TempSense.cachedCelsius() - the median TempSense::poll() last published,
+// with no bus traffic - so this costs no I2C transaction; it stays out of
+// amps() and out of zeroCurrent()'s 256-frame loop because one correction per
+// pass is enough, not because the read is expensive.
 bool AdcSenseClass::zeroTempCorrectionOn() const {
-  return Calib.currentTcCountsPerC() != 0.0f && !isnan(Calib.currentZeroTempC());
+  return zerotemp::correctionOn(Calib.currentTcCountsPerC(), Calib.currentZeroTempC());
 }
 
 void AdcSenseClass::updateZeroForTemp() {
-  // No bus traffic unless the correction is actually on: with tempco 0 (the
-  // default) or no stamp, the answer is the stored zero whatever the sensor
-  // says.
-  if (!zeroTempCorrectionOn()) { zeroNow_ = Calib.currentZeroCounts(); return; }
-  updateZeroForTempAt(TempSense.readCelsius());
+  // With tempco 0 (the default) or no stamp, the answer is the stored zero
+  // whatever the sensor says. (No bus traffic either way since 0.34.0.)
+  if (!zeroTempCorrectionOn()) { zeroNow_ = Calib.currentZeroCounts(); zeroHolding_ = false; return; }
+  // The one published value (0.34.0), as loop()'s refreshZeroForTemperature()
+  // already used: NaN holds the last corrected zero (ZeroTemp.h).
+  updateZeroForTempAt(TempSense.cachedCelsius());
 }
 
 void AdcSenseClass::updateZeroForTempAt(float now) {
-  const int32_t z  = Calib.currentZeroCounts();
-  const float   tc = Calib.currentTcCountsPerC();
-  const float   t0 = Calib.currentZeroTempC();
-  if (!zeroTempCorrectionOn()) { zeroNow_ = z; return; }   // correction disabled
-  // isnan() alone is not enough. TempSense::readCelsius() returns NAN only when
-  // the address-only ping fails; a sensor that ACKs and then returns rubbish on
-  // the data phase yields a finite, wrong number - which is the likelier
-  // in-car failure, and would extrapolate the zero somewhere absurd. Bound it
-  // to a range a car can actually be in and fall back to the uncorrected zero.
-  // The cached value from TempSense.poll() is the same reading, so the same
-  // bound applies to it; NAN there means no successful poll yet.
-  if (!isfinite(now) || now < -45.0f || now > 130.0f) { zeroNow_ = z; return; }
-  zeroNow_ = z + static_cast<int32_t>(lroundf((now - t0) * tc));
+  // isnan() alone is not enough. Since 0.33.0 TempSense returns NAN for a
+  // failed read at either phase and for a reading held stuck (TempStuck.h),
+  // but a sensor that completes the transfer with rubbish in it still yields
+  // a finite, wrong number, and would extrapolate the zero somewhere absurd.
+  // zerotemp::usable bounds it to a range a car can actually be in.
+  //
+  // ⚠️ OUTSIDE IT THE LAST CORRECTED ZERO IS HELD, NOT THE STAMP'S (0.34.0,
+  // B3.6). Snapping to the uncorrected zero was a step of (T - T0) * itc -
+  // 220 mA at 77 counts/degC and 20 degC from the stamp - on every NaN, and
+  // back on the next good read. zeroNow_ starts as the stored zero at boot,
+  // so a sensor dead from power-on holds exactly that.
+  const zerotemp::Next n = zerotemp::next(Calib.currentZeroCounts(), Calib.currentTcCountsPerC(),
+                                          Calib.currentZeroTempC(), now, zeroNow_);
+  const uint32_t ms = millis();
+  zeroHeldMs_  = zerotemp::accumulate(zeroHeldMs_, zeroHolding_, n.held, ms - zeroLastMs_);
+  zeroLastMs_  = ms;
+  zeroHolding_ = n.held;
+  zeroNow_     = n.zeroNow;
+}
+
+bool AdcSenseClass::measureZero(uint16_t n) {
+  if (!online_ || n == 0) return false;
+  int64_t sum = 0;
+  uint16_t got = 0;
+  for (uint16_t i = 0; i < n; ++i) {
+    if (!sample()) continue;
+    sum += raw_i_;
+    ++got;
+  }
+  if (got == 0 || got < n / 2) {
+    LOG("zero measure: only", got, "of", n, "frames - not trusting it");
+    return false;
+  }
+  // The same stampable temperature a zero would be stored with.
+  const float tc = TempSense.cachedCelsius();
+  const float t  = tempstuck::stampable(tc, TempSense.stuck(), TempSense.cachedAgeMs()) ? tc : NAN;
+  const calpol::ZeroMeasure m = calpol::measureReport(sum, got, Calib.currentZeroCounts(), t,
+                                                      Calib.currentZeroTempC());
+  // mA as amps() would report it, at the shunt Calib holds now.
+  const float maPerCount = kVoltsPerCount * ampsPerVolt() * 1000.0f;
+  char v[128];
+  snprintf(v, sizeof(v), "%.1f counts / %u frames = %.2f mA; %+.1f vs zero %ld (%.1f C) = %.2f mA; board %.2f C",
+           m.counts, (unsigned)got, m.counts * maPerCount, m.relCounts, (long)Calib.currentZeroCounts(),
+           Calib.currentZeroTempC(), m.relCounts * maPerCount, t);
+  LOG("zero measure:", v);
+  // |T - T0| >= 10 degC on a stamped zero (calpol::kMinItcSpanC); plan P6 wants a third point within 10 %.
+  if (isfinite(m.impliedItc)) LOG("  implied itc", m.impliedItc, "counts/degC");
+  LOG("  NOTHING STORED");
+  return true;
 }
 
 bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
@@ -825,7 +873,12 @@ bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
     return false;
   }
   const int32_t zero = static_cast<int32_t>(sum / got);
-  const float   t    = TempSense.readCelsius();   // stamp it: the zero drifts
+  // Stamp it: the zero drifts. The one published value (0.34.0), and only a
+  // stampable one - finite, in range, not held stuck, at most 5 s old - else
+  // the zero is stored UNSTAMPED and no drift correction is ever made from it.
+  const float   tc   = TempSense.cachedCelsius();
+  const float   t    = tempstuck::stampable(tc, TempSense.stuck(), TempSense.cachedAgeMs()) ? tc : NAN;
+  const bool    stampOk = isfinite(t);   // stampable() admits only a finite value
 
   // Report what was measured BEFORE deciding whether to keep it, so a refusal
   // still tells the operator the number that caused it.
@@ -833,13 +886,30 @@ bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
       zero * kVoltsPerCount * 1000.0f, "mV at the ADC,",
       zero * kVoltsPerCount * ampsPerVolt(), "A apparent )");
 
-  if (!Calib.setCurrentZero(zero, t, force)) {
+  // ⚠️ NO USABLE TEMPERATURE, NO ZERO - UNLESS FORCED (0.34.0, B5.2; calpol::zeroTempVerdict).
+  // The stamp is what every later drift correction runs from (9.4-11.0 mA/degC
+  // measured on the two boards), so an unstamped zero is an offset nobody can
+  // correct. Console `zero` and BLE ZeroCurrent alike; the app already refuses
+  // to send it then. `zero force` stores it unstamped with ZERO_FORCED set.
+  const calpol::ZeroTemp zt = calpol::zeroTempVerdict(stampOk, force);
+  if (zt == calpol::ZeroTemp::Refuse) {
+    LOG("  zero REFUSED - no usable board temperature (",
+        TempSense.stuck() ? "the reading is held STUCK" : "NaN or stale",
+        "): drift could never be corrected from it. Re-zero once `temp` reads live;"
+        " on a bench, `zero force` stores it unstamped and flagged ZERO_FORCED.");
+    return false;
+  }
+  if (!Calib.setCurrentZero(zero, t, force, zt == calpol::ZeroTemp::ForcedNoTemp)) {
     LOG("  zero NOT stored - the previous one is still in use.");
     return false;
   }
   zeroNow_ = Calib.currentZeroCounts();
 
-  if (isnan(Calib.currentZeroTempC()))
+  if (isnan(Calib.currentZeroTempC()) && TempSense.stuck())
+    LOG("  saved, but with no board temperature: the sensor ANSWERS but its reading",
+        "is held STUCK (`temp`, `temp conf`), so drift cannot be corrected later.",
+        "Re-zero once `temp` says stuck: no.");
+  else if (isnan(Calib.currentZeroTempC()))
     LOG("  saved, but with no usable board temperature - drift cannot be",
         "corrected later. Re-zero once the temp sensor is answering.");
   else
@@ -942,7 +1012,7 @@ void AdcSenseClass::poll() {
 
   if (!awake_) { Fault.set(FaultId::Adc, !online_); return; }
 
-  updateZeroForTemp();   // 1 Hz is plenty for a 5 mA/degC drift
+  updateZeroForTemp();   // 1 Hz is plenty for a ~10 mA/degC drift
   const bool fresh = online_ && sample();
 
   // A CRC-rejected frame is NOT an absent device: twelve bytes and a DRDY edge

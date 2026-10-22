@@ -47,16 +47,35 @@ inline float k25FromCca(float cca) { return 36.0f * ahFromCca(cca); }
  * A battery already at rest produces V0 == V1 == V2, and the "correct" answer
  * there is simply V2 - not a division by ~0 that lands anywhere between
  * -1e30 and +1e30. Guarded, and the guard is the common case rather than the
- * exotic one.
+ * exotic one. The raw formula is ocvFormula (NaN under the floor);
+ * ocvExtrapolate below adds the band and the V2 fallback.
+ */
+inline float ocvFormula(float v0, float v1, float v2) {
+  const float denom = v0 - 2.0f * v1 + v2;
+  if (!isfinite(denom) || fabsf(denom) < 1e-4f) return NAN;
+  return (v0 * v2 - v1 * v1) / denom;
+}
+
+/**
+ * Is the raw formula a fit at all? A geometric extrapolation can overshoot on
+ * noise; it can never be outside the plausible resting range of a 12 V
+ * lead-acid pack. NaN (the denominator floor above) is not a fit either.
+ */
+inline bool ocvFormulaInBand(float f) { return isfinite(f) && f >= 10.5f && f <= 13.5f; }
+
+/**
+ * ocvFormula inside the band, else V2.
+ *
+ * ⚠️ THE V2 FALLBACK IS A TERMINAL VOLTAGE, NOT A FIT, and a caller that
+ * labels its result must not call it one (B2.4 found it, B3.6 fixed it):
+ * 11.00 / 10.75 / 10.60 V has the true fit 10.375 V, outside the band, so this
+ * returns 10.60 V - and OcvWindows::evaluate() published that as Extrapolated
+ * until it applied ocvFormulaInBand to the raw formula itself. Use
+ * ocvFormula + ocvFormulaInBand wherever the answer is labelled a fit.
  */
 inline float ocvExtrapolate(float v0, float v1, float v2) {
-  const float denom = v0 - 2.0f * v1 + v2;
-  if (!isfinite(denom) || fabsf(denom) < 1e-4f) return v2;
-  const float ocv = (v0 * v2 - v1 * v1) / denom;
-  // A geometric extrapolation can overshoot on noise; it can never be outside
-  // the plausible resting range of a 12 V lead-acid pack.
-  if (!isfinite(ocv) || ocv < 10.5f || ocv > 13.5f) return v2;
-  return ocv;
+  const float ocv = ocvFormula(v0, v1, v2);
+  return ocvFormulaInBand(ocv) ? ocv : v2;
 }
 
 /* ------------------------------------------------------------------ *

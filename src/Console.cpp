@@ -14,6 +14,8 @@
 #include "Sampler.h"
 #include "Store.h"
 #include "TempSense.h"
+#include "SocStore.h"      // `soc`: the saved estimator state and the gains_v1 backup (0.34.0)
+#include "Live.h"          // `soc`: the anchor kind and age the wire carries
 
 ConsoleClass Console;
 
@@ -38,6 +40,18 @@ bool parseNumber(const char *txt, double *out) {
 
 // Case-insensitive whole-word compare; the input is already NUL-terminated.
 bool is(const char *a, const char *b) { return strcasecmp(a, b) == 0; }
+
+// Strips a trailing " <flag>" word from txt and says whether it was there, so
+// `cal shunt 0.0001 --ref` parses its number with parseNumber's strictness.
+bool takeFlag(char *txt, const char *flag) {
+  if (!txt) return false;
+  char *sp = strrchr(txt, ' ');
+  if (!is(sp ? sp + 1 : txt, flag)) return false;
+  if (!sp) { *txt = '\0'; return true; }
+  while (sp > txt && sp[-1] == ' ') --sp;
+  *sp = '\0';
+  return true;
+}
 }  // namespace
 
 void ConsoleClass::begin(uint8_t r_pin, uint8_t g_pin, uint8_t b_pin) {
@@ -226,11 +240,29 @@ void ConsoleClass::dispatch(char *line) {
     AdcSense.printCrc();
     return;
   }
-  if (is(line, "temp"))    { TempSense.printStatus();   return; }
+  // temp | temp conf | temp reinit
+  // `temp conf` is the bench answer to "is it shut down?": printConfig()
+  // existed and nothing called it, so the SD bit - one of the two candidate
+  // causes of the 2026-10-18 freeze - could not be read without a reflash.
+  if (is(line, "temp")) {
+    if (!arg || !*arg)     { TempSense.printStatus(); TempSense.printHealth(); return; }
+    if (is(arg, "conf"))   { TempSense.printConfig(); return; }
+    if (is(arg, "reinit")) { TempSense.reinit(); TempSense.printConfig(); return; }
+    LOG("usage: temp | temp conf | temp reinit");
+    return;
+  }
 
-  // cal | cal volts <V> | cal shunt <ohms> | cal itc <counts/degC> | cal reset
+  // cal | cal volts <V> | cal shunt <ohms> [--ref] | cal itc <counts/degC> |
+  // cal self <mA> [--bypass] | cal reset
   if (is(line, "cal")) {
-    if (!arg) { LOG.section("Calibration"); Calib.print(); return; }
+    if (!arg) {
+      LOG.section("Calibration");
+      Calib.print();
+      // The drift correction's hold (ZeroTemp.h): how long the last corrected
+      // zero has stood in for an unusable temperature since boot.
+      LOG.field("zero hold s", AdcSense.zeroHeldS(), AdcSense.zeroHolding() ? "HOLDING now" : "");
+      return;
+    }
     char *val = strchr(arg, ' ');
     if (val) { *val = '\0'; ++val; while (*val == ' ') ++val; }
 
@@ -248,16 +280,32 @@ void ConsoleClass::dispatch(char *line) {
       return;
     }
     if (is(arg, "shunt")) {
-      if (!parseNumber(val, &num)) { LOG("usage: cal shunt 0.0001   (ohms)"); return; }
-      Calib.setShuntOhms(static_cast<float>(num));
+      // --ref only after the value was checked against a reference (a known
+      // current, or a four-wire measurement of the shunt): it sets
+      // SHUNT_VERIFIED. Without it the value is stored as unverified.
+      const bool ref = takeFlag(val, "--ref");
+      if (!parseNumber(val, &num)) { LOG("usage: cal shunt 0.0001 [--ref]   (ohms)"); return; }
+      Calib.setShuntOhms(static_cast<float>(num), ref);
+      return;
+    }
+    if (is(arg, "self")) {
+      // P7: the board's own supply current, from a meter in the fused B+ feed
+      // (advertising only). --bypass ONLY when the path test showed the
+      // board's reported current did NOT follow the meter between advertising
+      // and streaming (amendment C15); without it the value is an assumption
+      // and SELF_CURRENT_SET stays clear. 0 clears both.
+      const bool bypass = takeFlag(val, "--bypass");
+      if (!parseNumber(val, &num)) { LOG("usage: cal self <mA> [--bypass]   (0 clears)"); return; }
+      Calib.setSelfCurrent(static_cast<float>(num / 1000.0), bypass);
       return;
     }
     if (is(arg, "itc")) {
       if (!val) {
-        LOG("usage: cal itc 35    (ADC counts per degC of current-offset drift)");
-        LOG("  The MAX40056 drifts 500 nV/degC at its input, which is ~35 counts");
-        LOG("  per degC here. The SIGN is per-part and the datasheet does not");
-        LOG("  give it, so this defaults to 0 - no correction - and guessing the");
+        LOG("usage: cal itc <counts/degC>    (current-offset drift; measure it)");
+        LOG("  The datasheet's 500 nV/degC typical is ~35 counts/degC here; the two");
+        LOG("  boards MEASURED about 66-77 (9.4-11.0 mA/degC). The SIGN is per-part");
+        LOG("  and the datasheet does not give it, so this defaults to 0 - no");
+        LOG("  correction - and guessing the");
         LOG("  sign wrong doubles the error. To measure it: 'zero' cold, warm the");
         LOG("  board, 'read', and divide the apparent current drift by the");
         LOG("  temperature change. 0.143 mA of apparent current per degC is one");
@@ -272,7 +320,7 @@ void ConsoleClass::dispatch(char *line) {
       return;
     }
     if (is(arg, "reset")) { Calib.reset(); LOG.section("Calibration"); Calib.print(); return; }
-    LOG("usage: cal | cal volts <V> | cal shunt <ohms> | cal itc <n> | cal reset");
+    LOG("usage: cal | cal volts <V> | cal shunt <ohms> [--ref] | cal itc <n> | cal self <mA> [--bypass] | cal reset");
     return;
   }
 
@@ -287,11 +335,27 @@ void ConsoleClass::dispatch(char *line) {
   }
 
   if (is(line, "zero")) {
+    // `zero measure [n]` (0.34.0): reads the offset and STORES NOTHING - the
+    // way to take the second-temperature point of plan P6 without overwriting
+    // the zero. It calls AdcSense.measureZero and nothing that writes.
+    char *nv = arg ? strchr(arg, ' ') : nullptr;
+    if (nv) { *nv = '\0'; ++nv; while (*nv == ' ') ++nv; }
+    if (arg && is(arg, "measure")) {
+      double nn = 1024.0;
+      if (nv && *nv && (!parseNumber(nv, &nn) || nn < 16.0 || nn > 16384.0 || (double)(uint32_t)nn != nn)) {
+        LOG("usage: zero measure [n]   (16..16384 frames, default 1024)");
+        return;
+      }
+      const bool was = Sampler.running(); if (was) Sampler.stop();
+      AdcSense.measureZero(static_cast<uint16_t>(nn));
+      if (was) Sampler.start();
+      return;
+    }
     // `zero force` is console-only on purpose: an operator at a serial cable
     // can see the bench; a phone in a car park cannot. The BLE ZeroCurrent
     // command keeps the strict band (ZeroGuard.h).
     const bool force = arg && is(arg, "force");
-    if (arg && *arg && !force) { LOG("usage: zero  |  zero force"); return; }
+    if ((arg && *arg && !force) || (nv && *nv)) { LOG("usage: zero  |  zero force  |  zero measure [n]"); return; }
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
     LOG("This is saved to NVS with the board temperature and survives a reflash.");
     if (force) LOG("FORCE: an offset outside the normal band will be stored (2 A ceiling).");
@@ -422,6 +486,31 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "store")) { Store.printStatus(); return; }
 
+  // soc: the counter's anchor as the wire reports it, the snapshot restored at
+  // boot, and the learned v1 gains 0.34.0 set aside (NVS gains_v1, amendment
+  // C28 - printed here so the values are not only in a boot LOG line).
+  if (is(line, "soc")) {
+    live::RawState r;
+    if (!live::snapshotRaw(&r)) { LOG("SOC: RawState busy - try again"); return; }
+    LOG("SOC: anchored", r.anchored, "kind bit", r.anchorKind,
+        "(1 = 12h this boot, 0 = 65-min or restored) age code", r.anchorAgeCode,
+        "(1-31 h, 32-62 = 31+4(n-31) h, 63 = older or unknown)");
+    LOG("  last OCV", r.lastOcvVolts, "V at", r.lastOcvTempC, "C, method", r.ocvMethod,
+        (r.flags & live::kRawOcvUnanchored) ? "- did NOT anchor" : "");
+    // 0.34.0 (B4.7): what the current guard kept out of the count, and the self-current it subtracts.
+    {
+      uint32_t c[5];
+      Sampler.guardCounts(c);
+      LOG("  current guard: refused since the anchor", r.guardRefusedAs, "As over", r.guardRefusedS, "s",
+          (r.flags & live::kRawCurrentRefused) ? "(CURRENT_REFUSED set)" : "");
+      LOG("  conversions since boot: accept", c[0], "pos-rail", c[1], "neg-rail", c[2],
+          "charge-implausible", c[3], "blanked", c[4]);
+      LOG("  self-current subtracted", r.selfCurrentA * 1000.0f, "mA (0 = not measured or not shown to bypass the shunt)");
+    }
+    socstore::printStatus(Store.epochNow());
+    return;
+  }
+
   // log | log csv [rows] | log every <seconds> | log clear
   if (is(line, "log")) {
     if (!arg) { Store.printStatus(); return; }
@@ -463,7 +552,8 @@ void ConsoleClass::dispatch(char *line) {
     LOG("Fault mask:", Hex(Fault.mask()),
         " TempSense:", Fault.raised(FaultId::TempSense),
         " Ble:", Fault.raised(FaultId::Ble),
-        " Adc:", Fault.raised(FaultId::Adc));
+        " Adc:", Fault.raised(FaultId::Adc),
+        " CurrentSign:", Fault.raised(FaultId::CurrentSign));
     return;
   }
 
@@ -482,11 +572,16 @@ void ConsoleClass::help() const {
   LOG("bridge         hunt solder bridges on U2 pins 12-17, and DOUT<->DIN");
   LOG("bitbang        clock one frame by hand, bypassing the SPI peripheral");
   LOG("probe          hold each SPI net high/low so you can meter it (48 s)");
-  LOG("temp           P3T1755 status block");
+  LOG("temp           P3T1755 status block, read counters, stuck-reading detector");
+  LOG("temp conf      decode its Conf register - SD=1 means it has stopped converting");
+  LOG("temp reinit    rewrite the power-on Conf (0x28: converting, 55 ms) and read it back");
   LOG("zero           re-zero current (no current flowing!) - saved to NVS");
-  LOG("zero force     same, but stores an offset outside the normal band (bench only)");
+  LOG("zero force     same, but stores an offset outside the normal band, or one with no usable");
+  LOG("               board temperature (unstamped, flagged ZERO_FORCED) - bench only");
+  LOG("zero measure   print the offset (n frames, default 1024) - stores NOTHING");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
-  LOG("               'cal shunt <ohms>', 'cal itc <n>', 'cal reset'");
+  LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal reset',");
+  LOG("               'cal self <mA> [--bypass]' (P7; --bypass only after the path test)");
   LOG("standby | wake ADC low-power state - refused while the sampler runs");
   LOG("sampler stop   hand the ADC to the console (stops ALL measurement)");
   LOG("sampler start  give it back - only after a `sampler stop` typed here");
@@ -503,6 +598,7 @@ void ConsoleClass::help() const {
   LOG("crank dump <n> one crank's full waveform as CSV (n=0 is the newest)");
   LOG("ble            BLE name, service UUID and stream rate");
   LOG("store          LittleFS usage, cranks on flash, log rows");
+  LOG("soc            the counter's anchor (kind, age), guard refusals, saved state, gains_v1 backup");
   LOG("log csv        dump the slow log as CSV to paste into Excel");
   LOG("log every <s>  set the slow-log interval (0 = off)");
   LOG("scan           I2C bus scan");

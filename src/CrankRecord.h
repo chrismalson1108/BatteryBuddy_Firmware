@@ -233,6 +233,185 @@ constexpr uint16_t kCflagPreSignFix     = 1 << 5;
 // health measurement. Bit 6 is the first free one - bit 5 is kCflagPreSignFix.
 constexpr uint16_t kCflagSamplesLost    = 1 << 6;
 
+/* ---- the 0.34.0 stamps: crank flags bits 7-15 (plan 4.1, B4.7 SOH-4 / TEM-8) ------------------------- *
+ * Spare bits of the u16 the record and the wire already carry (CrankRecord bytes 38-39), so no offset
+ * moves, the flash layout is unchanged and a record written before 0.34.0 reads zeros there. The app reads
+ * them only when CAPTURE_REV is non-zero (codec.ts captureRevFromFlags): a zero revision means "not
+ * stamped", never "rested under 8 h, nothing lost". kSohRejectCflags (Estimate.h, bits 0/3/4/6) is not
+ * touched by any of them.
+ * ------------------------------------------------------------------------------------------------------ */
+// Bit 7: 8 h or more since the engine last ran, on a synced clock (crank::rest8h below).
+constexpr uint16_t kCflagRest8h          = 1 << 7;
+constexpr uint8_t  kCflagCaptureRevShift = 8;     // bits 8-11
+constexpr uint16_t kCflagCaptureRevMask  = 0x0F00;
+constexpr uint8_t  kCflagLostLog2Shift   = 12;    // bits 12-15
+constexpr uint16_t kCflagLostLog2Mask    = 0xF000;
+/**
+ * The capture revision this firmware stamps (plan 4.3): 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33,
+ * 4 from 0.34.0 (the crank temperature is the cached median, TEM-3).
+ *
+ * ⚠️ BUMP IT ON ANY CHANGE TO WHAT A RECORD MEASURES: the trigger, the buckets, how v_rest / v_min /
+ * i_at_vmin are chosen, the r_int arithmetic, or the crank temperature source. The app splits resistance
+ * trends at every revision boundary (APP_R_SEGMENT, the board's r_int one segment per revision); a change
+ * shipped under the old number pools two different measurements as one. CLAUDE.md carries the same rule.
+ */
+constexpr uint8_t  kCaptureRev           = 4;
+
+/** LOST_LOG2 (bits 12-15): 0 if no conversion was lost, else min(15, 1 + floor(log2 lost)). */
+inline uint8_t lostLog2(uint32_t lost) {
+  if (lost == 0) return 0;
+  uint8_t b = 0;
+  while (lost >>= 1) ++b;
+  return (uint8_t)(b + 1u > 15u ? 15u : b + 1u);
+}
+
+/** The record's flags with bits 7-15 replaced by the stamps; bits 0-6 are kept as they are. */
+inline uint16_t stampFlags(uint16_t flags, bool rest8h, uint8_t captureRev, uint32_t lost) {
+  return (uint16_t)((flags & 0x007Fu) | (rest8h ? kCflagRest8h : 0u)
+                    | ((uint16_t)(captureRev & 0x0Fu) << kCflagCaptureRevShift)
+                    | ((uint16_t)lostLog2(lost) << kCflagLostLog2Shift));
+}
+
+namespace crank {
+
+// The CDR's resistance condition: a rest of more than 8 hours (the app's REST_8H_S).
+constexpr uint32_t kRest8hS  = 8u * 3600u;
+// Engine evidence that began less than this before a crank is the start itself - key-on, a fuel pump
+// priming, the crank's own Cranking classification - not a run before the rest (the app's restClass
+// ignores the same last 120 s before a crank).
+constexpr uint32_t kKeyOnS   = 120u;
+// Evidence closer together than this is one episode (a drive with idle dips is one run, not many).
+constexpr uint32_t kJoinS    = 120u;
+// While an episode lasts, the engine epoch is queued for NVS at most this often, so a reboot mid-drive
+// loses at most this much of it - and a value RESTORED from NVS is moved later by kPersistLagS (this plus
+// the join) before it is trusted, so the loss can only make REST_8H rarer.
+constexpr uint32_t kPersistEveryS = 600u;
+constexpr uint32_t kPersistLagS   = kPersistEveryS + kJoinS;
+// What NVS holds for "unknown" (engine activity seen on an unsynced clock). Distinct from 0, an ABSENT key;
+// both restore as unknown (engineRestoreValue below).
+constexpr uint32_t kEngineUnknown = 0xFFFFFFFFu;
+// |I| at or above this in an estimator pass is engine evidence beside ENGINE_RUNNING (C16; the app's
+// RESTART_AMPS): a smart-alternator car at 12.8-13.0 V never classifies as Charging, but it moves current.
+// ⚠️ A REST_8H GUARD: raising it lets more driving pass as rest, so more starts are stamped rested.
+constexpr float kEngineEvidenceAmps = 5.0f;
+
+/**
+ * The epoch main.cpp hands EngineClock::note(), and the sampler stamps a crank's end with: the clock only
+ * when it has been SYNCED THIS BOOT, otherwise 0 (unsynced, so the evidence makes the reference unknown).
+ *
+ * ⚠️ NON-ZERO IS NOT SYNCED. After a reset clk::begin() restores the NVS floor (or carries the RTC through a
+ * soft reset), so the clock reads plausibly while it lacks every second the board was unpowered. A drive
+ * stamped on it lands hours early; after the phone's SetTime the next start would be measured against that
+ * stale stamp and called rested (B4.7 review: a 12 h power cut, a 30-min drive before the sync and a
+ * restart an hour later came out REST_8H). The app's log rows from the same drive carry the same early
+ * stamps, so nothing downstream could contradict the bit.
+ */
+inline uint32_t engineEvidenceEpoch(bool clockSyncedThisBoot, uint32_t epochNow) {
+  return clockSyncedThisBoot ? epochNow : 0u;
+}
+
+/**
+ * The value EngineClock::restore() gets at boot, from NVS eng_ep and the newest crank on flash (0 = none).
+ *
+ * ⚠️ ONLY A RECORDED eng_ep AT LEAST AS NEW AS THE NEWEST CRANK. A crank's epoch is when a run STARTED, not
+ * when it ended - the drive after it can last hours - so it can never stand in for the reference. Absent
+ * (0: the first 0.34.0 boot over 0.33.0 NVS, or after clear()), an explicit unknown, or an eng_ep older than
+ * the newest crank (the run that crank began has an unknown end, e.g. a reboot before its first write) all
+ * restore UNKNOWN, and REST_8H stays clear until the engine is next seen on a synced clock.
+ */
+inline uint32_t engineRestoreValue(uint32_t savedEngEp, uint32_t newestCrankEpoch) {
+  if (savedEngEp == 0u || savedEngEp == kEngineUnknown) return 0u;
+  return savedEngEp >= newestCrankEpoch ? savedEngEp : 0u;
+}
+
+/**
+ * REST_8H for a crank stamped `crankEpoch`, against `refEpoch` - the latest engine evidence before the
+ * crank, already moved LATER by the clock residual when it was noted (EngineClock::note). `nowAllowanceS`
+ * is how far this clock may be AHEAD now (soc::clockAllowanceS of the time since the last sync).
+ *
+ * Set only when the clock is synced, both epochs are known (0 = unknown: no evidence since a reboot with
+ * no NVS value, or engine activity seen while the clock was unsynced), and the elapsed time is at least
+ * 8 h AFTER taking the allowance off. Every unknown is "not established", never "rested": the app reads
+ * a set bit as rested unless its own log shows the engine ran (restClass.ts), so this bit must not
+ * over-claim.
+ */
+inline bool rest8h(uint32_t crankEpoch, uint32_t refEpoch, bool clockSynced, uint32_t nowAllowanceS) {
+  if (!clockSynced || crankEpoch == 0u || refEpoch == 0u || crankEpoch <= refEpoch) return false;
+  const uint32_t el = crankEpoch - refEpoch;
+  return el >= nowAllowanceS && el - nowAllowanceS >= kRest8hS;
+}
+
+/**
+ * When did the engine last run? (amendment C16: max(last crank end, last ENGINE_RUNNING), plus any
+ * |I| >= 5 A pass, the app's RESTART_AMPS - a smart-alternator car at 12.8-13.0 V never classifies as
+ * Charging, but it cranks and it moves current.)
+ *
+ * main.cpp feeds note() every estimator pass (and every finished crank's end); the sampler reads
+ * refForCrankNow() through one 32-bit word published each pass. 0 everywhere means unknown.
+ *
+ * ⚠️ ACTIVITY ON AN UNSYNCED CLOCK MAKES THE REFERENCE UNKNOWN. A drive the board saw before the phone set
+ * its clock cannot be stamped, and keeping the older stamp would make the next start look rested.
+ */
+struct EngineClock {
+  uint32_t lastActive    = 0;   // newest evidence, moved LATER by its clock residual; 0 = unknown
+  uint32_t prevEnd       = 0;   // lastActive of the run before the current one
+  // The same two moments on the RAW clock, for the episode tests only. ⚠️ NOT the adjusted stamps: a
+  // "young" episode sends a crank to the OLDER prevEnd, so judging youth on a stamp moved later would
+  // call more episodes young and claim more rests - the loosening direction.
+  uint32_t lastActiveRaw   = 0;
+  uint32_t episodeStartRaw = 0;
+  uint32_t lastQueued    = 0;   // the value last queued for NVS
+  uint32_t queuedAt      = 0;   // the raw epoch it was queued at
+  bool     dirty         = false;
+
+  /** Restore from NVS: the saved value moved later by the persistence lag. 0 and kEngineUnknown are unknown. */
+  void restore(uint32_t saved) {
+    lastActive = prevEnd = (saved && saved != kEngineUnknown) ? saved + kPersistLagS : 0u;
+    lastActiveRaw = episodeStartRaw = 0u;
+    lastQueued = saved; queuedAt = 0u; dirty = false;
+  }
+
+  /**
+   * One pass: `active` is engine evidence now, `nowEpoch` the clock (0 = unsynced), `readAllowanceS` how
+   * far the clock may be BEHIND (soc::clockAllowanceReadS) - the stamp is moved later by it.
+   */
+  void note(bool active, uint32_t nowEpoch, uint32_t readAllowanceS) {
+    if (!active) {
+      // An episode that has ended is queued once more, so NVS holds its end.
+      if (lastActive && nowEpoch && lastActiveRaw && nowEpoch > lastActiveRaw + kJoinS && lastQueued != lastActive)
+        dirty = true;
+      return;
+    }
+    if (nowEpoch == 0u) {   // evidence we cannot date: the reference is unknown until the next dated one
+      if (lastActive || prevEnd || lastQueued) dirty = true;
+      lastActive = prevEnd = lastActiveRaw = episodeStartRaw = 0u;
+      return;
+    }
+    if (lastActiveRaw == 0u || nowEpoch > lastActiveRaw + kJoinS) { prevEnd = lastActive; episodeStartRaw = nowEpoch; }
+    lastActiveRaw = nowEpoch;
+    const uint32_t stamp = nowEpoch + readAllowanceS;
+    if (stamp > lastActive) lastActive = stamp;
+    if (lastQueued != lastActive && (queuedAt == 0u || nowEpoch >= queuedAt + kPersistEveryS)) dirty = true;
+  }
+
+  /** The value to queue for NVS when dirty (kEngineUnknown for unknown); call markQueued after handing it over. */
+  uint32_t persistValue() const { return lastActive ? lastActive : kEngineUnknown; }
+  void markQueued(uint32_t nowEpoch) { lastQueued = lastActive; queuedAt = nowEpoch; dirty = false; }
+
+  /**
+   * The reference a crank triggered at `nowEpoch` would be judged against: the previous run's end while
+   * the current evidence is a YOUNG episode - it began within kKeyOnS and is still going, so it is the
+   * start itself - otherwise the newest evidence.
+   */
+  uint32_t refForCrankNow(uint32_t nowEpoch) const {
+    const bool young = nowEpoch != 0u && lastActiveRaw != 0u
+                       && nowEpoch <= lastActiveRaw + kJoinS && nowEpoch <= episodeStartRaw + kKeyOnS;
+    return young ? prevEnd : lastActive;
+  }
+};
+
+}  // namespace crank
+
 /**
  * How many conversions went missing in a gap of `dt_us` between two that
  * arrived.

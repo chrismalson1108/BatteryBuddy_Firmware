@@ -83,6 +83,40 @@ class SamplerClass {
   // to 0.12 mA rms. The samples are already being taken; throwing 1952 of them
   // away and sending the last one is the whole of the problem.
   void intervalMean(float *volts, float *amps, uint32_t *n);
+  // Amp-seconds and the seconds they cover, integrated at the FULL conversion
+  // rate since the LAST call, then reset - the state-of-charge counter's own
+  // accumulator (audit item 18, 2026-10-09). Either pointer may be null.
+  //
+  // ⚠️ ITS OWN ACCUMULATOR, NOT g_net_as AND NOT intervalMean(). intervalMean
+  // is drained by telemetry and g_net_as is the cumulative figure telemetry
+  // and the console report; a second consumer of either would steal samples
+  // from the first. Seconds come back separately so the caller divides by the
+  // time the sampler actually covered - gaps of 100 ms or more are left out of
+  // both, exactly as g_net_as leaves them out - and an interval the sampler
+  // did not run at all reads seconds == 0 rather than "zero amps".
+  //
+  // ⚠️ 0.34.0 (B4.7, SOC-2): amp_seconds/seconds cover ONLY conversions the
+  // current guard accepted (CurrentGuard.h). refused_as/refused_s are the rest -
+  // a rail, a negative rail with no voltage collapse, a charge the battery
+  // could not accept, or a conversion blanked after a start or a failed frame -
+  // so the caller can leave that time unfilled instead of crediting it with
+  // the accepted mean (main.cpp). Any pointer may be null; all four drain
+  // together under one lock.
+  void chargeInterval(double *amp_seconds, double *seconds, double *refused_as, double *refused_s);
+  // The start/re-init blanked part of the refused amp-seconds/seconds the LAST
+  // chargeInterval() returned (drained in the same critical section, so the two
+  // always agree). That time is unfilled like any refusal, but it is the filter
+  // settling, not current the guard judged implausible, so CURRENT_REFUSED
+  // leaves it out. Blanking after a CRC-failed or non-finite frame is NOT in
+  // it: those holes count toward the flag (CurrentGuard.h Accumulator).
+  void lastBlanked(double *amp_seconds, double *seconds) const;
+  // Conversions per iguard::IVerdict since boot (Accept, PosRail,
+  // NegRailNoCollapse, ChargeImplausible, Blanked) - the console's `soc`.
+  void guardCounts(uint32_t out[5]) const;
+  // The engine-run reference REST_8H is judged against (crank::EngineClock::
+  // refForCrankNow), published by main.cpp every pass; latched at a trigger.
+  // One 32-bit word: written by loopTask, read by the sampler task. 0 = unknown.
+  void setRestReference(uint32_t epoch);
   void resetWindow();          // clears min/max/mean, keeps the coulomb counter
   void anchorCoulomb(double amp_seconds = 0.0);
 
@@ -91,6 +125,7 @@ class SamplerClass {
   // against what it already holds to decide whether to fetch, so it has to keep
   // counting past the point the ring starts overwriting.
   uint16_t crankCount() const;
+  uint32_t lastSeq() const;        // the newest crank's seq, untruncated (rintrend::recommission)
   uint8_t  cranksStored() const;   // how many are actually retrievable
   // Newest first; index 0 is the most recent. Returns nullptr past the end.
   // ⚠️ SUMMARY ONLY - no waveform. Read a waveform through Store.loadCrank().

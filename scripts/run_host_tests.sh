@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run every host-side test: the C++ vector suites, the Python script tests, a
-# C++11 syntax check over the pure headers, and the LittleFS storage harness.
+# C++11 syntax check over the pure headers, the LittleFS storage harness and the
+# SocStore Rin harness.
 #   scripts/run_host_tests.sh
 #
 # This is the gate CLAUDE.md names and CI runs on every pull request and before
@@ -32,7 +33,7 @@ failed=0
 ran=0
 fail() { echo "  FAIL $1"; failed=$((failed + 1)); }
 
-echo "== [1/5] C++ vector suites (gnu++17, host)"
+echo "== [1/6] C++ vector suites (gnu++17, host)"
 for f in test/*_vectors.cpp; do
   [ -e "$f" ] || continue
   name="$(basename "$f" .cpp)"
@@ -53,7 +54,7 @@ for f in test/*_vectors.cpp; do
 done
 [ "$ran" -gt 0 ] || { echo "  FAIL no test/*_vectors.cpp found - wrong directory?"; failed=$((failed + 1)); }
 
-echo "== [2/5] AddressSanitizer pass (only suites that parse stored bytes)"
+echo "== [2/6] AddressSanitizer pass (only suites that parse stored bytes)"
 # The crank-record migration reads a struct from flash bytes; an out-of-bounds
 # read there is invisible to a plain build. Skipped until that suite exists.
 if [ -e test/crankmigrate_vectors.cpp ]; then
@@ -69,7 +70,7 @@ else
   echo "  skipped: test/crankmigrate_vectors.cpp does not exist"
 fi
 
-echo "== [3/5] Python script tests (run as scripts, from the repo root)"
+echo "== [3/6] Python script tests (run as scripts, from the repo root)"
 for t in scripts/test_*.py; do
   [ -e "$t" ] || continue
   if python3 "$t" >"$OUT/py.out" 2>&1; then
@@ -79,7 +80,7 @@ for t in scripts/test_*.py; do
   fi
 done
 
-echo "== [4/5] pure headers compile as gnu++11 (the board's standard)"
+echo "== [4/6] pure headers compile as gnu++11 (the board's standard)"
 # Each header is included by a one-line translation unit rather than compiled
 # directly, because g++ warns about #pragma once in a main file. Headers that do
 # not exist yet are skipped, so this list can run ahead of the code.
@@ -89,7 +90,8 @@ for h in src/Estimate.h src/OcvWindows.h src/RestWindow.h src/VoltScale.h \
          src/CrankRecord.h src/CrankGate.h src/CrankAnalysis.h \
          src/StorePolicy.h src/ClockMath.h src/OtaPolicy.h src/Crc32.h \
          src/LogSample.h src/LogCodec.h src/CrankLayouts.h src/CrashReport.h src/SocStore.h src/ZeroGuard.h \
-         src/FlashLayout.h \
+         src/FlashLayout.h src/RinTrend.h src/I2cRegs.h src/TempStuck.h src/OcvAnchor.h \
+         src/CalibPolicy.h src/ZeroTemp.h src/CurrentGuard.h src/LogTrigger.h src/OcvSnapshot.h \
          lib/Ble/src/BleWire.h lib/Ble/src/Opcodes.h lib/Ble/src/BulkStage.h; do
   [ -e "$h" ] || continue
   n11=$((n11 + 1))
@@ -102,7 +104,7 @@ for h in src/Estimate.h src/OcvWindows.h src/RestWindow.h src/VoltScale.h \
 done
 [ "$n11" -gt 0 ] || { echo "  FAIL no pure header found"; failed=$((failed + 1)); }
 
-echo "== [5/5] the storage harness: src/Store.cpp on the board's littlefs (test/littlefs)"
+echo "== [5/6] the storage harness: src/Store.cpp on the board's littlefs (test/littlefs)"
 # !! THE ONE TEST THAT RUNS A FILESYSTEM. Every other suite is pure; this builds
 # the real Store.cpp against host shims and the vendored littlefs v2.9.1 - the
 # version the board's core bundles, bug and all - on an emulated copy of the
@@ -126,6 +128,28 @@ if [ -e test/littlefs/build.sh ]; then
   fi
 else
   echo "  skipped: test/littlefs/build.sh does not exist"
+fi
+
+echo "== [6/6] the SocStore Rin harness: src/SocStore.cpp across reboots and power cuts (test/socstore)"
+# The Rin trend baseline (RinTrend.h) is only as good as what NVS gives back
+# after a reset, and this board resets about once per app sync. This builds the
+# real SocStore.cpp against a file-backed Preferences, runs one process per boot,
+# and cuts the power after every NVS write of a battery swap (0.31.1).
+if [ -e test/socstore/build.sh ]; then
+  if CXX="$CXX" bash test/socstore/build.sh "$OUT/socstore" >"$OUT/socstore.build" 2>&1; then
+    if grep -q 'warning:' "$OUT/socstore.build"; then
+      echo "  WARN socstore harness build"; grep 'warning:' "$OUT/socstore.build" | head -5 | sed 's/^/    /'
+    fi
+    if "$OUT/socstore/rin_harness" "$OUT/socstore" >"$OUT/socstore.run" 2>&1; then
+      echo "  PASS rin_harness - $(tail -1 "$OUT/socstore.run")"
+    else
+      fail "rin_harness"; grep -E 'FAIL|exited' "$OUT/socstore.run" | head -20 | sed 's/^/    /'
+    fi
+  else
+    fail "rin_harness (build)"; sed -n '1,25p' "$OUT/socstore.build" | sed 's/^/    /'
+  fi
+else
+  echo "  skipped: test/socstore/build.sh does not exist"
 fi
 
 echo
