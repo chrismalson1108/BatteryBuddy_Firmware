@@ -16,6 +16,7 @@
 #include "TempSense.h"
 #include "SocStore.h"      // `soc`: the saved estimator state and the gains_v1 backup (0.34.0)
 #include "Live.h"          // `soc`: the anchor kind and age the wire carries
+#include "WifiLink.h"      // `wifi` (0.35.0)
 
 ConsoleClass Console;
 
@@ -128,6 +129,9 @@ void ConsoleClass::dispatch(char *line) {
   if (arg) { *arg = '\0'; ++arg; while (*arg == ' ') ++arg; }
 
   if (is(line, "help") || is(line, "?")) { help(); return; }
+
+  // 0.35.0: the wifi16 uplink (WifiLink.cpp). On a 4 MB build it says it has none.
+  if (is(line, "wifi")) { wifi::console(arg); return; }
 
   if (is(line, "read")) {
     // ⚠️ While the Sampler owns the ADC, `read` must NOT take a frame of its
@@ -597,6 +601,7 @@ void ConsoleClass::help() const {
   LOG("crank csv      every stored crank as one CSV table (the report export)");
   LOG("crank dump <n> one crank's full waveform as CSV (n=0 is the newest)");
   LOG("ble            BLE name, service UUID and stream rate");
+  LOG("wifi           the wifi16 uplink: state, last attempt, heap; 'wifi' lists its commands");
   LOG("store          LittleFS usage, cranks on flash, log rows");
   LOG("soc            the counter's anchor (kind, age), guard refusals, saved state, gains_v1 backup");
   LOG("log csv        dump the slow log as CSV to paste into Excel");

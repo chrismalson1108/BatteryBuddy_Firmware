@@ -63,6 +63,27 @@ class Ble {
    */
   void applyAdvertisingRate();
 
+  /** A bulk transfer (crank list, waveform, samples) is streaming. */
+  bool bulkActive() const;
+
+  /* --- the wifi16 uplink (src/WifiLink.cpp; 0.35.0) ----------------------- *
+   * The three frames the uplink posts, sealed exactly as BLE sends them, so
+   * the cloud copy decodes with the app's own codec. loopTask only.
+   * ------------------------------------------------------------------------ */
+  struct UplinkFrames {
+    uint8_t  tel[28];      // wire::SIZE_TELEMETRY
+    uint8_t  raw[124];     // wire::SIZE_RAW_STATE
+    uint8_t  st[40];       // wire::SIZE_STATUS
+    uint32_t reboots;      // RawState's reboot counter: (boots, seq) orders posts across resets
+  };
+  /**
+   * With a phone connected: the telemetry frame it was last notified. Without:
+   * one packed now from `idleVolts`/`idleAmps` (WifiLink's one-second mean -
+   * see drainIdleMean there). False when the RawState seqlock stayed busy.
+   * Defined on the wifi16 build only.
+   */
+  bool uplinkFrames(UplinkFrames *out, float idleVolts, float idleAmps) const;
+
  private:
   void startAdvertising();
   void notifyTelemetry();

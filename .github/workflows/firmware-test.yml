@@ -11,6 +11,7 @@
 #   1. scripts/run_host_tests.sh   the C++ vector suites, the Python script tests,
 #                                  and a gnu++11 syntax check of the pure headers
 #   2. pio run -e batterybuddy     the real ESP32 build (-std=gnu++11, -Wall -Wextra)
+#   3. pio run -e batterybuddy_wifi16  the same tree with the WiFi uplink (0.35.0)
 #
 # firmware-release.yml calls this same workflow as its `test` job (workflow_call)
 # and its `publish` job needs it, so the test that gates a PR and the test that
@@ -66,8 +67,14 @@ jobs:
       - name: Install PlatformIO
         run: pip install platformio==6.2.0
 
-      - name: Build
+      - name: Build (4 MB - every board in the field)
         run: pio run -e batterybuddy
+
+      # 0.35.0: the same tree with BB_WIFI=1 on the 16 MB table
+      # (docs/PLAN_WIFI_UPLINK.md). Built on every PR so a change that breaks
+      # only the radio half - which no host suite can compile - fails here.
+      - name: Build (wifi16)
+        run: pio run -e batterybuddy_wifi16
 
       - name: Record the resolved toolchain
         if: always()
