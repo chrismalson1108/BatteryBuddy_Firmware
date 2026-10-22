@@ -1240,13 +1240,15 @@ static bool pumpBulk() {
           if (g_xfer.idx >= g_xfer.n_entries) {
             g_xfer.chunks = chunksFor((size_t)g_xfer.in_window * SIZE_CRANK_RECORD);
             // From the first in-window entry, not 0: see BulkXfer::first_in_window.
-            // seq increases monotonically oldest -> newest in this ring (guarded
-            // by metaRingStillAt() refusing the whole transfer if a crank lands
-            // mid-listing), so every entry the Probe counted sits at or past it -
+            // seq only increases oldest -> newest in this ring (seeded from the
+            // highest seq on flash, never dropping below the clear floor - see
+            // Sampler.cpp), so every entry the Probe counted sits at or past it -
             // the ListCranks twin of Samples' first_in_window. Without this, Send
             // re-walked every entry from 0 only to discard everything <= since,
             // a second full ring walk with no BLE frames going out, silent long
             // enough past ~100 summaries to trip the app's inter-frame timeout.
+            // metaRingStillAt() is a separate guard - it catches a crank landing
+            // mid-listing, not ordering.
             g_xfer.idx    = g_xfer.in_window ? (uint16_t)g_xfer.first_in_window : g_xfer.n_entries;
             g_xfer.chunk  = 0;
             g_xfer.phase  = BulkXfer::Phase::Header;
