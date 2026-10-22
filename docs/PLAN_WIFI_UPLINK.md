@@ -1,7 +1,10 @@
 # WiFi uplink on a 16 MB DevKit - plan, contract and test plan
 
 Status 2026-10-22: **firmware 0.35.0 written and host-tested; nothing flashed.**
-App and Supabase halves are on their own branches in the app repo (see section 9).
+The cloud half is LIVE: migration `20261022120000_wifi_uplink.sql` pushed and
+both edge functions deployed (probed: no-auth 401, unknown token 401, bad body
+400, GET 405; the token function demands a user JWT). The app half is app PR
+#65 (chrismalson1108/BatteryBuddy), shipped as a JS OTA.
 Asked for by Chris on 2026-10-22: "take this V1 PCB and throw in a 16 MB flash
 dev kit so it can connect to WiFi so that when there is no mobile app connection
 and WiFi is set up, we can get live data if it's viable. Plan out everything
