@@ -88,7 +88,9 @@ def main():
     ini = (ROOT / "platformio.ini").read_text(encoding="ascii")
     base = env_block(ini, "batterybuddy")
     wifi = env_block(ini, "batterybuddy_wifi16")
-    check("default env stays batterybuddy", re.search(r"^default_envs\s*=\s*batterybuddy\s*$", ini, re.M) is not None)
+    # 2026-10-23, Chris: a plain Upload flashes the 16 MB DevKit's WiFi build.
+    # A 4 MB module is flashed with -e batterybuddy; CI and releases always name the env.
+    check("default env is batterybuddy_wifi16", re.search(r"^default_envs\s*=\s*batterybuddy_wifi16\s*$", ini, re.M) is not None)
     check("the 4 MB env uses partitions_ota.csv", "board_build.partitions = partitions_ota.csv" in base)
     check("the 4 MB env never defines BB_WIFI", "BB_WIFI" not in base)
     check("wifi16 extends the 4 MB env (one platform pin, one library list)", "extends = env:batterybuddy" in wifi)
