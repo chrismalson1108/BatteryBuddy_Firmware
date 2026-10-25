@@ -15,6 +15,8 @@
 // them and this suite asserts that the header does NOT define them, so a
 // future WiFi build has to add them on purpose, on both sides, with a vector.
 #include "../lib/Ble/src/Opcodes.h"
+#include "../lib/Ble/src/CalCmd.h"
+#include "../lib/Ble/src/BleWire.h"   // crc16_ccitt, the command frame's seal
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -66,6 +68,13 @@ int main() {
   eq("ForgetWifi",            CMD_FORGET_WIFI,      0x0f);
   eq("SetUplinkToken",        CMD_SET_UPLINK_TOKEN, 0x11);
   eq("WifiTestNow",           CMD_WIFI_TEST_NOW,    0x12);
+  // 0.36.0, both builds: the console's cal / zero force for the app's Developer Mode.
+  eq("CalVolts",              CMD_CAL_VOLTS,          0x13);
+  eq("CalShunt",              CMD_CAL_SHUNT,          0x14);
+  eq("CalSelf",               CMD_CAL_SELF,           0x15);
+  eq("CalItc",                CMD_CAL_ITC,            0x16);
+  eq("CalReset",              CMD_CAL_RESET,          0x17);
+  eq("ZeroCurrentForce",      CMD_ZERO_CURRENT_FORCE, 0x18);
   // The swap that passed every test on the app side until it pinned all
   // sixteen: finish and abort are adjacent and both end a transfer.
   yes("OtaFinish and OtaAbort are distinct and adjacent",
@@ -107,6 +116,118 @@ int main() {
   yes("no WiFi opcode collides with another command (ForgetWifi/OtaBegin)", !clash);
   yes("the header says a 4 MB build does not handle them", h.find("wifi16 BUILD ONLY") != std::string::npos);
   yes("no Arduino include in Opcodes.h", h.find("Arduino.h") == std::string::npos);
+
+  std::printf("\n-- the calibration opcodes (0.36.0) -----------------------------------\n");
+  {
+    // Every command value, once: no two may be equal (the ForgetWifi/OtaBegin
+    // lesson), and the six are one contiguous block - Ble.cpp indexes its
+    // pending slots by op - CMD_CAL_VOLTS.
+    const unsigned all[] = { CMD_SET_TIME, CMD_ZERO_COULOMB, CMD_FORCE_OCV, CMD_REBOOT,
+                             CMD_FACTORY_RESET, CMD_START_WIFI_PROV, CMD_SET_WIFI,
+                             CMD_CLEAR_CRANKS, CMD_SET_STREAM_RATE, CMD_OTA_BEGIN,
+                             CMD_OTA_FINISH, CMD_OTA_ABORT, CMD_SET_ACKED_SEQ,
+                             CMD_SET_DURABLE_SEQ, CMD_FORGET_WIFI, CMD_ZERO_CURRENT,
+                             CMD_SET_UPLINK_TOKEN, CMD_WIFI_TEST_NOW, CMD_CAL_VOLTS,
+                             CMD_CAL_SHUNT, CMD_CAL_SELF, CMD_CAL_ITC, CMD_CAL_RESET,
+                             CMD_ZERO_CURRENT_FORCE };
+    const unsigned n = sizeof all / sizeof all[0];
+    bool dup = false;
+    for (unsigned i = 0; i < n; ++i) for (unsigned j = i + 1; j < n; ++j) if (all[i] == all[j]) dup = true;
+    yes("all 24 command opcodes are distinct", !dup);
+    yes("0x13-0x18 are contiguous, CalVolts first, ZeroCurrentForce last",
+        CMD_ZERO_CURRENT_FORCE - CMD_CAL_VOLTS == 5);
+    yes("FactoryReset is still 0x05 and still not a calibration op",
+        CMD_FACTORY_RESET == 0x05 && calcmd::argSize(CMD_FACTORY_RESET) < 0);
+    yes("ZeroCurrent (strict band) is not a calibration op",
+        calcmd::argSize(CMD_ZERO_CURRENT) < 0);
+    yes("the header carries the zero-force warning",
+        h.find("REVERSES A DELIBERATE CONSOLE-ONLY RULE") != std::string::npos);
+  }
+
+  std::printf("\n-- CalCmd.h: argument layout (f32 LE, u8 flag 0/1, exact argLen) ------\n");
+  {
+    using calcmd::Parse; using calcmd::Request;
+    eq("argLen CalVolts",         calcmd::argSize(CMD_CAL_VOLTS), 4);
+    eq("argLen CalShunt",         calcmd::argSize(CMD_CAL_SHUNT), 5);
+    eq("argLen CalSelf",          calcmd::argSize(CMD_CAL_SELF), 5);
+    eq("argLen CalItc",           calcmd::argSize(CMD_CAL_ITC), 4);
+    eq("argLen CalReset",         calcmd::argSize(CMD_CAL_RESET), 0);
+    eq("argLen ZeroCurrentForce", calcmd::argSize(CMD_ZERO_CURRENT_FORCE), 0);
+
+    // Golden bytes the app's encoder must produce. 12.6f = 0x4149999a;
+    // 0.0001f = 0x38d1b717; 45.5f = 0x42360000; -70.0f = 0xc28c0000.
+    Request r;
+    const uint8_t volts[] = { 0x9a, 0x99, 0x49, 0x41 };
+    yes("13 04 9a994941: 12.6 V",
+        calcmd::parse(CMD_CAL_VOLTS, volts, 4, &r) == Parse::Ok && r.value == 12.6f && !r.flag);
+    const uint8_t shuntRef[] = { 0x17, 0xb7, 0xd1, 0x38, 0x01 };
+    yes("14 05 17b7d138 01: 0.0001 ohm, ref",
+        calcmd::parse(CMD_CAL_SHUNT, shuntRef, 5, &r) == Parse::Ok && r.value == 0.0001f && r.flag);
+    const uint8_t shunt[] = { 0x17, 0xb7, 0xd1, 0x38, 0x00 };
+    yes("14 05 17b7d138 00: 0.0001 ohm, not verified",
+        calcmd::parse(CMD_CAL_SHUNT, shunt, 5, &r) == Parse::Ok && r.value == 0.0001f && !r.flag);
+    const uint8_t self[] = { 0x00, 0x00, 0x36, 0x42, 0x01 };
+    yes("15 05 00003642 01: 45.5 mA, bypass",
+        calcmd::parse(CMD_CAL_SELF, self, 5, &r) == Parse::Ok && r.value == 45.5f && r.flag);
+    const uint8_t itc[] = { 0x00, 0x00, 0x8c, 0xc2 };
+    yes("16 04 00008cc2: -70 counts/degC (sign kept)",
+        calcmd::parse(CMD_CAL_ITC, itc, 4, &r) == Parse::Ok && r.value == -70.0f);
+    yes("17 00: reset, no arg", calcmd::parse(CMD_CAL_RESET, nullptr, 0, &r) == Parse::Ok);
+    yes("18 00: zero force, no arg", calcmd::parse(CMD_ZERO_CURRENT_FORCE, nullptr, 0, &r) == Parse::Ok);
+
+    // Refusals - what the console's parseNumber / takeFlag would refuse.
+    yes("CalVolts with 5 bytes: BadLength (no trailing junk)",
+        calcmd::parse(CMD_CAL_VOLTS, shuntRef, 5, &r) == Parse::BadLength);
+    yes("CalShunt with 4 bytes: BadLength (the flag is not optional)",
+        calcmd::parse(CMD_CAL_SHUNT, volts, 4, &r) == Parse::BadLength);
+    yes("CalReset with an arg: BadLength",
+        calcmd::parse(CMD_CAL_RESET, volts, 1, &r) == Parse::BadLength);
+    yes("ZeroCurrentForce with an arg: BadLength",
+        calcmd::parse(CMD_ZERO_CURRENT_FORCE, volts, 4, &r) == Parse::BadLength);
+    const uint8_t badFlag[] = { 0x17, 0xb7, 0xd1, 0x38, 0x02 };
+    yes("flag byte 2: BadFlag", calcmd::parse(CMD_CAL_SHUNT, badFlag, 5, &r) == Parse::BadFlag);
+    const uint8_t qnan[] = { 0x00, 0x00, 0xc0, 0x7f };
+    const uint8_t pinf[] = { 0x00, 0x00, 0x80, 0x7f };
+    const uint8_t ninf[] = { 0x00, 0x00, 0x80, 0xff, 0x00 };
+    yes("NaN volts: NotFinite",  calcmd::parse(CMD_CAL_VOLTS, qnan, 4, &r) == Parse::NotFinite);
+    yes("+inf itc: NotFinite",   calcmd::parse(CMD_CAL_ITC, pinf, 4, &r) == Parse::NotFinite);
+    yes("-inf self: NotFinite",  calcmd::parse(CMD_CAL_SELF, ninf, 5, &r) == Parse::NotFinite);
+    yes("ZeroCurrent 0x10: NotCal", calcmd::parse(CMD_ZERO_CURRENT, nullptr, 0, &r) == Parse::NotCal);
+    yes("0x19: NotCal", calcmd::parse(0x19, nullptr, 0, &r) == Parse::NotCal);
+    // Whole frames, [op][argLen][arg][crc16 LE], as the app's encodeCommand
+    // must emit them - the CRC checked against the canonical cmdSetTime
+    // (01 04 0097f162 0b53) first, so a wrong CRC here is not the helper's.
+    struct Frame { const char *what; uint8_t b[9]; size_t n; };
+    const Frame frames[] = {
+      { "SetTime (canonical)       01040097f162 0b53",
+        { 0x01, 0x04, 0x00, 0x97, 0xf1, 0x62, 0x0b, 0x53 }, 8 },
+      { "CalVolts 12.6             13049a994941 5ff4",
+        { 0x13, 0x04, 0x9a, 0x99, 0x49, 0x41, 0x5f, 0xf4 }, 8 },
+      { "CalShunt 0.0001 ref       140517b7d13801 b949",
+        { 0x14, 0x05, 0x17, 0xb7, 0xd1, 0x38, 0x01, 0xb9, 0x49 }, 9 },
+      { "CalSelf 45.5 mA bypass    15050000364201 99f0",
+        { 0x15, 0x05, 0x00, 0x00, 0x36, 0x42, 0x01, 0x99, 0xf0 }, 9 },
+      { "CalItc -70                160400008cc2 88b7",
+        { 0x16, 0x04, 0x00, 0x00, 0x8c, 0xc2, 0x88, 0xb7 }, 8 },
+      { "CalReset                  1700 eb87",
+        { 0x17, 0x00, 0xeb, 0x87 }, 4 },
+      { "ZeroCurrentForce          1800 d597",
+        { 0x18, 0x00, 0xd5, 0x97 }, 4 },
+    };
+    for (const Frame &f : frames) {
+      uint16_t want; std::memcpy(&want, f.b + f.n - 2, 2);
+      Request fr;
+      const bool sealed = wire::crc16_ccitt(f.b, f.n - 2) == want;
+      const bool parsed = f.b[0] == CMD_SET_TIME
+          || calcmd::parse(f.b[0], f.b + 2, f.b[1], &fr) == Parse::Ok;
+      yes(f.what, sealed && parsed && f.n == (size_t)2 + f.b[1] + 2);
+    }
+
+    // A refusal leaves *out alone.
+    Request keep; keep.value = 1.5f; keep.flag = true;
+    calcmd::parse(CMD_CAL_SHUNT, badFlag, 5, &keep);
+    yes("a refused frame does not write *out", keep.value == 1.5f && keep.flag);
+  }
 
   std::printf("\n%s (%d failures)\n", fails ? "FAILED" : "all ok", fails);
   return fails ? 1 : 0;

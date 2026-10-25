@@ -245,8 +245,19 @@ int main() {
         && has(between(zc, "if (zt == calpol::ZeroTemp::Refuse) {", "Calib.setCurrentZero("), "return false;"));
     yes("...and a ForcedNoTemp zero reaches Calib flagged (forcedNoTemp = true)",
         has(zc, "Calib.setCurrentZero(zero, t, force, zt == calpol::ZeroTemp::ForcedNoTemp)"));
-    yes("the BLE zero is never forced (zeroCurrent(256), so a missing temperature refuses it)",
-        has(ble, "const bool ok = AdcSense.zeroCurrent(256);") && !has(ble, "zeroCurrent(256, true)"));
+    // ZeroCurrent (0x10) keeps the strict band. From 0.36.0 exactly ONE forced
+    // zero exists in Ble.cpp - ZeroCurrentForce (0x18), for the app's gated
+    // Developer Mode, a deliberate reversal of "zero force is console-only"
+    // (Opcodes.h) - and it must stay inside that opcode's own service block.
+    const std::string zq = between(ble, "if (g_zero_request) {", "serviceCalibration();");
+    yes("the BLE ZeroCurrent (0x10) zero is never forced (zeroCurrent(256), so a missing temperature refuses it)",
+        has(zq, "const bool ok = AdcSense.zeroCurrent(256);") && !has(zq, "true)"));
+    const std::string zf = between(ble, "if (takeCal(CMD_ZERO_CURRENT_FORCE, &v, &f)) {", "\n  }\n");
+    size_t forced = 0;
+    for (size_t at = ble.find("zeroCurrent(256, true)"); at != std::string::npos;
+         at = ble.find("zeroCurrent(256, true)", at + 1)) ++forced;
+    yes("...and the one forced zero in Ble.cpp is ZeroCurrentForce's (0x18), nowhere else",
+        forced == 1 && has(zf, "AdcSense.zeroCurrent(256, true);"));
     const std::string mz = functionBody(adc, "bool AdcSenseClass::measureZero(uint16_t n) {");
     yes("AdcSense::measureZero found", !mz.empty());
     yes("...it reads Calib and writes nothing: no Calib.set, save, zeroNow_ =, prefs",

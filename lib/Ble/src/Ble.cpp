@@ -2,6 +2,7 @@
 #include "Opcodes.h"     // CMD_* / BULK_* / FRAME_* / BULK_ERR_*, pinned by test/opcodes_vectors.cpp
 #include "BleWire.h"     // the packers and SIZE_*/TF_* - pure, pinned by test/wire_vectors.cpp
 #include "BulkStage.h"   // the frame-boundary carry of a streamed transfer, pinned by test/bulkpack_vectors.cpp
+#include "CalCmd.h"      // the 0x13-0x18 calibration args, decoded and refused - pinned by test/opcodes_vectors.cpp
 
 #include "../../../src/CarState.h"
 #include "../../../src/Live.h"
@@ -259,6 +260,18 @@ static void endTransfer() {
 static volatile bool g_bulk_cancel = false;
 /** Set by the BLE task on CMD_ZERO_CURRENT; performed by loopTask in poll(). */
 static volatile bool g_zero_request = false;
+/**
+ * The calibration commands, 0x13-0x18 (0.36.0). Set by the BLE task, performed
+ * by loopTask in servicePending() - Calib's setters write NVS and calibrateVolts
+ * reads ADC frames, neither of which this task may do. ONE SLOT PER OPCODE, so
+ * a cal volts and a cal shunt written in the same breath both land; a second
+ * write of the same opcode before the pass replaces the first (last value
+ * wins, as for SetAckedSeq). Value first, then the flag.
+ */
+static constexpr uint8_t kCalSlots = CMD_ZERO_CURRENT_FORCE - CMD_CAL_VOLTS + 1;
+static volatile bool  g_cal_request[kCalSlots] = {};
+static volatile float g_cal_value[kCalSlots]   = {};
+static volatile bool  g_cal_flag[kCalSlots]    = {};
 
 
 Ble BLE;
@@ -418,6 +431,7 @@ class ServerCallbacks : public BLEServerCallbacks {
     g_bulk_op = 0;
     g_bulk_cancel = false;
     g_zero_request = false;
+    for (uint8_t i = 0; i < kCalSlots; ++i) g_cal_request[i] = false;   // the same: nobody is waiting on it
     g_notify_fail_count = 0;
     g_notify_fail_logged = false;
     LOG("BLE: app connected");
@@ -676,6 +690,34 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         g_zero_request = true;
         LOG("BLE: zero current requested - queued for loop()");
         break;
+
+      // The console's `cal ...` and `zero force` (0.36.0), for the app's
+      // Developer Mode. Queued like ZeroCurrent above, for the same reasons:
+      // NVS writes and ADC frames belong to loopTask. calcmd::parse refuses a
+      // wrong argLen, a NaN/inf, or a flag byte other than 0/1; the RANGE
+      // checks are Calib's and AdcSense's own, shared with the console.
+      // ⚠️ ZERO_CURRENT_FORCE REVERSES "zero force is console-only on purpose"
+      // (Console.cpp) - see Opcodes.h. It is for a physically present bench
+      // operator behind the app's hidden unlock, never the installed car.
+      case CMD_CAL_VOLTS:
+      case CMD_CAL_SHUNT:
+      case CMD_CAL_SELF:
+      case CMD_CAL_ITC:
+      case CMD_CAL_RESET:
+      case CMD_ZERO_CURRENT_FORCE: {
+        calcmd::Request req;
+        const calcmd::Parse pr = calcmd::parse(op, arg, arglen, &req);
+        if (pr != calcmd::Parse::Ok) {
+          LOG("BLE: calibration command", op, "refused -", calcmd::name(pr), "(argLen", arglen, ")");
+          break;
+        }
+        const uint8_t i = op - CMD_CAL_VOLTS;
+        g_cal_value[i]   = req.value;   // value first...
+        g_cal_flag[i]    = req.flag;
+        g_cal_request[i] = true;        // ...then the flag
+        LOG("BLE: calibration command", op, "requested - queued for loop()");
+        break;
+      }
 
       // ⚠️ DECLARED, LOGGED, NOT IMPLEMENTED - AND NOT "UNHANDLED". The opcode is
       // in the contract and the simulator answers it (it reboots), so the next
@@ -1691,6 +1733,58 @@ static void serviceBulk() {
   crash::bulkReq(0);
 }
 
+/** Take one queued calibration request; false if that slot is empty. */
+static bool takeCal(uint8_t op, float *value, bool *flag) {
+  const uint8_t i = op - CMD_CAL_VOLTS;
+  if (!g_cal_request[i]) return false;
+  g_cal_request[i] = false;            // cleared first: a rewrite during the work is kept
+  *value = g_cal_value[i];
+  *flag  = g_cal_flag[i];
+  return true;
+}
+
+/**
+ * The calibration commands (0x13-0x18), each exactly as the console runs it
+ * (Console.cpp `cal` and `zero`): the two that read ADC frames - cal volts and
+ * zero force - stop the sampler around the read, because the sampler owns the
+ * ADC while it runs; the four Calib setters do not, as the console's do not.
+ * RESET FIRST, so a reset and a value queued in the same pass leave the value
+ * standing (the app cannot order them more finely than one poll anyway).
+ * Each prints what the console prints; the app learns the outcome from Config.
+ */
+static void serviceCalibration() {
+  float v; bool f;
+  if (takeCal(CMD_CAL_RESET, &v, &f)) {
+    const bool ok = Calib.reset();
+    LOG("BLE: cal reset ->", ok ? "defaults saved" : "NOT SAVED (see the Calib line above)");
+  }
+  if (takeCal(CMD_CAL_VOLTS, &v, &f)) {
+    const bool was = Sampler.running(); if (was) Sampler.stop();
+    const bool ok = AdcSense.calibrateVolts(v);
+    if (was) Sampler.start();
+    LOG("BLE: cal volts", v, "->", ok ? "stored" : "REFUSED (reason in the cal lines above)");
+  }
+  if (takeCal(CMD_CAL_SHUNT, &v, &f)) {
+    const bool ok = Calib.setShuntOhms(v, f);
+    LOG("BLE: cal shunt", f ? "--ref ->" : "->", ok ? "stored" : "REFUSED / not saved");
+  }
+  if (takeCal(CMD_CAL_SELF, &v, &f)) {
+    const bool ok = Calib.setSelfCurrent(v / 1000.0f, f);
+    LOG("BLE: cal self", v, f ? "mA --bypass ->" : "mA ->", ok ? "stored" : "REFUSED / not saved");
+  }
+  if (takeCal(CMD_CAL_ITC, &v, &f)) {
+    const bool ok = Calib.setCurrentTcCountsPerC(v);
+    LOG("BLE: cal itc ->", ok ? "stored" : "REFUSED / not saved");
+  }
+  if (takeCal(CMD_ZERO_CURRENT_FORCE, &v, &f)) {
+    LOG("BLE: zero FORCE - an offset outside the normal band will be stored (2 A ceiling)");
+    const bool was = Sampler.running(); if (was) Sampler.stop();
+    const bool ok = AdcSense.zeroCurrent(256, true);
+    if (was) Sampler.start();
+    LOG("BLE: zero force ->", ok ? "stored" : "REFUSED (reason in the AdcSense / Calib lines above; none = ADC offline)");
+  }
+}
+
 /**
  * Perform what the callbacks only requested. loopTask, from Ble::poll, BEFORE
  * the connected check: a command written just before a disconnect is still
@@ -1735,6 +1829,7 @@ static void servicePending() {
     if (was) Sampler.start();
     LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (reason in the AdcSense / Calib lines above; none = ADC offline)");
   }
+  serviceCalibration();
   if (g_reboot_request) {
     g_reboot_request = false;
     LOG("BLE: rebooting");

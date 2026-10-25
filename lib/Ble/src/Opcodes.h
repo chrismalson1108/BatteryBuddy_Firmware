@@ -55,6 +55,26 @@ enum : uint8_t {
   // edge function for (owner, device) and only its SHA-256 is kept server side.
   CMD_SET_UPLINK_TOKEN = 0x11,  // 32 raw bytes
   CMD_WIFI_TEST_NOW    = 0x12,  // no arg: one attempt now, even with a phone connected
+  // 0.36.0, both builds: the console's `cal` / `zero force` over BLE, for the
+  // app's Developer Mode (bench bring-up with no serial cable). Each is QUEUED
+  // by the callback and run by loopTask in servicePending(), like ZeroCurrent;
+  // fire-and-forget, the app re-reads Config to learn whether it took. Floats
+  // are IEEE-754 binary32 little-endian, as BleWire.h's put_f32 sends them;
+  // flags are one byte, 0 or 1 - anything else, a wrong argLen, or a NaN/inf
+  // refuses the frame (calcmd::parse, CalCmd.h).
+  CMD_CAL_VOLTS        = 0x13,  // f32 applied volts               (`cal volts <V>`)
+  CMD_CAL_SHUNT        = 0x14,  // f32 ohms, u8 ref                (`cal shunt <ohm> [--ref]`)
+  CMD_CAL_SELF         = 0x15,  // f32 milliamps, u8 bypass        (`cal self <mA> [--bypass]`)
+  CMD_CAL_ITC          = 0x16,  // f32 counts/degC                 (`cal itc <n>`)
+  CMD_CAL_RESET        = 0x17,  // no arg                          (`cal reset`)
+  // ⚠️ REVERSES A DELIBERATE CONSOLE-ONLY RULE. Until 0.36.0 `zero force` was
+  // console-only on purpose - an operator at a serial cable can see the bench,
+  // a phone in a car park cannot - and the BLE ZeroCurrent (0x10) still keeps
+  // the strict band. This exists for the app's gated Developer Mode, whose
+  // operator is physically at the bench. The 2 A ceiling (ZeroGuard.h) still
+  // refuses; ZERO_FORCED (Config byte 28 bit 4) still records it. NEVER on the
+  // installed car (CLAUDE.md).
+  CMD_ZERO_CURRENT_FORCE = 0x18,  // no arg                        (`zero force`)
 };
 
 // ---- CHR_BULK_CTRL request ops (contract.ts BulkOp) -------------------------
