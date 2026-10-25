@@ -245,8 +245,17 @@ int main() {
         && has(between(zc, "if (zt == calpol::ZeroTemp::Refuse) {", "Calib.setCurrentZero("), "return false;"));
     yes("...and a ForcedNoTemp zero reaches Calib flagged (forcedNoTemp = true)",
         has(zc, "Calib.setCurrentZero(zero, t, force, zt == calpol::ZeroTemp::ForcedNoTemp)"));
+    // `zero force` is console-only: NO forced zero anywhere in Ble.cpp. A draft
+    // of 0.36.0 added one behind opcode 0x18; Chris removed it before merge.
     yes("the BLE zero is never forced (zeroCurrent(256), so a missing temperature refuses it)",
         has(ble, "const bool ok = AdcSense.zeroCurrent(256);") && !has(ble, "zeroCurrent(256, true)"));
+    size_t zeroCalls = 0;
+    for (size_t at = ble.find("AdcSense.zeroCurrent("); at != std::string::npos; at = ble.find("AdcSense.zeroCurrent(", at + 1)) ++zeroCalls;
+    yes("...it is Ble.cpp's ONLY AdcSense.zeroCurrent call: no BLE path to `zero force` at all", zeroCalls == 1);
+    const std::string z18 = between(ble, "case CMD_RETIRED_ZERO_FORCE:", "break;");
+    yes("opcode 0x18 (the retired zero force) only logs a refusal: no flag, no queue, no Calib/AdcSense",
+        has(z18, "LOG(\"BLE: zero force is console-only - opcode 0x18 refused, nothing done\");")
+        && !has(z18, "= true") && !has(z18, "Calib.") && !has(z18, "AdcSense.") && !has(z18, "g_cal_"));
     const std::string mz = functionBody(adc, "bool AdcSenseClass::measureZero(uint16_t n) {");
     yes("AdcSense::measureZero found", !mz.empty());
     yes("...it reads Calib and writes nothing: no Calib.set, save, zeroNow_ =, prefs",

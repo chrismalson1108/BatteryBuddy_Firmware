@@ -121,8 +121,10 @@ enum BlePhase : uint8_t {
   // 0.35.0, wifi16 builds only.
   BP_NotifyWifi      = 15,   // loopTask in g_wifi->notify()               (bleNotifyPhase)
   BP_WifiRead        = 16,   // CHR_WIFI / CHR_WIFI_SCAN onRead (repack)   (blePhase)
+  // 0.36.0, both builds: the remote console's reply.
+  BP_NotifyConsole   = 17,   // loopTask in g_console_out->notify()        (bleNotifyPhase)
 };
-constexpr int kBlePhaseCount = 17;
+constexpr int kBlePhaseCount = 18;
 
 /** The sampler task's step. Top = the feed at the head of a pass. */
 enum SamplerPhase : uint8_t {
@@ -401,6 +403,7 @@ inline const char *blePhaseName(uint8_t p) {
     case BP_NotifyOta:       return "NotifyOta";
     case BP_NotifyWifi:      return "NotifyWifi";
     case BP_WifiRead:        return "WifiRead";
+    case BP_NotifyConsole:   return "NotifyConsole";
     default:                 return "?";
   }
 }

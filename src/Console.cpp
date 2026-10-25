@@ -99,6 +99,12 @@ void ConsoleClass::poll() {
   }
 }
 
+size_t ConsoleClass::runRemote(char *line, char *out, size_t cap, bool *truncated) {
+  LOG.beginCapture(out, cap);
+  dispatch(line);
+  return LOG.endCapture(truncated);
+}
+
 /**
  * WARNING: A CONSOLE COMMAND MAY BLOCK loop() FOR AS LONG AS IT LIKES, AND
  * SINCE 0.23.0 THAT REBOOTS THE BOARD.
@@ -357,7 +363,9 @@ void ConsoleClass::dispatch(char *line) {
     }
     // `zero force` is console-only on purpose: an operator at a serial cable
     // can see the bench; a phone in a car park cannot. The BLE ZeroCurrent
-    // command keeps the strict band (ZeroGuard.h).
+    // command keeps the strict band (ZeroGuard.h). There is no BLE path: the
+    // remote console REFUSES this line (rcon::kConsoleOnly), and the draft
+    // opcode 0x18 was removed before 0.36.0 merged (it is refused).
     const bool force = arg && is(arg, "force");
     if ((arg && *arg && !force) || (nv && *nv)) { LOG("usage: zero  |  zero force  |  zero measure [n]"); return; }
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
@@ -542,7 +550,8 @@ void ConsoleClass::dispatch(char *line) {
     if (is(arg, "erase")) {
       // ⚠️ CONSOLE ONLY, NEVER BEHIND A BLE OPCODE. The dump is the evidence
       // of the last death and the GATT server is unauthenticated; the only
-      // way to erase it is a cable and this word. Pull it first (`crash`
+      // way to erase it is a cable and this word. The remote console (0.36.0)
+      // refuses it before dispatch() sees it (rcon::kConsoleOnly). Pull it first (`crash`
       // prints how). Idempotent: with no image on the partition the IDF
       // call fails and says so.
       crash::eraseCoredump();

@@ -142,14 +142,13 @@ uint32_t millis() { return g_ms; }
 void delay(uint32_t ms) { g_ms += ms; }
 
 size_t SerialShim::write(const uint8_t *b, size_t n) { serialOut((const char *)b, n); return n; }
-size_t SerialShim::print(const char *s) { const size_t n = strlen(s); serialOut(s, n); return n; }
-size_t SerialShim::print(char c) { serialOut(&c, 1); return 1; }
+size_t Print::print(const char *s) { return write(reinterpret_cast<const uint8_t *>(s), strlen(s)); }
+size_t Print::print(char c) { return write(reinterpret_cast<const uint8_t *>(&c), 1); }
 #define BB_PRINT_FMT(T, F)                                         \
-  size_t SerialShim::print(T v) {                                  \
+  size_t Print::print(T v) {                                       \
     char b[48];                                                    \
     const int n = snprintf(b, sizeof(b), F, v);                    \
-    serialOut(b, (size_t)n);                                       \
-    return (size_t)n;                                              \
+    return write(reinterpret_cast<const uint8_t *>(b), (size_t)n); \
   }
 BB_PRINT_FMT(int, "%d")
 BB_PRINT_FMT(unsigned, "%u")

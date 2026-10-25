@@ -5,6 +5,41 @@
 
 Log LOG;
 
+// ---- the sink and its capture tee (0.36.0) --------------------------------
+// The capture is touched by one task only: the owner writes buf/len through
+// append(); every other task reads s_owner, sees it is not theirs, and goes
+// straight to Serial. s_owner is set after begin() and cleared before
+// finish(), so no other task can ever reach the buffer.
+static logcap::Capture        s_capture;
+static volatile TaskHandle_t  s_owner = nullptr;
+
+static inline void tee(const uint8_t *b, size_t n) {
+  if (s_owner != nullptr && s_owner == xTaskGetCurrentTaskHandle()) s_capture.append(b, n);
+}
+
+size_t LogOut::write(uint8_t c) {
+  tee(&c, 1);
+  return Serial.write(c);
+}
+size_t LogOut::write(const uint8_t *buf, size_t n) {
+  tee(buf, n);
+  return Serial.write(buf, n);
+}
+
+LogOut g_log_out;
+
+void Log::beginCapture(char *buf, size_t cap) {
+  s_owner = nullptr;
+  s_capture.begin(buf, cap);
+  s_owner = xTaskGetCurrentTaskHandle();
+}
+
+size_t Log::endCapture(bool *truncated) {
+  if (s_owner != xTaskGetCurrentTaskHandle()) { if (truncated) *truncated = false; return 0; }
+  s_owner = nullptr;
+  return s_capture.finish(truncated);
+}
+
 void Log::section(const char *title) const {
   // A blank line, then "[  stamp] == TITLE ====...", ending in column 76 so it
   // fits an 80-column terminal. Built whole and sent as ONE write, like a
@@ -18,7 +53,7 @@ void Log::section(const char *title) const {
   while (n < kEnd) buf[n++] = '=';
   buf[n++] = '\r';
   buf[n++] = '\n';
-  Serial.write(reinterpret_cast<const uint8_t *>(buf), (size_t)n);
+  logOut().write(reinterpret_cast<const uint8_t *>(buf), (size_t)n);
 }
 
 // Days since 1970-01-01 to a civil date (Howard Hinnant's civil_from_days), so
@@ -36,14 +71,14 @@ static void civilFromDays(uint32_t days, unsigned *y, unsigned *m, unsigned *d) 
 }
 
 void Log::one(Utc u) {
-  if (u.epoch == 0) { Serial.print("never"); return; }
+  if (u.epoch == 0) { logOut().print("never"); return; }
   unsigned y, m, d;
   civilFromDays(u.epoch / 86400u, &y, &m, &d);
   const uint32_t s = u.epoch % 86400u;
   char buf[48];   // 21 used; the compiler cannot bound the fields
   snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02lu:%02lu UTC", y, m, d,
            (unsigned long)(s / 3600u), (unsigned long)(s / 60u % 60u));
-  Serial.print(buf);
+  logOut().print(buf);
 }
 
 void LogBlock::append(bool stamped, const char *fmt, va_list ap) {
@@ -87,6 +122,6 @@ void LogBlock::text(const char *fmt, ...) {
 }
 
 void LogBlock::print() {
-  if (len_) Serial.write(reinterpret_cast<const uint8_t *>(buf_), len_);
+  if (len_) logOut().write(reinterpret_cast<const uint8_t *>(buf_), len_);
   len_ = 0;
 }

@@ -55,6 +55,32 @@ enum : uint8_t {
   // edge function for (owner, device) and only its SHA-256 is kept server side.
   CMD_SET_UPLINK_TOKEN = 0x11,  // 32 raw bytes
   CMD_WIFI_TEST_NOW    = 0x12,  // no arg: one attempt now, even with a phone connected
+  // 0.36.0, both builds: the console's `cal` commands over BLE, for the
+  // app's Developer Mode (bench bring-up with no serial cable). Each is QUEUED
+  // by the callback and run by loopTask in servicePending(), like ZeroCurrent;
+  // fire-and-forget, the app re-reads Config to learn whether it took. Floats
+  // are IEEE-754 binary32 little-endian, as BleWire.h's put_f32 sends them;
+  // flags are one byte, 0 or 1 - anything else, a wrong argLen, or a NaN/inf
+  // refuses the frame (calcmd::parse, CalCmd.h).
+  CMD_CAL_VOLTS        = 0x13,  // f32 applied volts               (`cal volts <V>`)
+  CMD_CAL_SHUNT        = 0x14,  // f32 ohms, u8 ref                (`cal shunt <ohm> [--ref]`)
+  CMD_CAL_SELF         = 0x15,  // f32 milliamps, u8 bypass        (`cal self <mA> [--bypass]`)
+  CMD_CAL_ITC          = 0x16,  // f32 counts/degC                 (`cal itc <n>`)
+  CMD_CAL_RESET        = 0x17,  // no arg                          (`cal reset`)
+  // ⚠️ RESERVED AND REFUSED - `zero force` IS NOT REACHABLE OVER BLE. A draft
+  // of 0.36.0 gave it this opcode for Developer Mode; Chris removed it before
+  // merge (2026-10-25): an app UI gate does not stop any other central in
+  // range, and the console-only rule (Console.cpp) stands. Ble.cpp answers
+  // 0x18 with a logged refusal and does nothing, like FactoryReset. The value
+  // stays declared so no future command is ever given it - an app built
+  // against the draft would otherwise send something new.
+  CMD_RETIRED_ZERO_FORCE = 0x18,  // never handled                ('zero force' is console-only)
+  // 0.36.0, both builds: one console line, as typed at the serial prompt -
+  // 1-127 printable ASCII bytes, no length byte beyond argLen, no CR/LF. Run
+  // by loopTask through Console's own dispatch; the reply comes back on
+  // CHR_CONSOLE_OUT (b0a7000e). `crash erase`, `zero force` and the bulk
+  // exports are refused, never run (RemoteConsole.h).
+  CMD_CONSOLE_LINE       = 0x19,  // ASCII line                   (any console command)
 };
 
 // ---- CHR_BULK_CTRL request ops (contract.ts BulkOp) -------------------------

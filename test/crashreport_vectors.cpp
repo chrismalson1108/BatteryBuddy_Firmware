@@ -111,11 +111,13 @@ int main() {
   eq("BP_NotifyOta",       BP_NotifyOta,       14);
   eq("BP_NotifyWifi (0.35.0)", BP_NotifyWifi, 15);
   eq("BP_WifiRead (0.35.0)",   BP_WifiRead,   16);
-  eq("kBlePhaseCount",     kBlePhaseCount,     17);
-  yes("every BlePhase has a name and 17 has none",
+  eq("BP_NotifyConsole (0.36.0)", BP_NotifyConsole, 17);
+  eq("kBlePhaseCount",     kBlePhaseCount,     18);
+  yes("every BlePhase has a name and 18 has none",
       std::strcmp(blePhaseName(BP_None), "None") == 0 && std::strcmp(blePhaseName(BP_NotifyBulk), "NotifyBulk") == 0
       && std::strcmp(blePhaseName(BP_NotifyWifi), "NotifyWifi") == 0 && std::strcmp(blePhaseName(BP_WifiRead), "WifiRead") == 0
-      && std::strcmp(blePhaseName(17), "?") == 0);
+      && std::strcmp(blePhaseName(BP_NotifyConsole), "NotifyConsole") == 0
+      && std::strcmp(blePhaseName(18), "?") == 0);
 
   std::printf("\n-- SamplerPhase values --------------------------------------------------\n");
   eq("SP_Top",         SP_Top,         0);
