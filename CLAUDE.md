@@ -115,6 +115,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.36.0 + remote console, `batterybuddy_wifi16` (static RAM 112,912 B, +4,272 B: 4 KB less heap for the uplink's PROVISIONAL 72 KB gate) | 2,005,781 B | 63.8 % of 3,145,728 B |
 | 0.36.0 final - 0x18 `zero force` removed (reserved, refused) (-192 B; +5,920 B over 0.35.0; static RAM 89,380 B; **3,284 B under the C24 ceiling**) | 1,412,293 B | 89.8 % |
 | 0.36.0 final, `batterybuddy_wifi16` (static RAM 112,904 B) | 2,005,545 B | 63.8 % of 3,145,728 B |
+| 0.37.0 `batterybuddy` (ZeroCurrentNoTemp 0x1A, calpol::ZeroMode; +332 B over 0.36.0; static RAM 89,380 B, unchanged; 2,952 B under the C24 ceiling) | 1,412,625 B | 89.8 % |
+| 0.37.0 `batterybuddy_wifi16` (static RAM 112,904 B, unchanged) | 2,005,857 B | 63.8 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -173,7 +175,9 @@ docs/PLAN_WIFI_UPLINK.md - worth little before D2's signed OTA.
 central in range rewrite the voltage gain, shunt, self-current and itc, and
 reset every calibration to defaults. The app's hidden unlock gates its own UI,
 not the radio - which is why `zero force` got NO BLE path: a draft 0x18 was
-removed before merge and the value is reserved and refused. The remote
+removed before merge and the value is reserved and refused. 0.37.0's
+ZeroCurrentNoTemp (0x1A) lets any central store a zero with no temperature
+stamp (ZERO_FORCED) - inside the offset band only, as 0x10 would. The remote
 console (0x19) lets the same central run ANY console command but `crash erase`,
 `zero force` and the three bulk exports - `cal reset`, `log clear`, `crank
 clear`, `sampler stop`, `wifi psk|token|forget` among them.
@@ -298,7 +302,17 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.36.0** (2026-10-25, NOT FLASHED: five CHR_COMMAND opcodes
+Current version: **0.37.0** (2026-10-25, NOT FLASHED: ZeroCurrentNoTemp 0x1A,
+both builds - ZeroCurrent with ONE refusal waived, the missing board
+temperature (stored unstamped, ZERO_FORCED, T0 0x80, as `zero force` does for
+that case); the OFFSET BAND IS NOT WAIVED. `zero force`'s one bool became
+`calpol::ZeroMode` {Strict, AllowNoTemp, Force}: waivesBand() is Force alone and
+is the only thing AdcSense passes as Calib's `force`; Ble.cpp passes Strict or
+AllowNoTemp, never Force (test/calib_vectors.cpp pins it and sweeps
+-20000..20000 counts: AllowNoTemp's band verdict is Strict's, never
+AcceptForced). No wire change but the opcode.)
+
+0.36.0 (2026-10-25: five CHR_COMMAND opcodes
 for the app's Developer Mode, both builds - CalVolts 0x13 (f32 V), CalShunt 0x14
 (f32 ohm, u8 ref), CalSelf 0x15 (f32 mA, u8 bypass), CalItc 0x16 (f32
 counts/degC), CalReset 0x17; floats IEEE-754 LE, flags 0/1, exact argLen,

@@ -79,7 +79,8 @@ class CalibClass {
   // was written to prevent, reintroduced by an overloaded sentinel.
   bool    hasZero()           const { return zeroed_; }
   float   currentZeroTempC()  const { return i_zero_c_; }
-  // force: `zero force` on the console only - see src/ZeroGuard.h.
+  // force: the band override - calpol::waivesBand(mode), true for `zero force`
+  // on the console only (ZeroMode::Force) - see src/ZeroGuard.h.
   // forcedNoTemp: the zero has no usable temperature and was stored only
   // because of `zero force` - ZERO_FORCED is set even inside the band
   // (calpol::zeroTempVerdict, 0.34.0 B5.2).

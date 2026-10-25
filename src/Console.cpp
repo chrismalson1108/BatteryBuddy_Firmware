@@ -372,7 +372,7 @@ void ConsoleClass::dispatch(char *line) {
     LOG("This is saved to NVS with the board temperature and survives a reflash.");
     if (force) LOG("FORCE: an offset outside the normal band will be stored (2 A ceiling).");
     const bool was = Sampler.running(); if (was) Sampler.stop();
-    AdcSense.zeroCurrent(256, force);
+    AdcSense.zeroCurrent(256, force ? calpol::ZeroMode::Force : calpol::ZeroMode::Strict);
     if (was) Sampler.start();
     return;
   }

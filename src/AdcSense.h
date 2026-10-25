@@ -40,6 +40,7 @@
 #include <Arduino.h>
 
 #include "VoltScale.h"   // kDividerRatio, kPgaLoadingTrim, kVoltageScale
+#include "CalibPolicy.h" // calpol::ZeroMode - which refusals a zero may waive (0.37.0)
 
 class AdcSenseClass {
  public:
@@ -88,7 +89,10 @@ class AdcSenseClass {
   // Measures the zero AND stamps the board temperature it was taken at, both
   // into NVS. Never call this automatically at boot: on a live vehicle it
   // would record whatever the alternator is pushing as "no current".
-  bool  zeroCurrent(uint16_t n = 256, bool force = false);
+  // mode (0.37.0, CalibPolicy.h): Strict = console `zero` / BLE ZeroCurrent;
+  // AllowNoTemp = BLE ZeroCurrentNoTemp, the temperature refusal waived and
+  // the offset band NOT; Force = console `zero force` only, both waived.
+  bool  zeroCurrent(uint16_t n = 256, calpol::ZeroMode mode = calpol::ZeroMode::Strict);
   int32_t currentZeroCounts() const;        // as stored
   int32_t effectiveZeroCounts() const { return zeroNow_; }   // temp-corrected
 

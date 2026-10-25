@@ -81,6 +81,13 @@ enum : uint8_t {
   // CHR_CONSOLE_OUT (b0a7000e). `crash erase`, `zero force` and the bulk
   // exports are refused, never run (RemoteConsole.h).
   CMD_CONSOLE_LINE       = 0x19,  // ASCII line                   (any console command)
+  // 0.37.0, both builds: ZeroCurrent (0x10) with ONE refusal waived - the
+  // missing board temperature - for a board whose sensor is absent or not
+  // answering. Stored unstamped with ZERO_FORCED set (Config byte 28 bit 4,
+  // T0 byte 29 = 0x80), as `zero force` does for that case. THE OFFSET BAND
+  // IS NOT WAIVED: a zero outside it is refused exactly as by 0x10, so this
+  // cannot do what the retired 0x18 did (calpol::ZeroMode::AllowNoTemp).
+  CMD_ZERO_CURRENT_NO_TEMP = 0x1A,  // no arg
 };
 
 // ---- CHR_BULK_CTRL request ops (contract.ts BulkOp) -------------------------
