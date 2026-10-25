@@ -2,7 +2,7 @@
 #include "Opcodes.h"     // CMD_* / BULK_* / FRAME_* / BULK_ERR_*, pinned by test/opcodes_vectors.cpp
 #include "BleWire.h"     // the packers and SIZE_*/TF_* - pure, pinned by test/wire_vectors.cpp
 #include "BulkStage.h"   // the frame-boundary carry of a streamed transfer, pinned by test/bulkpack_vectors.cpp
-#include "CalCmd.h"      // the 0x13-0x18 calibration args, decoded and refused - pinned by test/opcodes_vectors.cpp
+#include "CalCmd.h"      // the 0x13-0x17 calibration args, decoded and refused - pinned by test/opcodes_vectors.cpp
 #include "RemoteConsole.h"   // CMD_CONSOLE_LINE's refusals and CHR_CONSOLE_OUT's frames - test/remoteconsole_vectors.cpp
 
 #include "../../../src/CarState.h"
@@ -266,14 +266,14 @@ static volatile bool g_bulk_cancel = false;
 /** Set by the BLE task on CMD_ZERO_CURRENT; performed by loopTask in poll(). */
 static volatile bool g_zero_request = false;
 /**
- * The calibration commands, 0x13-0x18 (0.36.0). Set by the BLE task, performed
+ * The calibration commands, 0x13-0x17 (0.36.0). Set by the BLE task, performed
  * by loopTask in servicePending() - Calib's setters write NVS and calibrateVolts
  * reads ADC frames, neither of which this task may do. ONE SLOT PER OPCODE, so
  * a cal volts and a cal shunt written in the same breath both land; a second
  * write of the same opcode before the pass replaces the first (last value
  * wins, as for SetAckedSeq). Value first, then the flag.
  */
-static constexpr uint8_t kCalSlots = CMD_ZERO_CURRENT_FORCE - CMD_CAL_VOLTS + 1;
+static constexpr uint8_t kCalSlots = CMD_CAL_RESET - CMD_CAL_VOLTS + 1;
 static volatile bool  g_cal_request[kCalSlots] = {};
 static volatile float g_cal_value[kCalSlots]   = {};
 static volatile bool  g_cal_flag[kCalSlots]    = {};
@@ -737,20 +737,16 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         LOG("BLE: zero current requested - queued for loop()");
         break;
 
-      // The console's `cal ...` and `zero force` (0.36.0), for the app's
-      // Developer Mode. Queued like ZeroCurrent above, for the same reasons:
-      // NVS writes and ADC frames belong to loopTask. calcmd::parse refuses a
-      // wrong argLen, a NaN/inf, or a flag byte other than 0/1; the RANGE
-      // checks are Calib's and AdcSense's own, shared with the console.
-      // ⚠️ ZERO_CURRENT_FORCE REVERSES "zero force is console-only on purpose"
-      // (Console.cpp) - see Opcodes.h. It is for a physically present bench
-      // operator behind the app's hidden unlock, never the installed car.
+      // The console's `cal ...` (0.36.0), for the app's Developer Mode. Queued
+      // like ZeroCurrent above, for the same reasons: NVS writes and ADC frames
+      // belong to loopTask. calcmd::parse refuses a wrong argLen, a NaN/inf, or
+      // a flag byte other than 0/1; the RANGE checks are Calib's and
+      // AdcSense's own, shared with the console.
       case CMD_CAL_VOLTS:
       case CMD_CAL_SHUNT:
       case CMD_CAL_SELF:
       case CMD_CAL_ITC:
-      case CMD_CAL_RESET:
-      case CMD_ZERO_CURRENT_FORCE: {
+      case CMD_CAL_RESET: {
         calcmd::Request req;
         const calcmd::Parse pr = calcmd::parse(op, arg, arglen, &req);
         if (pr != calcmd::Parse::Ok) {
@@ -764,6 +760,14 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         LOG("BLE: calibration command", op, "requested - queued for loop()");
         break;
       }
+
+      // ⚠️ REFUSED, ALWAYS. `zero force` is console-only (Console.cpp); the
+      // draft opcode that reached it over BLE was removed before 0.36.0 merged.
+      // A named refusal, not "unhandled", so an app built against the draft is
+      // visible in the log for what it is. Nothing is queued.
+      case CMD_RETIRED_ZERO_FORCE:
+        LOG("BLE: zero force is console-only - opcode 0x18 refused, nothing done");
+        break;
 
       // The remote console: COPIED, never run here - see the block at g_con_mux.
       // No refusal is decided here but the length (a line that cannot be
@@ -1817,10 +1821,10 @@ static bool takeCal(uint8_t op, float *value, bool *flag) {
 }
 
 /**
- * The calibration commands (0x13-0x18), each exactly as the console runs it
- * (Console.cpp `cal` and `zero`): the two that read ADC frames - cal volts and
- * zero force - stop the sampler around the read, because the sampler owns the
- * ADC while it runs; the four Calib setters do not, as the console's do not.
+ * The calibration commands (0x13-0x17), each exactly as the console runs it
+ * (Console.cpp `cal`): the one that reads ADC frames - cal volts - stops the
+ * sampler around the read, because the sampler owns the ADC while it runs;
+ * the four Calib setters do not, as the console's do not.
  * RESET FIRST, so a reset and a value queued in the same pass leave the value
  * standing (the app cannot order them more finely than one poll anyway).
  * Each prints what the console prints; the app learns the outcome from Config.
@@ -1848,13 +1852,6 @@ static void serviceCalibration() {
   if (takeCal(CMD_CAL_ITC, &v, &f)) {
     const bool ok = Calib.setCurrentTcCountsPerC(v);
     LOG("BLE: cal itc ->", ok ? "stored" : "REFUSED / not saved");
-  }
-  if (takeCal(CMD_ZERO_CURRENT_FORCE, &v, &f)) {
-    LOG("BLE: zero FORCE - an offset outside the normal band will be stored (2 A ceiling)");
-    const bool was = Sampler.running(); if (was) Sampler.stop();
-    const bool ok = AdcSense.zeroCurrent(256, true);
-    if (was) Sampler.start();
-    LOG("BLE: zero force ->", ok ? "stored" : "REFUSED (reason in the AdcSense / Calib lines above; none = ADC offline)");
   }
 }
 

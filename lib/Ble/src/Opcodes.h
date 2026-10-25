@@ -55,7 +55,7 @@ enum : uint8_t {
   // edge function for (owner, device) and only its SHA-256 is kept server side.
   CMD_SET_UPLINK_TOKEN = 0x11,  // 32 raw bytes
   CMD_WIFI_TEST_NOW    = 0x12,  // no arg: one attempt now, even with a phone connected
-  // 0.36.0, both builds: the console's `cal` / `zero force` over BLE, for the
+  // 0.36.0, both builds: the console's `cal` commands over BLE, for the
   // app's Developer Mode (bench bring-up with no serial cable). Each is QUEUED
   // by the callback and run by loopTask in servicePending(), like ZeroCurrent;
   // fire-and-forget, the app re-reads Config to learn whether it took. Floats
@@ -67,14 +67,14 @@ enum : uint8_t {
   CMD_CAL_SELF         = 0x15,  // f32 milliamps, u8 bypass        (`cal self <mA> [--bypass]`)
   CMD_CAL_ITC          = 0x16,  // f32 counts/degC                 (`cal itc <n>`)
   CMD_CAL_RESET        = 0x17,  // no arg                          (`cal reset`)
-  // ⚠️ REVERSES A DELIBERATE CONSOLE-ONLY RULE. Until 0.36.0 `zero force` was
-  // console-only on purpose - an operator at a serial cable can see the bench,
-  // a phone in a car park cannot - and the BLE ZeroCurrent (0x10) still keeps
-  // the strict band. This exists for the app's gated Developer Mode, whose
-  // operator is physically at the bench. The 2 A ceiling (ZeroGuard.h) still
-  // refuses; ZERO_FORCED (Config byte 28 bit 4) still records it. NEVER on the
-  // installed car (CLAUDE.md).
-  CMD_ZERO_CURRENT_FORCE = 0x18,  // no arg                        (`zero force`)
+  // ⚠️ RESERVED AND REFUSED - `zero force` IS NOT REACHABLE OVER BLE. A draft
+  // of 0.36.0 gave it this opcode for Developer Mode; Chris removed it before
+  // merge (2026-10-25): an app UI gate does not stop any other central in
+  // range, and the console-only rule (Console.cpp) stands. Ble.cpp answers
+  // 0x18 with a logged refusal and does nothing, like FactoryReset. The value
+  // stays declared so no future command is ever given it - an app built
+  // against the draft would otherwise send something new.
+  CMD_RETIRED_ZERO_FORCE = 0x18,  // never handled                ('zero force' is console-only)
   // 0.36.0, both builds: one console line, as typed at the serial prompt -
   // 1-127 printable ASCII bytes, no length byte beyond argLen, no CR/LF. Run
   // by loopTask through Console's own dispatch; the reply comes back on

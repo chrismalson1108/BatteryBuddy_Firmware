@@ -15,9 +15,8 @@
 //   - `crash erase` (Console.cpp): the core dump is the evidence of the last
 //     death, and the GATT server is unauthenticated - only a cable may erase it.
 //   - `zero force` (Console.cpp): an operator at a serial cable can see the
-//     bench; a phone in a car park cannot. Developer Mode reaches it through
-//     its own opcode, ZeroCurrentForce (0x18), behind the app's unlock and two
-//     confirmations - not through a line anyone can type.
+//     bench; a phone in a car park cannot. There is NO BLE path to it at all:
+//     the draft opcode 0x18 was removed before 0.36.0 merged and is refused.
 // They are kConsoleOnly below, refused BEFORE Console sees the line. Matching
 // is word by word, case-insensitive, on spaces AND tabs, from the first word:
 // "ZERO   force", " zero force " and "zero force now" are all refused, which

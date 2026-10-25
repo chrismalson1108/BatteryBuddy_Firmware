@@ -363,9 +363,9 @@ void ConsoleClass::dispatch(char *line) {
     }
     // `zero force` is console-only on purpose: an operator at a serial cable
     // can see the bench; a phone in a car park cannot. The BLE ZeroCurrent
-    // command keeps the strict band (ZeroGuard.h). 0.36.0's one exception is
-    // Developer Mode's own ZeroCurrentForce (0x18), behind the app's unlock;
-    // the remote console REFUSES this line (rcon::kConsoleOnly).
+    // command keeps the strict band (ZeroGuard.h). There is no BLE path: the
+    // remote console REFUSES this line (rcon::kConsoleOnly), and the draft
+    // opcode 0x18 was removed before 0.36.0 merged (it is refused).
     const bool force = arg && is(arg, "force");
     if ((arg && *arg && !force) || (nv && *nv)) { LOG("usage: zero  |  zero force  |  zero measure [n]"); return; }
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");

@@ -1,4 +1,4 @@
-// The argument of the six calibration commands (0x13-0x18, 0.36.0), decoded
+// The argument of the five calibration commands (0x13-0x17, 0.36.0), decoded
 // and refused here, in one Arduino-free header, so the host can pin it
 // (test/opcodes_vectors.cpp). Ble.cpp's onWrite calls parse() and only queues
 // what it accepts; the range checks stay where the console's already are -
@@ -26,7 +26,7 @@ namespace calcmd {
 
 enum class Parse : uint8_t {
   Ok,
-  NotCal,       // not one of 0x13-0x18
+  NotCal,       // not one of 0x13-0x17 (0x18, the retired zero force, is NotCal)
   BadLength,    // argLen is not the opcode's exact size
   NotFinite,    // the float is NaN or infinite
   BadFlag,      // the flag byte is neither 0 nor 1
@@ -45,7 +45,6 @@ inline int argSize(uint8_t op) {
     case CMD_CAL_SELF:           return 5;
     case CMD_CAL_ITC:            return 4;
     case CMD_CAL_RESET:          return 0;
-    case CMD_ZERO_CURRENT_FORCE: return 0;
     default:                     return -1;
   }
 }

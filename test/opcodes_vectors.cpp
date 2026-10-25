@@ -68,13 +68,13 @@ int main() {
   eq("ForgetWifi",            CMD_FORGET_WIFI,      0x0f);
   eq("SetUplinkToken",        CMD_SET_UPLINK_TOKEN, 0x11);
   eq("WifiTestNow",           CMD_WIFI_TEST_NOW,    0x12);
-  // 0.36.0, both builds: the console's cal / zero force for the app's Developer Mode.
+  // 0.36.0, both builds: the console's cal commands for the app's Developer Mode.
   eq("CalVolts",              CMD_CAL_VOLTS,          0x13);
   eq("CalShunt",              CMD_CAL_SHUNT,          0x14);
   eq("CalSelf",               CMD_CAL_SELF,           0x15);
   eq("CalItc",                CMD_CAL_ITC,            0x16);
   eq("CalReset",              CMD_CAL_RESET,          0x17);
-  eq("ZeroCurrentForce",      CMD_ZERO_CURRENT_FORCE, 0x18);
+  eq("(retired) zero force - reserved, refused", CMD_RETIRED_ZERO_FORCE, 0x18);
   eq("ConsoleLine",           CMD_CONSOLE_LINE,       0x19);
   // The swap that passed every test on the app side until it pinned all
   // sixteen: finish and abort are adjacent and both end a transfer.
@@ -130,21 +130,24 @@ int main() {
                              CMD_SET_DURABLE_SEQ, CMD_FORGET_WIFI, CMD_ZERO_CURRENT,
                              CMD_SET_UPLINK_TOKEN, CMD_WIFI_TEST_NOW, CMD_CAL_VOLTS,
                              CMD_CAL_SHUNT, CMD_CAL_SELF, CMD_CAL_ITC, CMD_CAL_RESET,
-                             CMD_ZERO_CURRENT_FORCE, CMD_CONSOLE_LINE };
+                             CMD_RETIRED_ZERO_FORCE, CMD_CONSOLE_LINE };
     const unsigned n = sizeof all / sizeof all[0];
     bool dup = false;
     for (unsigned i = 0; i < n; ++i) for (unsigned j = i + 1; j < n; ++j) if (all[i] == all[j]) dup = true;
     yes("all 25 command opcodes are distinct", !dup);
     yes("ConsoleLine is not a calibration op (its arg is text, RemoteConsole.h)",
         calcmd::argSize(CMD_CONSOLE_LINE) < 0);
-    yes("0x13-0x18 are contiguous, CalVolts first, ZeroCurrentForce last",
-        CMD_ZERO_CURRENT_FORCE - CMD_CAL_VOLTS == 5);
+    yes("0x13-0x17 are contiguous, CalVolts first, CalReset last",
+        CMD_CAL_RESET - CMD_CAL_VOLTS == 4);
+    yes("0x18 (retired zero force) is not a calibration op: parse() refuses it as NotCal",
+        calcmd::argSize(CMD_RETIRED_ZERO_FORCE) < 0);
     yes("FactoryReset is still 0x05 and still not a calibration op",
         CMD_FACTORY_RESET == 0x05 && calcmd::argSize(CMD_FACTORY_RESET) < 0);
     yes("ZeroCurrent (strict band) is not a calibration op",
         calcmd::argSize(CMD_ZERO_CURRENT) < 0);
-    yes("the header carries the zero-force warning",
-        h.find("REVERSES A DELIBERATE CONSOLE-ONLY RULE") != std::string::npos);
+    yes("the header says 0x18 is reserved and refused, and no ZERO_CURRENT_FORCE name is left",
+        h.find("RESERVED AND REFUSED") != std::string::npos
+        && h.find("CMD_ZERO_CURRENT_FORCE") == std::string::npos);
   }
 
   std::printf("\n-- CalCmd.h: argument layout (f32 LE, u8 flag 0/1, exact argLen) ------\n");
@@ -155,7 +158,6 @@ int main() {
     eq("argLen CalSelf",          calcmd::argSize(CMD_CAL_SELF), 5);
     eq("argLen CalItc",           calcmd::argSize(CMD_CAL_ITC), 4);
     eq("argLen CalReset",         calcmd::argSize(CMD_CAL_RESET), 0);
-    eq("argLen ZeroCurrentForce", calcmd::argSize(CMD_ZERO_CURRENT_FORCE), 0);
 
     // Golden bytes the app's encoder must produce. 12.6f = 0x4149999a;
     // 0.0001f = 0x38d1b717; 45.5f = 0x42360000; -70.0f = 0xc28c0000.
@@ -176,7 +178,8 @@ int main() {
     yes("16 04 00008cc2: -70 counts/degC (sign kept)",
         calcmd::parse(CMD_CAL_ITC, itc, 4, &r) == Parse::Ok && r.value == -70.0f);
     yes("17 00: reset, no arg", calcmd::parse(CMD_CAL_RESET, nullptr, 0, &r) == Parse::Ok);
-    yes("18 00: zero force, no arg", calcmd::parse(CMD_ZERO_CURRENT_FORCE, nullptr, 0, &r) == Parse::Ok);
+    yes("18 00: the retired zero force is NotCal - never queued",
+        calcmd::parse(CMD_RETIRED_ZERO_FORCE, nullptr, 0, &r) == Parse::NotCal);
 
     // Refusals - what the console's parseNumber / takeFlag would refuse.
     yes("CalVolts with 5 bytes: BadLength (no trailing junk)",
@@ -185,8 +188,8 @@ int main() {
         calcmd::parse(CMD_CAL_SHUNT, volts, 4, &r) == Parse::BadLength);
     yes("CalReset with an arg: BadLength",
         calcmd::parse(CMD_CAL_RESET, volts, 1, &r) == Parse::BadLength);
-    yes("ZeroCurrentForce with an arg: BadLength",
-        calcmd::parse(CMD_ZERO_CURRENT_FORCE, volts, 4, &r) == Parse::BadLength);
+    yes("0x18 with an arg: still NotCal",
+        calcmd::parse(CMD_RETIRED_ZERO_FORCE, volts, 4, &r) == Parse::NotCal);
     const uint8_t badFlag[] = { 0x17, 0xb7, 0xd1, 0x38, 0x02 };
     yes("flag byte 2: BadFlag", calcmd::parse(CMD_CAL_SHUNT, badFlag, 5, &r) == Parse::BadFlag);
     const uint8_t qnan[] = { 0x00, 0x00, 0xc0, 0x7f };
@@ -214,8 +217,6 @@ int main() {
         { 0x16, 0x04, 0x00, 0x00, 0x8c, 0xc2, 0x88, 0xb7 }, 8 },
       { "CalReset                  1700 eb87",
         { 0x17, 0x00, 0xeb, 0x87 }, 4 },
-      { "ZeroCurrentForce          1800 d597",
-        { 0x18, 0x00, 0xd5, 0x97 }, 4 },
       // CMD_CONSOLE_LINE: the ASCII line IS the arg, argLen its length.
       { "ConsoleLine \"help\"        190468656c70 2a49",
         { 0x19, 0x04, 'h', 'e', 'l', 'p', 0x2a, 0x49 }, 8 },

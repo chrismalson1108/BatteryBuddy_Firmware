@@ -109,10 +109,12 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.34.0 + PR #29 folded in (GPIO27 driven HIGH before the sensors, enabling V2.8's analog LDO; L11 is unconnected on earlier boards; +20 B over B5.2 review round 2, +22,632 B over 0.33.0; 9,788 B under the C24 ceiling) | 1,405,789 B | 89.4 % |
 | 0.35.0 `batterybuddy` (4 MB; WiFi code compiled out; +556 B over 0.34.1's 1,405,817 B - console and crash-phase strings; static RAM unchanged at 85,076 B) | 1,406,373 B | 89.4 % |
 | 0.35.0 `batterybuddy_wifi16` (16 MB table, 3 MiB slots; WiFi + TLS + HTTPClient + uplink; static RAM 108,600 B, +23,524 B over the 4 MB build) | 1,999,933 B | 63.6 % of 3,145,728 B |
-| 0.36.0 `batterybuddy` (cal opcodes 0x13-0x18 over BLE; +2,432 B over 0.35.0; static RAM 85,116 B; 6,772 B under the C24 ceiling) | 1,408,805 B | 89.6 % |
+| 0.36.0 `batterybuddy` (cal opcodes 0x13-0x18 over BLE, draft incl. zero force; +2,432 B over 0.35.0; static RAM 85,116 B; 6,772 B under the C24 ceiling) | 1,408,805 B | 89.6 % |
 | 0.36.0 `batterybuddy_wifi16` (+2,128 B over 0.35.0; static RAM 108,640 B) | 2,002,061 B | 63.6 % of 3,145,728 B |
 | 0.36.0 + remote console (0x19, CHR_CONSOLE_OUT, LOG's capture tee; +3,680 B over the cal opcodes, +6,112 B over 0.35.0; static RAM 89,388 B - the 4 KB reply buffer; **3,092 B under the C24 ceiling**. An out-of-line `logOut()` accessor cost 11 KB here and was replaced by a global, like Serial) | 1,412,485 B | 89.8 % |
 | 0.36.0 + remote console, `batterybuddy_wifi16` (static RAM 112,912 B, +4,272 B: 4 KB less heap for the uplink's PROVISIONAL 72 KB gate) | 2,005,781 B | 63.8 % of 3,145,728 B |
+| 0.36.0 final - 0x18 `zero force` removed (reserved, refused) (-192 B; +5,920 B over 0.35.0; static RAM 89,380 B; **3,284 B under the C24 ceiling**) | 1,412,293 B | 89.8 % |
+| 0.36.0 final, `batterybuddy_wifi16` (static RAM 112,904 B) | 2,005,545 B | 63.8 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -167,10 +169,11 @@ re-point or forget the uplink. The password and token are never readable back
 over BLE, but OTA can dump NVS. Encrypting provisioning is follow-up F2 in
 docs/PLAN_WIFI_UPLINK.md - worth little before D2's signed OTA.
 
-**0.36.0 widens it again:** the Developer Mode opcodes 0x13-0x18 let any
-central in range rewrite the voltage gain, shunt, self-current and itc, reset
-every calibration to defaults, and store a FORCED current zero (up to the 2 A
-ceiling). The app's hidden unlock gates its own UI, not the radio. The remote
+**0.36.0 widens it again:** the Developer Mode opcodes 0x13-0x17 let any
+central in range rewrite the voltage gain, shunt, self-current and itc, and
+reset every calibration to defaults. The app's hidden unlock gates its own UI,
+not the radio - which is why `zero force` got NO BLE path: a draft 0x18 was
+removed before merge and the value is reserved and refused. The remote
 console (0x19) lets the same central run ANY console command but `crash erase`,
 `zero force` and the three bulk exports - `cal reset`, `log clear`, `crank
 clear`, `sampler stop`, `wifi psk|token|forget` among them.
@@ -295,15 +298,15 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.36.0** (2026-10-25, NOT FLASHED: six CHR_COMMAND opcodes
+Current version: **0.36.0** (2026-10-25, NOT FLASHED: five CHR_COMMAND opcodes
 for the app's Developer Mode, both builds - CalVolts 0x13 (f32 V), CalShunt 0x14
 (f32 ohm, u8 ref), CalSelf 0x15 (f32 mA, u8 bypass), CalItc 0x16 (f32
-counts/degC), CalReset 0x17, ZeroCurrentForce 0x18; floats IEEE-754 LE, flags
-0/1, exact argLen, refused by `lib/Ble/src/CalCmd.h`; queued and run in
-servicePending() exactly as the console runs `cal` / `zero force`.
-⚠️ 0x18 REVERSES "zero force is console-only" for a bench operator behind the
-app's hidden unlock; ZeroCurrent 0x10 keeps the strict band, and
-test/calib_vectors.cpp pins that 0x18 is the only forced zero in Ble.cpp.
+counts/degC), CalReset 0x17; floats IEEE-754 LE, flags 0/1, exact argLen,
+refused by `lib/Ble/src/CalCmd.h`; queued and run in servicePending() exactly
+as the console runs `cal`. ⚠️ 0x18 is CMD_RETIRED_ZERO_FORCE: a draft BLE
+`zero force`, removed by Chris before merge - Ble.cpp logs a refusal and does
+nothing, and test/calib_vectors.cpp pins that Ble.cpp has no forced zero at
+all (its one AdcSense.zeroCurrent call is ZeroCurrent 0x10's, strict band).
 Also a REMOTE CONSOLE: ConsoleLine 0x19 carries one console line (1-127
 printable ASCII) that loopTask runs through Console's own dispatch
 (`Console.runRemote`), and the text LOG printed comes back on CHR_CONSOLE_OUT
