@@ -93,7 +93,8 @@ for h in src/Estimate.h src/OcvWindows.h src/RestWindow.h src/VoltScale.h \
          src/FlashLayout.h src/RinTrend.h src/I2cRegs.h src/TempStuck.h src/OcvAnchor.h \
          src/CalibPolicy.h src/ZeroTemp.h src/CurrentGuard.h src/LogTrigger.h src/OcvSnapshot.h \
          src/WifiPolicy.h src/UplinkPayload.h src/CaRoots.h \
-         lib/Ble/src/BleWire.h lib/Ble/src/Opcodes.h lib/Ble/src/BulkStage.h lib/Ble/src/CalCmd.h; do
+         lib/Ble/src/BleWire.h lib/Ble/src/Opcodes.h lib/Ble/src/BulkStage.h lib/Ble/src/CalCmd.h \
+         lib/Ble/src/RemoteConsole.h lib/Log/src/LogCapture.h; do
   [ -e "$h" ] || continue
   n11=$((n11 + 1))
   if printf '#include "%s"\n' "$ROOT/$h" \

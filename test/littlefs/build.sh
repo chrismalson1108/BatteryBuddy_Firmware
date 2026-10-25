@@ -14,7 +14,7 @@ B="$OUT/build"; rm -rf "$B"; mkdir -p "$B"
 cp "$ROOT"/src/*.h "$B"/
 cp "$STORE_CPP" "$B/Store.cpp"
 cp "$ROOT"/test/littlefs/shim/*.h "$ROOT"/test/littlefs/shim/shim.cpp "$B"/
-cp "$ROOT"/lib/Log/src/Log.h "$ROOT"/lib/Log/src/Log.cpp "$B"/
+cp "$ROOT"/lib/Log/src/Log.h "$ROOT"/lib/Log/src/LogCapture.h "$ROOT"/lib/Log/src/Log.cpp "$B"/
 LFS="$ROOT/test/third_party/littlefs"
 "$CC" -std=gnu99 -O1 -c "$LFS/lfs.c" -o "$B/lfs.o" -I "$LFS" -DLFS_NO_DEBUG -DLFS_NO_WARN
 "$CC" -std=gnu99 -O1 -c "$LFS/lfs_util.c" -o "$B/lfs_util.o" -I "$LFS"

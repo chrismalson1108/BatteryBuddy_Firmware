@@ -75,6 +75,12 @@ enum : uint8_t {
   // refuses; ZERO_FORCED (Config byte 28 bit 4) still records it. NEVER on the
   // installed car (CLAUDE.md).
   CMD_ZERO_CURRENT_FORCE = 0x18,  // no arg                        (`zero force`)
+  // 0.36.0, both builds: one console line, as typed at the serial prompt -
+  // 1-127 printable ASCII bytes, no length byte beyond argLen, no CR/LF. Run
+  // by loopTask through Console's own dispatch; the reply comes back on
+  // CHR_CONSOLE_OUT (b0a7000e). `crash erase`, `zero force` and the bulk
+  // exports are refused, never run (RemoteConsole.h).
+  CMD_CONSOLE_LINE       = 0x19,  // ASCII line                   (any console command)
 };
 
 // ---- CHR_BULK_CTRL request ops (contract.ts BulkOp) -------------------------

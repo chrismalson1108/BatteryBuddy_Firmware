@@ -75,6 +75,7 @@ int main() {
   eq("CalItc",                CMD_CAL_ITC,            0x16);
   eq("CalReset",              CMD_CAL_RESET,          0x17);
   eq("ZeroCurrentForce",      CMD_ZERO_CURRENT_FORCE, 0x18);
+  eq("ConsoleLine",           CMD_CONSOLE_LINE,       0x19);
   // The swap that passed every test on the app side until it pinned all
   // sixteen: finish and abort are adjacent and both end a transfer.
   yes("OtaFinish and OtaAbort are distinct and adjacent",
@@ -129,11 +130,13 @@ int main() {
                              CMD_SET_DURABLE_SEQ, CMD_FORGET_WIFI, CMD_ZERO_CURRENT,
                              CMD_SET_UPLINK_TOKEN, CMD_WIFI_TEST_NOW, CMD_CAL_VOLTS,
                              CMD_CAL_SHUNT, CMD_CAL_SELF, CMD_CAL_ITC, CMD_CAL_RESET,
-                             CMD_ZERO_CURRENT_FORCE };
+                             CMD_ZERO_CURRENT_FORCE, CMD_CONSOLE_LINE };
     const unsigned n = sizeof all / sizeof all[0];
     bool dup = false;
     for (unsigned i = 0; i < n; ++i) for (unsigned j = i + 1; j < n; ++j) if (all[i] == all[j]) dup = true;
-    yes("all 24 command opcodes are distinct", !dup);
+    yes("all 25 command opcodes are distinct", !dup);
+    yes("ConsoleLine is not a calibration op (its arg is text, RemoteConsole.h)",
+        calcmd::argSize(CMD_CONSOLE_LINE) < 0);
     yes("0x13-0x18 are contiguous, CalVolts first, ZeroCurrentForce last",
         CMD_ZERO_CURRENT_FORCE - CMD_CAL_VOLTS == 5);
     yes("FactoryReset is still 0x05 and still not a calibration op",
@@ -213,12 +216,15 @@ int main() {
         { 0x17, 0x00, 0xeb, 0x87 }, 4 },
       { "ZeroCurrentForce          1800 d597",
         { 0x18, 0x00, 0xd5, 0x97 }, 4 },
+      // CMD_CONSOLE_LINE: the ASCII line IS the arg, argLen its length.
+      { "ConsoleLine \"help\"        190468656c70 2a49",
+        { 0x19, 0x04, 'h', 'e', 'l', 'p', 0x2a, 0x49 }, 8 },
     };
     for (const Frame &f : frames) {
       uint16_t want; std::memcpy(&want, f.b + f.n - 2, 2);
       Request fr;
       const bool sealed = wire::crc16_ccitt(f.b, f.n - 2) == want;
-      const bool parsed = f.b[0] == CMD_SET_TIME
+      const bool parsed = f.b[0] == CMD_SET_TIME || f.b[0] == CMD_CONSOLE_LINE
           || calcmd::parse(f.b[0], f.b + 2, f.b[1], &fr) == Parse::Ok;
       yes(f.what, sealed && parsed && f.n == (size_t)2 + f.b[1] + 2);
     }
