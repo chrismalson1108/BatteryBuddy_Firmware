@@ -856,7 +856,7 @@ bool AdcSenseClass::measureZero(uint16_t n) {
   return true;
 }
 
-bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
+bool AdcSenseClass::zeroCurrent(uint16_t n, calpol::ZeroMode mode) {
   if (!online_ || n == 0) return false;
   int64_t sum = 0;
   uint16_t got = 0;
@@ -886,20 +886,25 @@ bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
       zero * kVoltsPerCount * 1000.0f, "mV at the ADC,",
       zero * kVoltsPerCount * ampsPerVolt(), "A apparent )");
 
-  // ⚠️ NO USABLE TEMPERATURE, NO ZERO - UNLESS FORCED (0.34.0, B5.2; calpol::zeroTempVerdict).
+  // ⚠️ NO USABLE TEMPERATURE, NO ZERO - UNLESS WAIVED (0.34.0, B5.2; calpol::decideZero).
   // The stamp is what every later drift correction runs from (9.4-11.0 mA/degC
   // measured on the two boards), so an unstamped zero is an offset nobody can
   // correct. Console `zero` and BLE ZeroCurrent alike; the app already refuses
-  // to send it then. `zero force` stores it unstamped with ZERO_FORCED set.
-  const calpol::ZeroTemp zt = calpol::zeroTempVerdict(stampOk, force);
-  if (zt == calpol::ZeroTemp::Refuse) {
+  // to send it then. `zero force` (console) and, from 0.37.0, BLE
+  // ZeroCurrentNoTemp store it unstamped with ZERO_FORCED set.
+  const calpol::ZeroDecision zd = calpol::decideZero(zero, stampOk, mode);
+  if (zd.temp == calpol::ZeroTemp::Refuse) {
     LOG("  zero REFUSED - no usable board temperature (",
         TempSense.stuck() ? "the reading is held STUCK" : "NaN or stale",
         "): drift could never be corrected from it. Re-zero once `temp` reads live;"
-        " on a bench, `zero force` stores it unstamped and flagged ZERO_FORCED.");
+        " on a bench, `zero force` or the app's no-temperature zero stores it unstamped"
+        " and flagged ZERO_FORCED.");
     return false;
   }
-  if (!Calib.setCurrentZero(zero, t, force, zt == calpol::ZeroTemp::ForcedNoTemp)) {
+  // ⚠️ THE BAND OVERRIDE IS waivesBand(mode) AND NOTHING ELSE: true for Force
+  // (console `zero force`) alone, so AllowNoTemp meets Calib's band exactly as
+  // Strict does - an out-of-band offset is refused, not stored blind.
+  if (!Calib.setCurrentZero(zero, t, calpol::waivesBand(mode), zd.temp == calpol::ZeroTemp::ForcedNoTemp)) {
     LOG("  zero NOT stored - the previous one is still in use.");
     return false;
   }

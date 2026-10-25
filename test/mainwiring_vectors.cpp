@@ -631,7 +631,7 @@ int main() {
           !store.empty() && !ble.empty() && !adc.empty());
     const std::string row  = functionBody(store, "bool StoreClass::buildRow(LogSample *out) const {");
     const std::string tele = functionBody(ble, "void Ble::notifyTelemetry() {");
-    const std::string zero = functionBody(adc, "bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {");
+    const std::string zero = functionBody(adc, "bool AdcSenseClass::zeroCurrent(uint16_t n, calpol::ZeroMode mode) {");
     const std::string drift = functionBody(adc, "void AdcSenseClass::updateZeroForTemp() {");
     boolv("finishCrank, buildRow, notifyTelemetry, zeroCurrent and updateZeroForTemp found",
           !fin.empty() && !row.empty() && !tele.empty() && !zero.empty() && !drift.empty());

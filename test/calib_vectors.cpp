@@ -46,6 +46,11 @@ static std::string functionBody(const std::string& all, const char* signature) {
   return end == std::string::npos ? std::string() : all.substr(at, end - at);
 }
 static bool has(const std::string& s, const char* needle) { return s.find(needle) != std::string::npos; }
+static size_t count(const std::string& s, const char* needle) {
+  size_t c = 0;
+  for (size_t at = s.find(needle); at != std::string::npos; at = s.find(needle, at + 1)) ++c;
+  return c;
+}
 static bool before(const std::string& s, const char* a, const char* b) {
   const size_t ia = s.find(a), ib = s.find(b);
   return ia != std::string::npos && ib != std::string::npos && ia < ib;
@@ -108,6 +113,66 @@ int main() {
     yes("a forced zero, then a plain zero: cleared", !p.zeroForced);
     yes("judge(5000, false) refuses (Calib stores nothing, no transition runs)",
         !zeroguard::stores(zeroguard::judge(5000, false)));
+  }
+
+  std::puts("\n-- ZeroMode (0.37.0): the no-temperature waiver split from the band override --");
+  {
+    using calpol::ZeroMode;
+    yes("waivesBand: Force only", !calpol::waivesBand(ZeroMode::Strict) && !calpol::waivesBand(ZeroMode::AllowNoTemp)
+        && calpol::waivesBand(ZeroMode::Force));
+    yes("waivesTemp: AllowNoTemp and Force, not Strict", !calpol::waivesTemp(ZeroMode::Strict)
+        && calpol::waivesTemp(ZeroMode::AllowNoTemp) && calpol::waivesTemp(ZeroMode::Force));
+
+    // (a) no usable temperature, an offset inside the band: AllowNoTemp stores it,
+    //     unstamped and ZERO_FORCED - what `zero force` did for this case.
+    const int32_t inBand[] = { 0, -726, 1200, 3226, -3472, zeroguard::kMaxPlausibleZeroCounts,
+                               -zeroguard::kMaxPlausibleZeroCounts };
+    bool a = true;
+    for (int32_t c : inBand) {
+      const calpol::ZeroDecision d = calpol::decideZero(c, false, ZeroMode::AllowNoTemp);
+      if (!(d.stores && d.temp == calpol::ZeroTemp::ForcedNoTemp && d.band == zeroguard::Verdict::Accept && d.zeroForced)) a = false;
+    }
+    yes("(a) no temperature, in band: AllowNoTemp STORES it - ForcedNoTemp, band Accept, ZERO_FORCED", a);
+    bool strictRefuses = true;
+    for (int32_t c : inBand) if (calpol::decideZero(c, false, ZeroMode::Strict).stores) strictRefuses = false;
+    yes("...where Strict (console `zero`, BLE ZeroCurrent 0x10) refuses every one", strictRefuses);
+    const calpol::ZeroDecision withT = calpol::decideZero(-726, true, ZeroMode::AllowNoTemp);
+    yes("...and WITH a usable temperature AllowNoTemp is plain Strict: stamped, not ZERO_FORCED",
+        withT.stores && withT.temp == calpol::ZeroTemp::Stamp && !withT.zeroForced);
+
+    // (b) the band: over EVERY count from -20000 to 20000 (past the 2 A ceiling both
+    //     ways), with and without a temperature, AllowNoTemp's band verdict and whether
+    //     the band lets it through are Strict's exactly - and never AcceptForced.
+    size_t n = 0, outOfBand = 0, differs = 0, forcedBand = 0, storedOutOfBand = 0, forceStoresOutOfBand = 0;
+    for (int32_t c = -20000; c <= 20000; ++c) {
+      for (int st = 0; st < 2; ++st) {
+        const calpol::ZeroDecision nt = calpol::decideZero(c, st == 1, ZeroMode::AllowNoTemp);
+        const calpol::ZeroDecision sx = calpol::decideZero(c, true, ZeroMode::Strict);   // Strict WITH a temperature
+        const calpol::ZeroDecision fx = calpol::decideZero(c, true, ZeroMode::Force);
+        ++n;
+        if (nt.band != sx.band || nt.band != zeroguard::judge(c, false)) ++differs;
+        if (nt.band == zeroguard::Verdict::AcceptForced) ++forcedBand;
+        const bool out = zeroguard::magnitude(c) > zeroguard::kMaxPlausibleZeroCounts;
+        if (out) { ++outOfBand; if (nt.stores) ++storedOutOfBand; if (fx.stores) ++forceStoresOutOfBand; }
+        if (!out && nt.stores != true) ++differs;   // in band, AllowNoTemp always stores
+      }
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "(b) %zu decisions, %zu out of band: AllowNoTemp's band verdict == Strict's == judge(c, false), every one",
+                  n, outOfBand);
+    yes(what, differs == 0 && outOfBand > 0);
+    yes("(b) AllowNoTemp NEVER reaches AcceptForced, and stores NO out-of-band offset (0x18 cannot be replicated)",
+        forcedBand == 0 && storedOutOfBand == 0);
+    yes("...while Force (console `zero force`) does store some - the sweep reaches the band override",
+        forceStoresOutOfBand > 0);
+    yes("(b) a 5000-count offset with no temperature: AllowNoTemp passes the temperature gate and Calib refuses it (Refuse)",
+        calpol::decideZero(5000, false, ZeroMode::AllowNoTemp).temp == calpol::ZeroTemp::ForcedNoTemp
+        && calpol::decideZero(5000, false, ZeroMode::AllowNoTemp).band == zeroguard::Verdict::Refuse
+        && !calpol::decideZero(5000, false, ZeroMode::AllowNoTemp).stores);
+    yes("Strict and Force reproduce the old bool exactly (force false / true)",
+        calpol::decideZero(5000, false, ZeroMode::Force).stores && calpol::decideZero(5000, false, ZeroMode::Force).zeroForced
+        && calpol::decideZero(20000, false, ZeroMode::Force).band == zeroguard::Verdict::RefuseCeiling
+        && !calpol::decideZero(100, false, ZeroMode::Strict).stores && calpol::decideZero(100, true, ZeroMode::Strict).stores);
   }
 
   std::puts("\n-- a zero with no usable temperature (0.34.0, B5.2; OPEN_WORK E4 hand-off from B4.3) --");
@@ -234,21 +299,26 @@ int main() {
     yes("...and nothing that writes (no Calib., zeroCurrent, save, prefs)",
         !has(zm, "Calib.") && !has(zm, "zeroCurrent") && !has(zm, "save(") && !has(zm, "prefs"));
     yes("...ahead of the storing `zero` path, which it returns before",
-        before(con, "AdcSense.measureZero(static_cast<uint16_t>(nn));", "AdcSense.zeroCurrent(256, force);")
+        before(con, "AdcSense.measureZero(static_cast<uint16_t>(nn));", "AdcSense.zeroCurrent(256, force ? calpol::ZeroMode::Force : calpol::ZeroMode::Strict);")
         && has(zm, "AdcSense.measureZero(static_cast<uint16_t>(nn));\n      if (was) Sampler.start();\n      return;"));
     // B5.2: a zero with no usable temperature is refused unless forced, BEFORE Calib stores anything.
-    const std::string zc = functionBody(adc, "bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {");
-    yes("zeroCurrent: zeroTempVerdict(stampOk, force) decides, its Refuse returns before setCurrentZero",
-        has(zc, "const calpol::ZeroTemp zt = calpol::zeroTempVerdict(stampOk, force);")
+    const std::string zc = functionBody(adc, "bool AdcSenseClass::zeroCurrent(uint16_t n, calpol::ZeroMode mode) {");
+    yes("zeroCurrent: decideZero(zero, stampOk, mode) decides, its temperature Refuse returns before setCurrentZero",
+        has(zc, "const calpol::ZeroDecision zd = calpol::decideZero(zero, stampOk, mode);")
         && has(zc, "const bool    stampOk = isfinite(t);")
-        && before(zc, "if (zt == calpol::ZeroTemp::Refuse) {", "Calib.setCurrentZero(")
-        && has(between(zc, "if (zt == calpol::ZeroTemp::Refuse) {", "Calib.setCurrentZero("), "return false;"));
-    yes("...and a ForcedNoTemp zero reaches Calib flagged (forcedNoTemp = true)",
-        has(zc, "Calib.setCurrentZero(zero, t, force, zt == calpol::ZeroTemp::ForcedNoTemp)"));
+        && before(zc, "if (zd.temp == calpol::ZeroTemp::Refuse) {", "Calib.setCurrentZero(")
+        && has(between(zc, "if (zd.temp == calpol::ZeroTemp::Refuse) {", "Calib.setCurrentZero("), "return false;"));
+    yes("...and Calib's band override is waivesBand(mode) - Force alone - with a ForcedNoTemp zero flagged",
+        has(zc, "Calib.setCurrentZero(zero, t, calpol::waivesBand(mode), zd.temp == calpol::ZeroTemp::ForcedNoTemp)")
+        && count(zc, "Calib.setCurrentZero(") == 1 && !has(zc, "bool force"));
     // `zero force` is console-only: NO forced zero anywhere in Ble.cpp. A draft
     // of 0.36.0 added one behind opcode 0x18; Chris removed it before merge.
-    yes("the BLE zero is never forced (zeroCurrent(256), so a missing temperature refuses it)",
-        has(ble, "const bool ok = AdcSense.zeroCurrent(256);") && !has(ble, "zeroCurrent(256, true)"));
+    // 0.37.0: ZeroCurrentNoTemp (0x1A) waives the temperature only. The mode Ble.cpp
+    // passes is Strict or AllowNoTemp - never Force, the console's band override.
+    yes("the BLE zero is never forced: its mode is AllowNoTemp (0x1A) or Strict (0x10), never Force",
+        has(ble, "const calpol::ZeroMode mode = noTempZero ? calpol::ZeroMode::AllowNoTemp : calpol::ZeroMode::Strict;")
+        && has(ble, "const bool ok = AdcSense.zeroCurrent(256, mode);")
+        && !has(ble, "ZeroMode::Force") && !has(ble, "zeroCurrent(256, true)") && !has(ble, "waivesBand"));
     size_t zeroCalls = 0;
     for (size_t at = ble.find("AdcSense.zeroCurrent("); at != std::string::npos; at = ble.find("AdcSense.zeroCurrent(", at + 1)) ++zeroCalls;
     yes("...it is Ble.cpp's ONLY AdcSense.zeroCurrent call: no BLE path to `zero force` at all", zeroCalls == 1);
@@ -273,7 +343,7 @@ int main() {
         && has(se, "Calib.setSelfCurrent(static_cast<float>(num / 1000.0), bypass);"));
     yes("console `cal` prints the zero-hold seconds", has(con, "AdcSense.zeroHeldS()"));
     yes("BLE ZeroCurrent averages 256 frames, as the console (it was 64)",
-        has(ble, "AdcSense.zeroCurrent(256);") && !has(ble, "AdcSense.zeroCurrent(64);"));
+        has(ble, "AdcSense.zeroCurrent(256, mode);") && !has(ble, "AdcSense.zeroCurrent(64"));
     yes("publishConfig reports itc and the three flags, ITC_REPORTED always",
         has(ble, "in.itcReported     = true;") && has(ble, "in.itcCountsPerC   = Calib.currentTcCountsPerC();")
         && has(ble, "in.shuntVerified   = Calib.shuntVerified();") && has(ble, "in.zeroForced      = Calib.zeroForced();")

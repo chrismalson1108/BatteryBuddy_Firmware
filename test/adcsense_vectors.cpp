@@ -110,7 +110,7 @@ int main() {
   const std::string cfg = functionBody(adc, "bool AdcSenseClass::configure(");
   yes("configure(): zeroNow_ = the stored zero BEFORE the first correction (the boot hold value)",
       before(cfg, "zeroNow_ = Calib.currentZeroCounts();", "updateZeroForTemp();"));
-  const std::string zc = functionBody(adc, "bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {");
+  const std::string zc = functionBody(adc, "bool AdcSenseClass::zeroCurrent(uint16_t n, calpol::ZeroMode mode) {");
   yes("a new zero resets zeroNow_ to it (no stale hold across a re-zero)",
       has(zc, "zeroNow_ = Calib.currentZeroCounts();"));
 

@@ -89,12 +89,50 @@ inline void onZeroStored(Provenance &p, zeroguard::Verdict v, uint32_t stamp, bo
  *   - not stampable, not forced        -> Refuse: nothing stored (console and BLE alike);
  *   - not stampable, `zero force`      -> ForcedNoTemp: stored UNSTAMPED and ZERO_FORCED set
  *     (Config byte 28 bit 4), so the app can see the zero rests on an override.
- * `zero force` stays console-only (never BLE), and its band ceiling still applies.
+ * `zero force` stays console-only (never BLE), and its band ceiling still applies. From 0.37.0
+ * BLE ZeroCurrentNoTemp waives the temperature refusal ALONE - ZeroMode, below.
  * ------------------------------------------------------------------------------------------------- */
 enum class ZeroTemp : uint8_t { Stamp, Refuse, ForcedNoTemp };
 inline ZeroTemp zeroTempVerdict(bool tempStampable, bool force) {
   if (tempStampable) return ZeroTemp::Stamp;
   return force ? ZeroTemp::ForcedNoTemp : ZeroTemp::Refuse;
+}
+
+/* ---- which refusals a zero may waive (0.37.0) -------------------------------------------------- *
+ * `zero force` used to waive TWO refusals with one bool: the offset band
+ * (ZeroGuard: up to the 2 A ceiling - real current stored as "zero") and the
+ * missing temperature above (only later drift correction suffers). The band is
+ * the dangerous one, so `zero force` stays console-only and BLE has no path to
+ * it (0.36.0 retired 0x18). The temperature waiver alone is what a board with
+ * no answering sensor needs, and it is now a mode of its own:
+ *   Strict       console `zero`, BLE ZeroCurrent 0x10: the band, and a usable temperature;
+ *   AllowNoTemp  BLE ZeroCurrentNoTemp 0x1A: no temperature is stored UNSTAMPED and
+ *                ZERO_FORCED (ForcedNoTemp, as `zero force` does) - THE BAND IS NOT WAIVED;
+ *   Force        console `zero force` ONLY: both waived.
+ * waivesBand() is true for Force alone; AdcSense passes it - not the mode, not
+ * a bool of its own - as Calib::setCurrentZero's `force`, so no mode but Force
+ * can reach zeroguard's AcceptForced. test/calib_vectors.cpp sweeps every
+ * count from -20000 to 20000 to show AllowNoTemp stores exactly what Strict
+ * would with a temperature, and nothing past the band.
+ * ------------------------------------------------------------------------------------------------- */
+enum class ZeroMode : uint8_t { Strict, AllowNoTemp, Force };
+inline bool waivesBand(ZeroMode m) { return m == ZeroMode::Force; }
+inline bool waivesTemp(ZeroMode m) { return m == ZeroMode::AllowNoTemp || m == ZeroMode::Force; }
+
+/** What a zero of `counts` taken in `mode` does - the temperature gate, then the band. */
+struct ZeroDecision {
+  ZeroTemp           temp;        // Refuse: nothing stored, Calib never asked
+  zeroguard::Verdict band;        // Calib::setCurrentZero's own verdict for these counts
+  bool               stores;      // temp != Refuse AND the band stores it
+  bool               zeroForced;  // ZERO_FORCED after storing (onZeroStored)
+};
+inline ZeroDecision decideZero(int32_t counts, bool tempStampable, ZeroMode mode) {
+  ZeroDecision d;
+  d.temp   = zeroTempVerdict(tempStampable, waivesTemp(mode));
+  d.band   = zeroguard::judge(counts, waivesBand(mode));
+  d.stores = d.temp != ZeroTemp::Refuse && zeroguard::stores(d.band);
+  d.zeroForced = d.stores && (d.band == zeroguard::Verdict::AcceptForced || d.temp == ZeroTemp::ForcedNoTemp);
+  return d;
 }
 
 /** `cal volts` (a fitted trim) and `cal itc`: only the date moves. */

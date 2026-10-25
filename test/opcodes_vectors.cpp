@@ -76,6 +76,8 @@ int main() {
   eq("CalReset",              CMD_CAL_RESET,          0x17);
   eq("(retired) zero force - reserved, refused", CMD_RETIRED_ZERO_FORCE, 0x18);
   eq("ConsoleLine",           CMD_CONSOLE_LINE,       0x19);
+  // 0.37.0: ZeroCurrent with the no-temperature refusal waived, the band NOT.
+  eq("ZeroCurrentNoTemp",     CMD_ZERO_CURRENT_NO_TEMP, 0x1a);
   // The swap that passed every test on the app side until it pinned all
   // sixteen: finish and abort are adjacent and both end a transfer.
   yes("OtaFinish and OtaAbort are distinct and adjacent",
@@ -130,11 +132,13 @@ int main() {
                              CMD_SET_DURABLE_SEQ, CMD_FORGET_WIFI, CMD_ZERO_CURRENT,
                              CMD_SET_UPLINK_TOKEN, CMD_WIFI_TEST_NOW, CMD_CAL_VOLTS,
                              CMD_CAL_SHUNT, CMD_CAL_SELF, CMD_CAL_ITC, CMD_CAL_RESET,
-                             CMD_RETIRED_ZERO_FORCE, CMD_CONSOLE_LINE };
+                             CMD_RETIRED_ZERO_FORCE, CMD_CONSOLE_LINE, CMD_ZERO_CURRENT_NO_TEMP };
     const unsigned n = sizeof all / sizeof all[0];
     bool dup = false;
     for (unsigned i = 0; i < n; ++i) for (unsigned j = i + 1; j < n; ++j) if (all[i] == all[j]) dup = true;
-    yes("all 25 command opcodes are distinct", !dup);
+    yes("all 26 command opcodes are distinct", !dup);
+    yes("ZeroCurrentNoTemp is not 0x18 (the retired zero force) and not a calibration op",
+        CMD_ZERO_CURRENT_NO_TEMP != CMD_RETIRED_ZERO_FORCE && calcmd::argSize(CMD_ZERO_CURRENT_NO_TEMP) < 0);
     yes("ConsoleLine is not a calibration op (its arg is text, RemoteConsole.h)",
         calcmd::argSize(CMD_CONSOLE_LINE) < 0);
     yes("0x13-0x17 are contiguous, CalVolts first, CalReset last",
@@ -220,12 +224,14 @@ int main() {
       // CMD_CONSOLE_LINE: the ASCII line IS the arg, argLen its length.
       { "ConsoleLine \"help\"        190468656c70 2a49",
         { 0x19, 0x04, 'h', 'e', 'l', 'p', 0x2a, 0x49 }, 8 },
+      { "ZeroCurrentNoTemp         1a00 b7f1",
+        { 0x1a, 0x00, 0xb7, 0xf1 }, 4 },
     };
     for (const Frame &f : frames) {
       uint16_t want; std::memcpy(&want, f.b + f.n - 2, 2);
       Request fr;
       const bool sealed = wire::crc16_ccitt(f.b, f.n - 2) == want;
-      const bool parsed = f.b[0] == CMD_SET_TIME || f.b[0] == CMD_CONSOLE_LINE
+      const bool parsed = f.b[0] == CMD_SET_TIME || f.b[0] == CMD_CONSOLE_LINE || f.b[0] == CMD_ZERO_CURRENT_NO_TEMP
           || calcmd::parse(f.b[0], f.b + 2, f.b[1], &fr) == Parse::Ok;
       yes(f.what, sealed && parsed && f.n == (size_t)2 + f.b[1] + 2);
     }
