@@ -263,7 +263,7 @@ void ConsoleClass::dispatch(char *line) {
   }
 
   // cal | cal volts <V> | cal shunt <ohms> [--ref] | cal itc <counts/degC> |
-  // cal self <mA> [--bypass] | cal reset
+  // cal self <mA> [--bypass] | cal temp <degC> | cal reset
   if (is(line, "cal")) {
     if (!arg) {
       LOG.section("Calibration");
@@ -329,8 +329,19 @@ void ConsoleClass::dispatch(char *line) {
       Calib.setCurrentTcCountsPerC(static_cast<float>(num));
       return;
     }
+    if (is(arg, "temp")) {
+      // An I2C read, not the ADC: no Sampler.stop() (0.39.0).
+      if (!parseNumber(val, &num)) {
+        LOG("usage: cal temp <degC>   (a reference AT the board)");
+        return;
+      }
+      TempSense.calibrateTemp(static_cast<float>(num));
+      LOG.section("Calibration");
+      Calib.print();
+      return;
+    }
     if (is(arg, "reset")) { Calib.reset(); LOG.section("Calibration"); Calib.print(); return; }
-    LOG("usage: cal | cal volts <V> | cal shunt <ohms> [--ref] | cal itc <n> | cal self <mA> [--bypass] | cal reset");
+    LOG("usage: cal | cal volts <V> | cal shunt <ohms> [--ref] | cal itc <n> | cal self <mA> [--bypass] | cal temp <degC> | cal reset");
     return;
   }
 
@@ -593,7 +604,7 @@ void ConsoleClass::help() const {
   LOG("               board temperature (unstamped, flagged ZERO_FORCED) - bench only");
   LOG("zero measure   print the offset (n frames, default 1024) - stores NOTHING");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
-  LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal reset',");
+  LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal temp <degC>', 'cal reset',");
   LOG("               'cal self <mA> [--bypass]' (P7; --bypass only after the path test)");
   LOG("standby | wake ADC low-power state - refused while the sampler runs");
   LOG("sampler stop   hand the ADC to the console (stops ALL measurement)");

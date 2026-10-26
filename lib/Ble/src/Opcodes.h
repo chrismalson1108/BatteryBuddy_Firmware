@@ -88,6 +88,16 @@ enum : uint8_t {
   // IS NOT WAIVED: a zero outside it is refused exactly as by 0x10, so this
   // cannot do what the retired 0x18 did (calpol::ZeroMode::AllowNoTemp).
   CMD_ZERO_CURRENT_NO_TEMP = 0x1A,  // no arg
+  // 0x1B is claimed by ZeroCurrentBenchOverride (firmware PR #39, 0.38.0, open
+  // when this was written) - do not reuse it.
+  // 0.39.0, both builds: `cal temp <degC>` - fit the board-temperature offset
+  // (Calib.tempOffsetC()) against a reference thermometer. f32 applied degC,
+  // no flag, refused by CalCmd.h like 0x13-0x17. ⚠️ NOT PART OF THE 0x13-0x17
+  // BLOCK: Ble.cpp indexes those by `op - CMD_CAL_VOLTS` (kCalSlots), and the
+  // next value after them, 0x18, is retired for ever (the BLE `zero force`,
+  // removed before 0.36.0 merged; PR #39 records why it stays so). This one
+  // has its own queued slot in Ble.cpp.
+  CMD_CAL_TEMP             = 0x1C,  // f32 applied degC               (`cal temp <degC>`)
 };
 
 // ---- CHR_BULK_CTRL request ops (contract.ts BulkOp) -------------------------

@@ -26,14 +26,14 @@ namespace calcmd {
 
 enum class Parse : uint8_t {
   Ok,
-  NotCal,       // not one of 0x13-0x17 (0x18, the retired zero force, is NotCal)
+  NotCal,       // not one of 0x13-0x17 or 0x1C (0x18, the retired zero force, is NotCal)
   BadLength,    // argLen is not the opcode's exact size
   NotFinite,    // the float is NaN or infinite
   BadFlag,      // the flag byte is neither 0 nor 1
 };
 
 struct Request {
-  float value = 0.0f;   // volts / ohms / milliamps / counts per degC; 0 for no-arg ops
+  float value = 0.0f;   // volts / ohms / milliamps / counts per degC / degC; 0 for no-arg ops
   bool  flag  = false;  // ref (0x14) or bypass (0x15); false otherwise
 };
 
@@ -45,6 +45,7 @@ inline int argSize(uint8_t op) {
     case CMD_CAL_SELF:           return 5;
     case CMD_CAL_ITC:            return 4;
     case CMD_CAL_RESET:          return 0;
+    case CMD_CAL_TEMP:           return 4;   // 0.39.0; NOT in Ble.cpp's 0x13-0x17 slots
     default:                     return -1;
   }
 }
