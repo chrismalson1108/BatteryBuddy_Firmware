@@ -387,11 +387,12 @@ int main() {
     // AllowNoTemp or BenchOverride - never Force, the console's `zero force`.
     const std::string z10 = between(ble, "case CMD_ZERO_CURRENT:", "break;");
     const std::string z1a = between(ble, "case CMD_ZERO_CURRENT_NO_TEMP:", "break;");
-    yes("the BLE zero is never Force: 0x10 writes Strict, 0x1A AllowNoTemp, 0x1B BenchOverride - nothing else",
-        has(z10, "g_zero_pending_mode = calpol::ZeroMode::Strict;")
-        && has(z1a, "g_zero_pending_mode = calpol::ZeroMode::AllowNoTemp;")
-        && has(between(ble, "case CMD_ZERO_CURRENT_BENCH_OVERRIDE:", "break;"), "g_zero_pending_mode = calpol::ZeroMode::BenchOverride;")
-        && count(ble, "        g_zero_pending_mode = calpol::ZeroMode::") == 3   // the three cases, not the declaration
+    yes("the BLE zero is never Force: 0x10 queues Strict, 0x1A AllowNoTemp, 0x1B BenchOverride - nothing else",
+        has(z10, "queueZero(calpol::ZeroMode::Strict);")
+        && has(z1a, "queueZero(calpol::ZeroMode::AllowNoTemp);")
+        && has(between(ble, "case CMD_ZERO_CURRENT_BENCH_OVERRIDE:", "break;"), "queueZero(calpol::ZeroMode::BenchOverride);")
+        && count(ble, "queueZero(calpol::ZeroMode::") == 3   // the three cases, nothing else queues
+        && count(ble, "g_zero_pending_mode = ") == 3   // the declaration, queueZero, takeZero's reset
         && has(ble, "const bool ok = AdcSense.zeroCurrent(256, mode);")
         && !has(ble, "ZeroMode::Force") && !has(ble, "zeroCurrent(256, true)") && !has(ble, "waivesBand"));
     size_t zeroCalls = 0;
@@ -400,19 +401,26 @@ int main() {
     const std::string z18 = between(ble, "case CMD_RETIRED_ZERO_FORCE:", "break;");
     const std::string z1b = between(ble, "case CMD_ZERO_CURRENT_BENCH_OVERRIDE:", "break;");
     yes("opcode 0x1B only overwrites the pending slot - no Calib/AdcSense on the BLE task",
-        has(z1b, "g_zero_pending_mode = calpol::ZeroMode::BenchOverride;") && !has(z1b, "Calib.") && !has(z1b, "AdcSense."));
-    // The latest-wins MECHANISM (calpol::latestQueuedZero is the contract, tested above):
-    // each zero case overwrites the one slot - mode, then flag - and poll() takes it once.
-    bool overwrite = true;
-    for (const std::string& zc : { z10, z1a, z1b })
-      if (!before(zc, "g_zero_pending_mode = calpol::ZeroMode::", "g_zero_pending      = true;")) overwrite = false;
-    yes("each zero opcode writes the mode BEFORE the flag, into ONE slot (latest wins)",
-        overwrite && count(ble, "g_zero_pending      = true;") == 3
+        has(z1b, "queueZero(calpol::ZeroMode::BenchOverride);") && !has(z1b, "Calib.") && !has(z1b, "AdcSense."));
+    // The latest-wins MECHANISM: queueZero writes through calpol::latestQueuedZero (the
+    // contract, tested above), mode before flag, and takeZero takes both in one step -
+    // each under g_zero_mux, so one request can never run twice.
+    const std::string qz = functionBody(ble, "static void queueZero(calpol::ZeroMode m) {");
+    const std::string tz = functionBody(ble, "static bool takeZero(calpol::ZeroMode *out) {");
+    yes("queueZero: under g_zero_mux, the slot = latestQueuedZero(slot, m), mode BEFORE the flag",
+        before(qz, "portENTER_CRITICAL(&g_zero_mux);", "calpol::latestQueuedZero(g_zero_pending_mode, m)")
+        && before(qz, "calpol::latestQueuedZero(g_zero_pending_mode, m)", "g_zero_pending      = true;")
+        && before(qz, "g_zero_pending      = true;", "portEXIT_CRITICAL(&g_zero_mux);"));
+    yes("takeZero: flag and mode read and cleared together under g_zero_mux; the mode resets to Strict",
+        before(tz, "portENTER_CRITICAL(&g_zero_mux);", "const bool pending = g_zero_pending;")
+        && before(tz, "*out = g_zero_pending_mode;", "portEXIT_CRITICAL(&g_zero_mux);")
+        && has(tz, "g_zero_pending      = false;") && has(tz, "g_zero_pending_mode = calpol::ZeroMode::Strict;")
+        && before(tz, "g_zero_pending_mode = calpol::ZeroMode::Strict;", "portEXIT_CRITICAL(&g_zero_mux);"));
+    yes("the only writes of the flag are queueZero's and takeZero's; the old three flags are gone",
+        count(ble, "g_zero_pending = ") + count(ble, "g_zero_pending      = ") == 3   // the declaration, queueZero, takeZero
         && !has(ble, "g_zero_request") && !has(ble, "g_zero_notemp_request") && !has(ble, "g_zero_bench_override_request"));
-    const std::string take = between(ble, "if (g_zero_pending) {", "AdcSense.zeroCurrent(256, mode);");
-    yes("poll() clears the flag FIRST, then reads the mode, and runs exactly that mode",
-        before(take, "g_zero_pending = false;", "const calpol::ZeroMode mode = g_zero_pending_mode;")
-        && !has(take, "BenchOverride :") && !has(take, "? calpol::ZeroMode::"));
+    yes("poll() runs exactly the mode takeZero returned",
+        before(ble, "if (takeZero(&mode)) {", "const bool ok = AdcSense.zeroCurrent(256, mode);"));
     yes("opcode 0x18 (the retired zero force) only logs a refusal: no flag, no queue, no Calib/AdcSense",
         has(z18, "LOG(\"BLE: zero force is console-only - opcode 0x18 refused, nothing done\");")
         && !has(z18, "= true") && !has(z18, "Calib.") && !has(z18, "AdcSense.") && !has(z18, "g_cal_"));
