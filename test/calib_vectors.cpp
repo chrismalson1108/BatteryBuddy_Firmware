@@ -118,10 +118,14 @@ int main() {
   std::puts("\n-- ZeroMode (0.37.0): the no-temperature waiver split from the band override --");
   {
     using calpol::ZeroMode;
-    yes("waivesBand: Force only", !calpol::waivesBand(ZeroMode::Strict) && !calpol::waivesBand(ZeroMode::AllowNoTemp)
-        && calpol::waivesBand(ZeroMode::Force));
-    yes("waivesTemp: AllowNoTemp and Force, not Strict", !calpol::waivesTemp(ZeroMode::Strict)
-        && calpol::waivesTemp(ZeroMode::AllowNoTemp) && calpol::waivesTemp(ZeroMode::Force));
+    yes("waivesBand: Force and BenchOverride only", !calpol::waivesBand(ZeroMode::Strict) && !calpol::waivesBand(ZeroMode::AllowNoTemp)
+        && calpol::waivesBand(ZeroMode::Force) && calpol::waivesBand(ZeroMode::BenchOverride));
+    yes("waivesTemp: AllowNoTemp, Force and BenchOverride, not Strict", !calpol::waivesTemp(ZeroMode::Strict)
+        && calpol::waivesTemp(ZeroMode::AllowNoTemp) && calpol::waivesTemp(ZeroMode::Force)
+        && calpol::waivesTemp(ZeroMode::BenchOverride));
+    yes("waivesCeiling: BenchOverride ALONE (not Force, not AllowNoTemp, not Strict)",
+        !calpol::waivesCeiling(ZeroMode::Strict) && !calpol::waivesCeiling(ZeroMode::AllowNoTemp)
+        && !calpol::waivesCeiling(ZeroMode::Force) && calpol::waivesCeiling(ZeroMode::BenchOverride));
 
     // (a) no usable temperature, an offset inside the band: AllowNoTemp stores it,
     //     unstamped and ZERO_FORCED - what `zero force` did for this case.
@@ -173,6 +177,38 @@ int main() {
         calpol::decideZero(5000, false, ZeroMode::Force).stores && calpol::decideZero(5000, false, ZeroMode::Force).zeroForced
         && calpol::decideZero(20000, false, ZeroMode::Force).band == zeroguard::Verdict::RefuseCeiling
         && !calpol::decideZero(100, false, ZeroMode::Strict).stores && calpol::decideZero(100, true, ZeroMode::Strict).stores);
+  }
+
+  std::puts("\n-- ZeroMode::BenchOverride (0.38.0, BLE 0x1B): no shunt installed, nothing checked --");
+  {
+    using calpol::ZeroMode;
+    // Every count from -20000 to 20000, then out to the 24-bit rail and past it,
+    // with and without a temperature: BenchOverride stores every one, ZERO_FORCED.
+    size_t n = 0, bad = 0, pastCeiling = 0;
+    auto one = [&](int32_t c, bool st) {
+      const calpol::ZeroDecision d = calpol::decideZero(c, st, ZeroMode::BenchOverride);
+      ++n;
+      if (zeroguard::magnitude(c) > zeroguard::kForceCeilingCounts) ++pastCeiling;
+      if (!(d.stores && d.zeroForced && d.band == zeroguard::Verdict::AcceptBenchOverride
+            && d.temp == (st ? calpol::ZeroTemp::Stamp : calpol::ZeroTemp::ForcedNoTemp))) ++bad;
+    };
+    for (int32_t c = -20000; c <= 20000; ++c) { one(c, true); one(c, false); }
+    for (int64_t c = -9000000; c <= 9000000; c += 4999) { one((int32_t)c, true); one((int32_t)c, false); }
+    one(-8017509, true); one(-8017509, false);   // -1146.997 A apparent, Chris's no-shunt bench on 0.37.0
+    one(INT32_MIN, false); one(INT32_MAX, false);
+    char what[160];
+    std::snprintf(what, sizeof what, "%zu decisions, %zu past the 2 A ceiling: BenchOverride stores EVERY one, ZERO_FORCED", n, pastCeiling);
+    yes(what, bad == 0 && pastCeiling > 0);
+    yes("...where Force refuses -1146.997 A apparent at the ceiling (RefuseCeiling), stores nothing",
+        calpol::decideZero(-8017509, true, ZeroMode::Force).band == zeroguard::Verdict::RefuseCeiling
+        && !calpol::decideZero(-8017509, true, ZeroMode::Force).stores);
+    yes("...an in-band, stamped bench-override zero is still ZERO_FORCED (nothing was checked)",
+        calpol::decideZero(-726, true, ZeroMode::BenchOverride).zeroForced);
+    calpol::Provenance p;
+    calpol::onZeroStored(p, zeroguard::judge(-8017509, true, true), E);
+    yes("onZeroStored(AcceptBenchOverride): ZERO_FORCED on the wire", p.zeroForced);
+    calpol::onZeroStored(p, zeroguard::judge(-726, false), E);
+    yes("...the next plain zero clears it", !p.zeroForced);
   }
 
   std::puts("\n-- a zero with no usable temperature (0.34.0, B5.2; OPEN_WORK E4 hand-off from B4.3) --");
@@ -243,7 +279,7 @@ int main() {
   {
     const std::string volts = functionBody(cal, "bool CalibClass::setVoltGain(float g) {");
     const std::string shunt = functionBody(cal, "bool CalibClass::setShuntOhms(float r, bool verified) {");
-    const std::string zero  = functionBody(cal, "bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool forcedNoTemp) {");
+    const std::string zero  = functionBody(cal, "bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool forcedNoTemp, bool benchOverride) {");
     const std::string itc   = functionBody(cal, "bool CalibClass::setCurrentTcCountsPerC(float c) {");
     const std::string self  = functionBody(cal, "bool CalibClass::setSelfCurrent(float amps, bool bypassConfirmed) {");
     const std::string stamp = functionBody(cal, "uint32_t CalibClass::stampNow() const {");
@@ -260,6 +296,9 @@ int main() {
     yes("zero: onZeroStored(prov_, v, stampNow(), forcedNoTemp) only past both refusals, BEFORE save()",
         before(zero, "Verdict::Refuse)", "calpol::onZeroStored(prov_, v, stampNow(), forcedNoTemp);")
         && before(zero, "calpol::onZeroStored(prov_, v, stampNow(), forcedNoTemp);", "return save();"));
+    yes("zero: the bench override goes to judge() as its third argument, and is logged as unchecked",
+        has(zero, "zeroguard::judge(counts, force, benchOverride)")
+        && has(zero, "if (v == zeroguard::Verdict::AcceptBenchOverride) {") && has(zero, "NOTHING was checked"));
     yes("cal itc: dated BEFORE save(), after the refusal",
         before(itc, "return false;", "calpol::onTrim(prov_, stampNow());")
         && before(itc, "calpol::onTrim(prov_, stampNow());", "const bool ok = save();"));
@@ -308,21 +347,28 @@ int main() {
         && has(zc, "const bool    stampOk = isfinite(t);")
         && before(zc, "if (zd.temp == calpol::ZeroTemp::Refuse) {", "Calib.setCurrentZero(")
         && has(between(zc, "if (zd.temp == calpol::ZeroTemp::Refuse) {", "Calib.setCurrentZero("), "return false;"));
-    yes("...and Calib's band override is waivesBand(mode) - Force alone - with a ForcedNoTemp zero flagged",
-        has(zc, "Calib.setCurrentZero(zero, t, calpol::waivesBand(mode), zd.temp == calpol::ZeroTemp::ForcedNoTemp)")
+    yes("...and Calib's band override is waivesBand(mode), its ceiling override waivesCeiling(mode)",
+        has(zc, "Calib.setCurrentZero(zero, t, calpol::waivesBand(mode), zd.temp == calpol::ZeroTemp::ForcedNoTemp,\n                            calpol::waivesCeiling(mode))")
         && count(zc, "Calib.setCurrentZero(") == 1 && !has(zc, "bool force"));
     // `zero force` is console-only: NO forced zero anywhere in Ble.cpp. A draft
     // of 0.36.0 added one behind opcode 0x18; Chris removed it before merge.
-    // 0.37.0: ZeroCurrentNoTemp (0x1A) waives the temperature only. The mode Ble.cpp
-    // passes is Strict or AllowNoTemp - never Force, the console's band override.
-    yes("the BLE zero is never forced: its mode is AllowNoTemp (0x1A) or Strict (0x10), never Force",
-        has(ble, "const calpol::ZeroMode mode = noTempZero ? calpol::ZeroMode::AllowNoTemp : calpol::ZeroMode::Strict;")
+    // 0.37.0: ZeroCurrentNoTemp (0x1A) waives the temperature only. 0.38.0:
+    // ZeroCurrentBenchOverride (0x1B) is BenchOverride, Chris's 2026-10-26 no-shunt
+    // bench decision - a NEW mode, not Force. The mode Ble.cpp passes is Strict,
+    // AllowNoTemp or BenchOverride - never Force, the console's `zero force`.
+    yes("the BLE zero is never Force: BenchOverride (0x1B), AllowNoTemp (0x1A) or Strict (0x10)",
+        has(ble, "const calpol::ZeroMode mode = benchOverrideZero ? calpol::ZeroMode::BenchOverride\n"
+                 "                                 : noTempZero        ? calpol::ZeroMode::AllowNoTemp\n"
+                 "                                 :                     calpol::ZeroMode::Strict;")
         && has(ble, "const bool ok = AdcSense.zeroCurrent(256, mode);")
         && !has(ble, "ZeroMode::Force") && !has(ble, "zeroCurrent(256, true)") && !has(ble, "waivesBand"));
     size_t zeroCalls = 0;
     for (size_t at = ble.find("AdcSense.zeroCurrent("); at != std::string::npos; at = ble.find("AdcSense.zeroCurrent(", at + 1)) ++zeroCalls;
     yes("...it is Ble.cpp's ONLY AdcSense.zeroCurrent call: no BLE path to `zero force` at all", zeroCalls == 1);
     const std::string z18 = between(ble, "case CMD_RETIRED_ZERO_FORCE:", "break;");
+    const std::string z1b = between(ble, "case CMD_ZERO_CURRENT_BENCH_OVERRIDE:", "break;");
+    yes("opcode 0x1B only queues its own request (g_zero_bench_override_request) - no Calib/AdcSense on the BLE task",
+        has(z1b, "g_zero_bench_override_request = true;") && !has(z1b, "Calib.") && !has(z1b, "AdcSense."));
     yes("opcode 0x18 (the retired zero force) only logs a refusal: no flag, no queue, no Calib/AdcSense",
         has(z18, "LOG(\"BLE: zero force is console-only - opcode 0x18 refused, nothing done\");")
         && !has(z18, "= true") && !has(z18, "Calib.") && !has(z18, "AdcSense.") && !has(z18, "g_cal_"));

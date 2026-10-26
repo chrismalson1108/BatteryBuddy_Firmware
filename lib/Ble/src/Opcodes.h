@@ -88,6 +88,18 @@ enum : uint8_t {
   // IS NOT WAIVED: a zero outside it is refused exactly as by 0x10, so this
   // cannot do what the retired 0x18 did (calpol::ZeroMode::AllowNoTemp).
   CMD_ZERO_CURRENT_NO_TEMP = 0x1A,  // no arg
+  // ⚠️ 0.38.0, both builds, BLE ONLY, for the app's Developer Mode: the
+  // current zero with EVERY plausibility check waived - the offset band
+  // (ZeroGuard kMaxPlausibleZeroCounts), the forced ceiling
+  // (kForceCeilingCounts) and the temperature. Literally any reading is
+  // stored, flagged ZERO_FORCED (calpol::ZeroMode::BenchOverride). It is for a
+  // board with NO SHUNT INSTALLED, where AIN0 floats near the ADC rail and no
+  // check means anything; the zero it stores is bogus until a shunt is fitted
+  // and the board zeroed again. Chris's decision, 2026-10-26, made knowing why
+  // 0x18 was retired. THIS IS NOT 0x18: that stays retired and refused, and
+  // `zero force` stays console-only. This is a new, wider opcode for a
+  // narrower case.
+  CMD_ZERO_CURRENT_BENCH_OVERRIDE = 0x1B,  // no arg
 };
 
 // ---- CHR_BULK_CTRL request ops (contract.ts BulkOp) -------------------------
