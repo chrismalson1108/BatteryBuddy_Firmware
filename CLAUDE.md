@@ -117,6 +117,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.36.0 final, `batterybuddy_wifi16` (static RAM 112,904 B) | 2,005,545 B | 63.8 % of 3,145,728 B |
 | 0.37.0 `batterybuddy` (ZeroCurrentNoTemp 0x1A, calpol::ZeroMode; +332 B over 0.36.0; static RAM 89,380 B, unchanged; 2,952 B under the C24 ceiling) | 1,412,625 B | 89.8 % |
 | 0.37.0 `batterybuddy_wifi16` (static RAM 112,904 B, unchanged) | 2,005,857 B | 63.8 % of 3,145,728 B |
+| 0.38.0 `batterybuddy` (ZeroCurrentBenchOverride 0x1B, calpol::ZeroMode::BenchOverride, latest-wins zero slot under its own portMUX; +928 B over 0.37.0, mostly the unchecked-zero log lines; static RAM 89,396 B, +16; **2,024 B under the C24 ceiling**) | 1,413,553 B | 89.9 % |
+| 0.38.0 `batterybuddy_wifi16` (+940 B over 0.37.0; static RAM 112,920 B, +16) | 2,006,797 B | 63.8 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -177,7 +179,12 @@ reset every calibration to defaults. The app's hidden unlock gates its own UI,
 not the radio - which is why `zero force` got NO BLE path: a draft 0x18 was
 removed before merge and the value is reserved and refused. 0.37.0's
 ZeroCurrentNoTemp (0x1A) lets any central store a zero with no temperature
-stamp (ZERO_FORCED) - inside the offset band only, as 0x10 would. The remote
+stamp (ZERO_FORCED) - inside the offset band only, as 0x10 would. **0.38.0's ZeroCurrentBenchOverride
+(0x1B) has no band at all:** any central in range can store ANY reading as the
+current zero - band, 2 A ceiling and temperature waived, flagged ZERO_FORCED -
+which on an installed car silently zeroes real current. Chris chose it on
+2026-10-26, told why 0x18 was retired, for a bench board with no shunt
+installed; 0x18 stays retired and `zero force` console-only. The remote
 console (0x19) lets the same central run ANY console command but `crash erase`,
 `zero force` and the three bulk exports - `cal reset`, `log clear`, `crank
 clear`, `sampler stop`, `wifi psk|token|forget` among them.
@@ -302,7 +309,23 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.37.0** (2026-10-25, NOT FLASHED: ZeroCurrentNoTemp 0x1A,
+Current version: **0.38.0** (2026-10-26, NOT FLASHED: ZeroCurrentBenchOverride
+0x1B, both builds, BLE only, for the app's Developer Mode - a current zero with
+EVERY check waived (offset band, the 2 A forced ceiling, the temperature; any
+reading stored, ZERO_FORCED), for a bench board with NO SHUNT INSTALLED, whose
+floating AIN0 read -1146.997 A apparent on 0.37.0 and which nothing, `zero
+force` included, could zero. `calpol::ZeroMode::BenchOverride`,
+`calpol::waivesCeiling()`, `zeroguard::Verdict::AcceptBenchOverride`. Chris's
+explicit decision of 2026-10-26, made knowing why 0x18 was retired (app PR
+#69: a phone cannot see the bench the way an operator at a serial cable can);
+0x18 stays retired and refused, `zero force` stays console-only, and 0x10 /
+0x1A / console `zero` are unchanged. Several zero opcodes queued before one
+loop pass run ONCE, as the LAST one sent - one overwritten pending slot under
+`g_zero_mux`, `calpol::latestQueuedZero` - so a guarded zero after a bench override is never
+widened (Chris, 2026-10-26; the first cut ran the widest). No wire change but the
+opcode.)
+
+0.37.0 (2026-10-25, NOT FLASHED: ZeroCurrentNoTemp 0x1A,
 both builds - ZeroCurrent with ONE refusal waived, the missing board
 temperature (stored unstamped, ZERO_FORCED, T0 0x80, as `zero force` does for
 that case); the OFFSET BAND IS NOT WAIVED. `zero force`'s one bool became

@@ -84,7 +84,8 @@ class CalibClass {
   // forcedNoTemp: the zero has no usable temperature and was stored only
   // because of `zero force` - ZERO_FORCED is set even inside the band
   // (calpol::zeroTempVerdict, 0.34.0 B5.2).
-  bool    setCurrentZero(int32_t counts, float tempC, bool force = false, bool forcedNoTemp = false);
+  bool    setCurrentZero(int32_t counts, float tempC, bool force = false, bool forcedNoTemp = false,
+                          bool benchOverride = false);
 
   // The band is in ZeroGuard.h, with the bench measurement that set it. It
   // used to be 2000 here, derived from the amplifier alone, and it refused
