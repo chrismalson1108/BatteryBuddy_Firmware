@@ -243,27 +243,26 @@ int16_t TempSenseClass::readRaw() {
 // One-point offset fit, in calibrateVolts' shape (AdcSense.cpp): the error is
 // measured against the RAW register with Calib's offset excluded, so running
 // it twice converges instead of compounding.
-//
-// ⚠️ A ZERO STAMPED UNDER THE OLD OFFSET: its T0 was cachedCelsius() then, so
-// with itc set the drift correction moves by itc x the change. Re-zero after
-// `cal temp` on a board whose itc is not 0 (it is 0 by default).
+// The fit is against poll()'s median of three (lastC_, which never has the
+// offset in it), not one transfer: this bus has delivered an ACKed garbage
+// read (the field's 41.25 C), and a single read is what a glitch corrupts.
+// A fresh register read must still answer and agree with it within kSpikeC,
+// so a sensor that died since the last poll cannot be calibrated.
+// The stored zero's T0 is rebased by Calib.setTempOffsetC itself.
 bool TempSenseClass::calibrateTemp(float appliedC) {
   uint16_t reg = 0;
   // Every refusal is this one line: what was asked, and what the sensor said.
   // -45..85 degC also rejects NAN; stuck or offline is no reading at all.
   bool ok = appliedC >= -45.0f && appliedC <= 85.0f && !stuck_ && dev_ != nullptr && readTempReg(&reg);
-  const float raw = ok ? tempstuck::celsiusFromReg(reg) : NAN;
-  // One read is one transfer, and this bus has delivered an ACKed garbage one
-  // (the field's 41.25 C). It must agree with poll()'s median of three, which
-  // a lone glitch cannot move, before it becomes a calibration.
+  const float raw    = ok ? tempstuck::celsiusFromReg(reg) : NAN;
   const float median = lastC_;
   ok = ok && fabsf(raw - median) <= tempstuck::kSpikeC;   // false for a NaN median
-  LOG("cal: applied", appliedC, "degC, measured", raw, "degC");
+  LOG("cal: applied", appliedC, "degC, measured", median, "degC");
   if (!ok) {
     LOG("cal: NOT APPLIED - out of -45..85, stuck, offline, or the read is off the median (`temp`)");
     return false;
   }
-  return Calib.setTempOffsetC(appliedC - raw);
+  return Calib.setTempOffsetC(appliedC - median);
 }
 
 // ---------------------------------------------------------------------------

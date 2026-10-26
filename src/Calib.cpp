@@ -336,6 +336,11 @@ bool CalibClass::setTempOffsetC(float c) {
     LOG("Calib: refusing a temperature offset of", c, "degC - over 10 means the sensor is wrong");
     return false;
   }
+  // ⚠️ THE ZERO'S STAMP MOVES WITH THE OFFSET. i_zero_c_ was cachedCelsius()
+  // when the zero was taken, i.e. on the OLD offset; left alone, every later
+  // T - T0 would carry the change and, with itc set, the drift correction
+  // would jump by itc x it. Rebased, T - T0 is unchanged and so is the zero.
+  if (isfinite(i_zero_c_)) i_zero_c_ += c - t_off_c_;
   t_off_c_ = c;
   calpol::onTrim(prov_, stampNow());
   const bool ok = save();

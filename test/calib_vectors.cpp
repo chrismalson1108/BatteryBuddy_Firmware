@@ -359,12 +359,12 @@ int main() {
     yes("TempSense.cpp, Calib.cpp, Ble.cpp, Console.cpp readable", !ts.empty() && !cal.empty() && !ble.empty() && !con.empty());
     // No calpol vector: calibrateTemp, like calibrateVolts, is I2C-bound. These pin its wiring.
     const std::string fit = functionBody(ts, "bool TempSenseClass::calibrateTemp(float appliedC) {");
-    yes("calibrateTemp fits against the RAW register (readTempReg), never cachedCelsius/readCelsius",
-        has(fit, "readTempReg(&reg)") && has(fit, "tempstuck::celsiusFromReg(reg)")
+    yes("calibrateTemp fits against the UNCORRECTED median (lastC_), never cachedCelsius/readCelsius/the offset",
+        has(fit, "const float median = lastC_;") && has(fit, "readTempReg(&reg)")
         && !has(fit, "cachedCelsius(") && !has(fit, "readCelsius(") && !has(fit, "tempOffsetC()"));
-    yes("...refuses while stuck, offline, outside -45..85, or off the median, then Calib.setTempOffsetC(applied - raw)",
-        has(fit, "appliedC >= -45.0f && appliedC <= 85.0f && !stuck_") && has(fit, "<= tempstuck::kSpikeC")
-        && before(fit, "if (!ok) {", "return Calib.setTempOffsetC(appliedC - raw);"));
+    yes("...refuses while stuck, offline, outside -45..85, or a fresh read off the median, then setTempOffsetC(applied - median)",
+        has(fit, "appliedC >= -45.0f && appliedC <= 85.0f && !stuck_") && has(fit, "fabsf(raw - median) <= tempstuck::kSpikeC")
+        && before(fit, "if (!ok) {", "return Calib.setTempOffsetC(appliedC - median);"));
     yes("cachedCelsius() and readCelsius() add Calib.tempOffsetC(); readRaw() does not",
         has(functionBody(ts, "float TempSenseClass::cachedCelsius() const {"), "return lastC_ + Calib.tempOffsetC();")
         && has(functionBody(ts, "float TempSenseClass::readCelsius() {"), "tempstuck::celsiusFromReg(reg) + Calib.tempOffsetC();")
@@ -374,6 +374,8 @@ int main() {
         has(set, "!isfinite(c) || fabsf(c) > kMaxTempOffsetC") && has(cal, "constexpr float kMaxTempOffsetC = 10.0f;")
         && before(set, "return false;", "calpol::onTrim(prov_, stampNow());")
         && before(set, "calpol::onTrim(prov_, stampNow());", "const bool ok = save();"));
+    yes("setTempOffsetC rebases the zero's T0 by the change BEFORE storing it (itc's T - T0 unchanged)",
+        before(set, "if (isfinite(i_zero_c_)) i_zero_c_ += c - t_off_c_;", "t_off_c_ = c;"));
     yes("save() writes toff BEFORE the magic; reset() zeroes it; load() reads it only if present and in range",
         before(functionBody(cal, "bool CalibClass::save() {"), "putFloat(kKeyTOff,   t_off_c_)", "putUInt(kKeyMagic, kMagic)")
         && has(functionBody(cal, "bool CalibClass::reset() {"), "t_off_c_  = 0.0f;")

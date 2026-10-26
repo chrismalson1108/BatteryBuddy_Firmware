@@ -96,8 +96,9 @@ class TempSenseClass {
 
   // `cal temp <degC>` / BLE CalTemp 0x1C (0.39.0): fit Calib's temperature
   // offset so the reading matches `appliedC`, a reference thermometer at the
-  // board. Computed against the RAW register, never cachedCelsius(), so
-  // running it twice converges instead of compounding. Refuses while stuck,
+  // board. Computed against the UNCORRECTED median (lastC_), never
+  // cachedCelsius(), so running it twice converges instead of compounding;
+  // a fresh register read must agree with it. Refuses while stuck,
   // offline, with no published reading to check the read against, or for an
   // applied temperature outside -45..85 degC. True when Calib stored it.
   bool calibrateTemp(float appliedC);

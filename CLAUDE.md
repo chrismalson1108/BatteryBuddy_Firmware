@@ -117,8 +117,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.36.0 final, `batterybuddy_wifi16` (static RAM 112,904 B) | 2,005,545 B | 63.8 % of 3,145,728 B |
 | 0.37.0 `batterybuddy` (ZeroCurrentNoTemp 0x1A, calpol::ZeroMode; +332 B over 0.36.0; static RAM 89,380 B, unchanged; 2,952 B under the C24 ceiling) | 1,412,625 B | 89.8 % |
 | 0.37.0 `batterybuddy_wifi16` (static RAM 112,904 B, unchanged) | 2,005,857 B | 63.8 % of 3,145,728 B |
-| 0.39.0 `batterybuddy`, built on 0.37.0 WITHOUT #39's 0.38.0 (`cal temp`, CalTemp 0x1C; +1,764 B over 0.37.0 after trimming a first 3,292 B cut that broke the ceiling - one shared BLE parse site, one refusal line; static RAM 89,388 B, +8; 1,188 B under the C24 ceiling alone, ~336 B with 0.38.0's +852 B) | 1,414,389 B | 89.9 % |
-| 0.39.0 `batterybuddy_wifi16` (same base; +1,748 B over 0.37.0; static RAM 112,912 B, +8) | 2,007,605 B | 63.8 % of 3,145,728 B |
+| 0.39.0 `batterybuddy`, built on 0.37.0 WITHOUT #39's 0.38.0 (`cal temp`, CalTemp 0x1C; +1,812 B over 0.37.0, after trimming a first cut of +3,292 B that broke the ceiling - one shared BLE parse site, one refusal line; static RAM 89,388 B, +8; 1,140 B under the C24 ceiling alone, ~288 B with 0.38.0's +852 B) | 1,414,437 B | 89.9 % |
+| 0.39.0 `batterybuddy_wifi16` (same base; +1,800 B over 0.37.0; static RAM 112,912 B, +8) | 2,007,657 B | 63.8 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -310,12 +310,12 @@ degC, both builds) fit a board-temperature OFFSET against a reference -
 Calib.tempOffsetC(), NVS key `toff`, |x| <= 10 degC, default 0, dated by
 calpol::onTrim like `cal itc`. TempSense.cachedCelsius() and readCelsius()
 add it, so telemetry, log rows, cranks and the zero's stamp all carry the
-calibrated value; readRaw() does not. Fitted against the RAW register (never
-cachedCelsius), and refused while stuck, offline, outside -45..85 degC or more
-than kSpikeC off poll()'s median. 0x1C is NOT in Ble.cpp's 0x13-0x17 slots (0x18
+calibrated value; readRaw() does not. Fitted against poll()'s UNCORRECTED
+median (never cachedCelsius), and refused while stuck, offline, outside -45..85
+degC, or when a fresh register read is more than kSpikeC off that median. 0x1C is NOT in Ble.cpp's 0x13-0x17 slots (0x18
 is retired for ever, 0x1B is #39's): it has its own g_cal_temp slot. No wire
-change but the opcode. With itc set, re-zero after it - the stored zero's T0
-predates the new offset. Motivated by a board reading ~2 degC high against a
+change but the opcode. setTempOffsetC rebases the stored zero's T0 by the
+change, so itc's T - T0 - and the current zero - do not move. Motivated by a board reading ~2 degC high against a
 reference (29.19 / 28.6 vs 27.2 degC).)
 
 0.37.0 (2026-10-25, NOT FLASHED: ZeroCurrentNoTemp 0x1A,
