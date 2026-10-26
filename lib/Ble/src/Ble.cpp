@@ -307,6 +307,13 @@ static constexpr uint8_t kCalSlots = CMD_CAL_RESET - CMD_CAL_VOLTS + 1;
 static volatile bool  g_cal_request[kCalSlots] = {};
 static volatile float g_cal_value[kCalSlots]   = {};
 static volatile bool  g_cal_flag[kCalSlots]    = {};
+/**
+ * CalTemp 0x1C (0.39.0) has its OWN slot, like the zero requests: it is not
+ * contiguous with 0x13-0x17 - 0x18 after them is retired for ever - so
+ * `op - CMD_CAL_VOLTS` would index past kCalSlots. Value first, then the flag.
+ */
+static volatile bool  g_cal_temp_request = false;
+static volatile float g_cal_temp_value   = 0.0f;
 
 /*
  * The remote console (0.36.0): CMD_CONSOLE_LINE in, CHR_CONSOLE_OUT out.
@@ -502,6 +509,7 @@ class ServerCallbacks : public BLEServerCallbacks {
     calpol::ZeroMode dropped;
     takeZero(&dropped);   // a zero nobody is waiting on is noise
     for (uint8_t i = 0; i < kCalSlots; ++i) g_cal_request[i] = false;   // the same: nobody is waiting on it
+    g_cal_temp_request = false;
     // The console's line and reply belong to the session that wrote them.
     portENTER_CRITICAL(&g_con_mux);
     g_con_pending = g_con_busy = g_con_too_long = false;
@@ -789,21 +797,31 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
       // belong to loopTask. calcmd::parse refuses a wrong argLen, a NaN/inf, or
       // a flag byte other than 0/1; the RANGE checks are Calib's and
       // AdcSense's own, shared with the console.
+      // CalTemp 0x1C (0.39.0) shares the parse and the log lines - one call
+      // site instead of two, ~300 B of a 4 MB image at its ceiling - but NOT
+      // the slot arithmetic: `op - CMD_CAL_VOLTS` is out of range for it (0x18
+      // between is retired for ever), so it is stored in its own slot first.
       case CMD_CAL_VOLTS:
       case CMD_CAL_SHUNT:
       case CMD_CAL_SELF:
       case CMD_CAL_ITC:
-      case CMD_CAL_RESET: {
+      case CMD_CAL_RESET:
+      case CMD_CAL_TEMP: {
         calcmd::Request req;
         const calcmd::Parse pr = calcmd::parse(op, arg, arglen, &req);
         if (pr != calcmd::Parse::Ok) {
           LOG("BLE: calibration command", op, "refused -", calcmd::name(pr), "(argLen", arglen, ")");
           break;
         }
-        const uint8_t i = op - CMD_CAL_VOLTS;
-        g_cal_value[i]   = req.value;   // value first...
-        g_cal_flag[i]    = req.flag;
-        g_cal_request[i] = true;        // ...then the flag
+        if (op == CMD_CAL_TEMP) {
+          g_cal_temp_value   = req.value;   // value first...
+          g_cal_temp_request = true;        // ...then the flag
+        } else {
+          const uint8_t i = op - CMD_CAL_VOLTS;   // 0x13-0x17 only: CalTemp took the branch above
+          g_cal_value[i]   = req.value;   // value first...
+          g_cal_flag[i]    = req.flag;
+          g_cal_request[i] = true;        // ...then the flag
+        }
         LOG("BLE: calibration command", op, "requested - queued for loop()");
         break;
       }
@@ -1899,6 +1917,14 @@ static void serviceCalibration() {
   if (takeCal(CMD_CAL_ITC, &v, &f)) {
     const bool ok = Calib.setCurrentTcCountsPerC(v);
     LOG("BLE: cal itc ->", ok ? "stored" : "REFUSED / not saved");
+  }
+  // CalTemp 0x1C: its own slot (not takeCal - see g_cal_temp_request). An I2C
+  // read, not the ADC, so the sampler is left running, as the console does.
+  if (g_cal_temp_request) {
+    g_cal_temp_request = false;          // cleared first: a rewrite during the work is kept
+    const float t = g_cal_temp_value;
+    const bool ok = TempSense.calibrateTemp(t);
+    LOG("BLE: cal temp ", t, "->", ok ? "stored" : "REFUSED (reason in the cal lines above)");   // cal volts' LOG types
   }
 }
 

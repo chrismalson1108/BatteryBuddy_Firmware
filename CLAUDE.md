@@ -119,6 +119,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.37.0 `batterybuddy_wifi16` (static RAM 112,904 B, unchanged) | 2,005,857 B | 63.8 % of 3,145,728 B |
 | 0.38.0 `batterybuddy` (ZeroCurrentBenchOverride 0x1B, calpol::ZeroMode::BenchOverride, latest-wins zero slot under its own portMUX; +928 B over 0.37.0, mostly the unchecked-zero log lines; static RAM 89,396 B, +16; **2,024 B under the C24 ceiling**) | 1,413,553 B | 89.9 % |
 | 0.38.0 `batterybuddy_wifi16` (+940 B over 0.37.0; static RAM 112,920 B, +16) | 2,006,797 B | 63.8 % of 3,145,728 B |
+| 0.39.0 `batterybuddy` (`cal temp`, CalTemp 0x1C, on 0.38.0; +1,972 B over 0.38.0; static RAM 89,404 B, +8; **ONLY 52 B UNDER THE C24 CEILING** - the next 4 MB feature must find bytes first) | 1,415,525 B | 90.0 % |
+| 0.39.0 `batterybuddy_wifi16` (+1,932 B over 0.38.0; static RAM 112,928 B, +8) | 2,008,729 B | 63.8 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -309,7 +311,20 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.38.0** (2026-10-26, NOT FLASHED: ZeroCurrentBenchOverride
+Current version: **0.39.0** (2026-10-26, on 0.38.0, NOT FLASHED: `cal temp <degC>` and BLE CalTemp 0x1C (f32 applied
+degC, both builds) fit a board-temperature OFFSET against a reference -
+Calib.tempOffsetC(), NVS key `toff`, |x| <= 10 degC, default 0, dated by
+calpol::onTrim like `cal itc`. TempSense.cachedCelsius() and readCelsius()
+add it, so telemetry, log rows, cranks and the zero's stamp all carry the
+calibrated value; readRaw() does not. Fitted against poll()'s UNCORRECTED
+median (never cachedCelsius), and refused while stuck, offline, outside -45..85
+degC, or when a fresh register read is more than kSpikeC off that median. 0x1C is NOT in Ble.cpp's 0x13-0x17 slots (0x18
+is retired for ever, 0x1B is 0.38.0's bench override): it shares their parse site and takes its own g_cal_temp slot. No wire
+change but the opcode. setTempOffsetC rebases the stored zero's T0 by the
+change, so itc's T - T0 - and the current zero - do not move. Motivated by a board reading ~2 degC high against a
+reference (29.19 / 28.6 vs 27.2 degC).)
+
+0.38.0 (2026-10-26, NOT FLASHED: ZeroCurrentBenchOverride
 0x1B, both builds, BLE only, for the app's Developer Mode - a current zero with
 EVERY check waived (offset band, the 2 A forced ceiling, the temperature; any
 reading stored, ZERO_FORCED), for a bench board with NO SHUNT INSTALLED, whose

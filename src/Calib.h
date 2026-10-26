@@ -107,6 +107,16 @@ class CalibClass {
   float currentTcCountsPerC() const { return i_tc_; }
   bool  setCurrentTcCountsPerC(float c);
 
+  // ---- board temperature (0.39.0) ----------------------------------------
+  // degC ADDED to the P3T1755's reading (TempSense::cachedCelsius() and
+  // readCelsius()), fitted by `cal temp <degC>` / BLE CalTemp 0x1C against a
+  // reference. |offset| <= 10 degC.
+  // ⚠️ DEFAULT IS ZERO - no correction - and that is deliberate, as for the
+  // tempco above: one board read about 2 degC high, but nothing says every
+  // part errs the same way, so no sign or size is assumed. Measure it.
+  float tempOffsetC() const { return t_off_c_; }
+  bool  setTempOffsetC(float c);
+
   // Does the stored zero rest on `zero force` - past the band (AcceptForced),
   // or with no usable board temperature (unstamped, B5.2)? The next unforced
   // zero clears it (Config byte 28 bit 4).
@@ -191,6 +201,9 @@ class CalibClass {
   float   i_zero_c_ = NAN;         // NAN = no temperature recorded with the zero
   bool    zeroed_   = false;       // did anyone ever actually run `zero`?
   float   i_tc_     = 0.0f;        // counts/degC, 0 = correction off
+  // One 32-bit store, written by loopTask only, read by every task that calls
+  // TempSense.cachedCelsius() - atomic on Xtensa, like TempSense's lastC_.
+  volatile float t_off_c_ = 0.0f;  // degC added to the temperature reading, 0 = off
   bool    stored_   = false;
 };
 

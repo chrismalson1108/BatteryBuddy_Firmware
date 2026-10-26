@@ -79,6 +79,7 @@ int main() {
   // 0.37.0: ZeroCurrent with the no-temperature refusal waived, the band NOT.
   eq("ZeroCurrentNoTemp",     CMD_ZERO_CURRENT_NO_TEMP, 0x1a);
   eq("ZeroCurrentBenchOverride", CMD_ZERO_CURRENT_BENCH_OVERRIDE, 0x1b);
+  eq("CalTemp",               CMD_CAL_TEMP, 0x1c);
   // The swap that passed every test on the app side until it pinned all
   // sixteen: finish and abort are adjacent and both end a transfer.
   yes("OtaFinish and OtaAbort are distinct and adjacent",
@@ -134,11 +135,14 @@ int main() {
                              CMD_SET_UPLINK_TOKEN, CMD_WIFI_TEST_NOW, CMD_CAL_VOLTS,
                              CMD_CAL_SHUNT, CMD_CAL_SELF, CMD_CAL_ITC, CMD_CAL_RESET,
                              CMD_RETIRED_ZERO_FORCE, CMD_CONSOLE_LINE, CMD_ZERO_CURRENT_NO_TEMP,
-                             CMD_ZERO_CURRENT_BENCH_OVERRIDE };
+                             CMD_ZERO_CURRENT_BENCH_OVERRIDE, CMD_CAL_TEMP };
     const unsigned n = sizeof all / sizeof all[0];
     bool dup = false;
     for (unsigned i = 0; i < n; ++i) for (unsigned j = i + 1; j < n; ++j) if (all[i] == all[j]) dup = true;
-    yes("all 27 command opcodes are distinct", !dup);
+    yes("all 28 command opcodes are distinct", !dup);
+    yes("CalTemp is outside the 0x13-0x17 indexed block and is not 0x18 or 0x1B (PR #39)",
+        (CMD_CAL_TEMP < CMD_CAL_VOLTS || CMD_CAL_TEMP > CMD_CAL_RESET)
+        && CMD_CAL_TEMP != CMD_RETIRED_ZERO_FORCE && CMD_CAL_TEMP != CMD_ZERO_CURRENT_BENCH_OVERRIDE);
     yes("ZeroCurrentNoTemp is not 0x18 (the retired zero force) and not a calibration op",
         CMD_ZERO_CURRENT_NO_TEMP != CMD_RETIRED_ZERO_FORCE && calcmd::argSize(CMD_ZERO_CURRENT_NO_TEMP) < 0);
     yes("ZeroCurrentBenchOverride is not 0x18 (that stays retired) and not a calibration op",
@@ -166,6 +170,7 @@ int main() {
     eq("argLen CalSelf",          calcmd::argSize(CMD_CAL_SELF), 5);
     eq("argLen CalItc",           calcmd::argSize(CMD_CAL_ITC), 4);
     eq("argLen CalReset",         calcmd::argSize(CMD_CAL_RESET), 0);
+    eq("argLen CalTemp",          calcmd::argSize(CMD_CAL_TEMP), 4);
 
     // Golden bytes the app's encoder must produce. 12.6f = 0x4149999a;
     // 0.0001f = 0x38d1b717; 45.5f = 0x42360000; -70.0f = 0xc28c0000.
@@ -232,6 +237,8 @@ int main() {
         { 0x1a, 0x00, 0xb7, 0xf1 }, 4 },
       { "ZeroCurrentBenchOverride  1b00 86c2",
         { 0x1b, 0x00, 0x86, 0xc2 }, 4 },
+      { "CalTemp 27.2              1c049a99d941 b729",
+        { 0x1c, 0x04, 0x9a, 0x99, 0xd9, 0x41, 0xb7, 0x29 }, 8 },
     };
     for (const Frame &f : frames) {
       uint16_t want; std::memcpy(&want, f.b + f.n - 2, 2);
