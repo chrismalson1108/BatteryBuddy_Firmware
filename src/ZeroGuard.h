@@ -33,6 +33,24 @@
 // bench where the operator can SEE that nothing is connected. It still has a
 // hard ceiling: past kForceCeilingCounts (2.0 A apparent) no front-end fault
 // short of a broken part explains it, so even a forced zero is refused.
+//
+// !! A THIRD WAY PAST THIS GUARD, AND IT CHECKS NOTHING (0.38.0). The bench
+// override (judge()'s `benchOverride`, calpol::ZeroMode::BenchOverride, BLE
+// ZeroCurrentBenchOverride 0x1B) waives the band AND the ceiling: any count
+// at all is stored. It exists for one case - a board with NO SHUNT INSTALLED,
+// where AIN0 floats and the ADC sits near its rail (-1146.997 A apparent on
+// Chris's bench, 0.37.0). There is no offset to judge there: the whole
+// channel is noise, every number the guard could compare is meaningless, and
+// the zero it stores is bogus until a real shunt goes in and the board is
+// zeroed again. On an installed board it would store real current as zero
+// with nothing to stop it, which is everything this file exists to prevent.
+//
+// It is reachable over BLE, unlike `force`. 0.36.0 removed a BLE `zero force`
+// (0x18, now retired and refused) because "an operator at a serial cable can
+// see the bench; a phone cannot" - the app's Developer Mode gate does not stop
+// any other central in range. Chris was told that history and on 2026-10-26
+// chose a BLE bypass anyway, for this no-shunt bench case: a deliberate,
+// informed reversal, with 0x18 left retired and untouched.
 
 #pragma once
 #include <stdint.h>
@@ -56,11 +74,13 @@ enum class Verdict : uint8_t {
   AcceptForced,  // outside the band, inside the ceiling, and forced
   Refuse,        // outside the band and not forced
   RefuseCeiling, // outside even the forced ceiling
+  AcceptBenchOverride, // anything at all: band and ceiling waived (no shunt installed)
 };
 
 inline int32_t magnitude(int32_t c) { return c < 0 ? -c : c; }
 
-inline Verdict judge(int32_t counts, bool force) {
+inline Verdict judge(int32_t counts, bool force, bool benchOverride = false) {
+  if (benchOverride) return Verdict::AcceptBenchOverride;
   const int32_t m = magnitude(counts);
   if (m <= kMaxPlausibleZeroCounts) return Verdict::Accept;
   if (m > kForceCeilingCounts)      return Verdict::RefuseCeiling;
@@ -68,7 +88,7 @@ inline Verdict judge(int32_t counts, bool force) {
 }
 
 inline bool stores(Verdict v) {
-  return v == Verdict::Accept || v == Verdict::AcceptForced;
+  return v == Verdict::Accept || v == Verdict::AcceptForced || v == Verdict::AcceptBenchOverride;
 }
 
 static_assert(kMaxPlausibleZeroCounts > kMeasuredMaxOffsetCounts,

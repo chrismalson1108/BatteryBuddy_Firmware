@@ -88,14 +88,25 @@ enum : uint8_t {
   // IS NOT WAIVED: a zero outside it is refused exactly as by 0x10, so this
   // cannot do what the retired 0x18 did (calpol::ZeroMode::AllowNoTemp).
   CMD_ZERO_CURRENT_NO_TEMP = 0x1A,  // no arg
-  // 0x1B is claimed by ZeroCurrentBenchOverride (firmware PR #39, 0.38.0, open
-  // when this was written) - do not reuse it.
+  // ⚠️ 0.38.0, both builds, BLE ONLY, for the app's Developer Mode: the
+  // current zero with EVERY plausibility check waived - the offset band
+  // (ZeroGuard kMaxPlausibleZeroCounts), the forced ceiling
+  // (kForceCeilingCounts) and the temperature. Literally any reading is
+  // stored, flagged ZERO_FORCED (calpol::ZeroMode::BenchOverride). It is for a
+  // board with NO SHUNT INSTALLED, where AIN0 floats near the ADC rail and no
+  // check means anything; the zero it stores is bogus until a shunt is fitted
+  // and the board zeroed again. Chris's decision, 2026-10-26, made knowing why
+  // 0x18 was retired. THIS IS NOT 0x18: that stays retired and refused, and
+  // `zero force` stays console-only. This is a new, wider opcode for a
+  // narrower case.
+  CMD_ZERO_CURRENT_BENCH_OVERRIDE = 0x1B,  // no arg
   // 0.39.0, both builds: `cal temp <degC>` - fit the board-temperature offset
   // (Calib.tempOffsetC()) against a reference thermometer. f32 applied degC,
   // no flag, refused by CalCmd.h like 0x13-0x17. ⚠️ NOT PART OF THE 0x13-0x17
   // BLOCK: Ble.cpp indexes those by `op - CMD_CAL_VOLTS` (kCalSlots), and the
   // next value after them, 0x18, is retired for ever (the BLE `zero force`,
-  // removed before 0.36.0 merged; PR #39 records why it stays so). This one
+  // removed before 0.36.0 merged; PR #39 records why it stays so; 0x1B is
+  // #39's ZeroCurrentBenchOverride). This one
   // has its own queued slot in Ble.cpp.
   CMD_CAL_TEMP             = 0x1C,  // f32 applied degC               (`cal temp <degC>`)
 };

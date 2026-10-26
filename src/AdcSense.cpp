@@ -902,9 +902,12 @@ bool AdcSenseClass::zeroCurrent(uint16_t n, calpol::ZeroMode mode) {
     return false;
   }
   // ⚠️ THE BAND OVERRIDE IS waivesBand(mode) AND NOTHING ELSE: true for Force
-  // (console `zero force`) alone, so AllowNoTemp meets Calib's band exactly as
-  // Strict does - an out-of-band offset is refused, not stored blind.
-  if (!Calib.setCurrentZero(zero, t, calpol::waivesBand(mode), zd.temp == calpol::ZeroTemp::ForcedNoTemp)) {
+  // (console `zero force`) and BenchOverride (BLE 0x1B, 0.38.0) alone, so
+  // AllowNoTemp meets Calib's band exactly as Strict does - an out-of-band
+  // offset is refused, not stored blind. The CEILING override is
+  // waivesCeiling(mode): BenchOverride alone, for a board with no shunt.
+  if (!Calib.setCurrentZero(zero, t, calpol::waivesBand(mode), zd.temp == calpol::ZeroTemp::ForcedNoTemp,
+                            calpol::waivesCeiling(mode))) {
     LOG("  zero NOT stored - the previous one is still in use.");
     return false;
   }

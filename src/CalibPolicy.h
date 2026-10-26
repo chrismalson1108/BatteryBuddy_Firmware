@@ -72,9 +72,12 @@ inline void onShunt(Provenance &p, bool ref, uint32_t stamp) {
  * stampable temperature accepted anyway is NOT forced: it would have been
  * stored without the word. The flag does not say which reason applies; T0 =
  * unknown (Config byte 29 = 0x80) alongside it means the temperature one.
+ * (0.38.0) A bench-override zero (AcceptBenchOverride) sets it too, always:
+ * nothing about that zero was checked.
  */
 inline void onZeroStored(Provenance &p, zeroguard::Verdict v, uint32_t stamp, bool forcedNoTemp = false) {
-  p.zeroForced = (v == zeroguard::Verdict::AcceptForced) || forcedNoTemp;
+  p.zeroForced = (v == zeroguard::Verdict::AcceptForced) || (v == zeroguard::Verdict::AcceptBenchOverride)
+                 || forcedNoTemp;
   p.calAt = stamp;
 }
 
@@ -108,16 +111,47 @@ inline ZeroTemp zeroTempVerdict(bool tempStampable, bool force) {
  *   Strict       console `zero`, BLE ZeroCurrent 0x10: the band, and a usable temperature;
  *   AllowNoTemp  BLE ZeroCurrentNoTemp 0x1A: no temperature is stored UNSTAMPED and
  *                ZERO_FORCED (ForcedNoTemp, as `zero force` does) - THE BAND IS NOT WAIVED;
- *   Force        console `zero force` ONLY: both waived.
- * waivesBand() is true for Force alone; AdcSense passes it - not the mode, not
- * a bool of its own - as Calib::setCurrentZero's `force`, so no mode but Force
- * can reach zeroguard's AcceptForced. test/calib_vectors.cpp sweeps every
+ *   Force        console `zero force` ONLY: both waived, the 2 A ceiling still refuses;
+ *   BenchOverride (0.38.0) BLE ZeroCurrentBenchOverride 0x1B, the app's Developer Mode:
+ *                the band, the CEILING and the temperature all waived - any count is
+ *                stored, ZERO_FORCED. For a board with NO SHUNT INSTALLED, where AIN0
+ *                floats near the rail and no plausibility check means anything; the
+ *                zero is bogus until a shunt is fitted and the board re-zeroed.
+ * BenchOverride is the only mode besides AllowNoTemp that BLE can reach, and it
+ * is WIDER than Force. Force itself stays console-only and unchanged, and 0x18
+ * stays retired: 0.36.0 removed a BLE `zero force` because a phone cannot see
+ * the bench the way an operator at a serial cable can, and Chris chose this
+ * bypass anyway on 2026-10-26, for the no-shunt bench alone (ZeroGuard.h).
+ * waivesBand() is true for Force and BenchOverride; AdcSense passes it - not
+ * the mode, not a bool of its own - as Calib::setCurrentZero's `force`, so
+ * Strict and AllowNoTemp cannot reach zeroguard's AcceptForced. waivesCeiling()
+ * is true for BenchOverride alone and goes in as `benchOverride` the same way. test/calib_vectors.cpp sweeps every
  * count from -20000 to 20000 to show AllowNoTemp stores exactly what Strict
  * would with a temperature, and nothing past the band.
  * ------------------------------------------------------------------------------------------------- */
-enum class ZeroMode : uint8_t { Strict, AllowNoTemp, Force };
-inline bool waivesBand(ZeroMode m) { return m == ZeroMode::Force; }
-inline bool waivesTemp(ZeroMode m) { return m == ZeroMode::AllowNoTemp || m == ZeroMode::Force; }
+enum class ZeroMode : uint8_t { Strict, AllowNoTemp, Force, BenchOverride };
+inline bool waivesBand(ZeroMode m) { return m == ZeroMode::Force || m == ZeroMode::BenchOverride; }
+inline bool waivesCeiling(ZeroMode m) { return m == ZeroMode::BenchOverride; }
+inline bool waivesTemp(ZeroMode m) {
+  return m == ZeroMode::AllowNoTemp || m == ZeroMode::Force || m == ZeroMode::BenchOverride;
+}
+
+/* ---- the queued BLE zero: the LAST request wins (Chris, 2026-10-26) ------------------------------ *
+ * The three zero opcodes (0x10 Strict, 0x1A AllowNoTemp, 0x1B BenchOverride) are
+ * written by the BLE task and run by loopTask one pass later. When more than one
+ * arrives before that pass, the one queued LAST is run - NOT the widest. A
+ * guarded ZeroCurrent sent after a bench override (from Diagnostics, or another
+ * central) is a request for a CHECKED zero and must not be silently widened to
+ * one that checks nothing. PR #39 first shipped widest-wins (bench override
+ * checked first); Chris chose latest-wins on 2026-10-26.
+ * Ble.cpp implements this contract by overwriting ONE pending slot
+ * (g_zero_pending_mode, then g_zero_pending) on every zero opcode, so the slot
+ * is always latestQueuedZero(whatever it held, the new request).
+ * ------------------------------------------------------------------------------------------------- */
+inline ZeroMode latestQueuedZero(ZeroMode previous, ZeroMode incoming) {
+  (void)previous;   // however wide it was
+  return incoming;
+}
 
 /** What a zero of `counts` taken in `mode` does - the temperature gate, then the band. */
 struct ZeroDecision {
@@ -129,9 +163,11 @@ struct ZeroDecision {
 inline ZeroDecision decideZero(int32_t counts, bool tempStampable, ZeroMode mode) {
   ZeroDecision d;
   d.temp   = zeroTempVerdict(tempStampable, waivesTemp(mode));
-  d.band   = zeroguard::judge(counts, waivesBand(mode));
+  d.band   = zeroguard::judge(counts, waivesBand(mode), waivesCeiling(mode));
   d.stores = d.temp != ZeroTemp::Refuse && zeroguard::stores(d.band);
-  d.zeroForced = d.stores && (d.band == zeroguard::Verdict::AcceptForced || d.temp == ZeroTemp::ForcedNoTemp);
+  d.zeroForced = d.stores && (d.band == zeroguard::Verdict::AcceptForced
+                              || d.band == zeroguard::Verdict::AcceptBenchOverride
+                              || d.temp == ZeroTemp::ForcedNoTemp);
   return d;
 }
 

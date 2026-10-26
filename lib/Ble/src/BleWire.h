@@ -473,7 +473,10 @@ inline void packConfig(const ConfigInputs &in, uint8_t *b) {
   put_u16(b, 32, (uint16_t)(in.crcBad > 0xFFFFu ? 0xFFFFu : in.crcBad));
   // The zero in ADC counts, clamped: the worst-case offset is about +/-2000
   // counts and fits an int16 with room, so a clamp here means the sensor is
-  // reading real current, not offset - and Calib refuses such a zero anyway.
+  // reading real current, not offset - and Calib refuses such a zero, EXCEPT
+  // a bench override (0.38.0, BLE 0x1B, no shunt installed): that stores any
+  // count, so -32768/32767 here can be a clamped no-shunt zero (ZERO_FORCED
+  // beside it). The packing is unchanged; the clamp is the only signal.
   const int32_t zc = in.zeroCounts > 32767 ? 32767 : (in.zeroCounts < -32768 ? -32768 : in.zeroCounts);
   put_i16(b, 34, (int16_t)zc);
   // 36-37 (0.34.0, B3.6): the current-offset tempco, int16 in 0.1 count/degC

@@ -374,8 +374,8 @@ bool CalibClass::setSelfCurrent(float amps, bool bypassConfirmed) {
 // The one setter that had no validation at all, guarding the one number this
 // whole module exists to protect. A zero far outside the amplifier's possible
 // offset is not an offset - it is current flowing while somebody typed `zero`.
-bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool forcedNoTemp) {
-  const zeroguard::Verdict v = zeroguard::judge(counts, force);
+bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool forcedNoTemp, bool benchOverride) {
+  const zeroguard::Verdict v = zeroguard::judge(counts, force, benchOverride);
   if (v == zeroguard::Verdict::RefuseCeiling) {
     LOG("Calib: refusing a current zero of", counts, "counts - past even the forced");
     LOG("       ceiling of", zeroguard::kForceCeilingCounts, "counts (2 A). No offset is");
@@ -393,6 +393,12 @@ bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool fo
   if (v == zeroguard::Verdict::AcceptForced)
     LOG("Calib: FORCED zero of", counts, "counts - outside the offset band. Every"
         " current reading now assumes this was taken with nothing connected.");
+  if (v == zeroguard::Verdict::AcceptBenchOverride) {
+    LOG("Calib: BENCH OVERRIDE zero of", counts, "counts - NOTHING was checked: not the");
+    LOG("       offset band, not the 2 A ceiling. This is NOT a measured offset; it is");
+    LOG("       for a board with no shunt installed. Every current reading is bogus");
+    LOG("       until a real shunt is fitted and the board is zeroed again.");
+  }
   i_zero_   = counts;
   // Only a REAL temperature is stored as the stamp. A garbage reading from a
   // half-dead sensor would poison every later drift correction, so anything

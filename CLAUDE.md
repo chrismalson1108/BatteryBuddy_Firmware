@@ -117,8 +117,10 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.36.0 final, `batterybuddy_wifi16` (static RAM 112,904 B) | 2,005,545 B | 63.8 % of 3,145,728 B |
 | 0.37.0 `batterybuddy` (ZeroCurrentNoTemp 0x1A, calpol::ZeroMode; +332 B over 0.36.0; static RAM 89,380 B, unchanged; 2,952 B under the C24 ceiling) | 1,412,625 B | 89.8 % |
 | 0.37.0 `batterybuddy_wifi16` (static RAM 112,904 B, unchanged) | 2,005,857 B | 63.8 % of 3,145,728 B |
-| 0.39.0 `batterybuddy`, built on 0.37.0 WITHOUT #39's 0.38.0 (`cal temp`, CalTemp 0x1C; +1,812 B over 0.37.0, after trimming a first cut of +3,292 B that broke the ceiling - one shared BLE parse site, one refusal line; static RAM 89,388 B, +8; 1,140 B under the C24 ceiling alone, ~288 B with 0.38.0's +852 B) | 1,414,437 B | 89.9 % |
-| 0.39.0 `batterybuddy_wifi16` (same base; +1,800 B over 0.37.0; static RAM 112,912 B, +8) | 2,007,657 B | 63.8 % of 3,145,728 B |
+| 0.38.0 `batterybuddy` (ZeroCurrentBenchOverride 0x1B, calpol::ZeroMode::BenchOverride, latest-wins zero slot under its own portMUX; +928 B over 0.37.0, mostly the unchecked-zero log lines; static RAM 89,396 B, +16; **2,024 B under the C24 ceiling**) | 1,413,553 B | 89.9 % |
+| 0.38.0 `batterybuddy_wifi16` (+940 B over 0.37.0; static RAM 112,920 B, +16) | 2,006,797 B | 63.8 % of 3,145,728 B |
+| 0.39.0 `batterybuddy` (`cal temp`, CalTemp 0x1C, on 0.38.0; +1,972 B over 0.38.0; static RAM 89,404 B, +8; **ONLY 52 B UNDER THE C24 CEILING** - the next 4 MB feature must find bytes first) | 1,415,525 B | 90.0 % |
+| 0.39.0 `batterybuddy_wifi16` (+1,932 B over 0.38.0; static RAM 112,928 B, +8) | 2,008,729 B | 63.8 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -179,7 +181,12 @@ reset every calibration to defaults. The app's hidden unlock gates its own UI,
 not the radio - which is why `zero force` got NO BLE path: a draft 0x18 was
 removed before merge and the value is reserved and refused. 0.37.0's
 ZeroCurrentNoTemp (0x1A) lets any central store a zero with no temperature
-stamp (ZERO_FORCED) - inside the offset band only, as 0x10 would. The remote
+stamp (ZERO_FORCED) - inside the offset band only, as 0x10 would. **0.38.0's ZeroCurrentBenchOverride
+(0x1B) has no band at all:** any central in range can store ANY reading as the
+current zero - band, 2 A ceiling and temperature waived, flagged ZERO_FORCED -
+which on an installed car silently zeroes real current. Chris chose it on
+2026-10-26, told why 0x18 was retired, for a bench board with no shunt
+installed; 0x18 stays retired and `zero force` console-only. The remote
 console (0x19) lets the same central run ANY console command but `crash erase`,
 `zero force` and the three bulk exports - `cal reset`, `log clear`, `crank
 clear`, `sampler stop`, `wifi psk|token|forget` among them.
@@ -304,8 +311,7 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.39.0** (2026-10-26, branch from 0.37.0 while #39's 0.38.0
-was still open, NOT FLASHED: `cal temp <degC>` and BLE CalTemp 0x1C (f32 applied
+Current version: **0.39.0** (2026-10-26, on 0.38.0, NOT FLASHED: `cal temp <degC>` and BLE CalTemp 0x1C (f32 applied
 degC, both builds) fit a board-temperature OFFSET against a reference -
 Calib.tempOffsetC(), NVS key `toff`, |x| <= 10 degC, default 0, dated by
 calpol::onTrim like `cal itc`. TempSense.cachedCelsius() and readCelsius()
@@ -313,10 +319,26 @@ add it, so telemetry, log rows, cranks and the zero's stamp all carry the
 calibrated value; readRaw() does not. Fitted against poll()'s UNCORRECTED
 median (never cachedCelsius), and refused while stuck, offline, outside -45..85
 degC, or when a fresh register read is more than kSpikeC off that median. 0x1C is NOT in Ble.cpp's 0x13-0x17 slots (0x18
-is retired for ever, 0x1B is #39's): it has its own g_cal_temp slot. No wire
+is retired for ever, 0x1B is 0.38.0's bench override): it shares their parse site and takes its own g_cal_temp slot. No wire
 change but the opcode. setTempOffsetC rebases the stored zero's T0 by the
 change, so itc's T - T0 - and the current zero - do not move. Motivated by a board reading ~2 degC high against a
 reference (29.19 / 28.6 vs 27.2 degC).)
+
+0.38.0 (2026-10-26, NOT FLASHED: ZeroCurrentBenchOverride
+0x1B, both builds, BLE only, for the app's Developer Mode - a current zero with
+EVERY check waived (offset band, the 2 A forced ceiling, the temperature; any
+reading stored, ZERO_FORCED), for a bench board with NO SHUNT INSTALLED, whose
+floating AIN0 read -1146.997 A apparent on 0.37.0 and which nothing, `zero
+force` included, could zero. `calpol::ZeroMode::BenchOverride`,
+`calpol::waivesCeiling()`, `zeroguard::Verdict::AcceptBenchOverride`. Chris's
+explicit decision of 2026-10-26, made knowing why 0x18 was retired (app PR
+#69: a phone cannot see the bench the way an operator at a serial cable can);
+0x18 stays retired and refused, `zero force` stays console-only, and 0x10 /
+0x1A / console `zero` are unchanged. Several zero opcodes queued before one
+loop pass run ONCE, as the LAST one sent - one overwritten pending slot under
+`g_zero_mux`, `calpol::latestQueuedZero` - so a guarded zero after a bench override is never
+widened (Chris, 2026-10-26; the first cut ran the widest). No wire change but the
+opcode.)
 
 0.37.0 (2026-10-25, NOT FLASHED: ZeroCurrentNoTemp 0x1A,
 both builds - ZeroCurrent with ONE refusal waived, the missing board
