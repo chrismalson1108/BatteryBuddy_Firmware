@@ -117,8 +117,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.36.0 final, `batterybuddy_wifi16` (static RAM 112,904 B) | 2,005,545 B | 63.8 % of 3,145,728 B |
 | 0.37.0 `batterybuddy` (ZeroCurrentNoTemp 0x1A, calpol::ZeroMode; +332 B over 0.36.0; static RAM 89,380 B, unchanged; 2,952 B under the C24 ceiling) | 1,412,625 B | 89.8 % |
 | 0.37.0 `batterybuddy_wifi16` (static RAM 112,904 B, unchanged) | 2,005,857 B | 63.8 % of 3,145,728 B |
-| 0.38.0 `batterybuddy` (ZeroCurrentBenchOverride 0x1B, calpol::ZeroMode::BenchOverride; +852 B over 0.37.0, mostly the unchecked-zero log lines; static RAM 89,388 B, +8; **2,100 B under the C24 ceiling**) | 1,413,477 B | 89.9 % |
-| 0.38.0 `batterybuddy_wifi16` (+844 B over 0.37.0; static RAM 112,912 B, +8) | 2,006,701 B | 63.8 % of 3,145,728 B |
+| 0.38.0 `batterybuddy` (ZeroCurrentBenchOverride 0x1B, calpol::ZeroMode::BenchOverride, latest-wins zero slot; +824 B over 0.37.0, mostly the unchecked-zero log lines; static RAM 89,380 B, unchanged; **2,128 B under the C24 ceiling**) | 1,413,449 B | 89.9 % |
+| 0.38.0 `batterybuddy_wifi16` (+812 B over 0.37.0; static RAM 112,904 B, unchanged) | 2,006,669 B | 63.8 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -319,7 +319,11 @@ force` included, could zero. `calpol::ZeroMode::BenchOverride`,
 explicit decision of 2026-10-26, made knowing why 0x18 was retired (app PR
 #69: a phone cannot see the bench the way an operator at a serial cable can);
 0x18 stays retired and refused, `zero force` stays console-only, and 0x10 /
-0x1A / console `zero` are unchanged. No wire change but the opcode.)
+0x1A / console `zero` are unchanged. Several zero opcodes queued before one
+loop pass run ONCE, as the LAST one sent - one overwritten pending slot,
+`calpol::latestQueuedZero` - so a guarded zero after a bench override is never
+widened (Chris, 2026-10-26; the first cut ran the widest). No wire change but the
+opcode.)
 
 0.37.0 (2026-10-25, NOT FLASHED: ZeroCurrentNoTemp 0x1A,
 both builds - ZeroCurrent with ONE refusal waived, the missing board

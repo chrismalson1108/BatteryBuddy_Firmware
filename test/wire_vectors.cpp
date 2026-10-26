@@ -920,7 +920,7 @@ int main() {
         srv.find("Store.") == std::string::npos && srv.find("delay(") == std::string::npos && srv.find("Preferences") == std::string::npos);
     yes("onConnect clears the parked bulk request, the cancel latch and the zero request",
         srv.find("g_bulk_op = 0") != std::string::npos && srv.find("g_bulk_cancel = false") != std::string::npos
-        && srv.find("g_zero_request = false") != std::string::npos);
+        && srv.find("g_zero_pending = false") != std::string::npos);
     yes("onDisconnect does NOT latch g_bulk_cancel (it would abort the next session's first transfer)",
         srv.find("g_bulk_cancel = true") == std::string::npos);
     yes("RawStateCallbacks only repacks", raw.find("Store.") == std::string::npos && raw.find("publishRawState()") != std::string::npos);

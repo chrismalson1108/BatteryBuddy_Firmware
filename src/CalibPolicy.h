@@ -136,6 +136,23 @@ inline bool waivesTemp(ZeroMode m) {
   return m == ZeroMode::AllowNoTemp || m == ZeroMode::Force || m == ZeroMode::BenchOverride;
 }
 
+/* ---- the queued BLE zero: the LAST request wins (Chris, 2026-10-26) ------------------------------ *
+ * The three zero opcodes (0x10 Strict, 0x1A AllowNoTemp, 0x1B BenchOverride) are
+ * written by the BLE task and run by loopTask one pass later. When more than one
+ * arrives before that pass, the one queued LAST is run - NOT the widest. A
+ * guarded ZeroCurrent sent after a bench override (from Diagnostics, or another
+ * central) is a request for a CHECKED zero and must not be silently widened to
+ * one that checks nothing. PR #39 first shipped widest-wins (bench override
+ * checked first); Chris chose latest-wins on 2026-10-26.
+ * Ble.cpp implements this contract by overwriting ONE pending slot
+ * (g_zero_pending_mode, then g_zero_pending) on every zero opcode, so the slot
+ * is always latestQueuedZero(whatever it held, the new request).
+ * ------------------------------------------------------------------------------------------------- */
+inline ZeroMode latestQueuedZero(ZeroMode previous, ZeroMode incoming) {
+  (void)previous;   // however wide it was
+  return incoming;
+}
+
 /** What a zero of `counts` taken in `mode` does - the temperature gate, then the band. */
 struct ZeroDecision {
   ZeroTemp           temp;        // Refuse: nothing stored, Calib never asked

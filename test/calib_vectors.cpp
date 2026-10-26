@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <initializer_list>
 
 static int fails = 0;
 static void yes(const char* what, bool got) {
@@ -211,6 +212,34 @@ int main() {
     yes("...the next plain zero clears it", !p.zeroForced);
   }
 
+  std::puts("\n-- the queued BLE zero: the LAST request wins, not the widest (Chris, 2026-10-26) --");
+  {
+    using calpol::ZeroMode;
+    // What one loop pass runs, given the requests queued since the last one,
+    // oldest first: the slot starts with the first and is overwritten by each.
+    auto pass = [](std::initializer_list<ZeroMode> queued) {
+      ZeroMode slot = *queued.begin();
+      for (ZeroMode m : queued) slot = calpol::latestQueuedZero(slot, m);
+      return slot;
+    };
+    yes("plain-then-override: Strict, then BenchOverride -> the pass applies BenchOverride",
+        pass({ ZeroMode::Strict, ZeroMode::BenchOverride }) == ZeroMode::BenchOverride);
+    // THE CASE PR #39 FIRST GOT WRONG (it ran the widest): the guarded zero must not be silently widened.
+    yes("override-then-plain: BenchOverride, then Strict -> Strict (the guarded zero must not be silently widened)",
+        pass({ ZeroMode::BenchOverride, ZeroMode::Strict }) == ZeroMode::Strict);
+    yes("override-then-no-temp: BenchOverride, then AllowNoTemp -> AllowNoTemp (still band-checked)",
+        pass({ ZeroMode::BenchOverride, ZeroMode::AllowNoTemp }) == ZeroMode::AllowNoTemp);
+    yes("no-temp-then-plain: AllowNoTemp, then Strict -> Strict",
+        pass({ ZeroMode::AllowNoTemp, ZeroMode::Strict }) == ZeroMode::Strict);
+    yes("three in a pass: Strict, BenchOverride, AllowNoTemp -> AllowNoTemp",
+        pass({ ZeroMode::Strict, ZeroMode::BenchOverride, ZeroMode::AllowNoTemp }) == ZeroMode::AllowNoTemp);
+    yes("one request: itself", pass({ ZeroMode::BenchOverride }) == ZeroMode::BenchOverride);
+    bool every = true;
+    const ZeroMode ble3[] = { ZeroMode::Strict, ZeroMode::AllowNoTemp, ZeroMode::BenchOverride };
+    for (ZeroMode a : ble3) for (ZeroMode b : ble3) if (calpol::latestQueuedZero(a, b) != b) every = false;
+    yes("every ordered pair of the three BLE modes: the incoming one, however wide the previous", every);
+  }
+
   std::puts("\n-- a zero with no usable temperature (0.34.0, B5.2; OPEN_WORK E4 hand-off from B4.3) --");
   {
     yes("stampable temperature: Stamp (forced or not)",
@@ -356,10 +385,13 @@ int main() {
     // ZeroCurrentBenchOverride (0x1B) is BenchOverride, Chris's 2026-10-26 no-shunt
     // bench decision - a NEW mode, not Force. The mode Ble.cpp passes is Strict,
     // AllowNoTemp or BenchOverride - never Force, the console's `zero force`.
-    yes("the BLE zero is never Force: BenchOverride (0x1B), AllowNoTemp (0x1A) or Strict (0x10)",
-        has(ble, "const calpol::ZeroMode mode = benchOverrideZero ? calpol::ZeroMode::BenchOverride\n"
-                 "                                 : noTempZero        ? calpol::ZeroMode::AllowNoTemp\n"
-                 "                                 :                     calpol::ZeroMode::Strict;")
+    const std::string z10 = between(ble, "case CMD_ZERO_CURRENT:", "break;");
+    const std::string z1a = between(ble, "case CMD_ZERO_CURRENT_NO_TEMP:", "break;");
+    yes("the BLE zero is never Force: 0x10 writes Strict, 0x1A AllowNoTemp, 0x1B BenchOverride - nothing else",
+        has(z10, "g_zero_pending_mode = calpol::ZeroMode::Strict;")
+        && has(z1a, "g_zero_pending_mode = calpol::ZeroMode::AllowNoTemp;")
+        && has(between(ble, "case CMD_ZERO_CURRENT_BENCH_OVERRIDE:", "break;"), "g_zero_pending_mode = calpol::ZeroMode::BenchOverride;")
+        && count(ble, "        g_zero_pending_mode = calpol::ZeroMode::") == 3   // the three cases, not the declaration
         && has(ble, "const bool ok = AdcSense.zeroCurrent(256, mode);")
         && !has(ble, "ZeroMode::Force") && !has(ble, "zeroCurrent(256, true)") && !has(ble, "waivesBand"));
     size_t zeroCalls = 0;
@@ -367,8 +399,20 @@ int main() {
     yes("...it is Ble.cpp's ONLY AdcSense.zeroCurrent call: no BLE path to `zero force` at all", zeroCalls == 1);
     const std::string z18 = between(ble, "case CMD_RETIRED_ZERO_FORCE:", "break;");
     const std::string z1b = between(ble, "case CMD_ZERO_CURRENT_BENCH_OVERRIDE:", "break;");
-    yes("opcode 0x1B only queues its own request (g_zero_bench_override_request) - no Calib/AdcSense on the BLE task",
-        has(z1b, "g_zero_bench_override_request = true;") && !has(z1b, "Calib.") && !has(z1b, "AdcSense."));
+    yes("opcode 0x1B only overwrites the pending slot - no Calib/AdcSense on the BLE task",
+        has(z1b, "g_zero_pending_mode = calpol::ZeroMode::BenchOverride;") && !has(z1b, "Calib.") && !has(z1b, "AdcSense."));
+    // The latest-wins MECHANISM (calpol::latestQueuedZero is the contract, tested above):
+    // each zero case overwrites the one slot - mode, then flag - and poll() takes it once.
+    bool overwrite = true;
+    for (const std::string& zc : { z10, z1a, z1b })
+      if (!before(zc, "g_zero_pending_mode = calpol::ZeroMode::", "g_zero_pending      = true;")) overwrite = false;
+    yes("each zero opcode writes the mode BEFORE the flag, into ONE slot (latest wins)",
+        overwrite && count(ble, "g_zero_pending      = true;") == 3
+        && !has(ble, "g_zero_request") && !has(ble, "g_zero_notemp_request") && !has(ble, "g_zero_bench_override_request"));
+    const std::string take = between(ble, "if (g_zero_pending) {", "AdcSense.zeroCurrent(256, mode);");
+    yes("poll() clears the flag FIRST, then reads the mode, and runs exactly that mode",
+        before(take, "g_zero_pending = false;", "const calpol::ZeroMode mode = g_zero_pending_mode;")
+        && !has(take, "BenchOverride :") && !has(take, "? calpol::ZeroMode::"));
     yes("opcode 0x18 (the retired zero force) only logs a refusal: no flag, no queue, no Calib/AdcSense",
         has(z18, "LOG(\"BLE: zero force is console-only - opcode 0x18 refused, nothing done\");")
         && !has(z18, "= true") && !has(z18, "Calib.") && !has(z18, "AdcSense.") && !has(z18, "g_cal_"));

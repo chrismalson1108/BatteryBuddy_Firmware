@@ -263,12 +263,17 @@ static void endTransfer() {
 }
 /** Set by the BLE task on BULK_ABORT; honoured by loopTask in pumpBulk. */
 static volatile bool g_bulk_cancel = false;
-/** Set by the BLE task on CMD_ZERO_CURRENT; performed by loopTask in poll(). */
-static volatile bool g_zero_request = false;
-/** The same for CMD_ZERO_CURRENT_NO_TEMP (0.37.0): calpol::ZeroMode::AllowNoTemp. */
-static volatile bool g_zero_notemp_request = false;
-/** The same for CMD_ZERO_CURRENT_BENCH_OVERRIDE (0.38.0): calpol::ZeroMode::BenchOverride. */
-static volatile bool g_zero_bench_override_request = false;
+/**
+ * The queued zero: ONE pending slot, written by the BLE task on ZeroCurrent 0x10
+ * (Strict), ZeroCurrentNoTemp 0x1A (AllowNoTemp, 0.37.0) or
+ * ZeroCurrentBenchOverride 0x1B (BenchOverride, 0.38.0); performed by loopTask
+ * in poll(). Every zero opcode OVERWRITES it, so the slot always holds
+ * calpol::latestQueuedZero(what it held, the new request) - the LAST request
+ * wins, never the widest (Chris, 2026-10-26). Mode first, then the flag, as
+ * g_cal_value then g_cal_request. Force is never written here.
+ */
+static volatile bool             g_zero_pending      = false;
+static volatile calpol::ZeroMode g_zero_pending_mode = calpol::ZeroMode::Strict;
 /**
  * The calibration commands, 0x13-0x17 (0.36.0). Set by the BLE task, performed
  * by loopTask in servicePending() - Calib's setters write NVS and calibrateVolts
@@ -473,9 +478,7 @@ class ServerCallbacks : public BLEServerCallbacks {
     // learn whether a zero took, and a zero nobody is waiting on is noise.
     g_bulk_op = 0;
     g_bulk_cancel = false;
-    g_zero_request = false;
-    g_zero_notemp_request = false;
-    g_zero_bench_override_request = false;
+    g_zero_pending = false;
     for (uint8_t i = 0; i < kCalSlots; ++i) g_cal_request[i] = false;   // the same: nobody is waiting on it
     // The console's line and reply belong to the session that wrote them.
     portENTER_CRITICAL(&g_con_mux);
@@ -739,14 +742,16 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
       // whether the zero took, so doing it one poll later changes nothing the
       // app can observe.
       case CMD_ZERO_CURRENT:
-        g_zero_request = true;
+        g_zero_pending_mode = calpol::ZeroMode::Strict;   // mode first...
+        g_zero_pending      = true;                       // ...then the flag
         LOG("BLE: zero current requested - queued for loop()");
         break;
       // 0.37.0: the same zero with the no-temperature refusal waived, and ONLY
       // that one - the offset band still refuses (calpol::ZeroMode::AllowNoTemp;
       // `zero force`'s band override has no BLE path). Queued for the same reasons.
       case CMD_ZERO_CURRENT_NO_TEMP:
-        g_zero_notemp_request = true;
+        g_zero_pending_mode = calpol::ZeroMode::AllowNoTemp;
+        g_zero_pending      = true;
         LOG("BLE: zero current (no temperature needed) requested - queued for loop()");
         break;
       // 0.38.0: the bench override - band, 2 A ceiling and temperature ALL
@@ -755,7 +760,8 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
       // decision; NOT the retired 0x18 below, which stays refused. Queued for
       // the same reasons as ZeroCurrent.
       case CMD_ZERO_CURRENT_BENCH_OVERRIDE:
-        g_zero_bench_override_request = true;
+        g_zero_pending_mode = calpol::ZeroMode::BenchOverride;
+        g_zero_pending      = true;
         LOG("BLE: zero current BENCH OVERRIDE (nothing checked) requested - queued for loop()");
         break;
 
@@ -2013,31 +2019,26 @@ static void servicePending() {
   // bulk pump, because it is short and the app is waiting on a Config re-read.
   // Three opcodes, one zero: ZeroCurrent is Strict, ZeroCurrentNoTemp
   // AllowNoTemp, ZeroCurrentBenchOverride (0.38.0) BenchOverride. Several
-  // written before one pass run once, as the widest asked for - AllowNoTemp
-  // with a usable temperature stamps exactly as Strict.
+  // written before one pass run ONCE, as the LAST one sent - the pending slot
+  // above is overwritten by each, which is calpol::latestQueuedZero. Chris's
+  // decision of 2026-10-26, replacing the widest-wins order PR #39 first had:
+  // a guarded zero sent after a bench override is never widened to unchecked.
   // ⚠️ NEVER the Force mode here: `zero force` is console-only and unchanged
   // (0.36.0 retired its BLE opcode 0x18: a phone cannot see the bench the way
   // an operator at a serial cable can). BenchOverride is a NEW mode, wider
   // than Force - band, ceiling and temperature all waived - that Chris chose
   // on 2026-10-26, knowing that history, for a board with no shunt installed.
-  const bool strictZero = g_zero_request;
-  g_zero_request = false;
-  const bool noTempZero = g_zero_notemp_request;
-  g_zero_notemp_request = false;
-  const bool benchOverrideZero = g_zero_bench_override_request;
-  g_zero_bench_override_request = false;
-  if (strictZero || noTempZero || benchOverrideZero) {
-    const calpol::ZeroMode mode = benchOverrideZero ? calpol::ZeroMode::BenchOverride
-                                 : noTempZero        ? calpol::ZeroMode::AllowNoTemp
-                                 :                     calpol::ZeroMode::Strict;
+  if (g_zero_pending) {
+    g_zero_pending = false;                            // cleared first: a rewrite during the work is kept
+    const calpol::ZeroMode mode = g_zero_pending_mode;
     const bool was = Sampler.running();
     if (was) Sampler.stop();
     // 256 frames, as the console's `zero` (0.34.0, B3.6; it was 64): 65 ms at
     // 3906 SPS, 0.33 mA rms of noise left in the zero instead of 0.67 mA.
     const bool ok = AdcSense.zeroCurrent(256, mode);
     if (was) Sampler.start();
-    LOG("BLE: zero current", benchOverrideZero ? "(BENCH OVERRIDE, nothing checked) ->"
-                             : noTempZero        ? "(no temperature needed) ->" : "->",
+    LOG("BLE: zero current", mode == calpol::ZeroMode::BenchOverride ? "(BENCH OVERRIDE, nothing checked) ->"
+                             : mode == calpol::ZeroMode::AllowNoTemp   ? "(no temperature needed) ->" : "->",
         ok ? "stored" : "REFUSED (reason in the AdcSense / Calib lines above; none = ADC offline)");
   }
   serviceCalibration();
