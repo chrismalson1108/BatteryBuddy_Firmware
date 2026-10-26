@@ -230,12 +230,15 @@ int main() {
         { 0x19, 0x04, 'h', 'e', 'l', 'p', 0x2a, 0x49 }, 8 },
       { "ZeroCurrentNoTemp         1a00 b7f1",
         { 0x1a, 0x00, 0xb7, 0xf1 }, 4 },
+      { "ZeroCurrentBenchOverride  1b00 86c2",
+        { 0x1b, 0x00, 0x86, 0xc2 }, 4 },
     };
     for (const Frame &f : frames) {
       uint16_t want; std::memcpy(&want, f.b + f.n - 2, 2);
       Request fr;
       const bool sealed = wire::crc16_ccitt(f.b, f.n - 2) == want;
       const bool parsed = f.b[0] == CMD_SET_TIME || f.b[0] == CMD_CONSOLE_LINE || f.b[0] == CMD_ZERO_CURRENT_NO_TEMP
+          || f.b[0] == CMD_ZERO_CURRENT_BENCH_OVERRIDE
           || calcmd::parse(f.b[0], f.b + 2, f.b[1], &fr) == Parse::Ok;
       yes(f.what, sealed && parsed && f.n == (size_t)2 + f.b[1] + 2);
     }
