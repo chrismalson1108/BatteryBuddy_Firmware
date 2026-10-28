@@ -88,7 +88,9 @@ int main() {
 
   std::puts("\n-- R0 smoothing --");
   near("first reading seeds itself", smoothR0(0.009f, NAN), 0.009f, 1e-6f);
-  near("0.25 new + 0.75 last", smoothR0(0.012f, 0.008f), 0.009f, 1e-6f);
+  // 0.40.0 (req #1): 5 % new + 95 % last, was the CDR's 0.25 / 0.75.
+  near("0.05 new + 0.95 last", smoothR0(0.012f, 0.008f), 0.0082f, 1e-6f);
+  near("kR0NewWeight is 0.05", kR0NewWeight, 0.05f, 1e-9f);
 
   std::puts("\n-- predictive start --");
   boolv("healthy battery at 25 C starts", willStart(12.6f, 0.009f, 25.0f, 300.0f, 9.6f), true);
@@ -137,12 +139,13 @@ int main() {
   }
   std::puts("  -> endpoint is self-consistent under the CDR formula; the slide constant is wrong under both unit readings.");
 
-  std::puts("\n-- the published SOH: resistance ratio vs 2.268/CCA (D3) --");
+  std::puts("\n-- the published SOH: 100 * (2 - R25 / R_new) vs 2.268/CCA (0.40.0) --");
   // The headline numbers live in test/soh_vectors.cpp with the app's fixture;
   // this is the one row that shows the two definitions disagree on the same
   // battery, so a reader of this file is not misled by the CDR block above.
-  near("Lukesmobile median 5.163 mOhm at 625 CCA, ratio form",
-       sohRatioPct(0.005163f, rNewRuleOfThumb(625.0f)), 70.3f, 0.05f);
+  // 100 * (2 - 5.163 / 3.6288) = 57.72; D3's ratio form said 70.3.
+  near("Lukesmobile median 5.163 mOhm at 625 CCA, linear form",
+       sohRatioPct(0.005163f, rNewRuleOfThumb(625.0f)), 57.72f, 0.05f);
   near("...the CDR formula says 100 (saturated) for the same battery",
        sohFromR0(0.005163f, rNewCcaEndpoint(625.0f)), 100.0f, 1e-4f);
 

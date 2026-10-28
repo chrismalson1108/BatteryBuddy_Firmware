@@ -44,6 +44,10 @@ constexpr const char *kRinAt   = "rinat";
 constexpr const char *kRinCca  = "rincca";
 constexpr const char *kRinJump = "rinjump";   // float pct; NaN = not jumped
 constexpr const char *kRinInst = "rininst";   // u32, 0.31.1: install date it was built under
+// 0.40.0: absent on an older board = temperature unknown, not learning, no rNew.
+constexpr const char *kRinT    = "rint";      // float degC, the baseline's temperature
+constexpr const char *kRinN    = "rinn";      // u8 Baseline::newN (rintrend::kNewNone = 0xFF)
+constexpr const char *kRinNew  = "rinnew";    // float ohm, the learned new-battery R25
 // 0.34.0 (B2.6). Inside the SOC magic like the rest of the snapshot; a 0.33
 // snapshot has none of them and restores as: anchor kind None, epoch 0 (age
 // unknown), gains version 1 (reset to the seeds, backed up to gains_v1).
@@ -139,6 +143,9 @@ bool saveRin() {
   ok &= prefs.putUInt(kRinInst, rin_.installedAt) > 0;
   ok &= prefs.putFloat(kRinCca, rin_.cca) > 0;
   ok &= prefs.putFloat(kRinJump, rin_.jumped ? rin_.jumpPct : NAN) > 0;
+  ok &= prefs.putFloat(kRinT, rin_.tempC) > 0;
+  ok &= prefs.putUChar(kRinN, rin_.newN) > 0;
+  ok &= prefs.putFloat(kRinNew, rin_.rNew) > 0;
   if (!rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
   if (ok) { rin_stored_finite_ = isfinite(rin_.r25); rin_clear_pending_ = false; }
   else LOG("SocStore: Rin baseline save FAILED - will retry");
@@ -180,6 +187,16 @@ void begin() {
     rin_.seq         = prefs.getUInt(kRinSeq, 0);
     rin_.epoch       = prefs.getUInt(kRinAt, 0);
     rin_.installedAt = prefs.getUInt(kRinInst, 0);
+    // Learning state comes back without an r25 too: a swap cleared the
+    // baseline and armed it (newN 0) before the new battery's first crank.
+    // A count out of range, or "learned" with no usable rNew, is not trusted.
+    const uint8_t n  = prefs.getUChar(kRinN, rintrend::kNewNone);
+    const float   rn = prefs.getFloat(kRinNew, NAN);
+    const bool rnOk  = isfinite(rn) && rn > 0.0f && rn < 1.0f;
+    if (n < rintrend::kNewReadings || (n == rintrend::kNewReadings && rnOk)) {
+      rin_.newN = n;
+      if (n == rintrend::kNewReadings) rin_.rNew = rn;
+    }
     const float r = prefs.getFloat(kRinR, NAN);
     if (isfinite(r) && r > 0.0f && r < 1.0f) {
       rin_stored_finite_ = true;
@@ -187,6 +204,7 @@ void begin() {
       rin_.cca     = prefs.getFloat(kRinCca, 0.0f);
       rin_.jumpPct = prefs.getFloat(kRinJump, NAN);
       rin_.jumped  = isfinite(rin_.jumpPct);
+      rin_.tempC   = prefs.getFloat(kRinT, NAN);
     }
   }
 
@@ -555,6 +573,7 @@ bool clear() {
   static const char *const kClearKeys[] = {
     kMagic, kSoc, kAnch, kChg, kDsg, kTripC, kTripD, kAt, kAncK, kAncEp, kGver, kBoots,
     kRinR, kRinSeq, kRinAt, kRinCca, kRinJump, kRinInst,
+    kRinT, kRinN, kRinNew,   // 0.40.0
     kRefs, kEngEp,   // 0.34.0 (B4.7)
     kOcvSnap,        // 0.34.0 (B5.2)
   };

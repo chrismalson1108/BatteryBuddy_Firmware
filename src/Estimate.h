@@ -200,21 +200,27 @@ inline float normaliseR0(float rMeasured, float tempC) {
 }
 
 /* ------------------------------------------------------------------ *
- * State of health (cross:X-02, D3, 2026-10-01)
+ * State of health (cross:X-02, D3, 2026-10-01; redefined 0.40.0)
  *
- * ⚠️ ONE FORMULA, ONE R_new, ON BOTH SIDES. The board published the CDR's
- * linear SOH against a 5.4/CCA endpoint; the phone published a resistance
- * ratio against 2.268/CCA. Lukesmobile read 100 % on one and 72.8 % on the
- * other from the same cranks. D3 keeps the phone's definition, because it is
- * the unit the 65 % replace threshold is stated in and the one the
- * baseline-ratio design cancels the constant out of:
+ * ⚠️ ONE R_new ON BOTH SIDES; THE FORMULA CHANGED IN 0.40.0 AND THE APP MUST
+ * FOLLOW. D3 (2026-10-01) settled on the ratio clamp(R_new / R25, 0, 1)
+ * against the rule-of-thumb R_new below. Chris's req #13 (2026-10-27)
+ * redefines it as LINEAR in resistance:
  *
  *     R_new = (12.6 - 7.2) * CCA_DERATE / CCA = 2.268 / CCA  ohm
- *     SOH   = clamp(R_new / R25, 0, 1)
+ *             (or the battery's own measured new R25 - rintrend::rNewOf)
+ *     SOH   = clamp(100 * (2 - R25 / R_new), 0, 100)
+ *
+ * 100 % at R25 == R_new, 0 % at R25 == 2 R_new, linear between - the CDR's
+ * "SOH = 0 % when R0 is twice R_new" endpoint, and the same arithmetic as the
+ * comparison-only sohFromR0 below. Above 100 % is clamped: a battery reading
+ * below its R_new is "as new", not healthier than new. kSohReplaceBelow is
+ * still the D3 RATIO threshold (0.65 ratio = 46 % on this scale) - the app's
+ * bands must be restated before either side quotes a percentage threshold.
  *
  * CCA_DERATE = 0.42 is a rule of thumb (+/-30 %) and is presented as such in
- * the app. test/soh_vectors.cpp pins the same golden rows as the app's
- * __tests__/fixtures/sohVectors.json.
+ * the app. test/soh_vectors.cpp pins the golden rows; the app's
+ * __tests__/fixtures/sohVectors.json still holds the D3 ratio rows.
  * ------------------------------------------------------------------ */
 constexpr float kCcaDerate      = 0.42f;
 constexpr float kSohReplaceBelow = 0.65f;   // and watch below 0.80
@@ -224,11 +230,14 @@ inline float rNewRuleOfThumb(float cca) {
   return (cca > 0.0f) ? ((12.6f - 7.2f) * kCcaDerate / cca) : NAN;
 }
 
-/** SOH in percent: 100 * clamp(rNew / r25, 0, 1). NaN when either is unusable. */
+/**
+ * SOH in percent: clamp(100 * (2 - r25 / rNew), 0, 100). NaN when either is
+ * unusable. (The name is D3's; the ratio form it computed is gone - 0.40.0.)
+ */
 inline float sohRatioPct(float r25, float rNew) {
   if (!isfinite(r25) || !isfinite(rNew) || r25 <= 0.0f || rNew <= 0.0f) return NAN;
-  const float ratio = rNew / r25;
-  return 100.0f * (ratio > 1.0f ? 1.0f : ratio);
+  const float soh = 100.0f * (2.0f - r25 / rNew);
+  return soh < 0.0f ? 0.0f : (soh > 100.0f ? 100.0f : soh);
 }
 
 /* ---- the admission gate, fail CLOSED ------------------------------------- *
@@ -304,7 +313,7 @@ inline const char* sohGateName(SohGate g) {
 }
 
 /* ---- CDR formula, comparison only ---------------------------------------- *
- * Everything from here to smoothR0 is the CDR's own SOH arithmetic, kept so it
+ * Everything from here to sohFromR0 is the CDR's own SOH arithmetic, kept so it
  * can be compared against the ratio form on real data. NOT the published SOH
  * since 0.28.
  *
@@ -358,10 +367,21 @@ inline float sohFromR0(float r0, float rNew) {
   return soh < 0.0f ? 0.0f : (soh > 100.0f ? 100.0f : soh);
 }
 
-/** CDR: R0 = 0.25 * R_measured + 0.75 * R_last. First reading seeds itself. */
+/**
+ * The Rin EMA: R0 = kR0NewWeight * R_measured + (1 - kR0NewWeight) * R_last.
+ * First reading seeds itself.
+ *
+ * ⚠️ 5 % NEW / 95 % OLD SINCE 0.40.0 (Chris, req #1, 2026-10-27: "5% new and
+ * 90% old" - which does not sum to 1; 95 % is the only completion that is an
+ * EMA). The CDR's 0.25 / 0.75 moved a quarter of the way per crank; at 0.05 a
+ * single crank moves it a twentieth, and the time constant is ~20 gated
+ * cranks. It was never a median of anything - this has been an EMA since the
+ * CDR. Only rintrend::fold calls it, on the persisted baseline.
+ */
+constexpr float kR0NewWeight = 0.05f;
 inline float smoothR0(float rMeasured, float rLast) {
   if (!isfinite(rLast)) return rMeasured;
-  return 0.25f * rMeasured + 0.75f * rLast;
+  return kR0NewWeight * rMeasured + (1.0f - kR0NewWeight) * rLast;
 }
 
 /**

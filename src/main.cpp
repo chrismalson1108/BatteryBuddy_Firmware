@@ -289,7 +289,6 @@ static bool clockTrustedToStamp() {
 static uint32_t anchorStampNow() { return soc::anchorStampEpoch(Store.epochNow(), clk::secondsSinceSync()); }
 static uint32_t anchorAgeNow()   { return soc::anchorAgeNowEpoch(Store.epochNow(), clk::secondsSinceSync()); }
 
-static float           g_r0_smoothed = NAN;
 // ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
 // a healthy battery of THIS rating should show, so with no rating there is no
 // scale and no SOH - which is why this starts at zero and gates the whole
@@ -373,18 +372,14 @@ static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq =
   if (c == rintrend::Recommission::Same) return;
   socstore::noteRinBaseline(b);
   if (c == rintrend::Recommission::Cleared) {
-    // ⚠️ THE SOH ESTIMATE DESCRIBED THE OLD BATTERY TOO. g_r0_smoothed carried
-    // its R0 at 0.75 weight into the new battery's first figure, and the
-    // published sohPct went on reporting the battery in the bin - a wrong
-    // number that looks right. NaN is "not valid" on the wire (TF_SOH_VALID
-    // clear) until this battery's first gated crank.
-    g_r0_smoothed = NAN;
+    // ⚠️ THE SOH ESTIMATE DESCRIBED THE OLD BATTERY TOO: the published sohPct
+    // went on reporting the battery in the bin - a wrong number that looks
+    // right. NaN is "not valid" on the wire (TF_SOH_VALID clear) until this
+    // battery's first gated crank.
     live::get().sohPct = NAN;
   }
   if (c != rintrend::Recommission::Cleared || !(hadBaseline || wasJumped)) return;
-  LOG(wasJumped ? "Rin trend: battery re-commissioned - baseline and sharp-rise flag cleared;"
-                : "Rin trend: battery re-commissioned - baseline cleared;",
-      "the next gated crank seeds a new one");
+  LOG("Rin trend: battery re-commissioned - baseline", wasJumped ? "and sharp-rise flag cleared" : "cleared");
 }
 
 /**
@@ -444,22 +439,30 @@ static uint16_t capacityAhForWire() {
  *
  * Called with the boot-time re-evaluation of the newest crank too: fold()
  * recognises a record it already holds (seq + epoch) and changes nothing.
+ *
+ * Returns the R_new SOH divides by (rintrend::rNewOf the folded baseline).
  */
-static void noteRinTrend(const CrankMeta& m, float r25, float rNew) {
+static float noteRinTrend(const CrankMeta& m, float r25) {
   rintrend::Baseline b = socstore::rinBaseline();
-  const rintrend::Result r = rintrend::fold(b, r25, m.seq, m.epoch_s, g_battery_cca);
-  if (r.v == rintrend::Verdict::Duplicate) return;
+  const rintrend::Result r = rintrend::fold(b, r25, m.seq, m.epoch_s, g_battery_cca, m.temp_c);
+  const float rNew = rintrend::rNewOf(b, g_battery_cca);
+  if (r.v == rintrend::Verdict::Duplicate) return rNew;
   socstore::noteRinBaseline(b);
   char v[112];
   if (r.v == rintrend::Verdict::Seeded) {
     snprintf(v, sizeof(v), "crank #%lu: R25 %.2f mOhm - baseline seeded",
              (unsigned long)m.seq, r25 * 1000.0f);
   } else {
-    snprintf(v, sizeof(v), "crank #%lu: R25 %.2f mOhm vs baseline %.2f (%+.1f %%) - %s",
+    snprintf(v, sizeof(v), "crank #%lu: R25 %.2f mOhm vs baseline %.2f (%+.1f %%) - %s%s",
              (unsigned long)m.seq, r25 * 1000.0f, r.prevR25 * 1000.0f, r.deltaPct,
-             rintrend::verdictName(r.v));
+             rintrend::verdictName(r.v), r.tempApart ? " (temp apart)" : "");
   }
   LOG.field("Rin trend", v);
+  if (b.newN != rintrend::kNewNone) {
+    snprintf(v, sizeof(v), "new battery Rnew: %u/%u cranks averaged", (unsigned)b.newN,
+             (unsigned)rintrend::kNewReadings);
+    LOG.field("", v);
+  }
   if (isfinite(r.perDay)) {
     const float eol = est::daysToEol(b.r25, rNew, r.perDay);
     if (isfinite(eol))
@@ -469,6 +472,7 @@ static void noteRinTrend(const CrankMeta& m, float r25, float rNew) {
       snprintf(v, sizeof(v), "dR0 %+.4f mOhm/day - not degrading", r.perDay * 1000.0f);
     LOG.field("", v);
   }
+  return rNew;
 }
 
 /**
@@ -486,9 +490,10 @@ static void noteRinTrend(const CrankMeta& m, float r25, float rNew) {
  * est::sohGate is the app's isMeasurementGrade in the same order, so the
  * console names the FIRST thing that disqualified the crank; the record is
  * then normalised with ITS temp_c, the temperature the resistance was measured
- * at, never the loop's and never a substitute. SOH is the ratio form the app
- * publishes (D3): R_new = 2.268/CCA, SOH = clamp(R_new / R25, 0, 1), on the
- * CDR's 0.25/0.75 smoothed R25.
+ * at, never the loop's and never a substitute. SOH (0.40.0) is
+ * clamp(100 * (2 - R25 / R_new), 0, 100) on the PERSISTED Rin baseline's R25
+ * (5 % / 95 % EMA, rintrend::fold), against rintrend::rNewOf: a new battery's
+ * own learned R_new, else 2.268/CCA. See Estimate.h and RinTrend.h.
  */
 static void evaluateCrankForSoh(const CrankMeta& m) {
   // ⚠️ NOT A CRANK THE PREVIOUS BATTERY TOOK. After a re-commission the Rin
@@ -520,14 +525,13 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
     return;
   }
   const float r25  = est::normaliseR0(m.r_int, m.temp_c);
-  const float rNew = est::rNewRuleOfThumb(cca);
-  g_r0_smoothed    = est::smoothR0(r25, g_r0_smoothed);
-  noteRinTrend(m, r25, rNew);
+  const float rNew = noteRinTrend(m, r25);
+  const rintrend::Baseline& base = socstore::rinBaseline();
   live::Estimates& est = live::get();
-  est.sohPct = est::sohRatioPct(g_r0_smoothed, rNew);
+  est.sohPct = est::sohRatioPct(base.r25, rNew);
   char v[96];
-  snprintf(v, sizeof(v), "%.1f %% = Rnew %.2f / R25 %.2f mOhm (CCA %.0f)", est.sohPct,
-           rNew * 1000.0f, g_r0_smoothed * 1000.0f, cca);
+  snprintf(v, sizeof(v), "%.1f %% = 2 - R25 %.2f / Rnew %.2f mOhm (CCA %.0f)", est.sohPct,
+           base.r25 * 1000.0f, rNew * 1000.0f, cca);
   LOG.field("SOH", v);
   snprintf(v, sizeof(v), "from crank #%lu: Rint %.2f mOhm at %.1f C, rest %.2f V",
            (unsigned long)m.seq, m.r_int * 1000.0f, m.temp_c, m.v_rest);

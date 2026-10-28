@@ -154,9 +154,11 @@ int main() {
   boolv("one boot-time loadCrankMeta(0) in setup()",           has(setupB, "Store.loadCrankMeta(0") && !has(pollB, "Store.loadCrankMeta("));
   boolv("g_last_soh_seq set from Store.highestCrankSeq() in setup()",
         has(setupB, "g_last_soh_seq = Store.highestCrankSeq()"));
-  boolv("est::sohGate / sohGateName / sohRatioPct / rNewRuleOfThumb in use",
+  // 0.40.0: R_new comes through rintrend::rNewOf - a new battery's learned
+  // R25, else est::rNewRuleOfThumb (pinned in rintrend_vectors.cpp).
+  boolv("est::sohGate / sohGateName / sohRatioPct / rintrend::rNewOf in use",
         has(mainCpp, "est::sohGate(") && has(mainCpp, "est::sohGateName(") &&
-        has(mainCpp, "est::sohRatioPct(") && has(mainCpp, "est::rNewRuleOfThumb("));
+        has(mainCpp, "est::sohRatioPct(") && has(mainCpp, "rintrend::rNewOf("));
   boolv("the CDR comparison forms are no longer the published SOH",
         !has(mainCpp, "est::sohFromR0(") && !has(mainCpp, "est::rNewFromCca("));
   boolv("R0 normalised with the RECORD's temp_c, never a 25 C substitute",
@@ -198,14 +200,17 @@ int main() {
     // ⚠️ A WRITE-ONLY FIELD IN A STRUCT NAMED "Estimates" READS AS PUBLISHED.
     // r0Ohm was set in pollEstimators() and read by nothing - not the wire,
     // not the console - so a reader of Live.h believed the board published
-    // its smoothed R25. The SOH path keeps g_r0_smoothed; only the dead copy
-    // goes. If a reader is ever wanted, add the field back WITH the reader.
+    // its smoothed R25. Only the dead copy went; if a reader is ever wanted,
+    // add the field back WITH the reader.
     const std::string liveH = readAll("src/Live.h");
     boolv("src/Live.h readable",                                   !liveH.empty());
     boolv("Live.h no longer declares r0Ohm",                       !has(liveH, "r0Ohm"));
     boolv("main.cpp no longer writes est.r0Ohm",                   !has(mainCpp, "r0Ohm"));
-    boolv("...and SOH still comes from the smoothed R25 (g_r0_smoothed)",
-          has(mainCpp, "est::sohRatioPct(g_r0_smoothed, rNew)"));
+    // 0.40.0: the RAM-only g_r0_smoothed re-seeded at every boot (about one
+    // per app sync); at 5 % new weight that would pin SOH to the first crank
+    // after each reset. SOH reads the PERSISTED Rin baseline instead.
+    boolv("...and SOH comes from the persisted Rin baseline, g_r0_smoothed gone",
+          has(mainCpp, "est::sohRatioPct(base.r25, rNew)") && !has(mainCpp, "g_r0_smoothed"));
   }
 
   std::puts("\n-- fw-final: comments that would mislead the next diagnosis --");
@@ -494,10 +499,19 @@ int main() {
   std::puts("\n-- item 17: a sharp Rin rise is detected per gated crank and published --");
   {
     const std::string soh = functionBody(mainCpp, "static void evaluateCrankForSoh(");
-    const std::string trend = functionBody(mainCpp, "static void noteRinTrend(");
+    const std::string trend = functionBody(mainCpp, "static float noteRinTrend(");
     boolv("evaluateCrankForSoh calls noteRinTrend on the normalised R25, after the gate",
-          before(soh, "if (gate != est::SohGate::Ok)", "noteRinTrend(m, r25, rNew);")
-          && before(soh, "est::normaliseR0(m.r_int, m.temp_c)", "noteRinTrend(m, r25, rNew);"));
+          before(soh, "if (gate != est::SohGate::Ok)", "noteRinTrend(m, r25);")
+          && before(soh, "est::normaliseR0(m.r_int, m.temp_c)", "noteRinTrend(m, r25);"));
+    boolv("0.40.0: noteRinTrend returns rintrend::rNewOf of the FOLDED baseline, on every path",
+          before(trend, "rintrend::fold(", "const float rNew = rintrend::rNewOf(b, g_battery_cca);")
+          && before(trend, "const float rNew = rintrend::rNewOf(b, g_battery_cca);", "if (r.v == rintrend::Verdict::Duplicate) return rNew;")
+          && trend.size() > 14 && trend.compare(trend.size() - 14, 14, "  return rNew;") == 0);
+    boolv("0.40.0: SOH is computed AFTER the fold, from the baseline it left",
+          before(soh, "noteRinTrend(m, r25);", "const rintrend::Baseline& base = socstore::rinBaseline();")
+          && before(soh, "const rintrend::Baseline& base = socstore::rinBaseline();", "est::sohRatioPct(base.r25, rNew)"));
+    boolv("0.40.0: noteRinTrend passes the crank's own temperature to fold()",
+          has(trend, "rintrend::fold(b, r25, m.seq, m.epoch_s, g_battery_cca, m.temp_c)"));
     boolv("noteRinTrend folds into the PERSISTED baseline and queues it for NVS",
           has(trend, "socstore::rinBaseline()") && has(trend, "rintrend::fold(")
           && has(trend, "socstore::noteRinBaseline(b);"));
@@ -541,9 +555,8 @@ int main() {
           && before(setupB, "refreshRinCommissioning(true, haveCrank ? m.seq : 0);", "if (haveCrank) evaluateCrankForSoh(m);"));
     boolv("refreshCapacity() latches g_battery_cca before it in pollEstimators",
           before(pollB, "refreshCapacity();", "refreshRinCommissioning();"));
-    boolv("0.31.2: a clear also drops the SOH smoother and the published SOH (the old battery's)",
-          before(rc, "if (c == rintrend::Recommission::Cleared) {", "g_r0_smoothed = NAN;")
-          && has(rc, "live::get().sohPct = NAN;"));
+    boolv("0.31.2: a clear also drops the published SOH (the old battery's)",
+          before(rc, "if (c == rintrend::Recommission::Cleared) {", "live::get().sohPct = NAN;"));
     const std::string sohB = functionBody(mainCpp, "static void evaluateCrankForSoh(");
     boolv("0.31.2: evaluateCrankForSoh refuses a crank the previous battery took, BEFORE the gate",
           before(sohB, "if (!isfinite(rb.r25) && rb.seq && m.seq <= rb.seq) {", "est::sohGate(")
