@@ -7,6 +7,8 @@ for r in rows:
     st = None
     for x in s:
         if abs(x['amps']) >= 0.5 or x['volts'] > 13.0 or x['volts'] < 10: st = x['epoch_s']
+    if st is None:   # no load in the window at all: the rest began before it
+        st = s[0]['epoch_s'] - 1
     rs = [x for x in s if x['epoch_s'] > st]
     out.write('R,%s,%d,%.7f,%d\n' % (r['device_id'], end, r['volts'], end - st))
     for i, x in enumerate(rs):

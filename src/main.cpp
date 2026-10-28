@@ -217,6 +217,8 @@ static ocvw::Method    g_last_ocv_method = ocvw::Method::None;
 // 0.40.0: the 12-hour projection is ONE method at five horizons (2-10 h), so a
 // later horizon is a new reading although the method has not changed.
 static uint8_t         g_last_ocv_horizon = 0;
+// The last horizon printed while ocvw::kPublishProjection is off.
+static uint8_t         g_ocv_logged_horizon = 0;
 // 0.34.0 (B2.6): the reading now in RawState lastOcv* did not re-anchor the
 // counter (est::ocvAnchorDecision refused it). Published as kRawOcvUnanchored
 // until the next reading replaces it. A clear bit means something only beside
@@ -1053,6 +1055,7 @@ static void pollEstimators() {
     if (g_resting_since_ms == 0) {
       g_resting_since_ms = now;
       g_ocv.reset();
+      g_ocv_logged_horizon = 0;
       // Capture the recovery curve at a resolution worth plotting - see the
       // note on Store::beginRestCapture.
       Store.beginRestCapture();
@@ -1074,7 +1077,17 @@ static void pollEstimators() {
     // busy loop, which is what kMinSamplesPerWindow refuses.
     g_ocv.add(restedMs, a.volts);
 
-    const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts());
+    // 0.40.0: the 2-10 h projection is computed and printed, not published, until
+    // the app can tell it from a measurement (ocvw::kPublishProjection).
+    if (!ocvw::kPublishProjection) {
+      const ocvw::Result pr = g_ocv.evaluate(NAN, true);
+      if (pr.method == ocvw::Method::Projected12h && pr.horizon > g_ocv_logged_horizon) {
+        g_ocv_logged_horizon = pr.horizon;
+        LOG("OCV: 12h projection (not published)", pr.volts, "V +/-", pr.uncertainty * 1000.0f,
+            "mV from", ocvw::kHorizonEndMs[pr.horizon] / 60000u, "min; dips removed", g_ocv.despikedBins());
+      }
+    }
+    const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts(), ocvw::kPublishProjection);
     if (ocv.method != ocvw::Method::None && isfinite(ocv.volts)) {
       // ⚠️ THE COMMISSIONED CHEMISTRY AND THE TEMPERATURE OF THIS READING
       // (cross:X-01, B08). The one-argument form was the Flooded BCI table
@@ -1189,10 +1202,12 @@ static void pollEstimators() {
       }
     }
   } else {
+    // Reset on the edge out of a rest, not every pass: the windows are ~1 KB now
+    // (six horizons and the dip filter), and the next rest resets them anyway.
+    if (g_resting_since_ms != 0) g_ocv.reset();
     g_resting_since_ms = 0;
     g_last_ocv_method = ocvw::Method::None;
     g_last_ocv_horizon = 0;
-    g_ocv.reset();
     // WARNING: DO NOT END THE REST CAPTURE HERE. Sixty-five lines below,
     // Charging / RunningNotCharging / KeyOn all call Store.setDriveCapture(true),
     // which IS beginRestCapture() - and all three of those take this same

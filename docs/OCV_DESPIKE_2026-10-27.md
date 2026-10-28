@@ -85,9 +85,21 @@ all of them. **The 65-minute CDR fit keeps 0.70; nothing about it changed.**
 **Uncertainty:** ±(|V(12 h) - V2| + 2 mV). This is the modelled part of the
 answer plus a floor, and it shrinks as the horizon grows (§4).
 
-The latest horizon that projects wins, and it replaces the 65-minute result.
-`TrueRested` at 12 h still carries the 65-minute windows and fit in V0-V2 and
-`extrapolated`, as before, so the CDR claim stays checkable.
+⚠️ **The projection is not published in this build** (`ocvw::kPublishProjection = false`).
+
+- **Why:** the app writes every `lastOcv*` reading into `ocv_readings` with its
+  `rested_s` and no method column. It then seeds SOC from any row with
+  `rested_s >= 4 h` as "measured at rest" (`store.ts`, `SETTLED_REST_S`). A
+  projection published there would be stored and used as a measurement.
+- **What the board does meanwhile:** it computes every horizon and prints
+  `OCV: 12h projection (not published) <V> V +/- <mV> mV from <min> min; dips removed <n>`.
+  The wire, NVS and anchor see exactly what 0.39.0 would, plus the dip filter.
+- **What turns it on:** the app decodes method 4 and records the method. Flip the
+  flag in that same change.
+- **Once enabled:** the latest horizon that projects wins and replaces the
+  65-minute result. V0-V2 and `extrapolated` stay the CDR's 65-minute windows and
+  fit for every method, because the app reruns the CDR formula on them. The
+  horizon's own windows are not on the wire.
 
 **Anchoring is unchanged** (`est::ocvAnchorDecision`). `Projected12h` is a
 prediction, so it gets kind `Rested65` and anchors only an unanchored counter.
@@ -128,8 +140,8 @@ dip removal on. ✓ = closer with removal, ✗ = further, = = same.
 | 733a 1791662184 | 12.00 h | 0 | 0.0 | +12.4 / +12.4 = / 68 | -34.3 / -34.3 = / 85 | -48.0 / -48.0 = / 73 | -40.6 / -40.6 = / 45 | -24.5 / -24.5 = / 19 |
 | 733a 1791831761 | 12.00 h | 24 | 5.5 | — / — / — | +3.8 / +12.1 ✗ / 42 | -8.5 / -6.0 ✓ / 45 | -4.8 / -4.9 ✗ / 32 | -2.1 / -2.0 ✓ / 19 |
 | 733a 1791928966 | 12.00 h | 0 | 0.0 | +6.5 / +6.5 = / 37 | -11.6 / -11.6 = / 40 | -17.8 / -17.8 = / 34 | -14.3 / -14.3 = / 21 | -6.1 / -6.1 = / 8 |
-| 733a 1792100027 | 12.00 h | 0 | 0.0 | +32.4 / +32.4 = / 37 | -11.3 / -11.3 = / 61 | -21.1 / -21.1 = / 54 | -18.8 / -18.8 = / 37 | -10.8 / -10.8 = / 19 |
-| 733a 1792429999 | 12.00 h | 17 | 4.2 | +38.9 / +34.9 ✓ / 73 | +13.3 / +8.9 ✓ / 75 | +0.9 / -1.6 ✗ / 64 | -8.2 / -8.1 ✓ / 51 | -6.8 / -7.0 ✗ / 32 |
+| 733a 1792100027 | 12.00 h | 0 | 0.0 | +32.4 / +32.4 = / 37 | -11.3 / -11.3 = / 61 | -21.1 / -21.1 = / 54 | -18.8 / -18.8 = / 37 | -10.7 / -10.7 = / 19 |
+| 733a 1792429999 | 12.00 h | 17 | 4.2 | +38.9 / +34.9 ✓ / 73 | +13.3 / +8.9 ✓ / 75 | +0.9 / -1.5 ✗ / 64 | -8.2 / -8.1 ✓ / 51 | -6.7 / -6.9 ✗ / 32 |
 
 The **65-minute CDR result** is the same with and without dip removal on every
 rest:
@@ -147,9 +159,9 @@ rest:
 |---|---|---|---|---|---|---|
 | 2 h | 5 of 6 | 18.4 mV | 17.7 mV | 68 mV | 5 of 5 | 69.4 mV |
 | 4 h | 6 of 6 | 14.8 mV | 15.4 mV | 51 mV | 6 of 6 | 44.3 mV |
-| 6 h | 6 of 6 | 18.4 mV | 18.1 mV | 50 mV | 6 of 6 | 24.7 mV |
+| 6 h | 6 of 6 | 18.4 mV | 18.0 mV | 50 mV | 6 of 6 | 24.7 mV |
 | 8 h | 6 of 6 | 16.0 mV | 16.0 mV | 34 mV | 6 of 6 | 12.6 mV |
-| 10 h | 6 of 6 | 9.3 mV | 9.4 mV | 19 mV | 5 of 6 | 6.6 mV |
+| 10 h | 6 of 6 | 9.3 mV | 9.3 mV | 19 mV | 5 of 6 | 6.6 mV |
 
 The last column is a baseline: the time-weighted terminal voltage over the last
 10 minutes before that hour, taken as the 12-hour value.

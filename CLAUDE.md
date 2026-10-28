@@ -121,8 +121,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.38.0 `batterybuddy_wifi16` (+940 B over 0.37.0; static RAM 112,920 B, +16) | 2,006,797 B | 63.8 % of 3,145,728 B |
 | 0.39.0 `batterybuddy` (`cal temp`, CalTemp 0x1C, on 0.38.0; +1,972 B over 0.38.0; static RAM 89,404 B, +8; **ONLY 52 B UNDER THE C24 CEILING** - the next 4 MB feature must find bytes first) | 1,415,525 B | 90.0 % |
 | 0.39.0 `batterybuddy_wifi16` (+1,932 B over 0.38.0; static RAM 112,928 B, +8) | 2,008,729 B | 63.8 % of 3,145,728 B |
-| 0.40.0 `batterybuddy` (rest-curve dip filter + 2-10 h projection; +2,920 B over 0.39.0 after replacing libm `powf` (1,720 B) with `ocvw::Windows::powPos`; static RAM 90,068 B, +664; **2,868 B OVER THE C24 CEILING** - fits the slot with 154 KB to spare, but the ceiling is Chris's call) | 1,418,445 B | 90.2 % |
-| 0.40.0 `batterybuddy_wifi16` (+3,028 B over 0.39.0; static RAM 113,592 B, +664) | 2,011,757 B | 64.0 % of 3,145,728 B |
+| 0.40.0 `batterybuddy` (rest-curve dip filter + 2-10 h projection, projection console-only; +3,272 B over 0.39.0 after replacing libm `powf` (1,720 B) with `ocvw::Windows::powPos`; static RAM 90,068 B, +664; **3,220 B OVER THE C24 CEILING** - fits the slot with 154 KB to spare, but the ceiling is Chris's call) | 1,418,797 B | 90.2 % |
+| 0.40.0 `batterybuddy_wifi16` (+3,376 B over 0.39.0; static RAM 113,592 B, +664) | 2,012,105 B | 64.0 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -330,8 +330,12 @@ in the `ocvsnap` blob, which now decodes 1-4). The CDR windows are horizon 0 of 
 only if not monotonic, steps growing (k > kMaxProjRatio 1.02; NOT kMaxDecayRatio, whose reason - an
 unbounded asymptote - a finite sum does not have) or out of band. The latest horizon that projects is
 published as a new reading (main.cpp compares ocv.horizon as well as the method); V0-V2 and
-ocvExtrapolated are that horizon's windows and projection; lastOcvRestedS says the horizon. TrueRested
-at 12 h still carries the 65-minute windows and fit. Anchoring unchanged: Projected12h is kind
+ocvExtrapolated stay the 65-minute windows and fit for every method; lastOcvRestedS says the horizon.
+⚠️ NOT PUBLISHED YET: ocvw::kPublishProjection = false - the app stores every lastOcv* reading in
+ocv_readings with rested_s and NO method, and seeds SOC from rested_s >= 4 h as "measured at rest",
+so a projection would be taken for a measurement. Until the app decodes method 4 and records the
+method, main.cpp only prints each horizon ("OCV: 12h projection (not published) ..."); the wire,
+NVS and anchor are 0.39.0's plus the dip filter. Flip the flag in the same change as the app. Anchoring unchanged: Projected12h is kind
 Rested65 (only an unanchored counter). Uncertainty +/-(|V(12h) - V2| + 2 mV), derivable on the app
 from fields already on the wire. APP FOLLOW-UP: label method 4 (Diagnostics shows the raw number;
 restReadings skips it; diagnosticsView calls it 'board-65'). Real data, six clean 733a rests: dip

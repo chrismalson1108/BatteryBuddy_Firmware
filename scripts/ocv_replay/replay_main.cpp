@@ -1,4 +1,6 @@
 // The same rests through origin/main's OcvWindows.h (before this change): what it published, when.
+// Build it against main's headers, NOT src/: put `git show origin/main:src/OcvWindows.h` and
+// `git show origin/main:src/Estimate.h` in a directory of their own and pass that as -I.
 #include "OcvWindows.h"
 #include <cstdio>
 int main(int, char** argv) {

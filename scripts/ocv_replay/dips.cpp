@@ -1,4 +1,5 @@
 // Every bin the dip filter replaced in the real rests: when, how deep, what replaced it.
+//   g++ -std=gnu++17 -O1 -I src scripts/ocv_replay/dips.cpp -o /tmp/dips && /tmp/dips rests.csv
 #include "RestDespike.h"
 #include <cstdio>
 #include <cstdlib>
@@ -10,7 +11,7 @@ int main(int argc, char** argv) {
     // out() sees each bin once; a replaced one has a different sum than the one pushed
     size_t i = 0;
     for (const despike::Bin& b : in) {
-      flt.push(b, [&](const despike::Bin& o) {
+      flt.push(b, [&](const despike::Bin& o, double) {
         for (const despike::Bin& x : in) if (x.tMs == o.tMs && x.sum != o.sum)
           std::printf("%ld  t=%6.1f min  measured %.4f  replaced by %.4f  (%+.1f mV)\n", epoch, o.tMs / 60000.0, x.mean(), o.mean(), (x.mean() - o.mean()) * 1000);
       });

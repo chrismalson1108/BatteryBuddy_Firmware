@@ -146,6 +146,15 @@ constexpr float kProjFloorV = 0.002f;
 // The CDR fit at 65 minutes keeps 0.70; do not loosen that one.
 constexpr float kMaxProjRatio = 1.02f;
 
+// ⚠️ OFF UNTIL THE APP CAN TELL A PROJECTION FROM A MEASUREMENT (review, 2026-10-27).
+// The app writes every lastOcv* reading into ocv_readings with its rested_s and NO
+// method column, and seeds the SOC from any row with rested_s >= 4 h as "measured
+// at rest" (store.ts, SETTLED_REST_S). A 4-10 h projection published there would
+// be stored and used as a measurement. Until the app decodes Method 4 and records
+// the method, main.cpp computes every horizon and prints it on the console, and
+// nothing new reaches the wire, NVS or the anchor. Flip this with that app change.
+constexpr bool kPublishProjection = false;
+
 enum class Method : uint8_t {
   None        = 0,   // not rested long enough to say anything
   Extrapolated = 1,  // the three-window fit, 65 min and up
@@ -325,7 +334,7 @@ class Windows {
     return (d1 > 0.0f) ? (fit >= v2) : (fit <= v2);
   }
 
-  Result evaluate(float liveVolts) const {
+  Result evaluate(float liveVolts, bool allowProjection = true) const {
     Result r;
     bool settled = false;           // which branch filled r.extrapolated
     r.restedMs = rested_ms_;
@@ -399,20 +408,19 @@ class Windows {
       return r;                     // extrapolated stays set if it was computed
     }
     // ⚠️ THE LONGEST HORIZON THAT PROJECTS WINS, and it replaces the 65-minute
-    // result: more of the curve, less left to model. TrueRested above still
-    // carries the 65-minute fit, so the CDR's own claim stays checkable against
-    // the 12-hour truth. Horizons only complete in order and never reopen, so
-    // the horizon published never goes back within a rest.
-    for (uint8_t h = kHorizons - 1; h >= 1; --h) {
+    // result: more of the curve, less left to model. Horizons only complete in
+    // order and never reopen, so the horizon published never goes back.
+    // ⚠️ V0-V2 AND `extrapolated` STAY THE CDR'S 65-MINUTE WINDOWS AND FIT, as they
+    // are for TrueRested (review): the app reruns the CDR formula and its refusal
+    // tests on those fields as the 5-65 minute windows. The horizon's own windows
+    // are windowMean(horizon, 0..2).
+    for (uint8_t h = kHorizons - 1; allowProjection && h >= 1; --h) {
       float p, u;
       if (!project(h, &p, &u)) continue;
       r.method = Method::Projected12h;
-      r.volts = r.extrapolated = p;
+      r.volts = p;
       r.uncertainty = u;
       r.horizon = h;
-      r.v0 = windowMean(h, 0);
-      r.v1 = windowMean(h, 1);
-      r.v2 = windowMean(h, 2);
       return r;
     }
     if (isfinite(r.extrapolated)) {
