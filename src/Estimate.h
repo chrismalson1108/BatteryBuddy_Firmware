@@ -360,6 +360,11 @@ inline float rNewFromCca(float cca, RNewMethod m = RNewMethod::CcaEndpoint) {
  * twice the R_new resistance" - which the same expression already gives, so
  * the two statements agree and the clamp is only for beyond-dead batteries.
  * Comparison only: it saturates at 100 for any R0 below R_new.
+ *
+ * ⚠️ SINCE 0.40.0 THIS IS THE PUBLISHED ARITHMETIC TOO - sohRatioPct computes
+ * the same 100 * (2 - R0 / R_new) (soh_vectors pins them equal). What stays
+ * comparison-only is pairing it with the 5.4/CCA endpoint or the slide's
+ * constant; the published SOH divides by rintrend::rNewOf.
  */
 inline float sohFromR0(float r0, float rNew) {
   if (!isfinite(r0) || !isfinite(rNew) || rNew <= 0.0f) return NAN;

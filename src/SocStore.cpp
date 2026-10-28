@@ -44,10 +44,13 @@ constexpr const char *kRinAt   = "rinat";
 constexpr const char *kRinCca  = "rincca";
 constexpr const char *kRinJump = "rinjump";   // float pct; NaN = not jumped
 constexpr const char *kRinInst = "rininst";   // u32, 0.31.1: install date it was built under
-// 0.40.0: absent on an older board = temperature unknown, not learning, no rNew.
+// 0.40.0: absent on an older board = temperature unknown, warmed up (the
+// 0.25/0.75 filter it was built with has long forgotten its seed), not
+// learning, no rNew.
 constexpr const char *kRinT    = "rint";      // float degC, the baseline's temperature
-constexpr const char *kRinN    = "rinn";      // u8 Baseline::newN (rintrend::kNewNone = 0xFF)
+constexpr const char *kRinN    = "rinn";      // u8: meanN | kRinLearn
 constexpr const char *kRinNew  = "rinnew";    // float ohm, the learned new-battery R25
+constexpr uint8_t     kRinLearn = 0x80;       // rinn bit: learnNew
 // 0.34.0 (B2.6). Inside the SOC magic like the rest of the snapshot; a 0.33
 // snapshot has none of them and restores as: anchor kind None, epoch 0 (age
 // unknown), gains version 1 (reset to the seeds, backed up to gains_v1).
@@ -133,19 +136,29 @@ bool saveRin() {
   //    holds the OLD finite r25, so writing it last would let a cut restore the
   //    old baseline - and its latch - under the new battery's date. NaN first,
   //    the seed last: a cut can lose the seed, never restore the old battery.
+  //
+  // ⚠️ 0.40.0: rinnew, THEN rinn, BEFORE THE DATE. A swap's clear writes
+  // rininst = 0 below, after which the next boot can only Adopt the new date
+  // - so a learned rNew still standing in NVS at that point would be the OLD
+  // battery's, restored for good under the new one. Written here, a cut
+  // leaves the old date beside them and the next pass clears again. rinnew
+  // first, because begin() trusts it only beside a rinn that is not learning:
+  // a cut between the two at the freeze leaves rinn still learning, and the
+  // next crank freezes it again. A cut beside an r25 written later can
+  // miscount the running mean by one reading, no more.
   const bool rFirst = !isfinite(rin_.r25) || !rin_stored_finite_;
   const bool wipeFirst = !rFirst && rin_clear_pending_;
   bool ok = true;
   if (rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
   if (wipeFirst) ok &= prefs.putFloat(kRinR, NAN) > 0;
+  ok &= prefs.putFloat(kRinNew, rin_.rNew) > 0;
+  ok &= prefs.putUChar(kRinN, (uint8_t)(rin_.meanN | (rin_.learnNew ? kRinLearn : 0))) > 0;
   ok &= prefs.putUInt(kRinSeq, rin_.seq) > 0;
   ok &= prefs.putUInt(kRinAt, rin_.epoch) > 0;
   ok &= prefs.putUInt(kRinInst, rin_.installedAt) > 0;
   ok &= prefs.putFloat(kRinCca, rin_.cca) > 0;
   ok &= prefs.putFloat(kRinJump, rin_.jumped ? rin_.jumpPct : NAN) > 0;
   ok &= prefs.putFloat(kRinT, rin_.tempC) > 0;
-  ok &= prefs.putUChar(kRinN, rin_.newN) > 0;
-  ok &= prefs.putFloat(kRinNew, rin_.rNew) > 0;
   if (!rFirst) ok &= prefs.putFloat(kRinR, rin_.r25) > 0;
   if (ok) { rin_stored_finite_ = isfinite(rin_.r25); rin_clear_pending_ = false; }
   else LOG("SocStore: Rin baseline save FAILED - will retry");
@@ -188,15 +201,15 @@ void begin() {
     rin_.epoch       = prefs.getUInt(kRinAt, 0);
     rin_.installedAt = prefs.getUInt(kRinInst, 0);
     // Learning state comes back without an r25 too: a swap cleared the
-    // baseline and armed it (newN 0) before the new battery's first crank.
-    // A count out of range, or "learned" with no usable rNew, is not trusted.
-    const uint8_t n  = prefs.getUChar(kRinN, rintrend::kNewNone);
-    const float   rn = prefs.getFloat(kRinNew, NAN);
-    const bool rnOk  = isfinite(rn) && rn > 0.0f && rn < 1.0f;
-    if (n < rintrend::kNewReadings || (n == rintrend::kNewReadings && rnOk)) {
-      rin_.newN = n;
-      if (n == rintrend::kNewReadings) rin_.rNew = rn;
-    }
+    // baseline and armed it before the new battery's first crank. A count
+    // out of range reads as warmed up; rinnew counts only once learning is
+    // over (see saveRin).
+    const uint8_t n  = prefs.getUChar(kRinN, rintrend::kNewReadings);
+    const uint8_t mn = n & (uint8_t)~kRinLearn;
+    rin_.meanN    = mn > rintrend::kNewReadings ? rintrend::kNewReadings : mn;
+    rin_.learnNew = (n & kRinLearn) != 0 && mn <= rintrend::kNewReadings;
+    const float rn = prefs.getFloat(kRinNew, NAN);
+    if (!rin_.learnNew && isfinite(rn) && rn > 0.0f && rn < 1.0f) rin_.rNew = rn;
     const float r = prefs.getFloat(kRinR, NAN);
     if (isfinite(r) && r > 0.0f && r < 1.0f) {
       rin_stored_finite_ = true;

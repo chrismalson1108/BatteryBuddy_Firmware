@@ -47,9 +47,10 @@ int main() {
     verdict("+7.4 % (5.37 mOhm) is steady", rintrend::fold(b, 0.00537f, 2, t0 + day, 625.0f).v, rintrend::Verdict::Steady);
     verdict("5.06 mOhm is steady",          rintrend::fold(b, 0.00506f, 3, t0 + 2 * day, 625.0f).v, rintrend::Verdict::Steady);
     yes("no jump latched", b.jumped, false);
-    // The EMA: 0.05 new + 0.95 old since 0.40.0 (req #1; the CDR's was 0.25 / 0.75).
-    near("the baseline is the 5 %-EMA of R25 (mOhm)", b.r25 * 1000.0,
-         0.05 * 5.06 + 0.95 * (0.05 * 5.37 + 0.95 * 5.0), 1e-4);
+    // 0.40.0: the first kNewReadings after a seed are a running mean (then
+    // the 5 % EMA, req #1; the CDR's was 0.25 / 0.75 from the second crank).
+    near("the baseline is the running mean of R25 while warming (mOhm)", b.r25 * 1000.0,
+         (5.0 + 5.37 + 5.06) / 3.0, 1e-4);
   }
 
   std::puts("\n-- a sharp rise is the alert --");
@@ -62,11 +63,11 @@ int main() {
     near("prevR25 reported (mOhm)", r.prevR25 * 1000.0, 5.0, 1e-6);
     yes("jump latched in the baseline", b.jumped, true);
     near("...with its size", b.jumpPct, 30.0, 1e-3);
-    // smoothed 5.075 mOhm after three days: dR0PerDay = 0.075/3 mOhm/day
-    near("perDay is est::dR0PerDay of the baseline (mOhm/day)", r.perDay * 1000.0, 0.075 / 3.0, 1e-4);
+    // mean 5.75 mOhm after three days: dR0PerDay = 0.75/3 mOhm/day
+    near("perDay is est::dR0PerDay of the baseline (mOhm/day)", r.perDay * 1000.0, 0.75 / 3.0, 1e-4);
     // The next crank, still high but within 20 % of the moved baseline, clears it.
-    const rintrend::Result n = rintrend::fold(b, 0.0058f, 3, t0 + 4 * day, 625.0f);
-    verdict("the next crank, +14 % of the moved baseline, is steady", n.v, rintrend::Verdict::Steady);
+    const rintrend::Result n = rintrend::fold(b, 0.0066f, 3, t0 + 4 * day, 625.0f);
+    verdict("the next crank, +15 % of the moved baseline, is steady", n.v, rintrend::Verdict::Steady);
     yes("...and clears the latch", b.jumped, false);
   }
 
@@ -252,8 +253,20 @@ int main() {
     verdict("+30 % at 40 C vs a 5 C baseline: NOT alarmed (steady)", f.v, rintrend::Verdict::Steady);
     yes("...flagged temp-apart", f.tempApart, true);
     yes("...nothing latched", far.jumped, false);
-    near("...but the reading is still folded in (mOhm)", far.r25 * 1000.0, 0.05 * 6.5 + 0.95 * 5.0, 1e-4);
-    near("...and the baseline temperature moves with the same weight", far.tempC, 0.05 * 40.0 + 0.95 * 5.0, 1e-4);
+    near("...but the reading is still folded in (mOhm)", far.r25 * 1000.0, (6.5 + 5.0) / 2.0, 1e-4);
+    near("...and the baseline temperature moves with the same weight", far.tempC, (40.0 + 5.0) / 2.0, 1e-4);
+
+    // A temperature-apart crank was not judged, so it must not clear a latch.
+    rintrend::Baseline lat;
+    rintrend::fold(lat, R, 1, t0, 625.0f, 20.0f);
+    rintrend::fold(lat, 0.0065f, 2, t0 + day, 625.0f, 22.0f);
+    yes("a real rise latched", lat.jumped, true);
+    const float pct = lat.jumpPct;
+    rintrend::fold(lat, 0.0052f, 3, t0 + 2 * day, 625.0f, 45.0f);   // 24 C off the 21 C baseline
+    yes("a temp-apart crank leaves the latch standing", lat.jumped, true);
+    near("...and its size", lat.jumpPct, pct, 1e-6);
+    rintrend::fold(lat, 0.0058f, 4, t0 + 3 * day, 625.0f, 25.0f);   // judged again, steady
+    yes("the next JUDGED steady crank clears it", lat.jumped, false);
 
     rintrend::Baseline drop;
     rintrend::fold(drop, R, 1, t0, 625.0f, 35.0f);
@@ -278,14 +291,14 @@ int main() {
     rintrend::Baseline b;
     rintrend::fold(b, R, 1, t0, 625.0f, 20.0f);
     rintrend::fold(b, 0.0052f, 2, t0 + day, 625.0f, 20.0f);
-    yes("a first commissioning does not learn (rule of thumb)", b.newN == rintrend::kNewNone, true);
+    yes("a first commissioning does not learn (rule of thumb)", rintrend::learningNew(b), false);
     near("...so rNewOf is 2.268/CCA (mOhm)", rintrend::rNewOf(b, 625.0f) * 1000.0, 3.6288, 1e-4);
 
     // A swap: a new install date.
     b.installedAt = 1790000000u;
     const rintrend::Recommission c = rintrend::recommission(b, 625.0f, 1795000000u, 2);
     yes("a new install date clears", c == rintrend::Recommission::Cleared, true);
-    yes("...and arms the learning (newN 0)", b.newN == 0, true);
+    yes("...and arms the learning", b.learnNew && b.meanN == 0, true);
     yes("...learningNew", rintrend::learningNew(b), true);
     near("...rNewOf stays the rule of thumb while learning (mOhm)", rintrend::rNewOf(b, 625.0f) * 1000.0, 3.6288, 1e-4);
 
@@ -301,7 +314,7 @@ int main() {
       if (i <= 20) {
         sum += x;
         if (std::fabs(b.r25 * 1000.0 - sum / i) > 1e-4) meanOk = false;
-        if (b.newN != i) counted = false;
+        if (b.meanN != i) counted = false;
         if (i == 19) {
           yes("after 19: still learning, no rNew", rintrend::learningNew(b) && !std::isfinite(b.rNew), true);
         }
@@ -309,7 +322,7 @@ int main() {
         // after the freeze: the 5 % EMA, and rNew does not move
         const double want = 0.05 * x + 0.95 * before * 1000.0;
         if (std::fabs(b.r25 * 1000.0 - want) > 1e-4) meanOk = false;
-        if (b.newN != rintrend::kNewReadings) counted = false;
+        if (b.meanN != rintrend::kNewReadings) counted = false;
       }
       if (i == 20) {
         near("at reading 20 rNew is frozen at the plain mean (mOhm)", b.rNew * 1000.0, 4.475, 1e-4);
@@ -320,22 +333,43 @@ int main() {
       }
     }
     yes("readings 1-20 are a running mean, 21-25 the 5 % EMA", meanOk, true);
-    yes("newN counted 1..20 and then held", counted, true);
+    yes("meanN counted 1..20 and then held", counted, true);
+    near("1 / kNewReadings is the EMA's own weight (seamless hand-over)", 1.0 / rintrend::kNewReadings, est::kR0NewWeight, 1e-7);
     near("rNew unchanged by readings 21-25 (mOhm)", b.rNew * 1000.0, 4.475, 1e-4);
     yes("the learned rNew is not the rule of thumb", std::fabs(rintrend::rNewOf(b, 625.0f) * 1000.0 - 3.6288) > 0.5, true);
 
+    // The pass after the clear adopts the new date (the clear left it 0).
+    yes("the new date is adopted after the clear",
+        rintrend::recommission(b, 625.0f, 1795000000u, 40) == rintrend::Recommission::Adopted && !b.learnNew, true);
     // A rating-only correction is the same battery: no learning, no rNew.
     rintrend::Baseline r2 = b;
-    const rintrend::Recommission c2 = rintrend::recommission(r2, 650.0f, b.installedAt ? b.installedAt : 1795000000u, 40);
+    const rintrend::Recommission c2 = rintrend::recommission(r2, 650.0f, b.installedAt, 40);
     yes("a CCA-only change clears", c2 == rintrend::Recommission::Cleared, true);
-    yes("...but does not arm learning", r2.newN == rintrend::kNewNone && !std::isfinite(r2.rNew), true);
+    yes("...but does not arm learning", !r2.learnNew && !std::isfinite(r2.rNew), true);
+    yes("...and the same date adopted after it does not either",
+        rintrend::recommission(r2, 650.0f, b.installedAt, 40) == rintrend::Recommission::Adopted && !r2.learnNew, true);
 
-    // A torn save: r25 written, newN still 0 - the next crank re-starts the mean.
+    // A swap to another rating whose Config write lands rating first: the
+    // clear is on the CCA alone, then the NEW date is adopted - still a swap.
+    rintrend::Baseline r3 = b;
+    yes("rating first: Cleared", rintrend::recommission(r3, 700.0f, b.installedAt, 40) == rintrend::Recommission::Cleared, true);
+    yes("...not yet learning", r3.learnNew, false);
+    yes("...then the new date: Adopted", rintrend::recommission(r3, 700.0f, b.installedAt + 86400u, 40) == rintrend::Recommission::Adopted, true);
+    yes("...and learning is armed", r3.learnNew, true);
+
+    // A torn save: r25 written, meanN still 0 - the next crank re-starts the mean.
     rintrend::Baseline t;
-    t.r25 = 0.009f; t.seq = 5; t.epoch = t0; t.newN = 0;
+    t.r25 = 0.009f; t.seq = 5; t.epoch = t0; t.meanN = 0; t.learnNew = true;
     rintrend::fold(t, 0.004f, 6, t0 + day, 625.0f, 20.0f);
-    near("newN 0 beside a stale r25: the reading replaces it (mOhm)", t.r25 * 1000.0, 4.0, 1e-4);
-    yes("...counted as the first", t.newN == 1, true);
+    near("meanN 0 beside a stale r25: the reading replaces it (mOhm)", t.r25 * 1000.0, 4.0, 1e-4);
+    yes("...counted as the first", t.meanN == 1, true);
+
+    // Any seed warms up, not only a swap: a first commissioning's mean.
+    rintrend::Baseline w;
+    rintrend::fold(w, 0.0055f, 1, t0, 625.0f, 20.0f);    // a +10 % outlier seeds it
+    for (uint32_t i = 2; i <= 20; i++) rintrend::fold(w, 0.005f, i, t0 + i * day, 625.0f, 20.0f);
+    near("an outlier seed is 1/20 of the baseline after 20 cranks (mOhm)", w.r25 * 1000.0, 5.0 + 0.5 / 20.0, 1e-4);
+    yes("...and no rNew was learned", std::isfinite(w.rNew), false);
   }
 
   std::printf("\n%s (%d failing)\n", fails ? "FAILED" : "all vectors pass", fails);

@@ -458,8 +458,8 @@ static float noteRinTrend(const CrankMeta& m, float r25) {
              rintrend::verdictName(r.v), r.tempApart ? " (temp apart)" : "");
   }
   LOG.field("Rin trend", v);
-  if (b.newN != rintrend::kNewNone) {
-    snprintf(v, sizeof(v), "new battery Rnew: %u/%u cranks averaged", (unsigned)b.newN,
+  if (rintrend::learningNew(b) || r.froze) {
+    snprintf(v, sizeof(v), "new battery Rnew: %u/%u cranks averaged", (unsigned)b.meanN,
              (unsigned)rintrend::kNewReadings);
     LOG.field("", v);
   }
@@ -528,6 +528,10 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
   const float rNew = noteRinTrend(m, r25);
   const rintrend::Baseline& base = socstore::rinBaseline();
   live::Estimates& est = live::get();
+  // ⚠️ NO SOH WHILE A NEW BATTERY LEARNS ITS R_new. Against the rule of thumb
+  // a sound new battery reads worn for 19 cranks and then jumps to 100 % when
+  // its own R_new is frozen - a number that is wrong until it is reset.
+  if (rintrend::learningNew(base)) { est.sohPct = NAN; return; }
   est.sohPct = est::sohRatioPct(base.r25, rNew);
   char v[96];
   snprintf(v, sizeof(v), "%.1f %% = 2 - R25 %.2f / Rnew %.2f mOhm (CCA %.0f)", est.sohPct,

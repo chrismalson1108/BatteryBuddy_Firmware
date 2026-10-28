@@ -18,16 +18,20 @@
 // 0.05 new it would have pinned SOH to the first crank after each reset, so
 // the filter is this one baseline, persisted in NVS by SocStore.
 //
-// ⚠️ A NEW BATTERY LEARNS ITS OWN R_new (0.40.0, req #14). After a battery
-// swap (recommission() Cleared on a new install date) the first kNewReadings
-// gated cranks are AVERAGED - weight 1/N for the Nth, a running mean, so the
-// 20th counts as much as the first - and at the 20th that mean is frozen as
-// this battery's measured new resistance, rNew, which SOH then reads in
-// place of the 2.268/CCA rule of thumb (rNewOf). Only after that does the
-// 5 % EMA track it. A board on its first commissioning, a baseline from
-// before 0.40.0, and a rating-only correction never learn one: none of them
-// says the battery is new, and a "new" R measured on a worn battery would
-// publish 100 % SOH for it - a wrong number that looks right.
+// ⚠️ EVERY SEED WARMS UP AS A RUNNING MEAN (0.40.0). A 5 % EMA seeded from
+// one crank is that crank for ~20 more, so the first kNewReadings readings
+// after ANY seed are averaged - weight 1/N for the Nth - and the 20th weight,
+// 1/20, IS the EMA's 5 %: the hand-over is seamless.
+//
+// ⚠️ A NEW BATTERY LEARNS ITS OWN R_new (req #14). After a battery swap
+// (recommission() Cleared on a new install date) that warm-up mean is frozen
+// at the 20th reading as this battery's measured new resistance, rNew, which
+// SOH then reads in place of the 2.268/CCA rule of thumb (rNewOf); main.cpp
+// publishes no SOH while it learns (it would read worn, then jump to 100 %).
+// A board on its first commissioning, a baseline from before 0.40.0, and a
+// rating-only correction never learn one: none of them says the battery is
+// new, and a "new" R measured on a worn battery would publish 100 % SOH for
+// it - a wrong number that looks right.
 //
 // ⚠️ INPUT IS THE TEMPERATURE-NORMALISED R25, AND ONLY FROM A CRANK THAT
 // PASSED est::sohGate. A cold morning raises raw r_int by up to 55 %
@@ -70,10 +74,11 @@ constexpr float kJumpPct = 20.0f;
  */
 constexpr float kJumpMaxTempDeltaC = 10.0f;
 
-/** Gated cranks averaged into a new battery's measured rNew (req #14). */
+/**
+ * Readings in the running mean after a seed - and so in a new battery's
+ * measured rNew (req #14). 1 / kNewReadings must equal est::kR0NewWeight.
+ */
 constexpr uint8_t kNewReadings = 20;
-/** Baseline::newN when no rNew is being or was learned (the rule of thumb). */
-constexpr uint8_t kNewNone = 0xFF;
 
 /** The persisted filter. r25 NaN = no baseline yet. */
 struct Baseline {
@@ -91,22 +96,24 @@ struct Baseline {
   // 0.40.0:
   float    tempC = NAN;     // the baseline's temperature, folded with the SAME
                             //   weights as r25; NaN = unknown (a 0.39 baseline)
-  uint8_t  newN = kNewNone; // a new battery's readings averaged so far,
-                            //   0..kNewReadings (kNewReadings = rNew frozen);
-                            //   kNewNone = not learning (rule of thumb)
-  float    rNew = NAN;      // the measured new-battery R25, frozen at reading
-                            //   kNewReadings; NaN until then
+  uint8_t  meanN = 0;       // readings in the running mean since the seed,
+                            //   0..kNewReadings; at kNewReadings the 5 % EMA
+  bool     learnNew = false;// a swap armed it: freeze rNew at kNewReadings
+  float    rNew = NAN;      // the measured new-battery R25 (learnNew false)
+  uint32_t clearedDate = 0; // RAM only: the install date in force when a
+                            //   rating change cleared the baseline, so the
+                            //   date that follows it can still arm learning
 };
 
-/** True while a new battery's first kNewReadings cranks are being averaged. */
-inline bool learningNew(const Baseline& b) { return b.newN < kNewReadings; }
+/** True while a swapped-in battery's first kNewReadings cranks are averaged. */
+inline bool learningNew(const Baseline& b) { return b.learnNew; }
 
 /**
  * The R_new SOH divides by: this battery's measured new R25 once learned,
  * else the 2.268/CCA rule of thumb.
  */
 inline float rNewOf(const Baseline& b, float cca) {
-  if (b.newN == kNewReadings && isfinite(b.rNew) && b.rNew > 0.0f) return b.rNew;
+  if (!b.learnNew && isfinite(b.rNew) && b.rNew > 0.0f) return b.rNew;
   return est::rNewRuleOfThumb(cca);
 }
 
@@ -137,6 +144,7 @@ struct Result {
   float    perDay   = NAN;   // est::dR0PerDay of the baseline, ohms/day; NaN
                              //   without two clocked cranks an hour apart
   bool     tempApart = false; // > kJumpMaxTempDeltaC from the baseline: not judged
+  bool     froze = false;     // this reading froze a new battery's rNew
 };
 
 /**
@@ -170,8 +178,8 @@ inline Result fold(Baseline& b, float r25, uint32_t seq, uint32_t epoch, float c
   if (rebase) {
     // A rating change on a live baseline is not a swap (recommission() saw
     // no new date), so it stops any learning; an emptied one keeps it.
-    if (isfinite(b.r25)) { b.newN = kNewNone; b.rNew = NAN; }
-    if (b.newN == 0) b.newN = 1;      // a new battery's first reading
+    if (isfinite(b.r25)) { b.learnNew = false; b.rNew = NAN; }
+    b.meanN = 1;
     b.r25 = r25; b.seq = seq; b.epoch = epoch; b.cca = cca; b.tempC = tempC;
     b.jumped = false; b.jumpPct = NAN;
     r.v = Verdict::Seeded;
@@ -180,12 +188,13 @@ inline Result fold(Baseline& b, float r25, uint32_t seq, uint32_t epoch, float c
 
   r.prevR25  = b.r25;
   r.deltaPct = (r25 - b.r25) / b.r25 * 100.0f;
-  // The baseline's weight on this reading: a running mean while a new battery
-  // is learning its rNew (1/N for the Nth), else the EMA's kR0NewWeight.
-  const bool learning = learningNew(b);
-  const uint8_t n = learning ? (uint8_t)(b.newN + 1) : 0;
-  const float w = learning ? 1.0f / (float)n : est::kR0NewWeight;
-  const float next = learning ? b.r25 + (r25 - b.r25) * w : est::smoothR0(r25, b.r25);
+  // The baseline's weight on this reading: a running mean for the first
+  // kNewReadings after the seed (1/N for the Nth), then the EMA's 5 %. A
+  // meanN of 0 beside a finite r25 (a torn save) restarts the mean here.
+  const bool warming = b.meanN < kNewReadings;
+  const uint8_t n = warming ? (uint8_t)(b.meanN + 1) : kNewReadings;
+  const float w = warming ? 1.0f / (float)n : est::kR0NewWeight;
+  const float next = warming ? b.r25 + (r25 - b.r25) * w : est::smoothR0(r25, b.r25);
   if (epoch && b.epoch && epoch > b.epoch)
     r.perDay = est::dR0PerDay(next, b.r25, (float)(epoch - b.epoch));
   // An unknown temperature on either side is judged as before 0.40.0.
@@ -197,13 +206,17 @@ inline Result fold(Baseline& b, float r25, uint32_t seq, uint32_t epoch, float c
 
   b.r25 = next; b.seq = seq; b.epoch = epoch;
   if (isfinite(tempC)) b.tempC = isfinite(b.tempC) ? b.tempC + (tempC - b.tempC) * w : tempC;
-  if (learning) {
-    b.newN = n;
-    if (n == kNewReadings) b.rNew = next;   // frozen: this battery's R_new
+  b.meanN = n;
+  if (b.learnNew && n == kNewReadings) {   // frozen: this battery's R_new
+    b.rNew = next; b.learnNew = false; r.froze = true;
   }
   if (cca > 0.0f) b.cca = cca;
-  b.jumped  = (r.v == Verdict::Jump);
-  b.jumpPct = r.deltaPct;
+  // A reading too far in temperature to judge leaves the last verdict - and
+  // a latched rise - standing: it was not re-judged, so it is not cleared.
+  if (!r.tempApart) {
+    b.jumped  = (r.v == Verdict::Jump);
+    b.jumpPct = r.deltaPct;
+  }
   return r;
 }
 
@@ -242,12 +255,16 @@ inline Recommission recommission(Baseline& b, float cca, uint32_t installedAt, u
     // battery's last - so fold() refuses every crank up to it. Never below the
     // last crank folded.
     const uint32_t seq = newestSeq > b.seq ? newestSeq : b.seq, epoch = b.epoch;
+    const uint32_t dateInForce = b.installedAt;
     b = Baseline{};
     b.seq = seq; b.epoch = epoch;
     // A new install date is the app's battery-swap signal: learn this
-    // battery's rNew from its first kNewReadings cranks. A rating-only
-    // correction is the same battery - back to the rule of thumb.
-    if (otherDate) b.newN = 0;
+    // battery's rNew from its first kNewReadings cranks. A rating change
+    // alone is a correction of the same battery (rule of thumb) - unless the
+    // date that follows it differs: the app writes Config byte by byte, so
+    // a swap to another rating can land rating first (see Adopted below).
+    if (otherDate) b.learnNew = true;
+    else b.clearedDate = dateInForce;
     // installedAt stays 0 and is adopted on the next pass, so a pass that
     // caught the commissioning write half-applied (new rating, old date)
     // cannot record the old date against the new battery.
@@ -255,6 +272,8 @@ inline Recommission recommission(Baseline& b, float cca, uint32_t installedAt, u
   }
   if (installedAt != 0 && b.installedAt == 0) {
     b.installedAt = installedAt;
+    if (b.clearedDate && installedAt != b.clearedDate && !isfinite(b.r25)) b.learnNew = true;
+    b.clearedDate = 0;
     return Recommission::Adopted;
   }
   return Recommission::Same;
