@@ -66,12 +66,13 @@ static void feed(ocvw::Windows& w, float upToMinutes, float vinf, float A, float
 static void feedWindows(ocvw::Windows& w, float v0, float v1, float v2,
                         uint32_t perWindow, float endMinutes) {
   const uint32_t span = ocvw::kW0EndMs - ocvw::kSettleMs;      // 20 min each
-  for (uint32_t i = 0; i < perWindow; i++) {
-    const uint32_t off = (uint32_t)((uint64_t)span * i / perWindow);
-    w.add(ocvw::kSettleMs + off, v0);
-    w.add(ocvw::kW0EndMs  + off, v1);
-    w.add(ocvw::kW1EndMs  + off, v2);
-  }
+  // In time order, as the board feeds them (0.40.0: the dip filter bins the
+  // stream, so it must move forward). The same samples as before, window by window.
+  const uint32_t start[3] = {ocvw::kSettleMs, ocvw::kW0EndMs, ocvw::kW1EndMs};
+  const float v[3] = {v0, v1, v2};
+  for (int k = 0; k < 3; k++)
+    for (uint32_t i = 0; i < perWindow; i++)
+      w.add(start[k] + (uint32_t)((uint64_t)span * i / perWindow), v[k]);
   w.add((uint32_t)(endMinutes * 60000.0f), v2);
 }
 
@@ -360,10 +361,13 @@ int main() {
     ocvw::Windows w;
     feedWindows(w, 12.60f, 12.55f, 12.53f, 120, 64.0f);
     eq("at 64 min nothing is latched and nothing is claimed", (int)w.evaluate(12.53f).method, (int)ocvw::Method::None);
-    eq("...window 2 holds its 120 plus the one at 64 min", (int)w.samples2(), 121);
+    // 0.40.0: a sample reaches the windows when its 10 s bin closes (RestDespike.h),
+    // so each count below lands one sample later than it did, and lands all the same.
+    eq("...window 2 holds its 120; the one at 64 min is in the open bin", (int)w.samples2(), 120);
     w.add(64u * 60u * 1000u + 30000u, 12.53f);
-    eq("...a sample at 64.5 min still counts toward window 2", (int)w.samples2(), 122);
+    eq("...the one at 64 min counts toward window 2 once 64.5 opens a bin", (int)w.samples2(), 121);
     w.add(65u * 60u * 1000u, 12.53f);                            // closes the windows
+    eq("...and a sample at 64.5 min still counts toward window 2", (int)w.samples2(), 122);
     w.add(65u * 60u * 1000u + 1000u, 12.53f);
     eq("...and one at 65 min does not", (int)w.samples2(), 122);
     eq("65 min: Extrapolated", (int)w.evaluate(12.53f).method, (int)ocvw::Method::Extrapolated);
@@ -714,6 +718,102 @@ int main() {
        joined(boardDrainDisagree) == "30/1/76/300/35;30/1/76/300/100;30/1/105/50/35;30/1/105/300/35;30/1/105/300/50;");
     ok("PROPERTY on the board's order: violated at 30/1/76/300/50, 30/1/105/100/50, 30/1/105/100/35, 30/1/105/300/100",
        joined(boardViolations) == "30/1/105/100/50;30/1/105/100/35;30/1/105/300/100;30/1/76/300/50;");
+  }
+
+  std::printf("\n-- 0.40.0: the 12-hour projection from 2-10 h of rest ----------------\n");
+  {
+    ok("horizon 0 is the CDR's windows: settle 5 min, width 20 min",
+       ocvw::horizonSettleMs(ocvw::kHorizonEndMs[0]) == ocvw::kSettleMs && ocvw::horizonWidthMs(ocvw::kHorizonEndMs[0]) == 20u * 60000u);
+    ok("horizons 65 min, 2, 4, 6, 8, 10 h, in order",
+       ocvw::kHorizonEndMs[1] == 7200000u && ocvw::kHorizonEndMs[2] == 14400000u && ocvw::kHorizonEndMs[3] == 21600000u
+       && ocvw::kHorizonEndMs[4] == 28800000u && ocvw::kHorizonEndMs[5] == 36000000u);
+    ok("Projected12h is 4 on the wire", (int)ocvw::Method::Projected12h == 4);
+  }
+  // A whole rest, one sample every 5 s, evaluated as main.cpp does: each new
+  // (method, horizon) is one published reading.
+  struct Pub { ocvw::Method m; uint8_t h; float v, u; uint32_t ms; };
+  auto rest = [](double (*curve)(double), double hours, ocvw::Windows& w) {
+    std::vector<Pub> pubs;
+    ocvw::Method lm = ocvw::Method::None; uint8_t lh = 0;
+    for (uint32_t ms = 0; ms <= (uint32_t)(hours * 3600000.0); ms += 5000) {
+      const float v = (float)curve(ms / 3600000.0);
+      w.add(ms, v);
+      const ocvw::Result r = w.evaluate(v);
+      if (r.method != ocvw::Method::None && (r.method != lm || r.horizon != lh)) {
+        pubs.push_back({r.method, r.horizon, r.volts, r.uncertainty, ms});
+        lm = r.method; lh = r.horizon;
+      }
+    }
+    return pubs;
+  };
+  {
+    // A single exponential (tau 3 h, 120 mV to go): the window means ARE geometric, so
+    // every horizon must land on V(12 h) - to within the window-averaging of the transient.
+    auto expo = [](double h) { return 12.55 + 0.120 * std::exp(-h / 3.0); };
+    ocvw::Windows w;
+    const auto pubs = rest(expo, 12.2, w);
+    const float truth = (float)expo(12.0);
+    int proj = 0; bool narrows = true, near12 = true, covers = true; float lastU = 1.0f;
+    for (const Pub& p : pubs) {
+      if (p.m != ocvw::Method::Projected12h) continue;
+      ++proj;
+      near12 = near12 && std::fabs(p.v - truth) < 0.0015f;
+      covers = covers && std::fabs(p.v - truth) <= p.u;
+      narrows = narrows && p.u < lastU && p.u >= ocvw::kProjFloorV;
+      lastU = p.u;
+      std::printf("   horizon %u (%5.2f h): %.4f V  +/- %.1f mV   error %+.2f mV\n", p.h, p.ms / 3600000.0, p.v, p.u * 1000, (p.v - truth) * 1000);
+    }
+    eq("exponential rest: a projection at each of the 5 horizons", proj, 5);
+    ok("...each within 1.5 mV of V(12 h)", near12);
+    ok("...each inside its own stated uncertainty", covers);
+    ok("...and the uncertainty narrows horizon by horizon, never under the floor", narrows);
+    ok("...ending with the measured 12-hour reading", !pubs.empty() && pubs.back().m == ocvw::Method::TrueRested);
+    const ocvw::Result r12 = w.evaluate(truth);
+    near("...which still carries the 65-minute windows (V0)", r12.v0, w.windowMean(0, 0), 1e-6f);
+    eq("...and horizon 0", (int)r12.horizon, 0);
+  }
+  {
+    // The parasitic drain alone: 2 mV/h, a straight line. k = 1, the k -> 1 end of the
+    // model: the projection continues the line, exactly.
+    auto drain = [](double h) { return 12.60 - 0.002 * h; };
+    ocvw::Windows w;
+    const auto pubs = rest(drain, 10.5, w);
+    float last = NAN; int proj = 0;
+    for (const Pub& p : pubs) if (p.m == ocvw::Method::Projected12h) { ++proj; last = p.v; }
+    eq("a linear drain: projected at every horizon", proj, 5);
+    near("...to the line's own value at 12 h", last, 12.60f - 0.024f, 0.0002f);
+    ok("...and the 65-minute result before it is SettledTerminal (sub-floor, equal steps)",
+       !pubs.empty() && pubs.front().m == ocvw::Method::SettledTerminal);
+  }
+  {
+    // Steps that GROW (k 1.3): accelerating, not a relaxation. Never projected; what
+    // the 65-minute rules say is left standing.
+    auto accel = [](double h) { return 12.60 - 0.004 * std::exp(h / 3.8); };
+    ocvw::Windows w;
+    const auto pubs = rest(accel, 10.5, w);
+    bool none = true;
+    for (const Pub& p : pubs) none = none && p.m != ocvw::Method::Projected12h;
+    ok("accelerating steps (k > 1): no projection at any horizon", none);
+    float p, u;
+    ok("...project() refuses horizon 5 itself", !w.project(5, &p, &u));
+  }
+  {
+    // A curve that turns (falls, then rises): non-monotonic windows are refused.
+    auto turn = [](double h) { return 12.60 + 0.010 * (h - 5.0) * (h - 5.0) / 25.0; };
+    ocvw::Windows w;
+    rest(turn, 10.5, w);
+    float p, u;
+    ok("a curve that turns inside the windows: refused", !w.project(5, &p, &u));
+    ok("project(0, ...) is never a projection (horizon 0 is the CDR fit)", !w.project(0, &p, &u));
+  }
+  {
+    // A projection is not offered before its third window has closed.
+    auto expo = [](double h) { return 12.55 + 0.120 * std::exp(-h / 3.0); };
+    ocvw::Windows w;
+    for (uint32_t ms = 0; ms < 4u * 3600000u - 60000u; ms += 5000) w.add(ms, (float)expo(ms / 3600000.0));
+    float p, u;
+    ok("at 3 h 59 min the 4 h horizon is not complete", !w.horizonComplete(2) && !w.project(2, &p, &u));
+    eq("...and evaluate() offers the 2 h one", (int)w.evaluate(NAN).horizon, 1);
   }
 
   std::printf("\n%s  (%d failure%s)\n", fails ? "FAILED" : "all vectors pass",

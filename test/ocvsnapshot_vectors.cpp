@@ -109,7 +109,12 @@ int main() {
     memcpy(b, good, 44); b[5] = 0; reseal(b);
     ok("method 0 (None) with a valid CRC: BadValue", ocvsnap::decode(b, 44, &out) == ocvsnap::Decode::BadValue);
     memcpy(b, good, 44); b[5] = 4; reseal(b);
-    ok("method 4 (unknown) with a valid CRC: BadValue", ocvsnap::decode(b, 44, &out) == ocvsnap::Decode::BadValue);
+    {
+      ocvsnap::Snapshot p4;   // its own output: `out` must stay untouched by the refusals around it
+      ok("method 4 (Projected12h, 0.40.0) with a valid CRC: Ok", ocvsnap::decode(b, 44, &p4) == ocvsnap::Decode::Ok && p4.method == 4);
+    }
+    memcpy(b, good, 44); b[5] = 5; reseal(b);
+    ok("method 5 (unknown) with a valid CRC: BadValue", ocvsnap::decode(b, 44, &out) == ocvsnap::Decode::BadValue);
     {
       ocvsnap::Snapshot s = extrap(); s.volts = NAN; ocvsnap::encode(s, b);
       const bool nanV = ocvsnap::decode(b, 44, &out) == ocvsnap::Decode::BadValue;

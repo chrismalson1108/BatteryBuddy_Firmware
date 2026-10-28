@@ -121,6 +121,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.38.0 `batterybuddy_wifi16` (+940 B over 0.37.0; static RAM 112,920 B, +16) | 2,006,797 B | 63.8 % of 3,145,728 B |
 | 0.39.0 `batterybuddy` (`cal temp`, CalTemp 0x1C, on 0.38.0; +1,972 B over 0.38.0; static RAM 89,404 B, +8; **ONLY 52 B UNDER THE C24 CEILING** - the next 4 MB feature must find bytes first) | 1,415,525 B | 90.0 % |
 | 0.39.0 `batterybuddy_wifi16` (+1,932 B over 0.38.0; static RAM 112,928 B, +8) | 2,008,729 B | 63.8 % of 3,145,728 B |
+| 0.40.0 `batterybuddy` (rest-curve dip filter + 2-10 h projection; +2,920 B over 0.39.0 after replacing libm `powf` (1,720 B) with `ocvw::Windows::powPos`; static RAM 90,068 B, +664; **2,868 B OVER THE C24 CEILING** - fits the slot with 154 KB to spare, but the ceiling is Chris's call) | 1,418,445 B | 90.2 % |
+| 0.40.0 `batterybuddy_wifi16` (+3,028 B over 0.39.0; static RAM 113,592 B, +664) | 2,011,757 B | 64.0 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -262,7 +264,7 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
-          CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot
+          CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot RestDespike
           WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink)
           WifiLink (Arduino; its radio half compiles only with BB_WIFI=1)
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h, CalCmd.h,
@@ -280,6 +282,7 @@ test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
 docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER STORAGE_POLICY
           RESET_INVESTIGATION_2026-10-01
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
+          ocv_replay/ - the real-rest replay behind docs/OCV_DESPIKE_2026-10-27.md (bb-read, read-only)
 partitions_ota.csv   platformio.ini
 ```
 
@@ -311,7 +314,32 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.39.0** (2026-10-26, on 0.38.0, NOT FLASHED: `cal temp <degC>` and BLE CalTemp 0x1C (f32 applied
+Current version: **0.40.0** (2026-10-27, on 0.39.0, NOT FLASHED; docs/OCV_DESPIKE_2026-10-27.md
+has the method and the real-data before/after. Two things, both in front of / beside the CDR
+windows, neither touching the 65-minute fit's guards:
+(1) DIP REMOVAL (src/RestDespike.h). Before this NOTHING removed a bad sample - looksLikeRelaxation
+and the settled test judge the whole fitted curve. Now the rest stream is binned to 10 s; a bin more
+than 0.04 % (~5 mV) off the line through the last 6 accepted bins that RETURNS within 3 bins (30 s)
+is replaced by linear interpolation; one that does not return is a real change and kept; a window
+with more than 10 % of its samples replaced uses its raw mean (7402's two-level noise). Current is
+not consulted (Chris). A window's result can now land up to ~40 s later while a dip is held.
+(2) THE 2-10 h PROJECTION, Method::Projected12h = 4 (a NEW ocvMethod value on RawState byte 72 and
+in the `ocvsnap` blob, which now decodes 1-4). The CDR windows are horizon 0 of six (65 min, 2, 4,
+6, 8, 10 h; settle H/13, windows 4H/13); each horizon from 2 h projects the geometric model to the
+12-HOUR READING (not the asymptote - 733a still falls at 12 h under its parasitic draw), refused
+only if not monotonic, steps growing (k > kMaxProjRatio 1.02; NOT kMaxDecayRatio, whose reason - an
+unbounded asymptote - a finite sum does not have) or out of band. The latest horizon that projects is
+published as a new reading (main.cpp compares ocv.horizon as well as the method); V0-V2 and
+ocvExtrapolated are that horizon's windows and projection; lastOcvRestedS says the horizon. TrueRested
+at 12 h still carries the 65-minute windows and fit. Anchoring unchanged: Projected12h is kind
+Rested65 (only an unanchored counter). Uncertainty +/-(|V(12h) - V2| + 2 mV), derivable on the app
+from fields already on the wire. APP FOLLOW-UP: label method 4 (Diagnostics shows the raw number;
+restReadings skips it; diagnosticsView calls it 'board-65'). Real data, six clean 733a rests: dip
+removal changed accuracy by <1 mV mostly, mixed, one 8 mV worse - a safety net, not a gain; the
+projection is 18/15/18 mV mean |error| at 2/4/6 h where the board had published nothing, and no
+better than the terminal voltage at 8-10 h.)
+
+0.39.0 (2026-10-26, on 0.38.0, NOT FLASHED: `cal temp <degC>` and BLE CalTemp 0x1C (f32 applied
 degC, both builds) fit a board-temperature OFFSET against a reference -
 Calib.tempOffsetC(), NVS key `toff`, |x| <= 10 degC, default 0, dated by
 calpol::onTrim like `cal itc`. TempSense.cachedCelsius() and readCelsius()

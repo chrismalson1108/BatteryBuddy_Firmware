@@ -37,6 +37,7 @@
 #include <math.h>
 #include <stdint.h>
 #include "Estimate.h"
+#include "RestDespike.h"
 
 namespace ocvw {
 
@@ -79,6 +80,72 @@ constexpr float kMaxDecayRatio  = 0.70f;    // step 2 must be meaningfully small
 // The settled branch's non-accelerating allowance: |d2| <= |d1| + this.
 constexpr float kSettledGrowthV = 0.0005f;  // half a millivolt
 
+// ---------------------------------------------------------------------------
+// 0.40.0: THE 12-HOUR PROJECTION, FROM 2 TO 10 HOURS OF REST.
+//
+// Between the 65-minute fit and the 12-hour reading there used to be nothing:
+// two methods, ten hours apart. The CDR's windows are horizon 0 of a family: for a
+// horizon H, the same three equal windows in the same proportions - settle H/13,
+// each window 4H/13 - so H = 65 min is exactly 5-25 / 25-45 / 45-65 minutes.
+// Every horizon accumulates from the start of the rest; each is read once its
+// last window has closed.
+//
+// ⚠️ A LONGER HORIZON PREDICTS THE 12-HOUR READING, NOT THE ASYMPTOTE. On the six
+// clean 12-hour rests on Supabase (733a, 2026-10-03..19) the battery is still
+// falling at 12 h under its 100-300 mA parasitic draw, so the CDR formula's
+// limit - where the curve would end with NO draw - sits 10-45 mV under the
+// value the board will read at 12 h. What the board calls rested (kTrueRestMs,
+// Method::TrueRested) is that 12-hour reading, so that is what these predict: the
+// same geometric model the formula assumes (window means V0, V1, V2 with ratio
+// k = d2/d1), summed forward to t = 12 h instead of to infinity:
+//
+//     V(12 h) = V2 + d2 * k (1 - k^n) / (1 - k),  n = (12 h - centre of W2) / width
+//
+// A linear drain is the k -> 1 end of the same model, and a finite sum stays finite
+// there: the travel is at most about n x |d2| however small or noisy the steps -
+// which is why neither kMinFirstStepV nor kMaxDecayRatio applies here (see
+// kMaxProjRatio): the formula divides by the second difference and can be thrown
+// anywhere by noise, the finite sum cannot.
+//
+// The horizons: 65 min (the CDR's, published as before), then 2, 4, 6, 8, 10 h.
+// 12 h is the measurement itself. Six sets of three windows, 432 bytes with the
+// raw sums the dip filter's fallback needs.
+constexpr uint8_t  kHorizons = 6;
+constexpr uint32_t kHorizonEndMs[kHorizons] = {
+  kW2EndMs, 2u * 3600000u, 4u * 3600000u, 6u * 3600000u, 8u * 3600000u, 10u * 3600000u,
+};
+constexpr uint32_t horizonSettleMs(uint32_t endMs) { return endMs / 13u; }
+constexpr uint32_t horizonWidthMs(uint32_t endMs)  { return endMs / 13u * 4u; }
+static_assert(horizonSettleMs(kHorizonEndMs[0]) == kSettleMs
+              && kSettleMs + horizonWidthMs(kHorizonEndMs[0]) == kW0EndMs
+              && kSettleMs + 2u * horizonWidthMs(kHorizonEndMs[0]) == kW1EndMs,
+              "horizon 0 must be exactly the CDR's 5/25/45/65-minute windows");
+
+// ⚠️ HOW SURE, AND WHY IT SHRINKS. A projection is a measurement (V2) plus a
+// modelled remainder (V(12 h) - V2). The remainder is the part that can be wrong,
+// so the stated uncertainty is that remainder plus kProjFloorV for what the model
+// cannot see at all - the board's own resolution and a draw that changes after
+// the last window. A later horizon has less of the 12 hours left to model and a
+// curve that has slowed, so the remainder - and the uncertainty - shrinks towards
+// the floor as the rest goes on: on the six clean 12-hour rests its median is
+// 68 / 51 / 50 / 34 / 19 mV at 2 / 4 / 6 / 8 / 10 h, and it held the real error
+// on 28 of 29 projections (docs/OCV_DESPIKE_2026-10-27.md). The floor, 2 mV, is
+// the log's 1 mV quantisation twice. It is reported with the reading; it does not
+// gate it (the anchor rules do).
+constexpr float kProjFloorV = 0.002f;
+
+// ⚠️ THE PROJECTION'S OWN RATIO CAP, NOT kMaxDecayRatio. 0.70 exists because the
+// formula's remaining travel d2*k/(1-k) runs to infinity as k -> 1. The 12-hour sum
+// cannot: at k = 1 it is n*d2, a straight line continued (n = 16.75 window widths
+// from the 2 h horizon, 1.15 from the 10 h one). With the board's time-weighted
+// windows, 733a's real rests run k = 0.74-0.88 from 4 h on - every one of them
+// refused at 0.70, and every one a curve still slowing down. What is refused is a
+// curve SPEEDING UP: steps more than 2 % larger than the last (2 %, not 0, so a
+// linear drain measured in float - k = 1.0000x - is still a line; at k = 1.02 the
+// 2 h horizon's travel is 19 % more than the line's, the 10 h one's 1 %).
+// The CDR fit at 65 minutes keeps 0.70; do not loosen that one.
+constexpr float kMaxProjRatio = 1.02f;
+
 enum class Method : uint8_t {
   None        = 0,   // not rested long enough to say anything
   Extrapolated = 1,  // the three-window fit, 65 min and up
@@ -91,6 +158,13 @@ enum class Method : uint8_t {
    * only when the steps are non-accelerating (see evaluate).
    */
   SettledTerminal = 3,
+  /**
+   * 0.40.0: the three-window model of a LONGER horizon (2-10 h, `horizon` 1-5)
+   * projected to the 12-hour reading - see kHorizonEndMs. A prediction, so it
+   * anchors exactly as a 65-minute result does (soc::AnchorKind::Rested65: only
+   * an unanchored counter); only TrueRested is a measurement.
+   */
+  Projected12h = 4,
 };
 
 struct Result {
@@ -100,6 +174,10 @@ struct Result {
   /** Kept alongside the truth once both exist, so the error is measurable. */
   float   extrapolated = NAN;
   uint32_t restedMs = 0;
+  /** Which kHorizonEndMs the windows above are: 0 the CDR's 65 minutes. */
+  uint8_t horizon = 0;
+  /** Projected12h only: +/- volts, see kProjFloorV. NaN otherwise. */
+  float   uncertainty = NAN;
 };
 
 /**
@@ -113,12 +191,13 @@ class Windows {
   void reset() { *this = Windows{}; }
 
   /**
-   * ⚠️ LATCHED ONCE THE THIRD WINDOW CLOSES (W2-009, 2026-10-01). millis()
+   * ⚠️ LATCHED ONCE THE LAST HORIZON'S THIRD WINDOW CLOSES (W2-009, 2026-10-01;
+   * at 65 minutes until 0.40.0, at 10 hours since). millis()
    * wraps at 49.7 days and restedMs wraps with it, so on a bench or a
    * float-maintained battery the windows started a second lap and the mixed
    * means (one lap falling after a charge, one flat at the true rest) made a
    * fit that passed the guard and replaced a MEASURED 12-hour reading. After
-   * kW2EndMs nothing is added to the windows and the rest clock never goes
+   * that nothing is added to the windows and the rest clock never goes
    * back, so a TrueRested result cannot regress within one rest. last_ still
    * tracks the terminal.
    */
@@ -131,11 +210,29 @@ class Windows {
     }
     rested_ms_ = restedMs;
     if (restedMs < kSettleMs) return;
-    if (restedMs < kW0EndMs)      { s0_ += volts; ++n0_; }
-    else if (restedMs < kW1EndMs) { s1_ += volts; ++n1_; }
-    else if (restedMs < kW2EndMs) { s2_ += volts; ++n2_; }
-    else                          { closed_ = true; last_ = volts; }   // past the windows
+    // ⚠️ THROUGH THE DIP FILTER, A BIN AT A TIME (0.40.0, RestDespike.h). A
+    // sample opens a new bin when it is past the current one; the closed bin goes
+    // to the filter, which hands the windows each bin as measured or, inside a dip
+    // that came back, as the straight line across it.
+    const uint32_t t = restedMs - restedMs % despike::kBinMs;
+    if (bin_.n && t != bin_.tMs) closeBin();
+    if (t >= kHorizonEndMs[kHorizons - 1]) {
+      // Past the last horizon: nothing more can return to say a held bin was a
+      // dip, so it is kept as measured, and the windows latch.
+      if (despike_) filter_.flush(Sink{this});
+      closed_ = true;
+      last_ = volts;
+      return;
+    }
+    if (!bin_.n) bin_.tMs = t;
+    bin_.sum += volts;
+    ++bin_.n;
   }
+
+  /** Test hook: false feeds the windows the raw bins, as before 0.40.0. */
+  void setDespike(bool on) { despike_ = on; }
+  uint32_t despikedBins() const { return filter_.removedBins(); }
+  uint32_t despikedSamples() const { return filter_.removedSamples(); }
 
   /**
    * ⚠️ THE THIRD WINDOW MUST HAVE ENDED, NOT MERELY BE WELL POPULATED. A
@@ -145,10 +242,51 @@ class Windows {
    * clock decides, and the sample counts only reject windows the board slept
    * through.
    */
-  bool windowsComplete() const {
-    return rested_ms_ >= kW2EndMs
-        && n0_ >= kMinSamplesPerWindow && n1_ >= kMinSamplesPerWindow
-        && n2_ >= kMinSamplesPerWindow;
+  bool windowsComplete() const { return horizonComplete(0); }
+
+  /**
+   * ⚠️ "ENDED" ALSO MEANS THE FILTER HAS LET GO OF IT (0.40.0). The bin being
+   * filled, or one held as a possible dip, has not reached the windows; until it
+   * does, the last window is short, exactly as above. A bin is held at most
+   * kMaxRunBins bins after it closes.
+   */
+  bool horizonComplete(uint8_t h) const {
+    return h < kHorizons && rested_ms_ >= kHorizonEndMs[h] && heldFromMs() >= kHorizonEndMs[h]
+        && n_[h][0] >= kMinSamplesPerWindow && n_[h][1] >= kMinSamplesPerWindow
+        && n_[h][2] >= kMinSamplesPerWindow;
+  }
+
+  /** Despiked, unless the filter replaced too much of it (despike::kMaxReplacedPct). */
+  float windowMean(uint8_t h, uint8_t w) const {
+    if (h >= kHorizons || w >= 3 || !n_[h][w]) return NAN;
+    const bool tooMuch = (uint64_t)rep_[h][w] * 100u > (uint64_t)n_[h][w] * despike::kMaxReplacedPct;
+    return (float)((tooMuch ? raw_[h][w] : s_[h][w]) / n_[h][w]);
+  }
+
+  /**
+   * Horizon h (1..kHorizons-1) projected to the 12-hour reading. False when it
+   * is not a curve the model can carry forward: not monotonic, a flat first step
+   * under a moving second, steps growing (k above kMaxProjRatio), or a result
+   * outside the plausible band.
+   */
+  bool project(uint8_t h, float* volts, float* uncertainty) const {
+    if (h == 0 || !horizonComplete(h)) return false;
+    const float v0 = windowMean(h, 0), v1 = windowMean(h, 1), v2 = windowMean(h, 2);
+    const float d1 = v1 - v0, d2 = v2 - v1;
+    float travel = 0.0f;
+    if (d2 != 0.0f) {
+      if (d1 == 0.0f || (d1 > 0.0f) != (d2 > 0.0f)) return false;
+      const float k = d2 / d1;
+      if (!(k <= kMaxProjRatio)) return false;
+      const float end = (float)kHorizonEndMs[h];
+      const float n = ((float)kTrueRestMs - end * 11.0f / 13.0f) / (end * 4.0f / 13.0f);
+      travel = (fabsf(k - 1.0f) < 0.001f) ? d2 * n : d2 * k * (1.0f - powPos(k, n)) / (1.0f - k);
+    }
+    const float p = v2 + travel;
+    if (!est::ocvFormulaInBand(p)) return false;
+    *volts = p;
+    *uncertainty = fabsf(travel) + kProjFloorV;
+    return true;
   }
 
   /**
@@ -191,9 +329,9 @@ class Windows {
     Result r;
     bool settled = false;           // which branch filled r.extrapolated
     r.restedMs = rested_ms_;
-    r.v0 = n0_ ? (float)(s0_ / n0_) : NAN;
-    r.v1 = n1_ ? (float)(s1_ / n1_) : NAN;
-    r.v2 = n2_ ? (float)(s2_ / n2_) : NAN;
+    r.v0 = windowMean(0, 0);
+    r.v1 = windowMean(0, 1);
+    r.v2 = windowMean(0, 2);
 
     if (windowsComplete()) {
       // ⚠️ THE BAND IS APPLIED TO THE RAW FORMULA (B3.6; found by B2.4). e is
@@ -260,6 +398,23 @@ class Windows {
       r.volts  = liveVolts;
       return r;                     // extrapolated stays set if it was computed
     }
+    // ⚠️ THE LONGEST HORIZON THAT PROJECTS WINS, and it replaces the 65-minute
+    // result: more of the curve, less left to model. TrueRested above still
+    // carries the 65-minute fit, so the CDR's own claim stays checkable against
+    // the 12-hour truth. Horizons only complete in order and never reopen, so
+    // the horizon published never goes back within a rest.
+    for (uint8_t h = kHorizons - 1; h >= 1; --h) {
+      float p, u;
+      if (!project(h, &p, &u)) continue;
+      r.method = Method::Projected12h;
+      r.volts = r.extrapolated = p;
+      r.uncertainty = u;
+      r.horizon = h;
+      r.v0 = windowMean(h, 0);
+      r.v1 = windowMean(h, 1);
+      r.v2 = windowMean(h, 2);
+      return r;
+    }
     if (isfinite(r.extrapolated)) {
       r.method = settled ? Method::SettledTerminal : Method::Extrapolated;
       r.volts  = r.extrapolated;
@@ -267,13 +422,74 @@ class Windows {
     return r;
   }
 
-  uint32_t samples0() const { return n0_; }
-  uint32_t samples1() const { return n1_; }
-  uint32_t samples2() const { return n2_; }
+  /** Samples in horizon h's window w, and how many of them the dip filter replaced. */
+  uint32_t samples(uint8_t h, uint8_t w) const { return (h < kHorizons && w < 3) ? n_[h][w] : 0; }
+  uint32_t replaced(uint8_t h, uint8_t w) const { return (h < kHorizons && w < 3) ? rep_[h][w] : 0; }
+  /**
+   * k^n for 0 < k <= kMaxProjRatio and 0 <= n < 32: the whole part by
+   * multiplication, the fraction a bit at a time by repeated square roots, to
+   * 1/256 of a window. ⚠️ NOT powf: libm's powf is 1.7 KB of flash on a 4 MB
+   * build with none to spare, and nothing else on the board calls it.
+   */
+  static float powPos(float k, float n) {
+    float r = 1.0f;
+    const uint32_t whole = (uint32_t)n;
+    for (uint32_t i = 0; i < whole; ++i) r *= k;
+    float f = n - (float)whole, s = k;
+    for (uint8_t b = 0; b < 8; ++b) {
+      s = sqrtf(s);
+      f *= 2.0f;
+      if (f >= 1.0f) { r *= s; f -= 1.0f; }
+    }
+    return r;
+  }
+
+  uint32_t samples0() const { return n_[0][0]; }
+  uint32_t samples1() const { return n_[0][1]; }
+  uint32_t samples2() const { return n_[0][2]; }
 
  private:
-  double   s0_ = 0, s1_ = 0, s2_ = 0;
-  uint32_t n0_ = 0, n1_ = 0, n2_ = 0;
+  void closeBin() {
+    const despike::Bin b = bin_;
+    bin_ = despike::Bin{};
+    if (despike_) filter_.push(b, Sink{this});
+    else          take(b, b.sum);
+  }
+
+  // Into every horizon whose windows hold this bin.
+  void take(const despike::Bin& b, double measured) {
+    for (uint8_t h = 0; h < kHorizons; ++h) {
+      const uint32_t settle = horizonSettleMs(kHorizonEndMs[h]);
+      if (b.tMs < settle || b.tMs >= kHorizonEndMs[h]) continue;
+      const uint32_t w = (b.tMs - settle) / horizonWidthMs(kHorizonEndMs[h]);
+      if (w > 2) continue;
+      s_[h][w] += b.sum;
+      raw_[h][w] += measured;
+      n_[h][w] += b.n;
+      if (b.sum != measured) rep_[h][w] += b.n;
+    }
+  }
+
+  // The earliest rest time the windows do not hold yet: the open bin, or a bin
+  // the filter is holding as a possible dip.
+  uint32_t heldFromMs() const {
+    const uint32_t open = bin_.n ? bin_.tMs : UINT32_MAX;
+    const uint32_t held = filter_.oldestHeldMs();
+    return open < held ? open : held;
+  }
+
+  struct Sink {
+    Windows* w;
+    void operator()(const despike::Bin& b, double measured) const { w->take(b, measured); }
+  };
+
+  double   s_[kHorizons][3] = {};     // despiked
+  double   raw_[kHorizons][3] = {};   // as measured
+  uint32_t n_[kHorizons][3] = {};
+  uint32_t rep_[kHorizons][3] = {};   // samples in replaced bins
+  despike::Bin    bin_;           // the bin being filled
+  despike::Filter filter_;
+  bool     despike_ = true;
   uint32_t rested_ms_ = 0;
   float    last_ = NAN;
   bool     closed_ = false;        // the third window has ended; see add()

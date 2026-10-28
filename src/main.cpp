@@ -214,6 +214,9 @@ static bool            g_trip_open = false;
 static float           g_last_rest_temp = NAN;
 static ocvw::Windows   g_ocv;
 static ocvw::Method    g_last_ocv_method = ocvw::Method::None;
+// 0.40.0: the 12-hour projection is ONE method at five horizons (2-10 h), so a
+// later horizon is a new reading although the method has not changed.
+static uint8_t         g_last_ocv_horizon = 0;
 // 0.34.0 (B2.6): the reading now in RawState lastOcv* did not re-anchor the
 // counter (est::ocvAnchorDecision refused it). Published as kRawOcvUnanchored
 // until the next reading replaces it. A clear bit means something only beside
@@ -425,6 +428,7 @@ static const char* ocvMethodName(ocvw::Method m) {
     case ocvw::Method::TrueRested:      return "12h rest";
     case ocvw::Method::Extrapolated:    return "extrapolation";
     case ocvw::Method::SettledTerminal: return "settled window-2 mean";
+    case ocvw::Method::Projected12h:    return "12h projection";
     default:                            return "none";
   }
 }
@@ -1117,7 +1121,7 @@ static void pollEstimators() {
       // is considered once, and g_last_ocv_method is set whatever the
       // decision, so a refused reading is not retried every pass on the same
       // number.
-      if (ocv.method != g_last_ocv_method) {
+      if (ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon) {
         // ⚠️ WHICH READINGS MAY MOVE THE COUNT (0.34.0, B2.6; src/OcvAnchor.h).
         // Every reading is published below. It anchors only with a measured
         // temperature, and a 65-minute result anchors only a counter that has no
@@ -1133,6 +1137,7 @@ static void pollEstimators() {
         }
         g_ocv_unanchored = !d.anchor;
         g_last_ocv_method = ocv.method;
+        g_last_ocv_horizon = ocv.horizon;
         g_last_rest_temp = g_temp_c;
 
         live::RawState& rs = live::raw();
@@ -1176,11 +1181,17 @@ static void pollEstimators() {
         LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
             ocvMethodName(ocv.method), "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ") -",
             est::anchorReasonName(d.reason));
+        // 0.40.0: which horizon, how sure, and how many 10 s bins the dip filter
+        // replaced this rest (RestDespike.h).
+        if (ocv.method == ocvw::Method::Projected12h)
+          LOG("OCV: projected from", ocvw::kHorizonEndMs[ocv.horizon] / 60000u, "min, +/-",
+              ocv.uncertainty * 1000.0f, "mV; dips removed", g_ocv.despikedBins());
       }
     }
   } else {
     g_resting_since_ms = 0;
     g_last_ocv_method = ocvw::Method::None;
+    g_last_ocv_horizon = 0;
     g_ocv.reset();
     // WARNING: DO NOT END THE REST CAPTURE HERE. Sixty-five lines below,
     // Charging / RunningNotCharging / KeyOn all call Store.setDriveCapture(true),

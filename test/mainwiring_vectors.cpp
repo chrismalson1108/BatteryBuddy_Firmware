@@ -750,6 +750,14 @@ int main() {
             !anchorBranch.empty() && has(anchorBranch, "g_soc.setSoc(") && !has(anchorBranch, "g_last_ocv_method"));
       boolv("exactly one `g_last_ocv_method = ocv.method;` in main.cpp",
             count(mainCpp, "g_last_ocv_method = ocv.method;") == 1);
+      // 0.40.0: the 12-hour projection is one method at five horizons, so a new
+      // horizon must count as a new reading - and be latched beside the method.
+      boolv("0.40.0: a new horizon is a new reading (the method-change test also compares ocv.horizon)",
+            has(mainCpp, "if (ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon) {"));
+      boolv("...latched right after the method, whatever the decision",
+            has(ocvBlock, "g_last_ocv_method = ocv.method;\n        g_last_ocv_horizon = ocv.horizon;"));
+      boolv("...and cleared with the method when the rest ends",
+            has(mainCpp, "g_last_ocv_method = ocvw::Method::None;\n    g_last_ocv_horizon = 0;"));
     }
     // B2.6 review: bit 5 and byte 1 go out in the SAME seqlock section as
     // lastOcv*, so a BLE copy never pairs this reading with the last one's bit.
