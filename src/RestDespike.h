@@ -105,8 +105,10 @@ class Filter {
     if (!b.n || !isfinite(b.mean())) return;
     // Time that does not move forward has no trend to compare with: keep it and
     // start again (only a wrapped clock can do this, and the windows latch first).
-    const uint32_t newest = np_ ? pend_[np_ - 1].tMs : ring_[(head_ + nt_ - 1) % kTrendBins].tMs;
-    if (nt_ && b.tMs <= newest) { flush(out); nt_ = 0; }
+    if (nt_) {
+      const uint32_t newest = np_ ? pend_[np_ - 1].tMs : ring_[(head_ + nt_ - 1) % kTrendBins].tMs;
+      if (b.tMs <= newest) { flush(out); nt_ = 0; }
+    }
     if (nt_ == 0) { accept(b, out); return; }
     const float p = predict(b.tMs);
     const bool off = fabsf(b.mean() - p) > kDipFrac * fabsf(p);
