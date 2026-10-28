@@ -26,7 +26,7 @@
 - **Where it lives:** **cloud-first.**
   - Derived from the `crank_events` rows the app already syncs, computed in the app,
     optionally materialised in Supabase.
-  - **Not firmware NVS for now:** the 4 MB build is 52 B under its flash ceiling, and
+  - **Not firmware NVS for now:** the 4 MB build was 52 B under its 90 % flash ceiling at 0.39.0, but open PRs #42 (+508 B over) and #43 (+3,220 B over) each exceed it alone, and both together would be ~3,780 B over; and
     the table is only worth having after months of data.
 - **The data problem is the headline, and it is honest bad news:**
   - The fleet's best-populated board (733a) has **105 cranks, 103 with a
@@ -243,7 +243,7 @@ w_i = 0.5 ^ (age_days_i / H)      H = 60 days (half-life)
 |---|---|---|---|
 | **App-computed from synced `crank_events`** (the app already holds every crank locally and in Supabase) | no firmware flash; one TypeScript implementation; the app already has the gates (`crankAdmission.ts`), qualifier and alert pipeline | prediction available only in the app | **Phase 1** |
 | Supabase materialised table (`crank_conditions`), refreshed by the app's sync or an edge function | the same table across a user's phones and shared vehicles; input to server-side push (doc 03 stage 2) | a live migration (Chris); per-row provenance gaps (W1-012) | **Phase 2**, alongside push |
-| Firmware NVS | the board could light a "start risk" LED with no phone | 20 bins x 2 sources x ~32 B ~ 1.3 KB NVS, fine, but **the 4 MB image is 52 B under its ceiling**; and the decision logic would be duplicated in C++ and TS (another contract to keep in sync) | **Not now.** Revisit only for wifi16, after phase 1 is validated |
+| Firmware NVS | the board could light a "start risk" LED with no phone | 20 bins x 2 sources x ~32 B ~ 1.3 KB NVS, fine, but **the 4 MB image was 52 B under its 90 % ceiling at 0.39.0, and is over it if either open PR merges: #42 alone 508 B over, #43 alone 3,220 B over, both ~3,780 B over**; and the decision logic would be duplicated in C++ and TS (another contract to keep in sync) | **Not now.** Revisit only for wifi16, after phase 1 is validated |
 
 ### Cloud inputs that already exist
 
