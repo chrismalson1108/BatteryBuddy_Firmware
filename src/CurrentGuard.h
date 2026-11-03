@@ -51,9 +51,8 @@ namespace iguard {
  * would accept more implausible charge, the loosening direction. The app's CURRENT_GUARD.noiseA is the
  * same 5.0.
  *
- * kBlankConversions 8. The plan's figure for the ADS131M02's sinc3 settling after a start or a reset is
- * 3-4 conversion periods; 8 is twice that. ⚠️ NOT YET CHECKED AGAINST THE DATASHEET (SBASAE7): confirm the
- * settling time there before merge. A longer datasheet figure raises this; nothing may lower it.
+ * kBlankConversions 8. The ADS131M02's settling after a start or a reset is 1624 tCLKIN at OSR 512 (SBAS853A
+ * Table 8-3): 203 us at 8 MHz, under 2 conversions. 8 is 1.02 ms, four times that. Nothing may lower it.
  */
 constexpr float   kRailFrac         = 0.95f;
 constexpr float   kRFloorOhm        = 0.001f;
@@ -146,8 +145,8 @@ struct Accumulator {
   double   acceptedAs = 0.0, acceptedS = 0.0;
   double   refusedAs = 0.0, refusedS = 0.0;     // every refused conversion, blanked included
   double   blankedAs = 0.0, blankedS = 0.0;     // the start/re-init blanking: the part of refused* the flag skips
-  // Lifetime conversions per verdict since boot, for the console only. ⚠️ EACH WRAPS AT 2^32: at 3,906
-  // conversions/s the Accept count wraps after ~12.7 days of uptime. Nothing but `soc` reads them.
+  // Lifetime conversions per verdict since boot, for the console only. ⚠️ EACH WRAPS AT 2^32: at 7,812
+  // conversions/s the Accept count wraps after ~6.4 days of uptime. Nothing but `soc` reads them.
   uint32_t counts[(int)IVerdict::Count] = {0, 0, 0, 0, 0};
 
   /** Re-arm the blanking. `flagged`: false after a start or an ADC re-init (the filter settling, kept out

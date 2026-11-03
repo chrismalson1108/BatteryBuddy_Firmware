@@ -55,8 +55,10 @@ int main() {
   boolv("loop stalled (50 passes in 120 s): refuse", confirmCriteria(120000, 1000000, true, 50), false);
   boolv("999 loop passes: refuse", confirmCriteria(90000, 1000000, true, 999), false);
   boolv("1000 loop passes: confirm", confirmCriteria(90000, 1000000, true, 1000), true);
-  boolv("exactly 90*3000 conversions is not MORE than 90*3000", confirmCriteria(90000, 270000, true, 2000), false);
-  boolv("270001 conversions: confirm", confirmCriteria(90000, 270001, true, 2000), true);
+  boolv("exactly 90*6000 conversions is not MORE than 90*6000", confirmCriteria(90000, 540000, true, 2000), false);
+  boolv("540001 conversions: confirm", confirmCriteria(90000, 540001, true, 2000), true);
+  // 0.40.0: 3906 SPS, the old rate, is a sampler at half speed on OSR 512. It must not confirm.
+  boolv("90 s at the old 3906 SPS: refuse", confirmCriteria(90000, 351540, true, 2000), false);
   // The fixed point of the old behaviour: end of setup(), loop never ran.
   boolv("end of setup() (2 s, 0 loop passes) never confirms", confirmCriteria(2000, 7800, true, 0), false);
   boolv("confirmDue(5000)", confirmDue(5000), false);

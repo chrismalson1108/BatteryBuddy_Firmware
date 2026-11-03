@@ -110,7 +110,7 @@ int main() {
     {"crank.kKeyOnS",              120,       "higher",     crank::kKeyOnS,             ""},
     {"crank.kPersistLagS",         720,       "lower",      crank::kPersistLagS,        ""},
     {"crank.kEngineEvidenceAmps",  5.0,       "higher",     crank::kEngineEvidenceAmps, ""},
-    {"crank.kCaptureRev",          4,         "any-change", kCaptureRev,                ""},
+    {"crank.kCaptureRev",          5,         "any-change", kCaptureRev,                ""},
     {"clockmath.kEpochMin",        1577836800, "lower",     clockmath::kEpochMin,       ""},
     {"clockmath.kEpochMax",        4102444800, "higher",    clockmath::kEpochMax,       ""},
     {"ocvsnap.kMinVolts",          6.0,       "lower",      ocvsnap::kMinVolts,         ""},

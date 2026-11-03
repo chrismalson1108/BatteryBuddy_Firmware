@@ -60,8 +60,8 @@ volatile uint32_t g_samples = 0, g_dropped = 0;
 // record and no second full-rate buffer behind it: each bucket keeps the
 // LOWEST voltage it saw and the current from that same conversion. A mean
 // would average the trough away, and the trough is the entire point of the
-// record. At kBucketSampInit a bucket is ONE conversion, so for the first
-// 2.097 s (8192 x 256 us) nothing is decimated at all.
+// record. At kBucketSampInit a bucket is TWO conversions (see CrankRecord.h for
+// why), so the first 2.097 s (8192 x 256 us) is held at that width.
 // ⚠️ THE WIDTH IS NOT A CONSTANT. It starts at kBucketSampInit and DOUBLES each
 // time the 8192 points fill (compressWave), so the stored resolution is the
 // finest the event's own length allows instead of one width chosen for the
@@ -138,7 +138,7 @@ volatile float g_v_rest = NAN;
 // the fast one the wrong way: no gap. Two floats and no thresholds that depend
 // on the make of car.
 volatile float g_v_fast = NAN;
-constexpr float kFastAlpha = 0.0032f;   // ~80 ms at 3906 SPS
+constexpr float kFastAlpha = 0.0016f;   // ~80 ms at 7812 SPS (128 us / 80 ms)
 
 // Deepest (rest - v) seen, triggered or not, plus the voltage at that moment.
 // ⚠️ A crank that does not fire the trigger used to leave NO TRACE AT ALL: the
@@ -516,7 +516,7 @@ static void samplerTask(void *) {
     // returns false - restarts the guard's blanking: the conversions after a
     // reinit are the filter settling, not current (CurrentGuard.h). Only a
     // CRC failure's blanking counts toward CURRENT_REFUSED: the plan blanks
-    // after a start or a re-init, and each CRC blanking is a ~2.3 ms hole.
+    // after a start or a re-init, and each CRC blanking is a ~1.2 ms hole.
     if (!AdcSense.sampleNoWait()) { ++g_dropped; g_guard.restartBlanking(AdcSense.lastFailWasCrc()); continue; }
     crash::samplerPhase(crash::SP_Accumulate);
     if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(false); }
@@ -575,7 +575,9 @@ static void samplerTask(void *) {
     if (isnan(g_v_fast)) g_v_fast = v;
     else g_v_fast += (v - g_v_fast) * kFastAlpha;
     if (isnan(g_v_rest)) { g_v_rest = v; g_rest_quiet_since_ms = millis(); }
-    else if (!g_in_crank) g_v_rest += (v - g_v_rest) * 0.000085f;
+    // ~3 s at 7812 SPS. One float ulp at 12 V stops it within ~11 mV of the input
+    // (5.6 mV at the old rate); the record's v_rest is restFromPreWindow, not this.
+    else if (!g_in_crank) g_v_rest += (v - g_v_rest) * 0.0000425f;
 
     // ---- bucket accumulation, whether or not a crank is running -------------
     // ⚠️ THIS USED TO LIVE INSIDE THE in-crank BRANCH, which is why the record
@@ -583,7 +585,7 @@ static void samplerTask(void *) {
     // construction. Running it always costs one comparison per sample and keeps
     // kPreBuckets of history ready for the next crank.
     if (isnan(g_bucket_vmin) || v < g_bucket_vmin) { g_bucket_vmin = v; g_bucket_i = a; }
-    // Counted, not timed - see kBucketSampInit. A conversion is 256 us, so this
+    // Counted, not timed - see kBucketSampInit. A conversion is 128 us, so this
     // closes on an exact boundary instead of the first sample past one.
     if (++g_bucket_fill >= g_bucket_samp) {
       g_bucket_fill = 0;
@@ -696,7 +698,7 @@ static void samplerTask(void *) {
         }
       }
     } else {
-      // Each extreme stamps the time it was set. Taken here, at 3906 SPS, not
+      // Each extreme stamps the time it was set. Taken here, at 7812 SPS, not
       // read back off the stored waveform buckets - see CrankMeta.
       const uint32_t since_ms = (now_us - g_crank_start_us) / 1000u;
       g_crank_len_ms = since_ms;
@@ -728,7 +730,7 @@ static void samplerTask(void *) {
           v > (g_v_rest - kRecoverBandV))
         g_live.t_recover_ms = (int32_t)since_ms;
 
-      // Saturate: a uint16_t wraps after 16.8 s at 3906 SPS, and a 20-second
+      // Saturate: a uint16_t wraps after 8.4 s at 7812 SPS, and a 20-second
       // no-start would report a few hundred samples - which reads as a trivial
       // event rather than the worst one the battery has had.
       if (g_live.sample_count < 65535) ++g_live.sample_count;
@@ -854,7 +856,7 @@ bool SamplerClass::begin() {
 
   resetWindow();
   start();
-  LOG.field("sampler", "running at ~3906 SPS on core 1, DRDY interrupt on GPIO",
+  LOG.field("sampler", "running at ~7812 SPS on core 1, DRDY interrupt on GPIO",
             AdcSense.drdyPin());
   return true;
 }
@@ -1145,7 +1147,7 @@ void printCrankPhases(const CrankMeta *c) {
     LOG("  timing    not recorded - this record predates the summary fields");
   }
 
-  snprintf(b, sizeof(b), "  total     %lu ms recorded, %u raw samples at 3906 SPS",
+  snprintf(b, sizeof(b), "  total     %lu ms recorded, %u raw samples",
            (unsigned long)c->duration_ms, c->sample_count);
   LOG(b);
 

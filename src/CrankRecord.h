@@ -22,15 +22,14 @@
 // in each bucket so the dip survives decimation - a mean would average the
 // trough away, which is the one feature the whole record is about.
 // ⚠️ 256 UNTIL 2026-09-24, AND IT WAS THE ONLY THING LIMITING CRANK RESOLUTION.
-// Not the ADC: at 3906 SPS a 16 ms inrush edge is ~62 conversions, and the
-// sample rate has never been the constraint. Not the app either - its
+// Not the ADC: at 3906 SPS a 16 ms inrush edge was ~62 conversions, and the
+// sample rate was not the constraint on the stored trace. Not the app either - its
 // decodeWaveform is `bytes.length / 4` and WAVEFORM_POINTS is referenced
 // nowhere outside the simulator, so nothing on the wire cared. It was this
 // constant and the RAM behind it.
 //
-// At 8192 points of one conversion each (kBucketSampInit) the buffer spans
-// 8192 x 256 us = 2.097 s before the width has to double, so every crank
-// shorter than that is stored with every conversion the ADC produced.
+// At 8192 points of 256 us each (kBucketSampInit x kAdcPeriodUs) the buffer
+// spans 8192 x 256 us = 2.097 s before the width has to double.
 // ⚠️ WHAT IT COSTS, RECOMPUTED FOR 8192 - this paragraph was written at 1024
 // points and kept quoting 4192 B and a 32.8 KB RAM ring long after both were
 // false. A record is 96 + 8192 x 4 = 32,864 B (the static_assert below holds
@@ -72,17 +71,43 @@ constexpr uint8_t kCrankCapacity = 8;
 // start of a fall the detector has not noticed yet. 3.9 KB of RAM.
 constexpr uint16_t kPreBuckets   = 977;
 
-// ⚠️ BUCKETS ARE COUNTED IN CONVERSIONS, NOT MICROSECONDS. The ADC period is
-// exactly 256 us (8 MHz / 2 / OSR 1024 = 3906.25 SPS), so a bucket of N
-// conversions is exactly N x 256 us and the stored time axis has no rounding in
-// it at all. A microsecond target could only ever be met by overshooting to the
-// next conversion, which is how every timestamp came out 2.4% short.
-constexpr uint32_t kAdcPeriodUs    = 256;
-// ⚠️ ONE CONVERSION PER STORED POINT: THE RECORD IS THE RAW DATA. With 8192
-// points that is 2.097 s captured with NO decimation at all - every sample the
-// ADC produced, which is the natural stopping point. Going finer is impossible
-// and going wider only buys duration, which compression already handles.
-constexpr uint16_t kBucketSampInit = 1;    // 1 x 256 us, unfiltered
+// ⚠️ THE ADC'S RATE IS WRITTEN, NOT INHERITED (0.40.0). AdcSense::configure()
+// writes kAdcClockReg to the part's CLOCK register (it was left at the reset
+// default, OSR 1024) and refuses to come online if it does not read back: the
+// time axis below is computed from these numbers, never measured, so a part
+// left at another OSR would stretch every trace by the ratio.
+//
+// ⚠️ WHY OSR 512 AND NOT 256. A frame is 96 SCLKs at kSpiHz 2 MHz = 48 us of
+// clock alone, polled byte by byte on core 1 - and the ISR, the wake, the CRC
+// and the float and soft-double arithmetic of a pass come on top of that. At
+// OSR 256's 64 us all of it has at most 16 us, with nothing left for loopTask
+// (priority 1, same core, 10 s watchdog). 128 us is the finest step with
+// headroom; NEVER MEASURED ON A BOARD. Sampler.cpp's kFastAlpha and rest alpha
+// are time constants per conversion and move with this.
+constexpr uint32_t kAdcOsr          = 512;
+constexpr uint16_t kAdcClockReg     = 0x030A;   // CH1_EN | CH0_EN | OSR 010b | PWR high-resolution
+constexpr uint32_t kAdcPeriodUs     = 128;      // 8 MHz / 2 / 512 = 7812.5 SPS, exactly 128 us
+constexpr uint16_t kAdcSampleRateHz = 7812;     // DeviceInfo.sampleRateHz, a whole u16
+// ⚠️ BUCKETS ARE COUNTED IN CONVERSIONS, NOT MICROSECONDS, so a bucket of N
+// conversions is exactly N x kAdcPeriodUs and the stored time axis has no
+// rounding in it at all. A microsecond target could only ever be met by
+// overshooting to the next conversion, which is how every timestamp came out
+// 2.4% short.
+// ⚠️ TWO CONVERSIONS PER STORED POINT, HOLDING THE STORED WIDTH AT 256 us. One
+// per point would make the 977-point pre-ring 125 ms instead of 250, and it
+// cannot simply grow: pre_points caps at 1020 on the wire (BleWire.h byte 41).
+// v_rest comes from the EARLIEST quarter of that history, and on the four real
+// starts in test/fixtures a 125 ms history reads 43-69 mV lower (the fuel pump
+// and ECU are already awake), 0.9-1.4 % off r_int. It would buy no
+// stored resolution on any crank seen so far: all 90 started cranks in
+// crank_events ran 993 ms or longer, past the 8192 x 128 us = 1.049 s buffer once
+// the history is counted, so the first compression lands them back on 256 us
+// anyway. v_min, i_at_vmin, i_peak and the t_ times are what gain: past the
+// trigger they are judged on every conversion, and a bucket keeps its lowest
+// voltage and that conversion's current, so the trough still survives before it.
+constexpr uint16_t kBucketSampInit = 2;    // 2 x 128 us = 256 us
+static_assert((uint32_t)kBucketSampInit * kAdcPeriodUs == 256,
+              "kPreBuckets, the wire's byte 40-41 units and the rest window all assume a 256 us point");
 
 // One decimated waveform point (WaveformPoint, RestWindow.h) is 4 bytes,
 // matching SIZE.WAVEFORM_SAMPLE. CrankMeta is the source of the CrankEvent the
@@ -248,14 +273,15 @@ constexpr uint8_t  kCflagLostLog2Shift   = 12;    // bits 12-15
 constexpr uint16_t kCflagLostLog2Mask    = 0xF000;
 /**
  * The capture revision this firmware stamps (plan 4.3): 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33,
- * 4 from 0.34.0 (the crank temperature is the cached median, TEM-3).
+ * 4 from 0.34.0 (the crank temperature is the cached median, TEM-3), 5 from 0.40.0 (OSR 512: a wider digital
+ * filter passband under v_min, i_at_vmin and i_peak, and min-of-two buckets).
  *
  * ⚠️ BUMP IT ON ANY CHANGE TO WHAT A RECORD MEASURES: the trigger, the buckets, how v_rest / v_min /
  * i_at_vmin are chosen, the r_int arithmetic, or the crank temperature source. The app splits resistance
  * trends at every revision boundary (APP_R_SEGMENT, the board's r_int one segment per revision); a change
  * shipped under the old number pools two different measurements as one. CLAUDE.md carries the same rule.
  */
-constexpr uint8_t  kCaptureRev           = 4;
+constexpr uint8_t  kCaptureRev           = 5;
 
 /** LOST_LOG2 (bits 12-15): 0 if no conversion was lost, else min(15, 1 + floor(log2 lost)). */
 inline uint8_t lostLog2(uint32_t lost) {
@@ -421,7 +447,7 @@ struct EngineClock {
  * LOSS: the task is woken by a notification, and a conversion read late makes
  * one gap long and the next short with nothing missed. That ceiling is the
  * shared contract's (dt <= 2 x period -> 0), and its cost is stated rather than
- * hidden: a SINGLE missed conversion lands at about 512 us and is counted only
+ * hidden: a SINGLE missed conversion lands at about 256 us and is counted only
  * when it lands past it. Anything longer is counted in whole periods.
  */
 inline uint32_t lostConversions(uint32_t dt_us) {

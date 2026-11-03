@@ -13,7 +13,7 @@
 //   packets are binary and CRC-sealed; the app is the decoder.
 //
 // ADC: the Sampler owns the ADS131M02-Q1 and consumes every conversion at
-//   3906 SPS, both channels sampled simultaneously - the whole engineering
+//   7812 SPS, both channels sampled simultaneously - the whole engineering
 //   argument for dV/dI during a crank. AdcSense is the driver and the bring-up
 //   diagnostics; it polls on its own only while the sampler is stopped.
 //
@@ -980,7 +980,7 @@ static void pollEstimators() {
     g_soc.setQuiescent(st == car::State::Resting);
 
     // ⚠️ THE FULL-RATE MEAN OVER THIS PASS, NOT a.amps (audit item 18). a.amps
-    // is one 256 us conversion; the sampler integrated every conversion since
+    // is one 128 us conversion; the sampler integrated every conversion since
     // the last pass into its own accumulator. See soc::intervalAmps.
     //
     // ⚠️ AND ONLY WHAT THE CURRENT GUARD ACCEPTED (0.34.0, B4.7, SOC-2). The
@@ -1344,7 +1344,7 @@ static void pollEstimators() {
 
   if (st != g_last_state) {
     // ⚠️ THE SAMPLE RATE FOLLOWS THE STATE, AND THIS IS THE POWER SAVING. A
-    // parked car does not need 3906 conversions a second; 13 mA sustained is
+    // parked car does not need 7812 conversions a second; 13 mA sustained is
     // 9.4 Ah over a 30-day park. Key-on goes straight back to full rate so the
     // starter is never sampled slowly - a human takes at least half a second
     // between ACC and the starter, which is the margin this relies on.

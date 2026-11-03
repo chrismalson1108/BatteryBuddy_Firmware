@@ -44,12 +44,14 @@ constexpr uint32_t kConfirmLoopPasses = 1000;
 
 /**
  * Conversions per second the sampler must have averaged since boot. The
- * ADS131M02 runs at 3906 SPS; 3000 tolerates dropped frames and the sampler
- * starting a second or two after millis() did.
+ * ADS131M02 runs at 7812 SPS; 6000 tolerates dropped frames and the sampler
+ * starting a second or two after millis() did. ⚠️ IT MOVED WITH THE RATE (0.40.0,
+ * it was 3000 of 3906): OSR 512's CPU budget has never been measured on a board,
+ * and a sampler that cannot keep up must fail this and roll the OTA back.
  */
-constexpr uint32_t kConfirmMinSps = 3000;
+constexpr uint32_t kConfirmMinSps = 6000;
 
-/** 90 * 3000 = 270 000. Must be EXCEEDED, not met. */
+/** 90 * 6000 = 540 000. Must be EXCEEDED, not met. */
 constexpr uint32_t kConfirmMinSamples = (kConfirmUptimeMs / 1000u) * kConfirmMinSps;
 
 /**

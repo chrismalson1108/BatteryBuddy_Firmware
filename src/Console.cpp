@@ -177,7 +177,7 @@ void ConsoleClass::dispatch(char *line) {
   // ⚠️ `adc` MUST PARK THE SAMPLER, LIKE EVERY OTHER DIAGNOSTIC BELOW. A
   // register read is TWO frames - RREG, then a NULL frame that carries the
   // answer (AdcSense.cpp, transact()) - and the part answers in whichever frame
-  // comes next. With the sampler running, its own NULL frames at 3906 Hz land
+  // comes next. With the sampler running, its own NULL frames at 7812 Hz land
   // between the two, take the response, and the console's collection frame
   // reads the following conversion's STATUS word instead. So ID / MODE / CLOCK
   // printed 0x05xx-ish values and said a correctly configured part was
@@ -211,7 +211,7 @@ void ConsoleClass::dispatch(char *line) {
   // Sampler.h states the contract - the sampler owns the ADC while it runs, and
   // the bring-up diagnostics stop() first. selftest and probe did; these two
   // did not. SPI.end() detaches the pins and sets _spi = NULL, while the
-  // sampler keeps driving CS from its DRDY notification at 3906 Hz, so about a
+  // sampler keeps driving CS from its DRDY notification at 7812 Hz, so about a
   // dozen CS releases land inside each hand-clocked frame and abort it at the
   // part. bitBangId then reports id 0x0000 and says "Not a peripheral problem"
   // - the wrong verdict, from the one tool you reach for when the board goes
