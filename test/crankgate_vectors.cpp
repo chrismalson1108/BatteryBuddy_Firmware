@@ -345,6 +345,25 @@ int main() {
   yes("the pre-ring still spans 250 ms (rest window, ms)", kPreBuckets * kBucketSampInit * kAdcPeriodUs >= 250000u, true);
   yes("the pre-ring still fits byte 41's cap of 1020", kPreBuckets <= 1020, true);
 
+  std::printf("\n--- RateWatch: when to ask the part whether it is still at OSR 512 ---\n");
+  {
+    RateWatch w;
+    bool fired = false;
+    for (int k = 0; k < 1000; ++k) fired = w.note(128) || fired;
+    yes("a healthy 128 us never asks", fired, false);
+    for (int k = 0; k < 63; ++k) fired = w.note(256) || fired;
+    yes("63 gaps of 256 us: not yet", fired, false);
+    yes("the 64th asks (a part back at OSR 1024)", w.note(256), true);
+    for (int k = 0; k < 63; ++k) fired = w.note(256) || fired;
+    yes("then a fresh run, not one read per conversion", fired, false);
+    yes("...and asks again", w.note(256), true);
+    for (int k = 0; k < 63; ++k) w.note(256);
+    w.note(128);
+    for (int k = 0; k < 63; ++k) fired = w.note(256) || fired;
+    yes("one on-time gap restarts the run", fired, false);
+    yes("192 us is still on time, 193 is late", RateWatch::kLateUs == 192, true);
+  }
+
   std::printf("\n--- losses in the pre-trigger history the record opens with ---\n");
   // ⚠️ THE LOSS THAT MATTERS IS USUALLY BEFORE THE TRIGGER. On all 15 genuine
   // cranks in crank_events the trough sits at t_vmin -1 to -7 ms, i.e. in the

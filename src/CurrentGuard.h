@@ -52,7 +52,7 @@ namespace iguard {
  * same 5.0.
  *
  * kBlankConversions 8. The ADS131M02's settling after a start or a reset is 1624 tCLKIN at OSR 512 (SBAS853A
- * Table 8-3): 203 us at 8 MHz, under 2 conversions. 8 is 1.02 ms, four times that. Nothing may lower it.
+ * Table 8-3): 203 us at 8 MHz, under 2 conversions. 8 is 1.02 ms, five times that. Nothing may lower it.
  */
 constexpr float   kRailFrac         = 0.95f;
 constexpr float   kRFloorOhm        = 0.001f;

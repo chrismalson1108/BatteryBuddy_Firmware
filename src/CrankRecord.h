@@ -82,12 +82,12 @@ constexpr uint16_t kPreBuckets   = 977;
 // and the float and soft-double arithmetic of a pass come on top of that. At
 // OSR 256's 64 us all of it has at most 16 us, with nothing left for loopTask
 // (priority 1, same core, 10 s watchdog). 128 us is the finest step with
-// headroom; NEVER MEASURED ON A BOARD. Sampler.cpp's kFastAlpha and rest alpha
-// are time constants per conversion and move with this.
-constexpr uint32_t kAdcOsr          = 512;
+// headroom; NEVER MEASURED ON A BOARD. kFastAlpha and kZeroFramesFast derive
+// from the period. The rest EMA steps once per 256 us point (see Sampler.cpp).
 constexpr uint16_t kAdcClockReg     = 0x030A;   // CH1_EN | CH0_EN | OSR 010b | PWR high-resolution
-constexpr uint32_t kAdcPeriodUs     = 128;      // 8 MHz / 2 / 512 = 7812.5 SPS, exactly 128 us
-constexpr uint16_t kAdcSampleRateHz = 7812;     // DeviceInfo.sampleRateHz, a whole u16
+constexpr uint32_t kAdcOsr          = 128u << ((kAdcClockReg >> 2) & 7u);
+constexpr uint32_t kAdcPeriodUs     = kAdcOsr / 4u;   // 8 MHz CLKIN / 2 / 512 = 7812.5 SPS, exactly 128 us
+constexpr uint16_t kAdcSampleRateHz = (uint16_t)(1000000u / kAdcPeriodUs);   // DeviceInfo.sampleRateHz, a whole u16
 // ⚠️ BUCKETS ARE COUNTED IN CONVERSIONS, NOT MICROSECONDS, so a bucket of N
 // conversions is exactly N x kAdcPeriodUs and the stored time axis has no
 // rounding in it at all. A microsecond target could only ever be met by
@@ -455,6 +455,28 @@ inline uint32_t lostConversions(uint32_t dt_us) {
   return dt_us / kAdcPeriodUs - 1u;
 }
 
+/**
+ * ⚠️ THE ADC CAN GO BACK TO OSR 1024 BEHIND THE FIRMWARE'S BACK, AND NOTHING ELSE
+ * WOULD SAY SO. A power-on or pin reset of the part alone restores CLOCK while
+ * the ESP32 runs on. Its frames still pass CRC, so the zero-frame watchdog stays
+ * quiet, and a steady 256 us gap sits exactly on lostConversions' jitter ceiling -
+ * while every time axis reads 2x short. A run of late gaps is what makes it worth
+ * asking the part: this says when to read CLOCK, not that it has changed, so a
+ * sampler merely running behind costs one register read per run.
+ */
+struct RateWatch {
+  static constexpr uint32_t kLateUs = kAdcPeriodUs + kAdcPeriodUs / 2u;
+  static constexpr uint8_t  kRun    = 64;
+  uint8_t run = 0;
+
+  bool note(uint32_t dt_us) {
+    if (dt_us <= kLateUs) { run = 0; return false; }
+    if (++run < kRun) return false;
+    run = 0;
+    return true;
+  }
+};
+
 // The ceiling every running loss count saturates at. Far above the u16 the
 // record stores, so a sum of several saturated terms cannot wrap.
 constexpr uint32_t kLostCountCeiling = 0x00FFFFFFu;
@@ -466,7 +488,7 @@ inline uint32_t addLost(uint32_t sum, uint32_t more) {
  * Lost conversions per pre-trigger bucket, kept in step with Sampler's g_pre.
  *
  * ⚠️ THE TROUGH IS IN THE PRE-TRIGGER HISTORY, SO ITS LOSSES MUST BE TOO. The
- * detector needs about 30 conversions (~8 ms) of v_fast falling before it
+ * detector needs about 60 conversions (~8 ms) of v_fast falling before it
  * fires, and on every genuine crank recorded so far t_vmin is -1 to -7 ms -
  * inside the history seedFromPreRing copies into the front of the record. The
  * first version of SAMPLES_LOST counted only from the trigger on, so a stall

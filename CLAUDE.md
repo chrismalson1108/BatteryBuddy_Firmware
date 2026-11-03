@@ -121,8 +121,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.38.0 `batterybuddy_wifi16` (+940 B over 0.37.0; static RAM 112,920 B, +16) | 2,006,797 B | 63.8 % of 3,145,728 B |
 | 0.39.0 `batterybuddy` (`cal temp`, CalTemp 0x1C, on 0.38.0; +1,972 B over 0.38.0; static RAM 89,404 B, +8; **ONLY 52 B UNDER THE C24 CEILING** - the next 4 MB feature must find bytes first) | 1,415,525 B | 90.0 % |
 | 0.39.0 `batterybuddy_wifi16` (+1,932 B over 0.38.0; static RAM 112,928 B, +8) | 2,008,729 B | 63.8 % of 3,145,728 B |
-| 0.40.0 `batterybuddy` (OSR 512 written to CLOCK and read back at configure(); -100 B over 0.39.0 after trimming console prose; static RAM 89,404 B, unchanged; **152 B under the C24 ceiling**) | 1,415,425 B | 90.0 % |
-| 0.40.0 `batterybuddy_wifi16` (static RAM 112,928 B, unchanged) | 2,008,605 B | 63.9 % of 3,145,728 B |
+| 0.40.0 `batterybuddy` (OSR 512 written to CLOCK and read back, RateWatch, rate-based OTA gate; +20 B over 0.39.0 after trimming console prose; static RAM 89,404 B, unchanged; **ONLY 32 B UNDER THE C24 CEILING**) | 1,415,545 B | 90.0 % |
+| 0.40.0 `batterybuddy_wifi16` (static RAM 112,928 B, unchanged) | 2,008,737 B | 63.9 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -315,14 +315,18 @@ partitions_ota.csv   platformio.ini
 
 Current version: **0.40.0** (2026-11-03, on 0.39.0, NOT FLASHED, NEVER MEASURED ON A BOARD: the ADC runs at OSR
 512 - 7812.5 SPS, 128 us - where it was left at the reset default OSR 1024, 3906.25 SPS, 256 us. configure()
-writes CLOCK = 0x030A (`kAdcClockReg`, CrankRecord.h) on every reset path and stays offline if it does not read
-back. kBucketSampInit is 2, so a stored point is still 256 us, the pre-ring still 977 points = 250 ms, and byte
+and `bitbang` (the two paths that send RESET) write CLOCK = 0x030A (`kAdcClockReg`, CrankRecord.h), 3 tries, and stay offline if
+it does not read back; `RateWatch` reads CLOCK during a run of late gaps and reinits a part that
+reset itself. kBucketSampInit is 2, so a stored point is still 256 us, the pre-ring still 977 points = 250 ms, and byte
 40-41 and the record format do not change; only DeviceInfo.sampleRateHz does (7812). Why not 64 us: 48 us of a
 frame is SCLK alone, kSpiHz is 2 MHz, polled on core 1 - the pass and loopTask share what is left. Why two per
 point: a 125 ms history moved v_rest 43-69 mV on the four real starts in test/fixtures, and all 90 started cranks in crank_events
-were long enough to compress back to 256 us anyway. kFastAlpha 0.0016, rest alpha 0.0000425, kZeroFramesFast 4000 and
-OtaPolicy's kConfirmMinSps 6000 moved with the rate, so a sampler that cannot keep up fails the OTA confirm and
-rolls back. Capture revision 5. The app's "at 3906 SPS" label in crank/[id].tsx is cosmetic and stale.)
+were long enough to compress back to 256 us anyway. kFastAlpha and kZeroFramesFast derive from the period; the rest
+EMA steps once per 256 us point. OtaPolicy's gate is a RATE now, > 6000 SPS over the uptime, so a sampler that
+cannot keep up rolls the OTA back, and a part refusing its CLOCK write does not count as "no ADC". USB-flashed
+boards have no such net. Capture revision 5: ⚠️ THE APP MUST ADD REV 5 TO APP_R_SEGMENT AND BOARD_R_SEGMENT
+(src/domain/firmwareTimeline.ts) BEFORE THIS REACHES A CAR, or these cranks land in the never-pooled 'null'
+segment and the headline SOH filters to it. Its "at 3906 SPS" label in crank/[id].tsx is stale too.)
 
 0.39.0 (2026-10-26, on 0.38.0, NOT FLASHED: `cal temp <degC>` and BLE CalTemp 0x1C (f32 applied
 degC, both builds) fit a board-temperature OFFSET against a reference -

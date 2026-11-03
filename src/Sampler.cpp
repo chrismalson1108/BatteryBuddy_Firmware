@@ -65,7 +65,7 @@ volatile uint32_t g_samples = 0, g_dropped = 0;
 // ⚠️ THE WIDTH IS NOT A CONSTANT. It starts at kBucketSampInit and DOUBLES each
 // time the 8192 points fill (compressWave), so the stored resolution is the
 // finest the event's own length allows instead of one width chosen for the
-// longest crank anybody might ever take: a 4 s crank ends at 2 conversions
+// longest crank anybody might ever take: a 4 s crank ends at 4 conversions
 // (512 us) per point.
 // Mean current over the quiet pre-trigger window, set at trigger and read by
 // finishCrank's load gate. NAN when there was not enough history to judge.
@@ -138,7 +138,7 @@ volatile float g_v_rest = NAN;
 // the fast one the wrong way: no gap. Two floats and no thresholds that depend
 // on the make of car.
 volatile float g_v_fast = NAN;
-constexpr float kFastAlpha = 0.0016f;   // ~80 ms at 7812 SPS (128 us / 80 ms)
+constexpr float kFastAlpha = (float)kAdcPeriodUs * 1e-6f / 0.08f;   // ~80 ms, per conversion
 
 // Deepest (rest - v) seen, triggered or not, plus the voltage at that moment.
 // ⚠️ A crank that does not fire the trigger used to leave NO TRACE AT ALL: the
@@ -200,6 +200,7 @@ uint32_t g_lost_this_crank = 0;
 // closeBucket, emptied beside it when a crank finishes. See PreLossRing in
 // CrankRecord.h for why the count cannot start at the trigger. 1.96 KB.
 PreLossRing g_pre_loss;
+RateWatch   g_rate_watch;
 // Set once the draw has been real, so the catch test cannot fire on the
 // current ringing either side of zero as the starter disengages.
 bool g_catch_armed = false;
@@ -564,6 +565,10 @@ static void samplerTask(void *) {
     // trigger conversion's included - and the record will open with the
     // pre-trigger history, where every real crank's trough has been. Counting
     // only inside the crank missed a stall over the trough entirely.
+    // A part back at OSR 1024 reads as no losses at all: see RateWatch. A reinit
+    // is the filter settling, blanked as sampleNoWait's own reinit is.
+    if (g_rate_watch.note(dt_us) && AdcSense.recheckClock()) g_guard.restartBlanking(false);
+
     if (g_in_crank)
       g_lost_this_crank = addLost(g_lost_this_crank, lostConversions(dt_us));
     else
@@ -575,9 +580,10 @@ static void samplerTask(void *) {
     if (isnan(g_v_fast)) g_v_fast = v;
     else g_v_fast += (v - g_v_fast) * kFastAlpha;
     if (isnan(g_v_rest)) { g_v_rest = v; g_rest_quiet_since_ms = millis(); }
-    // ~3 s at 7812 SPS. One float ulp at 12 V stops it within ~11 mV of the input
-    // (5.6 mV at the old rate); the record's v_rest is restFromPreWindow, not this.
-    else if (!g_in_crank) g_v_rest += (v - g_v_rest) * 0.0000425f;
+    // ~3 s, stepped once per 256 us point (kBucketSampInit is 2): a per-conversion
+    // alpha of half this would double the float dead band to ~11 mV at 12 V, and
+    // this is the fallback v_rest. The bucket width only moves during a crank.
+    else if (!g_in_crank && g_bucket_fill == 0) g_v_rest += (v - g_v_rest) * 0.000085f;
 
     // ---- bucket accumulation, whether or not a crank is running -------------
     // ⚠️ THIS USED TO LIVE INSIDE THE in-crank BRANCH, which is why the record

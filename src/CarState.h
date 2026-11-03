@@ -73,8 +73,8 @@ inline uint8_t telemetryFlags(State s) {
  *
  * ⚠️ THE SAMPLE RATE ITSELF IS NEVER CHANGED AT RUN TIME, AND THAT IS DELIBERATE.
  * The obvious saving is to raise the ADC's OSR and convert more slowly, but the
- * crank detector's EMA constants (kFastAlpha = 0.0016f, kPreBuckets = 977) are
- * tuned to 128 us per sample. Moving OSR by one step moves every one of those
+ * crank detector's time constants (kFastAlpha per 128 us conversion, kPreBuckets
+ * = 977 points of 256 us) are tied to the rate. Moving OSR by one step moves every one of those
  * time constants with it, and the failure is silent: the detector still runs,
  * it just stops firing on a real dip. The rate stays at 7812 SPS in every state
  * and the saving comes from DUTY CYCLING the ADC in and out of STANDBY

@@ -1493,9 +1493,10 @@ void loop() {
   // setup(). Argument order is pollHealth's (uptime, passes, samples, adc),
   // which differs from confirmCriteria's - see Ota.h. Sampler.snapshot().samples
   // counts since the last resetWindow(), so an operator `window reset` only
-  // delays confirmation by ~70 s; it cannot confirm early. Cheap once confirmed.
+  // delays confirmation; it cannot confirm early. Cheap once confirmed.
   crash::loopPhase(crash::LP_OtaHealth);
-  ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline());
+  ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples,
+                  AdcSense.isOnline() || AdcSense.clockRefused());
 
   crash::loopPhase(crash::LP_Yield);
   delay(20);             // yield to the BLE stack
