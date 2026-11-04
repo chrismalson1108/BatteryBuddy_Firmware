@@ -1,9 +1,10 @@
 # Senior Design 2336 - Battery Buddy firmware
 
-The firmware for the BatteryBuddy V1 board: an ESP32 in a car's engine bay that
-measures a 12 V lead-acid battery's voltage, current and temperature and serves
-them over BLE to the Expo app (`chrismalson1108/BatteryBuddy`). PlatformIO +
-the Arduino framework. Current version: `src/Version.h`.
+The firmware for the BatteryBuddy board (the V2.8 PCB going forward; V1 is
+deprecated): an ESP32 in a car's engine bay that measures a 12 V lead-acid
+battery's voltage, current and temperature and serves them over BLE to the
+Expo app (`chrismalson1108/BatteryBuddy`). PlatformIO + the Arduino framework.
+Current version: `src/Version.h`.
 
 The measurement is the point. A **TI ADS131M02** samples voltage and current
 **simultaneously**, so `R = dV/dI` during a crank is a real measurement and not
