@@ -103,6 +103,7 @@ PROVISIONAL heap gate is 72 KB free / 20 KB largest block, unmeasured on hardwar
 | 0.40.0 (+560 B over 0.39.0; static RAM 112,928 B, unchanged) | 2,009,289 B | 63.9 % |
 | 0.41.0 (+3,408 B over 0.40.0; static RAM 113,592 B, +664) | 2,012,697 B | 64.0 % |
 | 0.42.0 (the 4 MB env and table removed; comments and one OTA error string; +0 B over 0.41.0; static RAM 113,592 B, unchanged) | 2,012,697 B | 64.0 % |
+| 0.43.0 (ADC OSR 512: 128 us, 7812.5 SPS; CLOCK written explicitly to 0x030A and read back; capture rev 4->5; OTA gate a confirm RATE over uptime; RateWatch; +16 B over 0.42.0; static RAM 113,608 B, +16; bench checks NOT performed, on Chris's instruction - see Current version) | 2,012,713 B | 64.0 % |
 
 The name keeps "wifi16" on purpose. **Releases go to `stable-wifi16` / `beta-wifi16`,
 not plain `stable`:** the app's `firmwareChannelFor` sends a board with GATT.WIFI there
@@ -286,7 +287,7 @@ partitions_wifi16.csv   platformio.ini
 - **Bump `kCaptureRev` (src/CrankRecord.h) on ANY change to what a crank record
   measures**: the trigger, the buckets, how v_rest / v_min / i_at_vmin are
   chosen, the r_int arithmetic, or the crank temperature source (plan section
-  4.3: 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33, 4 from 0.34.0). Every
+  4.3: 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33, 4 for 0.34-0.42, 5 from 0.43.0). Every
   record carries it in flags bits 8-11, and the app splits resistance trends at
   each revision; a change shipped under the old number pools two different
   measurements as one. test/guardratchet_vectors.cpp pins it any-change, so the
@@ -295,7 +296,25 @@ partitions_wifi16.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.42.0** (2026-11-03, on 0.41.0, NOT FLASHED: one build. The `batterybuddy` 4 MB
+Current version: **0.43.0** (2026-11-03, on 0.42.0, NOT FLASHED, NEVER MEASURED ON A BOARD. ⚠️ THE BENCH
+CHECKS WERE NOT PERFORMED BEFORE THIS MERGE, ON CHRIS'S EXPLICIT INSTRUCTION TO SHIP WITHOUT THEM: CLOCK
+readback, sampler counters at ~7812 SPS, a CS/DRDY scope trace, a phone sync with no resets, an OTA confirm
+from a real board, a real crank. The rate's CPU budget is reasoning from the code, not measurement. The ADC runs at OSR
+512 - 7812.5 SPS, 128 us - where it was left at the reset default OSR 1024, 3906.25 SPS, 256 us. configure()
+and `bitbang` (the two paths that send RESET) write CLOCK = 0x030A (`kAdcClockReg`, CrankRecord.h), 3 tries, and stay offline if
+it does not read back; `RateWatch` reads CLOCK during a run of late gaps and reinits a part that
+reset itself. kBucketSampInit is 2, so a stored point is still 256 us, the pre-ring still 977 points = 250 ms, and byte
+40-41 and the record format do not change; only DeviceInfo.sampleRateHz does (7812). Why not 64 us: 48 us of a
+frame is SCLK alone, kSpiHz is 2 MHz, polled on core 1 - the pass and loopTask share what is left. Why two per
+point: a 125 ms history moved v_rest 43-69 mV on the four real starts in test/fixtures, and all 90 started cranks in crank_events
+were long enough to compress back to 256 us anyway. kFastAlpha and kZeroFramesFast derive from the period; the rest
+EMA steps once per 256 us point. OtaPolicy's gate is a RATE now, > 6000 SPS over the uptime, so a sampler that
+cannot keep up rolls the OTA back, and a part refusing its CLOCK write does not count as "no ADC". USB-flashed
+boards have no such net. Capture revision 5: ⚠️ THE APP MUST ADD REV 5 TO APP_R_SEGMENT AND BOARD_R_SEGMENT
+(src/domain/firmwareTimeline.ts) BEFORE THIS REACHES A CAR, or these cranks land in the never-pooled 'null'
+segment and the headline SOH filters to it. Its "at 3906 SPS" label in crank/[id].tsx is stale too.)
+
+0.42.0 (2026-11-03, on 0.41.0, NOT FLASHED: one build. The `batterybuddy` 4 MB
 env, `partitions_ota.csv` and the `PUBLISH_WIFI16` gate are gone; every merge publishes
 `batterybuddy_wifi16` to `stable-wifi16`. No firmware behaviour change from 0.41.0 for a board
 already on the 16 MB build: comments, and OTA's "no OTA partition" text. Notes below this line that

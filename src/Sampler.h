@@ -1,7 +1,7 @@
 // Sampler - continuous acquisition, running aggregates, and crank capture.
 //
 // ⚠️ THIS EXISTS BECAUSE poll() THREW AWAY 3905 OF EVERY 3906 SAMPLES. The ADC
-// produces 3906 conversions a second and the bring-up firmware read ONE of them
+// produced 3906 conversions a second then and the bring-up firmware read ONE of them
 // per second and discarded the rest. A crank dip bottoms out for 15-20 ms, so
 // at 1 Hz you would have to be extraordinarily lucky to land a sample inside
 // the event this product exists to measure. You would see 12.6 V, then 12.4 V a
@@ -9,7 +9,7 @@
 //
 //   void setup() { Sampler.begin(); }
 //
-// HOW IT RUNS. DRDY (GPIO4) falls at fCLKIN/2/OSR = 3906 Hz. That edge raises an
+// HOW IT RUNS. DRDY (GPIO4) falls at fCLKIN/2/OSR = 7812 Hz. That edge raises an
 // interrupt which notifies a task pinned to core 1; the task does the SPI read.
 // The read must not happen in the ISR - a 12-byte transfer at 2 MHz is ~48 us
 // and SPI takes a mutex - so the ISR only notifies. Core 1 is chosen because the
@@ -75,12 +75,12 @@ class SamplerClass {
   // each caller gets the average over its own reporting interval.
   //
   // ⚠️ TELEMETRY MUST USE THIS, NOT snapshot(). snapshot().amps is the single
-  // most recent conversion, and one conversion carries the full 5.35 uVrms of
-  // the ADC's noise - which through a 100 uOhm shunt is 5.35 mA rms and about
-  // 35 mA peak to peak. Pushed at 2 Hz that reads as a current that will not
-  // sit still, when the underlying measurement is fine. Averaging the 1953
-  // conversions between pushes divides the noise by sqrt(1953) = 44, taking it
-  // to 0.12 mA rms. The samples are already being taken; throwing 1952 of them
+  // most recent conversion, and one conversion carries the full 7.56 uVrms of
+  // the ADC's noise - which through a 100 uOhm shunt is 7.56 mA rms and about
+  // 50 mA peak to peak. Pushed at 2 Hz that reads as a current that will not
+  // sit still, when the underlying measurement is fine. Averaging the 3906
+  // conversions between pushes divides the noise by sqrt(3906) = 62, taking it
+  // to 0.12 mA rms. The samples are already being taken; throwing 3905 of them
   // away and sending the last one is the whole of the problem.
   void intervalMean(float *volts, float *amps, uint32_t *n);
   // Amp-seconds and the seconds they cover, integrated at the FULL conversion

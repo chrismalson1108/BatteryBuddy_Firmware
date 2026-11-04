@@ -29,7 +29,7 @@ enum class State : uint8_t {
  * has been rebooting every 1-4 minutes for reasons the new image did not
  * cause; a confirm-after-N-minutes rule would roll back a good image for an
  * old fault. 90 s is long enough to have run loop() ~1800 times and the
- * sampler ~350 000 conversions, which is what "works" has to mean.
+ * sampler ~700 000 conversions, which is what "works" has to mean.
  */
 constexpr uint32_t kConfirmUptimeMs = 90000;
 
@@ -44,13 +44,15 @@ constexpr uint32_t kConfirmLoopPasses = 1000;
 
 /**
  * Conversions per second the sampler must have averaged since boot. The
- * ADS131M02 runs at 3906 SPS; 3000 tolerates dropped frames and the sampler
- * starting a second or two after millis() did.
+ * ADS131M02 runs at 7812 SPS; 6000 tolerates dropped frames and the sampler
+ * starting a second or two after millis() did. ⚠️ IT MOVED WITH THE RATE (0.43.0,
+ * it was 3000 of 3906): OSR 512's CPU budget has never been measured on a board,
+ * and a sampler that cannot keep up must fail this and roll the OTA back.
+ * ⚠️ AND IT IS A RATE NOW, OVER THE WHOLE UPTIME, NOT A COUNT REACHED AT 90 s: this
+ * is tested on every loop pass, so a fixed count only made a slow sampler confirm
+ * later (3906 SPS would have passed 540 000 at ~138 s). Must be EXCEEDED, not met.
  */
-constexpr uint32_t kConfirmMinSps = 3000;
-
-/** 90 * 3000 = 270 000. Must be EXCEEDED, not met. */
-constexpr uint32_t kConfirmMinSamples = (kConfirmUptimeMs / 1000u) * kConfirmMinSps;
+constexpr uint32_t kConfirmMinSps = 6000;
 
 /**
  * The counter value at which the previous partition is restored.
@@ -72,8 +74,10 @@ inline bool confirmDue(uint32_t uptimeMs) { return uptimeMs >= kConfirmUptimeMs;
  * All three, not any:
  *  - uptimeMs >= 90 000;
  *  - loopPasses >= 1000 (loop() kept its cadence - no stall, no WDT);
- *  - the sampler produced > 270 000 conversions since boot, OR there is no
- *    ADC on this board at all.
+ *  - the sampler has averaged > kConfirmMinSps since boot, OR there is no ADC
+ *    on this board at all. `adcOnline` is false only for that: a part that
+ *    answers but refuses its CLOCK write is passed in as present, with no
+ *    samples, and fails.
  *
  * ⚠️ THE SAMPLER TERM FAILS CLOSED ON THE STANDBY-ZERO FAULT. An ADC that
  * answered at boot and then stopped converting is the exact fault three wrong
@@ -89,7 +93,7 @@ inline bool confirmCriteria(uint32_t uptimeMs, uint32_t samplesSinceBoot, bool a
                             uint32_t loopPasses) {
   if (!confirmDue(uptimeMs)) return false;
   if (loopPasses < kConfirmLoopPasses) return false;
-  if (adcOnline && samplesSinceBoot <= kConfirmMinSamples) return false;
+  if (adcOnline && (uint64_t)samplesSinceBoot * 1000u <= (uint64_t)uptimeMs * kConfirmMinSps) return false;
   return true;
 }
 

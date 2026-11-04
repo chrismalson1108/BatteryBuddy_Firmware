@@ -175,8 +175,8 @@ int main() {
   boolv("ota::markHealthy() no longer called from setup()",     !has(setupB, "ota::markHealthy();"));
   boolv("rollback decision FIRST, then LOG.begin, then bootReport",
         before(setupB, "ota::beginAndCheckRollback();", "LOG.begin(") && before(setupB, "LOG.begin(", "ota::bootReport()"));
-  boolv("ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline()) in loop()",
-        has(loopB, "ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline())"));
+  boolv("ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, online or clock refused) in loop()",
+        has(loopB, "ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples,\n                  AdcSense.isOnline() || AdcSense.clockRefused());"));
 
   std::puts("\n-- FW-10 / FW-06: temperature is read whatever `mon` says; only the printing is gated --");
   boolv("TempSense.poll() runs before (outside) the monitorEnabled block",
@@ -430,7 +430,23 @@ int main() {
           && has(task, "if (!AdcSense.sampleNoWait()) { ++g_dropped; g_guard.restartBlanking(AdcSense.lastFailWasCrc()); continue; }")
           && has(task, "if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(false); }")
           && has(task, "if (!isfinite(v) || !isfinite(a)) { ++g_dropped; g_guard.restartBlanking(true); continue; }")
-          && count(task, "restartBlanking(") == 3);
+          && has(task, "if (g_rate_watch.note(dt_us) && AdcSense.recheckClock()) g_guard.restartBlanking(false);")
+          && count(task, "restartBlanking(") == 4);
+    {
+      // 0.43.0: every path that sends RESET writes the OSR back (a part left at 1024 stretches every trace 2x),
+      // and the OTA confirm does not read a refused write as "no ADC on this board".
+      const std::string adc = readAll("src/AdcSense.cpp");
+      const std::string cfg = functionBody(adc, "bool AdcSenseClass::configure(");
+      const std::string bit = functionBody(adc, "uint16_t AdcSenseClass::bitBangId() {");
+      boolv("configure() goes online only through writeClock()",
+            has(cfg, "online_ = ack_ok && id_ok && writeClock();"));
+      boolv("bitbang's RESET is followed by writeClock()",
+            has(bit, "bitBangFrame(kCmdReset, rx)") && has(bit, "if (online_) online_ = writeClock();"));
+      boolv("kCmdReset is sent on exactly those two paths",
+            count(adc, "transact(kCmdReset)") == 1 && count(adc, "bitBangFrame(kCmdReset") == 1);
+      boolv("the OTA gate counts a refused CLOCK as an ADC that is present",
+            has(loopB, "AdcSense.isOnline() || AdcSense.clockRefused()"));
+    }
     boolv("full scale follows the calibrated shunt",
           has(task, "const float fs = iguard::fullScaleAmps(Calib.shuntOhms());"));
     boolv("RawState byte 2 bit 6 follows the tracker's refusals since the anchor",
