@@ -121,6 +121,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.38.0 `batterybuddy_wifi16` (+940 B over 0.37.0; static RAM 112,920 B, +16) | 2,006,797 B | 63.8 % of 3,145,728 B |
 | 0.39.0 `batterybuddy` (`cal temp`, CalTemp 0x1C, on 0.38.0; +1,972 B over 0.38.0; static RAM 89,404 B, +8; **ONLY 52 B UNDER THE C24 CEILING** - the next 4 MB feature must find bytes first) | 1,415,525 B | 90.0 % |
 | 0.39.0 `batterybuddy_wifi16` (+1,932 B over 0.38.0; static RAM 112,928 B, +8) | 2,008,729 B | 63.8 % of 3,145,728 B |
+| 0.40.0 `batterybuddy` (Rin EMA 5/95 with a 20-reading running-mean warm-up, temperature-gated jump verdict, linear SOH, new-battery R_new learned over 20 cranks; +560 B over 0.39.0, ~190 B of it log text; static RAM 89,404 B, unchanged; **508 B OVER THE C24 CEILING** - nothing else was trimmed to pay for it; Chris to decide, see the PR) | 1,416,085 B | 90.0 % |
+| 0.40.0 `batterybuddy_wifi16` (+560 B over 0.39.0; static RAM 112,928 B, unchanged) | 2,009,289 B | 63.9 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -311,7 +313,23 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.39.0** (2026-10-26, on 0.38.0, NOT FLASHED: `cal temp <degC>` and BLE CalTemp 0x1C (f32 applied
+Current version: **0.40.0** (2026-10-27, on 0.39.0, NOT FLASHED: Rin and SOH. `est::smoothR0` is
+5 % new / 95 % old (`kR0NewWeight`; it was the CDR's 0.25/0.75 EMA - never a median). SOH is
+`clamp(100 * (2 - R25 / R_new), 0, 100)` (was D3's ratio `R_new / R25`; the app's sohEstimation.ts
+and sohVectors.json still hold the ratio and must follow), on the PERSISTED Rin baseline's R25 -
+the RAM-only `g_r0_smoothed` is gone (at 5 % it would have pinned SOH to the first crank after
+each reset). After ANY seed the first `kNewReadings` = 20 readings are a running mean (1/N; the
+20th weight is the EMA's 5 %). R_new is `rintrend::rNewOf`: after a battery swap (recommission()
+Cleared on a NEW INSTALL DATE, or a rating clear followed by a different date; a rating-only
+correction does not count) that warm-up mean is frozen at the 20th as the battery's R_new, and
+NO SOH is published while it learns; otherwise the 2.268/CCA rule of thumb. rintrend::fold
+judges a Jump/Drop only within `kJumpMaxTempDeltaC` = 10 degC of the baseline's own temperature
+(an EMA of crank temperatures with r25's weights); further apart it is Steady, still folded in,
+and the latch is left as it was. New NVS keys `rint`, `rinn` (meanN | 0x80 learning), `rinnew`
+(in clear()'s list; written right after the first r25 write, before the date - see saveRin).
+tempFactor/normaliseR0 unchanged. No wire change; the SOH value on the wire changes meaning.)
+
+0.39.0 (2026-10-26, on 0.38.0, NOT FLASHED: `cal temp <degC>` and BLE CalTemp 0x1C (f32 applied
 degC, both builds) fit a board-temperature OFFSET against a reference -
 Calib.tempOffsetC(), NVS key `toff`, |x| <= 10 degC, default 0, dated by
 calpol::onTrim like `cal itc`. TempSense.cachedCelsius() and readCelsius()
