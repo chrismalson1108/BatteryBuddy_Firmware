@@ -81,7 +81,7 @@ constexpr float kMaxDecayRatio  = 0.70f;    // step 2 must be meaningfully small
 constexpr float kSettledGrowthV = 0.0005f;  // half a millivolt
 
 // ---------------------------------------------------------------------------
-// 0.40.0: THE 12-HOUR PROJECTION, FROM 2 TO 10 HOURS OF REST.
+// 0.41.0: THE 12-HOUR PROJECTION, FROM 2 TO 10 HOURS OF REST.
 //
 // Between the 65-minute fit and the 12-hour reading there used to be nothing:
 // two methods, ten hours apart. The CDR's windows are horizon 0 of a family: for a
@@ -168,7 +168,7 @@ enum class Method : uint8_t {
    */
   SettledTerminal = 3,
   /**
-   * 0.40.0: the three-window model of a LONGER horizon (2-10 h, `horizon` 1-5)
+   * 0.41.0: the three-window model of a LONGER horizon (2-10 h, `horizon` 1-5)
    * projected to the 12-hour reading - see kHorizonEndMs. A prediction, so it
    * anchors exactly as a 65-minute result does (soc::AnchorKind::Rested65: only
    * an unanchored counter); only TrueRested is a measurement.
@@ -201,7 +201,7 @@ class Windows {
 
   /**
    * ⚠️ LATCHED ONCE THE LAST HORIZON'S THIRD WINDOW CLOSES (W2-009, 2026-10-01;
-   * at 65 minutes until 0.40.0, at 10 hours since). millis()
+   * at 65 minutes until 0.41.0, at 10 hours since). millis()
    * wraps at 49.7 days and restedMs wraps with it, so on a bench or a
    * float-maintained battery the windows started a second lap and the mixed
    * means (one lap falling after a charge, one flat at the true rest) made a
@@ -219,7 +219,7 @@ class Windows {
     }
     rested_ms_ = restedMs;
     if (restedMs < kSettleMs) return;
-    // ⚠️ THROUGH THE DIP FILTER, A BIN AT A TIME (0.40.0, RestDespike.h). A
+    // ⚠️ THROUGH THE DIP FILTER, A BIN AT A TIME (0.41.0, RestDespike.h). A
     // sample opens a new bin when it is past the current one; the closed bin goes
     // to the filter, which hands the windows each bin as measured or, inside a dip
     // that came back, as the straight line across it.
@@ -238,7 +238,7 @@ class Windows {
     ++bin_.n;
   }
 
-  /** Test hook: false feeds the windows the raw bins, as before 0.40.0. */
+  /** Test hook: false feeds the windows the raw bins, as before 0.41.0. */
   void setDespike(bool on) { despike_ = on; }
   uint32_t despikedBins() const { return filter_.removedBins(); }
   uint32_t despikedSamples() const { return filter_.removedSamples(); }
@@ -254,7 +254,7 @@ class Windows {
   bool windowsComplete() const { return horizonComplete(0); }
 
   /**
-   * ⚠️ "ENDED" ALSO MEANS THE FILTER HAS LET GO OF IT (0.40.0). The bin being
+   * ⚠️ "ENDED" ALSO MEANS THE FILTER HAS LET GO OF IT (0.41.0). The bin being
    * filled, or one held as a possible dip, has not reached the windows; until it
    * does, the last window is short, exactly as above. A bin is held at most
    * kMaxRunBins bins after it closes.

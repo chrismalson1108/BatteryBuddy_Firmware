@@ -140,7 +140,7 @@ inline Decode decode(const uint8_t *b, size_t n, Snapshot *out) {
   Snapshot s;
   s.method = b[5];
   s.volts = detail::getF32(b, 8);
-  if (s.method < 1 || s.method > 4) return Decode::BadValue;   // 4: Projected12h, 0.40.0
+  if (s.method < 1 || s.method > 4) return Decode::BadValue;   // 4: Projected12h, 0.41.0
   if (!(s.volts >= kMinVolts && s.volts <= kMaxVolts)) return Decode::BadValue;   // NaN fails too
   if (b[7] != 0 || (b[6] & (uint8_t)~(kFlagUnanchored | kFlagStampSynced))) return Decode::BadValue;
   s.unanchored  = (b[6] & kFlagUnanchored) != 0;

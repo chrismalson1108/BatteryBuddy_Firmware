@@ -154,9 +154,9 @@ rintrend::Recommission refreshRinCommissioning(float cca, uint32_t installedAt) 
   return c;
 }
 // main.cpp noteRinTrend(): fold a gated crank into the persisted baseline.
-rintrend::Verdict noteRinTrend(uint32_t seq, uint32_t epoch, float r25, float cca) {
+rintrend::Verdict noteRinTrend(uint32_t seq, uint32_t epoch, float r25, float cca, float tempC = NAN) {
   rintrend::Baseline b = socstore::rinBaseline();
-  const rintrend::Result r = rintrend::fold(b, r25, seq, epoch, cca);
+  const rintrend::Result r = rintrend::fold(b, r25, seq, epoch, cca, tempC);
   if (r.v != rintrend::Verdict::Duplicate) socstore::noteRinBaseline(b);
   return r.v;
 }
@@ -303,6 +303,22 @@ void expectSwappedAndRecovered(const char *tag) {
 }
 }  // namespace
 
+/** NVS as 0.40.0 leaves battery A after it learned its rNew (4.2 mOhm) under date kNew. */
+void seedLearned(uint8_t rinn, float rinnew, float r25) {
+  g_nvs.clear();
+  putRaw("rinr", r25);
+  putRaw("rinseq", (uint32_t)30);
+  putRaw("rinat", kT0 + 30 * kDay);
+  putRaw("rininst", kNew);
+  putRaw("rincca", kCca);
+  putRaw("rinjump", (float)NAN);
+  putRaw("rint", 20.0f);
+  putRaw("rinn", rinn);
+  putRaw("rinnew", rinnew);
+  saveNvs();
+}
+const uint32_t kNew2 = kNew + 400 * kDay;   // battery B's install date
+
 int main(int argc, char **argv) {
   const std::string dir = argc > 1 ? argv[1] : ".";
   g_nvs_path = dir + "/rin_nvs.txt";
@@ -376,7 +392,7 @@ int main(int argc, char **argv) {
 
   printf("\n-- the swap's write cut by a power loss after each NVS key --\n");
   int cuts = 0;
-  for (uint32_t k = 1; k <= 6; k++) {
+  for (uint32_t k = 1; k <= 9; k++) {   // 0.40.0: nine Rin keys (rint, rinn, rinnew)
     seed031();
     expectOk(boot("0.31.1 adopts the old date", [] { refreshRinCommissioning(kCca, kOld); pollStore(); }));
     char t[64];
@@ -400,7 +416,7 @@ int main(int argc, char **argv) {
   }
 
   printf("\n-- 0.31.2: the new battery's FIRST seed, cut by a power loss after each NVS key --\n");
-  for (uint32_t k = 1; k <= 6; k++) {
+  for (uint32_t k = 1; k <= 9; k++) {
     seed031();
     expectOk(boot("0.31.1 adopts the old date", [] { refreshRinCommissioning(kCca, kOld); pollStore(); }));
     expectOk(boot("swap", [] { refreshRinCommissioning(kCca, kNew); pollStore(); }));
@@ -432,7 +448,7 @@ int main(int argc, char **argv) {
   }
 
   printf("\n-- 0.31.2: the clear AND the first seed in one save (one flash hold), cut after each key --\n");
-  for (uint32_t k = 1; k <= 7; k++) {
+  for (uint32_t k = 1; k <= 10; k++) {
     seed031();
     expectOk(boot("0.31.1 adopts the old date", [] { refreshRinCommissioning(kCca, kOld); pollStore(); }));
     char t[72];
@@ -457,6 +473,105 @@ int main(int argc, char **argv) {
       check("NEVER the old battery's 5.0 mOhm baseline", !(fabsf(b.r25 - 0.005f) < 1e-7f));
       check("NEVER the old battery's latch on the new one", !b.jumped);
       check("either the new seed (4.2 mOhm) or none yet", std::isnan(b.r25) || fabsf(b.r25 - 0.0042f) < 1e-7f);
+    }));
+  }
+
+  /* ================================================================== *
+   * 0.40.0 (req #14): a new battery learns its R_new across reboots
+   * ================================================================== */
+  printf("\n-- 0.40.0: the learning state (rinn, rinnew, rint) survives every reboot --\n");
+  seed031();
+  expectOk(boot("0.31 NVS, first 0.40 boot", [] {
+    const rintrend::Baseline &b = socstore::rinBaseline();
+    check("a pre-0.40 baseline is warmed up and not learning (no rinn key)",
+          b.meanN == rintrend::kNewReadings && !b.learnNew);
+    check("...its temperature is unknown (no rint key)", std::isnan(b.tempC));
+    refreshRinCommissioning(kCca, kOld); pollStore();
+  }));
+  expectOk(boot("swap: a new install date", [] {
+    check("Cleared", refreshRinCommissioning(kCca, kNew) == rintrend::Recommission::Cleared);
+    pollStore();
+  }));
+  expectOk(boot("reboot before the new battery has cranked", [] {
+    const rintrend::Baseline &b = socstore::rinBaseline();
+    check("armed with no r25: learning restored beside a NaN baseline", b.learnNew && std::isnan(b.r25));
+    refreshRinCommissioning(kCca, kNew);
+    for (uint32_t i = 0; i < 5; i++) noteRinTrend(4 + i, kT0 + i * kDay, 0.0040f + 0.0001f * i, kCca, 20.0f);
+    pollStore();
+  }));
+  expectOk(boot("reboot after 5 cranks", [] {
+    const rintrend::Baseline &b = socstore::rinBaseline();
+    check("meanN 5, learning, r25 the mean 4.2 mOhm, tempC 20 restored",
+          b.meanN == 5 && b.learnNew && fabsf(b.r25 - 0.0042f) < 1e-7f && fabsf(b.tempC - 20.0f) < 1e-4f);
+    check("rNew not yet learned", std::isnan(b.rNew) && rintrend::rNewOf(b, kCca) == est::rNewRuleOfThumb(kCca));
+    for (uint32_t i = 5; i < 20; i++) noteRinTrend(4 + i, kT0 + i * kDay, 0.0042f, kCca, 20.0f);
+    pollStore();
+  }));
+  expectOk(boot("reboot after 20 cranks", [] {
+    const rintrend::Baseline &b = socstore::rinBaseline();
+    check("meanN 20, learning over, rNew 4.2 mOhm restored", b.meanN == rintrend::kNewReadings && !b.learnNew && fabsf(b.rNew - 0.0042f) < 1e-6f);
+    check("rNewOf returns the learned value", fabsf(rintrend::rNewOf(b, kCca) - 0.0042f) < 1e-6f);
+    noteRinTrend(30, kT0 + 30 * kDay, 0.0062f, kCca, 21.0f);   // +48 %: a jump, and the EMA takes 5 %
+    pollStore();
+  }));
+  expectOk(boot("reboot after the 21st crank", [] {
+    const rintrend::Baseline &b = socstore::rinBaseline();
+    check("the 5 % EMA moved r25 (4.30 mOhm), rNew held", fabsf(b.r25 - 0.0043f) < 1e-6f && fabsf(b.rNew - 0.0042f) < 1e-6f);
+    check("...the jump latched", b.jumped);
+  }));
+  expectOk(boot("a learned count with no usable rNew is not trusted", [] {
+    putRaw("rinnew", (float)NAN);
+  }));
+  expectOk(boot("reboot: back to the rule of thumb", [] {
+    const rintrend::Baseline &b = socstore::rinBaseline();
+    check("without a usable rinnew: the rule of thumb", std::isnan(b.rNew)
+          && rintrend::rNewOf(b, kCca) == est::rNewRuleOfThumb(kCca));
+  }));
+  expectOk(boot("clear() removes the 0.40 keys", [] {
+    check("clear() succeeds", socstore::clear());
+    check("rint, rinn, rinnew gone", nvsKey("rint").empty() && nvsKey("rinn").empty() && nvsKey("rinnew").empty());
+  }));
+
+  printf("\n-- 0.40.0: a swap's save cut after each key never hands battery A's rNew to battery B --\n");
+  for (uint32_t k = 1; k <= 9; k++) {
+    seedLearned(rintrend::kNewReadings, 0.0042f, 0.0043f);
+    char t[72];
+    snprintf(t, sizeof t, "swap A -> B, power cut after write %u", k);
+    const int st = boot(t, [] { refreshRinCommissioning(kCca, kNew2); pollStore(); }, k);
+    if (st != 77) { failures++; printf("    ^ expected a power cut, boot exited %d\n", st); continue; }
+    cuts++;
+    snprintf(t, sizeof t, "swap cut %u: recovery boot, two passes", k);
+    expectOk(boot(t, [] {
+      refreshRinCommissioning(kCca, kNew2);
+      refreshRinCommissioning(kCca, kNew2);
+      pollStore();
+      const rintrend::Baseline &b = socstore::rinBaseline();
+      check("NEVER battery A's 4.2 mOhm rNew under battery B", !(fabsf(rintrend::rNewOf(b, kCca) - 0.0042f) < 1e-6f));
+      check("battery B is learning its own", b.learnNew && b.installedAt == kNew2);
+    }));
+  }
+
+  printf("\n-- 0.40.0: the 20th crank's save cut after each key: the rNew is not lost for good --\n");
+  for (uint32_t k = 1; k <= 9; k++) {
+    seedLearned((uint8_t)(19 | 0x80), (float)NAN, 0.0042f);
+    char t[72];
+    snprintf(t, sizeof t, "crank #31 freezes rNew, power cut after write %u", k);
+    const int st = boot(t, [] {
+      refreshRinCommissioning(kCca, kNew);
+      noteRinTrend(31, kT0 + 31 * kDay, 0.0042f, kCca, 20.0f);
+      pollStore();
+    }, k);
+    if (st != 77) { failures++; printf("    ^ expected a power cut, boot exited %d\n", st); continue; }
+    cuts++;
+    snprintf(t, sizeof t, "freeze cut %u: recovery, the boot re-evaluation and one more crank", k);
+    expectOk(boot(t, [] {
+      refreshRinCommissioning(kCca, kNew);
+      noteRinTrend(31, kT0 + 31 * kDay, 0.0042f, kCca, 20.0f);
+      noteRinTrend(32, kT0 + 32 * kDay, 0.0042f, kCca, 20.0f);
+      pollStore();
+      const rintrend::Baseline &b = socstore::rinBaseline();
+      check("rNew learned (4.2 mOhm), not the rule of thumb for ever",
+            !b.learnNew && fabsf(rintrend::rNewOf(b, kCca) - 0.0042f) < 1e-6f);
     }));
   }
 

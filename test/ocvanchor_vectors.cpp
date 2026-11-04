@@ -55,7 +55,7 @@ int main() {
   yes("(SettledTerminal, 12.6, 30, unanchored) -> anchored, kind 65",
       is(est::ocvAnchorDecision(Method::SettledTerminal, 12.6f, 30.0f, false),
          true, true, AnchorKind::Rested65, AnchorReason::Anchored));
-  // 0.40.0: the 2-10 h projection is a prediction, so it plugs in exactly as the
+  // 0.41.0: the 2-10 h projection is a prediction, so it plugs in exactly as the
   // 65-minute result does - kind 65, and never re-anchors an anchored counter.
   yes("(Projected12h, 12.6, 30, anchored) -> published, NOT anchored (a prediction)",
       is(est::ocvAnchorDecision(Method::Projected12h, 12.6f, 30.0f, true),

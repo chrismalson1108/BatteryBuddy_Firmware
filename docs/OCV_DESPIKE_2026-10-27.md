@@ -1,12 +1,12 @@
-# Rest-curve dip removal and the 2-10 h OCV projection (0.40.0), against real data
+# Rest-curve dip removal and the 2-10 h OCV projection (0.41.0), against real data
 
 2026-10-27. Code: `src/RestDespike.h`, `src/OcvWindows.h`. Synthetic tests:
-`test/restdespike_vectors.cpp` and the 0.40.0 block of `test/ocvwindows_vectors.cpp`.
+`test/restdespike_vectors.cpp` and the 0.41.0 block of `test/ocvwindows_vectors.cpp`.
 Real-data replay: `scripts/ocv_replay/` (below). **NOT FLASHED.**
 
 ## 1. Was spike removal implemented before this? No.
 
-Before 0.40.0 `ocvw::Windows::add()` summed every conversion into the three window
+Before 0.41.0 `ocvw::Windows::add()` summed every conversion into the three window
 accumulators. There was no per-sample outlier test. What did exist judges the
 **fitted curve as a whole**, after the window means are formed:
 
@@ -18,9 +18,9 @@ accumulators. There was no per-sample outlier test. What did exist judges the
 - the 10.5-13.5 V band on the raw formula.
 
 These checks refuse an implausible curve. They cannot find one bad sample inside a good
-curve, remove it, or fill the gap. All of them are unchanged in 0.40.0.
+curve, remove it, or fill the gap. All of them are unchanged in 0.41.0.
 
-## 2. What 0.40.0 adds
+## 2. What 0.41.0 adds
 
 ### Dip removal (`src/RestDespike.h`, ahead of every window)
 

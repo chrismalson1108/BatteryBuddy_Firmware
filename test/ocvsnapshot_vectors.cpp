@@ -111,7 +111,7 @@ int main() {
     memcpy(b, good, 44); b[5] = 4; reseal(b);
     {
       ocvsnap::Snapshot p4;   // its own output: `out` must stay untouched by the refusals around it
-      ok("method 4 (Projected12h, 0.40.0) with a valid CRC: Ok", ocvsnap::decode(b, 44, &p4) == ocvsnap::Decode::Ok && p4.method == 4);
+      ok("method 4 (Projected12h, 0.41.0) with a valid CRC: Ok", ocvsnap::decode(b, 44, &p4) == ocvsnap::Decode::Ok && p4.method == 4);
     }
     memcpy(b, good, 44); b[5] = 5; reseal(b);
     ok("method 5 (unknown) with a valid CRC: BadValue", ocvsnap::decode(b, 44, &out) == ocvsnap::Decode::BadValue);

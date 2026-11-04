@@ -1,4 +1,4 @@
-// Dip removal on the rest curve, ahead of the OCV windows (0.40.0).
+// Dip removal on the rest curve, ahead of the OCV windows (0.41.0).
 //
 // PURE, NO ARDUINO: test/restdespike_vectors.cpp runs it on a host, and
 // ocvw::Windows (OcvWindows.h) owns one and feeds its windows only through it.

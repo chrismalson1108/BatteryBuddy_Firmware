@@ -87,7 +87,7 @@ int main() {
     {"ocvw.kW1EndMs",              2700000,   "any-change", ocvw::kW1EndMs,             "cdr.windowsMin#2"},
     {"ocvw.kW2EndMs",              3900000,   "any-change", ocvw::kW2EndMs,             "cdr.windowsMin#3"},
     {"ocvw.kTrueRestMs",           43200000,  "any-change", ocvw::kTrueRestMs,          "rest.trueRestS*1000"},
-    // 0.40.0: the dip filter (RestDespike.h) and the 12-hour projection (OcvWindows.h).
+    // 0.41.0: the dip filter (RestDespike.h) and the 12-hour projection (OcvWindows.h).
     {"despike.kBinMs",             10000,     "any-change", despike::kBinMs,            ""},
     {"despike.kDipFrac",           0.0004,    "any-change", despike::kDipFrac,          ""},
     {"despike.kTrendBins",         6,         "any-change", despike::kTrendBins,        ""},
@@ -142,7 +142,7 @@ int main() {
   // band lets a corrupt snapshot's volts through as a reading (the CRC is the first fence, this the second); a
   // longer stamp age lets a zero (and a crank) carry a temperature that is no longer current, so the drift
   // correction runs from the wrong reference instead of the zero being refused.
-  const int kPinRows = 46;   // 38 + 8 in 0.40.0; check_shared_vectors.py counts the rows it parsed against this too
+  const int kPinRows = 46;   // 38 + 8 in 0.41.0; check_shared_vectors.py counts the rows it parsed against this too
   if ((int)(sizeof pins / sizeof pins[0]) != kPinRows) { fails++; std::printf("FAIL: pins[] has %d rows, kPinRows says %d\n", (int)(sizeof pins / sizeof pins[0]), kPinRows); }
   for (const Pin& p : pins) {
     if (std::strcmp(p.id, "crank.kMinCrankAmps") == 0) std::puts("\n-- CrankGate.h: is this a crank at all --------------------------------------------");

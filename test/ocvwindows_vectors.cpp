@@ -66,7 +66,7 @@ static void feed(ocvw::Windows& w, float upToMinutes, float vinf, float A, float
 static void feedWindows(ocvw::Windows& w, float v0, float v1, float v2,
                         uint32_t perWindow, float endMinutes) {
   const uint32_t span = ocvw::kW0EndMs - ocvw::kSettleMs;      // 20 min each
-  // In time order, as the board feeds them (0.40.0: the dip filter bins the
+  // In time order, as the board feeds them (0.41.0: the dip filter bins the
   // stream, so it must move forward). The same samples as before, window by window.
   const uint32_t start[3] = {ocvw::kSettleMs, ocvw::kW0EndMs, ocvw::kW1EndMs};
   const float v[3] = {v0, v1, v2};
@@ -361,7 +361,7 @@ int main() {
     ocvw::Windows w;
     feedWindows(w, 12.60f, 12.55f, 12.53f, 120, 64.0f);
     eq("at 64 min nothing is latched and nothing is claimed", (int)w.evaluate(12.53f).method, (int)ocvw::Method::None);
-    // 0.40.0: a sample reaches the windows when its 10 s bin closes (RestDespike.h),
+    // 0.41.0: a sample reaches the windows when its 10 s bin closes (RestDespike.h),
     // so each count below lands one sample later than it did, and lands all the same.
     eq("...window 2 holds its 120; the one at 64 min is in the open bin", (int)w.samples2(), 120);
     w.add(64u * 60u * 1000u + 30000u, 12.53f);
@@ -720,7 +720,7 @@ int main() {
        joined(boardViolations) == "30/1/105/100/50;30/1/105/100/35;30/1/105/300/100;30/1/76/300/50;");
   }
 
-  std::printf("\n-- 0.40.0: the 12-hour projection from 2-10 h of rest ----------------\n");
+  std::printf("\n-- 0.41.0: the 12-hour projection from 2-10 h of rest ----------------\n");
   {
     ok("horizon 0 is the CDR's windows: settle 5 min, width 20 min",
        ocvw::horizonSettleMs(ocvw::kHorizonEndMs[0]) == ocvw::kSettleMs && ocvw::horizonWidthMs(ocvw::kHorizonEndMs[0]) == 20u * 60000u);
