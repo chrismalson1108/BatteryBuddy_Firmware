@@ -4,9 +4,8 @@
 //   wifi::begin();            // setup(), after BLE.begin()
 //   wifi::poll(in);           // loop(), every pass, under crash::LP_Wifi
 //
-// ⚠️ ON A 4 MB BUILD (BB_WIFI 0) EVERY FUNCTION HERE IS A STUB. WiFi plus TLS
-// is 1,887,965 B against a 1,572,864 B app slot (CLAUDE.md, flash budget), so
-// the 4 MB image must not link a byte of it. WifiLink.cpp compiles its radio
+// ⚠️ THE ONE ENV PASSES BB_WIFI=1 (platformio.ini); NOTHING SHIPS WITH BB_WIFI 0
+// SINCE 0.42.0, WHEN THE 4 MB BUILD WAS RETIRED. WifiLink.cpp compiles its radio
 // half only under BB_WIFI, Ble.cpp creates the two characteristics only under
 // BB_WIFI, and the stubs keep main.cpp, Console and BootLog free of #ifs.
 //

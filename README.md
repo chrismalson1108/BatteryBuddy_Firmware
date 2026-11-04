@@ -20,8 +20,8 @@ procedure. `crank list` does not print `lost_samples`; use `crank csv` or
 ## Repo layout
 
 ```
-platformio.ini        one env (batterybuddy); extra_scripts run the pre-build guards
-partitions_ota.csv    dual OTA: two 1.5 MiB app slots + 896 KB LittleFS + NVS
+platformio.ini        one env (batterybuddy_wifi16); extra_scripts run the pre-build guards
+partitions_wifi16.csv 16 MB, dual OTA: two 3 MiB app slots + 896 KB LittleFS + NVS
 lib/
   Ble/                the GATT server and the byte-exact wire codec (the contract)
   Fault/              one shared "is anything wrong" flag (drives the red LED)
@@ -59,7 +59,7 @@ The flash / monitor port is auto-detected - just have one ESP plugged in. With
 multiple serial devices attached, pass `--upload-port COMx` / `-p COMx` or set
 `upload_port` / `monitor_port` in `platformio.ini`.
 
-The first flash after any change to `partitions_ota.csv` must be over USB: a
+The first flash after any change to `partitions_wifi16.csv` must be over USB: a
 partition table cannot arrive through the OTA mechanism it defines. A
 USB-flashed image is also **not** covered by the three-boot OTA rollback (see
 `docs/STORAGE_POLICY.md`).
@@ -90,7 +90,7 @@ does not mean the board works - only flashing it does.
 
 ```bash
 python3 -m venv /tmp/pioenv && /tmp/pioenv/bin/pip install platformio
-/tmp/pioenv/bin/pio run -e batterybuddy
+/tmp/pioenv/bin/pio run -e batterybuddy_wifi16
 ```
 
 **Do this before pushing firmware.** Homebrew's Python refuses a global

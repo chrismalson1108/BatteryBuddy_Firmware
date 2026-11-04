@@ -55,7 +55,7 @@
 #include "Monitor.h"        // the ~1 Hz status block on the console -> Monitor.poll()
 #include "CrashReport.h"    // why the board last reset, over BLE -> crash::bootReport(), the loop() crumbs
 #include "BootLog.h"        // the boot report's title card and closing summary
-#include "WifiLink.h"       // the wifi16 build's uplink; stubs on a 4 MB build (0.35.0)
+#include "WifiLink.h"       // the uplink (0.35.0)
 
 // ⚠️ Estimate.h COPIES the crank flag bits that disqualify a crank from SOH,
 // because it must stay free of Sampler.h to run on a host. This is the one
@@ -657,7 +657,7 @@ void setup() {
   // 0.35.0: the wifi16 build's uplink. After BLE.begin() (its frames are
   // BLE's) and after the RawState fill (the reboot count goes up with every
   // post); no radio activity here - the first attempt is 60 s away, so a phone
-  // that connects at boot gets the board first. Nothing at all on a 4 MB build.
+  // that connects at boot gets the board first.
   if (wifi::kBuilt) {
     LOG.section("WiFi");
     wifi::begin();
@@ -1499,8 +1499,7 @@ void loop() {
 
   // 0.35.0: the wifi16 uplink's decisions and hand-off (WifiLink.h). The radio
   // work runs on the uplink's own task; this only samples, decides and
-  // starts it. Compiled out on a 4 MB build (wifi::kBuilt is a constant), but
-  // the phase is stamped on both so the step table is one table.
+  // starts it.
   crash::loopPhase(crash::LP_Wifi);
   if (wifi::kBuilt) {
     const Aggregates a = Sampler.snapshot();

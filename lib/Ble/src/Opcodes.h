@@ -30,10 +30,9 @@ enum : uint8_t {
   // socstore::clear() stays uncalled. Wiring it is a product decision recorded
   // in the app repo's OPEN_WORK.md, not a firmware edit.
   CMD_FACTORY_RESET   = 0x05,
-  // ⚠️ THE WIFI OPCODES ARE HANDLED BY THE wifi16 BUILD ONLY (0.35.0). On a
-  // 4 MB build they still fall to "unhandled command" - it has no radio code
-  // (WiFi does not fit its 1.5 MB slot, CLAUDE.md) and says so honestly. The
-  // app sends them only when CHR_WIFI exists, i.e. only to a wifi16 build.
+  // ⚠️ THE WIFI OPCODES ARE HANDLED BY THE wifi16 BUILD ONLY (0.35.0), the only
+  // build since 0.42.0. Older 4 MB firmware still on a board answers "unhandled
+  // command". The app sends them only when CHR_WIFI exists.
   CMD_START_WIFI_PROV = 0x06,   // no arg: scan; results on CHR_WIFI_SCAN
   CMD_SET_WIFI        = 0x07,   // u8 ssidLen, ssid, u8 pskLen, psk (wifipol::parseSetWifi)
   CMD_CLEAR_CRANKS    = 0x08,

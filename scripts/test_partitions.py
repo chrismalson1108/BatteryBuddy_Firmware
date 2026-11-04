@@ -1,17 +1,12 @@
-"""Both partition tables, and the platformio.ini envs that use them (0.35.0).
+"""The partition table, and the platformio.ini env that uses it (0.42.0).
 
 Run from the repository root (scripts/run_host_tests.sh does):
     python3 scripts/test_partitions.py
 
 !! WHAT THIS PROTECTS. A partition table cannot be fixed over the air - it
 arrives only by USB - so a wrong offset or size ships to a board and stays
-there. Two tables now exist:
-
-  partitions_ota.csv     the 4 MB boards (every board in the field today)
-  partitions_wifi16.csv  the 16 MB wifi16 build (docs/PLAN_WIFI_UPLINK.md)
-
-and the second must not disturb the first, must keep LittleFS at exactly the
-size FlashLayout.h and the storage harness prove the worst case against, and
+there. partitions_wifi16.csv is the only table: it must keep LittleFS at exactly
+the size FlashLayout.h and the storage harness prove the worst case against, and
 must agree with what platformio.ini tells the size check and the uploader.
 """
 
@@ -56,19 +51,11 @@ def env_block(ini, name):
 
 
 def main():
-    four = table("partitions_ota.csv")
     w16 = table("partitions_wifi16.csv")
 
-    # ---- the 4 MB table: every board in the field. Unchanged by 0.35.0. ----
-    check("4 MB: app0 at 0x10000, 1.5 MiB", four["app0"]["off"] == 0x10000 and four["app0"]["size"] == 0x180000)
-    check("4 MB: app1 at 0x190000, 1.5 MiB", four["app1"]["off"] == 0x190000 and four["app1"]["size"] == 0x180000)
-    check("4 MB: spiffs at 0x310000, 0xE0000", four["spiffs"]["off"] == 0x310000 and four["spiffs"]["size"] == 0xE0000)
-    check("4 MB: coredump at 0x3F0000 (CLAUDE.md's esptool command)", four["coredump"]["off"] == 0x3F0000)
-    contiguous_and_bounded(four, 4 * 1024 * 1024, "4 MB")
-
-    # ---- the wifi16 table ----
-    for n in ("nvs", "otadata"):
-        check(f"wifi16: {n} identical to the 4 MB table", w16[n] == four[n])
+    check("the 4 MB table is gone", not (ROOT / "partitions_ota.csv").exists())
+    check("wifi16: nvs at 0x9000, 0x5000", (w16["nvs"]["off"], w16["nvs"]["size"]) == (0x9000, 0x5000))
+    check("wifi16: otadata at 0xe000, 0x2000", (w16["otadata"]["off"], w16["otadata"]["size"]) == (0xE000, 0x2000))
     check("wifi16: two OTA slots, ota_0 and ota_1",
           w16["app0"]["sub"] == "ota_0" and w16["app1"]["sub"] == "ota_1")
     check("wifi16: both slots 3 MiB", w16["app0"]["size"] == w16["app1"]["size"] == 0x300000)
@@ -84,28 +71,26 @@ def main():
           w16["coredump"]["off"] == 0x6F0000 and w16["coredump"]["size"] == 0x10000)
     contiguous_and_bounded(w16, 16 * 1024 * 1024, "wifi16")
 
-    # ---- platformio.ini agrees with both ----
+    # ---- platformio.ini agrees ----
     ini = (ROOT / "platformio.ini").read_text(encoding="ascii")
-    base = env_block(ini, "batterybuddy")
     wifi = env_block(ini, "batterybuddy_wifi16")
-    # 2026-10-23, Chris: a plain Upload flashes the 16 MB DevKit's WiFi build.
-    # A 4 MB module is flashed with -e batterybuddy; CI and releases always name the env.
+    check("exactly one env, batterybuddy_wifi16", re.findall(r"^\[env:([^\]]+)\]", ini, re.M) == ["batterybuddy_wifi16"])
     check("default env is batterybuddy_wifi16", re.search(r"^default_envs\s*=\s*batterybuddy_wifi16\s*$", ini, re.M) is not None)
-    check("the 4 MB env uses partitions_ota.csv", "board_build.partitions = partitions_ota.csv" in base)
-    check("the 4 MB env never defines BB_WIFI", "BB_WIFI" not in base)
-    check("wifi16 extends the 4 MB env (one platform pin, one library list)", "extends = env:batterybuddy" in wifi)
     check("wifi16 uses partitions_wifi16.csv", "board_build.partitions = partitions_wifi16.csv" in wifi)
     check("wifi16 tells the uploader 16MB", "board_upload.flash_size = 16MB" in wifi)
     mm = re.search(r"board_upload\.maximum_size\s*=\s*(\d+)", wifi)
     check("wifi16's size check is its app slot", mm is not None and int(mm.group(1)) == w16["app0"]["size"])
-    check("wifi16 defines BB_WIFI=1 on top of the base flags",
-          "build_flags = ${env:batterybuddy.build_flags} -DBB_WIFI=1" in wifi)
+    check("wifi16 defines BB_WIFI=1", "build_flags = -Wall -Wextra -DBB_WIFI=1" in wifi)
 
-    # ---- the publisher's slot sizes ----
+    # ---- the publisher ----
     pub = (ROOT / "scripts/release_publish.py").read_text(encoding="utf-8")
-    check("release_publish.py defaults to the 4 MB slot (0x180000)", "0x180000" in pub)
-    check("release_publish.py's wifi16 slot is partitions_wifi16.csv's app slot",
-          f'"slot": {hex(w16["app0"]["size"])}' in pub)
+    check("release_publish.py's slot is partitions_wifi16.csv's app slot",
+          f'APP_PARTITION_BYTES = {hex(w16["app0"]["size"])}' in pub)
+    check("release_publish.py reads this env's bin", '.pio/build/batterybuddy_wifi16/firmware.bin' in pub)
+    for wf in ("firmware-test.yml", "firmware-release.yml"):
+        y = (ROOT / ".github/workflows" / wf).read_text(encoding="utf-8")
+        check(f"{wf} never names the retired env or table",
+              not re.search(r"-e batterybuddy\s*$|build/batterybuddy/|^\s+- 'partitions_ota", y, re.M))
 
     print(f"\n{'FAILED' if fails else 'all ok'} ({fails} failures)")
     return 1 if fails else 0

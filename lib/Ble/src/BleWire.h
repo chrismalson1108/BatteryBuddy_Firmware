@@ -273,12 +273,10 @@ inline void packDeviceInfo(const DeviceInfoInputs &in, uint8_t *b) {
   put_u8 (b, 0, CONTRACT_VERSION);
   put_u8 (b, 1, 1);                      // hardware "V1"
   put_u8 (b, 2, in.fwMajor); put_u8(b, 3, in.fwMinor); put_u8(b, 4, in.fwPatch);
-  // ⚠️ BYTE 5 WAS SPARE AND THE ANSWER WAS UNREACHABLE. Whether this DevKit
-  // carries 4, 8 or 16 MB decides whether WiFi can ever be added - the image
-  // with WiFi+TLS is 1.888 MB against a 1.5 MB slot on a 4 MB part - and the
-  // only way to find out was a USB cable and esptool. It is one byte, it was
-  // already in the packet, and the module is socketed so it can change
-  // without touching the PCB. The app reads 0 as "not reported", never 0 MB.
+  // ⚠️ BYTE 5 WAS SPARE AND THE ANSWER WAS UNREACHABLE. The only way to learn
+  // a board's flash size was a USB cable and esptool. It is one byte, it was
+  // already in the packet, and older boards still report smaller modules. The
+  // app reads 0 as "not reported", never 0 MB.
   put_u8 (b, 5, in.flashMb);
   memcpy(b + 6, in.mac, 6);              // deviceId, 6 bytes
   put_u16(b, 12, in.sampleRateHz);
@@ -520,8 +518,8 @@ inline void packStatus(const StatusInputs &in, uint8_t *b) {
 
 // ---------------------------------------------------------------------------
 //  WiFi link, 84 bytes - CHR_WIFI (b0a7000c), READ | NOTIFY. 0.35.0, wifi16
-//  builds ONLY: the characteristic does not exist on a 4 MB build, and its
-//  presence is how the app knows the board can take WiFi at all.
+//  builds ONLY: it does not exist on older 4 MB firmware, and its presence is
+//  how the app knows the board can take WiFi at all and which channel it asks.
 //
 //   0      version (1)              28-31  IPv4 of the last association,
 //   1      build variant (1=wifi16)        first octet in the low byte (as Status)

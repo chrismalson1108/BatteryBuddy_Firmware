@@ -451,19 +451,12 @@ are where to check it.
 Found while building this chart. None of them is a bug in any single PR, but each
 matters when the PRs are merged together.
 
-1. **Both firmware PRs claim 0.40.0.**
-   - PR #42 and PR #43 each bump `src/Version.h` to 0.40.0.
-   - Both also edit `src/main.cpp`, `CLAUDE.md` and `test/mainwiring_vectors.cpp`.
-   - Whichever merges second needs a rebase and **0.41.0**, because
-     `release_check.py` refuses a version that is not newer than the live one.
-2. **Flash: both PRs are over the C24 90 % ceiling, and together they are worse.**
-   - Over 0.39.0, PR #42 is +560 B (508 B over the ceiling) and PR #43 is +3,272 B
-     (3,220 B over).
-   - Merged together, the estimate is about **+3,830 B, so about 3,780 B over**. This
-     is not built, so it is an estimate.
-   - Both still fit the 1.5 MB slot.
-   - Doc 04 (PR #41) still says the 4 MB build is "52 B under its ceiling". That is
-     true on `main` and stale once either PR lands.
+1. **Both firmware PRs claimed 0.40.0: resolved 2026-11-03.** PR #42 landed as
+   0.40.0 and PR #43 as 0.41.0. Read "PR 42" and "PR 43" on the chart as those
+   versions, merged.
+2. **Flash: resolved 2026-11-03.** Both PRs went over the old 4 MB build's 90 %
+   ceiling. That ceiling no longer applies: the 4 MB build was retired in 0.42.0, and
+   the real combined build is 64 % of the 3 MiB slot.
 3. **SOH units drift between board and app.**
    - PR #42 changes the meaning of the SOH on the wire.
    - The app's `sohEstimation.ts` and `sohVectors.json` still use the ratio form.

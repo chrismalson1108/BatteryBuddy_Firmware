@@ -199,7 +199,7 @@ constexpr uint8_t kBootEventLast = 6;
 
 struct BootReport {
   BootEvent event;
-  uint8_t   slot;    // OTA slot index: 0 = app0 (ota_0), 1 = app1 (ota_1), per partitions_ota.csv
+  uint8_t   slot;    // OTA slot index: 0 = app0 (ota_0), 1 = app1 (ota_1), per partitions_wifi16.csv
   uint8_t   boots;   // the counter value the decision read (saturated at 255)
 };
 

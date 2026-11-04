@@ -798,7 +798,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
       // a flag byte other than 0/1; the RANGE checks are Calib's and
       // AdcSense's own, shared with the console.
       // CalTemp 0x1C (0.39.0) shares the parse and the log lines - one call
-      // site instead of two, ~300 B of a 4 MB image at its ceiling - but NOT
+      // site instead of two, ~300 B - but NOT
       // the slot arithmetic: `op - CMD_CAL_VOLTS` is out of range for it (0x18
       // between is retired for ever), so it is stored in its own slot first.
       case CMD_CAL_VOLTS:
@@ -1074,8 +1074,7 @@ class WifiReadCallbacks : public BLECharacteristicCallbacks {
  * notifyTelemetry ON PURPOSE AND CALLS THE SAME PURE HELPERS (telemetryFlags,
  * packTelemetry, cachedCelsius) - only the volts/amps source differs: with no
  * phone connected nobody drains Sampler::intervalMean, so WifiLink keeps a
- * one-second mean and passes it in. notifyTelemetry itself is untouched, so a
- * 4 MB build's telemetry is byte for byte what 0.34 sent.
+ * one-second mean and passes it in. notifyTelemetry itself is untouched.
  */
 bool Ble::uplinkFrames(UplinkFrames *out, float idleVolts, float idleAmps) const {
   if (!out) return false;
@@ -1203,7 +1202,7 @@ void Ble::begin() {
   // so on the build that needs it the controller is started here, BLE-only,
   // the way ESP-IDF's own GATT-server example does; btStart() inside
   // BLEDevice::init then finds it ENABLED and returns. The heap it gives back
-  // is printed below, so the first boot measures it. A 4 MB build is untouched.
+  // is printed below, so the first boot measures it.
   {
     const uint32_t before = (uint32_t)esp_get_free_heap_size();
     bool bleOnly = false;
@@ -1313,8 +1312,7 @@ void Ble::begin() {
 
   // 0.36.0: the remote console's reply. Declared LAST of all, so a handle
   // budget running short loses the Developer Mode terminal, not OTA or WiFi.
-  // 13 characteristics and 6 descriptors are 13*2 + 6 + 1 = 33 handles of 48
-  // on wifi16; 11 and 5 are 28 on the 4 MB build.
+  // 13 characteristics and 6 descriptors are 13*2 + 6 + 1 = 33 handles of 48.
   g_console_out = svc->createCharacteristic(CHR_CONSOLE_OUT, BLECharacteristic::PROPERTY_NOTIFY);
   g_console_out->addDescriptor(new BLE2902());
   g_console_out->setCallbacks(new NotifyStatusCallbacks("console out"));

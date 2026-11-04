@@ -4,7 +4,7 @@ Loaded automatically in every session on this repo, local or cloud.
 
 ## What this is
 
-The **live** firmware for the BatteryBuddy V1 board: an ESP32 in a car's engine
+The **live** firmware for the BatteryBuddy board (the V2.8 PCB going forward): an ESP32 in a car's engine
 bay measuring a 12 V lead-acid battery's voltage, current and temperature, and
 serving it over BLE to an Expo app. PlatformIO / Arduino framework. Senior
 design project by Impulse Engineering (Chris Malson, Luke Voelker).
@@ -51,8 +51,7 @@ notices.
 ```bash
 scripts/run_host_tests.sh   # every test/*_vectors.cpp, the scripts/test_*.py, a gnu++11
                             # compile of each pure header, and the storage harness
-pio run                     # the real ESP32 build (4 MB); watch the flash percentage
-pio run -e batterybuddy_wifi16   # the 16 MB WiFi-uplink build (0.35.0); CI builds both
+pio run                     # the real ESP32 build (16 MB, env batterybuddy_wifi16, the only env)
 ```
 
 The storage harness (`test/littlefs/`, step 5, needs `gcc` as well as `g++`)
@@ -70,72 +69,53 @@ feature in a header passes every suite and fails only the ESP32 compile. The
 script's last step compiles each pure header as gnu++11 - add every new pure
 header to its list.
 
-⚠️ **A MERGE TO `main` PUBLISHES A STABLE RELEASE THAT EVERY PHONE IS OFFERED**
-(`.github/workflows/firmware-release.yml`). Merge only what Chris has flashed.
+⚠️ **A MERGE TO `main` PUBLISHES TO `stable-wifi16`, AND EVERY PHONE CONNECTED TO A
+BOARD ON THIS BUILD IS OFFERED IT** (`.github/workflows/firmware-release.yml`). Merge
+only what Chris has flashed.
 
 Flashing and anything touching the board is Chris's - a cloud session has no USB,
 no serial, and no ESP32.
 
-## Flash budget - the ceiling that decides features
+## Flash budget
 
-4 MB module, dual OTA: two 1.5 MB app slots plus 896 KB spiffs (the waveform
-filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
+One target since 0.42.0: a 16 MB ESP32-WROOM-32E-N16 (IC2 on the V2.8 PCB), env
+`batterybuddy_wifi16`, `partitions_wifi16.csv`: two 3 MiB app slots (3,145,728 B),
+896 KB spiffs (the waveform filesystem), nvs/otadata/coredump, and about 9 MB
+unallocated above 0x700000. Chris retired the 4 MB build on 2026-11-03 ("all of the
+devices moving forward will be 16 MB flash"), and with it the 1.5 MB slot and its
+90 % "C24" ceiling. Their history is in git before 0.42.0.
 
-| build | image | slot |
+There is no invented ceiling: the hard limit is the slot, enforced by
+`board_upload.maximum_size` at link and by `scripts/release_publish.py` before upload.
+**Flash no longer decides features. Static RAM is the tighter budget** - the uplink's
+PROVISIONAL heap gate is 72 KB free / 20 KB largest block, unmeasured on hardware
+(docs/PLAN_WIFI_UPLINK.md). Record both in the table for every version.
+
+| build | image | % of slot |
 |---|---|---|
-| 0.19.0 | 1,321,717 B | 84.0 % |
-| 0.28.0 (CI-published bin, `firmware_releases.size_bytes`) | 1,356,144 B | 86.2 % |
-| 0.29.0 (local build, espressif32 6.9.0; CI's 7.1.3 bin differs by a few hundred bytes) | 1,367,488 B | 86.9 % |
-| 0.30.0 (local build, espressif32 7.1.3) | 1,370,669 B | 87.1 % |
-| 0.30.1 (local build, espressif32 7.1.3) | 1,372,437 B | 87.3 % |
-| 0.30.2 (local build, espressif32 7.1.3) | 1,372,421 B | 87.3 % |
-| 0.31.0 (local build, espressif32 7.1.3) | 1,374,649 B | 87.4 % |
-| 0.31.1 (local build, espressif32 7.1.3) | 1,375,617 B | 87.5 % |
-| 0.31.2 (local build, espressif32 7.1.3) | 1,375,893 B | 87.5 % |
-| 0.32.0 (local build, espressif32 7.1.3) | 1,375,929 B | 87.5 % |
-| 0.33.0 (local build, espressif32 7.1.3) | 1,383,157 B | 87.9 % |
-| 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +3,164 B over 0.33.0, incl. +552 B from the three review rounds; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,386,321 B | 88.1 % |
-| 0.34.0 + B2.6 FW-ANCHOR (local build, espressif32 7.1.3; +4,856 B over B1.8, +8,020 B over 0.33.0; 24,400 B under the C24 ceiling) | 1,391,177 B | 88.4 % |
-| 0.34.0 + B2.6 review fixes (gains_v2_ guard, isKey reads, stamp-trust; +272 B over B2.6, +5,128 B over B1.8, +8,292 B over 0.33.0; 24,128 B under the C24 ceiling) | 1,391,449 B | 88.5 % |
-| 0.34.0 + B2.6 review fixes 2 (one-section anchor publish, age latch + clock allowance, clear() backup; +352 B over review fixes 1, +5,480 B over B1.8, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
-| 0.34.0 + B2.4 SHARED-VEC (host tests and scripts only, no src change; +0 B over B2.6 review fixes 2, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
-| 0.34.0 + B2.4 review fixes (host tests and scripts only, no src change; +0 B over B2.4, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
-| 0.34.0 + B3.6 carried fixes (B2.6 review notes: in-boot age, read-side allowance, clear() key by key; B2.4: raw-band refusal in evaluate(); -12 B over B2.4 review fixes) | 1,391,789 B | 88.5 % |
-| 0.34.0 + B3.6 FW-CAL (calibration provenance on the wire, `zero measure`, `cal self`, `cal shunt --ref`, calibratedAt, 256-frame BLE zero, zero hold; +3,912 B over the carried fixes, +3,900 B over B2.4 review fixes, +12,544 B over 0.33.0; 19,876 B under the C24 ceiling) | 1,395,701 B | 88.7 % |
-| 0.34.0 + B4.7 FW-SAMPLER (current plausibility guard on the SOC integrator, sign-aware crank gate + sign Fault, pre-trigger clip, crank stamps REST_8H / CAPTURE_REV / LOST_LOG2 with the engine clock, self-current subtraction gated on `--bypass`; review round 1: engine clock fed only a synced clock, eng_ep-only restore, CRC blanking flagged; review round 2: refs saved on the CURRENT_REFUSED edge, atomic Fault bits; +5,392 B over B3.6, +17,936 B over 0.33.0; 14,484 B under the C24 ceiling) | 1,401,093 B | 89.1 % |
-| 0.34.0 + B5.2 FW-LOG (a log row at every parked load transition, the last OCV reading across a reboot - published, never anchored (C9) - and a zero with no usable temperature refused unless forced; +3,276 B over B4.7 review round 2, +21,212 B over 0.33.0; 11,208 B under the C24 ceiling) | 1,404,369 B | 89.3 % |
-| 0.34.0 + B5.2 review round 1 (an edge inside the 10 s rate limit deferred, not dropped (`logtrigger::EdgeLogger`); a restore stamped on an unsynced clock refused; a snapshot cleared since boot not published; the measured 9.4-11.0 mA/degC drift in the comments and `cal itc` help; +480 B over B5.2, +3,756 B over B4.7 review round 2, +21,692 B over 0.33.0; 10,728 B under the C24 ceiling) | 1,404,849 B | 89.3 % |
-| 0.34.0 + B5.2 review round 2 (`soc` prints the newest OCV reading queued this boot; a restore older than the commissioned install date dropped; a requested row waits 1.1 s after the last, not 1.0 s (5 % clock correction); ZERO_FORCED's second meaning - a zero forced with no usable temperature - in the comments; reason-neutral BLE zero log; setup's unsynced-stamp line; +920 B over round 1, +4,676 B over B4.7 review round 2, +22,612 B over 0.33.0; 9,808 B under the C24 ceiling) | 1,405,769 B | 89.4 % |
-| 0.34.0 + PR #29 folded in (GPIO27 driven HIGH before the sensors, enabling V2.8's analog LDO; L11 is unconnected on earlier boards; +20 B over B5.2 review round 2, +22,632 B over 0.33.0; 9,788 B under the C24 ceiling) | 1,405,789 B | 89.4 % |
-| 0.35.0 `batterybuddy` (4 MB; WiFi code compiled out; +556 B over 0.34.1's 1,405,817 B - console and crash-phase strings; static RAM unchanged at 85,076 B) | 1,406,373 B | 89.4 % |
-| 0.35.0 `batterybuddy_wifi16` (16 MB table, 3 MiB slots; WiFi + TLS + HTTPClient + uplink; static RAM 108,600 B, +23,524 B over the 4 MB build) | 1,999,933 B | 63.6 % of 3,145,728 B |
-| 0.36.0 `batterybuddy` (cal opcodes 0x13-0x18 over BLE, draft incl. zero force; +2,432 B over 0.35.0; static RAM 85,116 B; 6,772 B under the C24 ceiling) | 1,408,805 B | 89.6 % |
-| 0.36.0 `batterybuddy_wifi16` (+2,128 B over 0.35.0; static RAM 108,640 B) | 2,002,061 B | 63.6 % of 3,145,728 B |
-| 0.36.0 + remote console (0x19, CHR_CONSOLE_OUT, LOG's capture tee; +3,680 B over the cal opcodes, +6,112 B over 0.35.0; static RAM 89,388 B - the 4 KB reply buffer; **3,092 B under the C24 ceiling**. An out-of-line `logOut()` accessor cost 11 KB here and was replaced by a global, like Serial) | 1,412,485 B | 89.8 % |
-| 0.36.0 + remote console, `batterybuddy_wifi16` (static RAM 112,912 B, +4,272 B: 4 KB less heap for the uplink's PROVISIONAL 72 KB gate) | 2,005,781 B | 63.8 % of 3,145,728 B |
-| 0.36.0 final - 0x18 `zero force` removed (reserved, refused) (-192 B; +5,920 B over 0.35.0; static RAM 89,380 B; **3,284 B under the C24 ceiling**) | 1,412,293 B | 89.8 % |
-| 0.36.0 final, `batterybuddy_wifi16` (static RAM 112,904 B) | 2,005,545 B | 63.8 % of 3,145,728 B |
-| 0.37.0 `batterybuddy` (ZeroCurrentNoTemp 0x1A, calpol::ZeroMode; +332 B over 0.36.0; static RAM 89,380 B, unchanged; 2,952 B under the C24 ceiling) | 1,412,625 B | 89.8 % |
-| 0.37.0 `batterybuddy_wifi16` (static RAM 112,904 B, unchanged) | 2,005,857 B | 63.8 % of 3,145,728 B |
-| 0.38.0 `batterybuddy` (ZeroCurrentBenchOverride 0x1B, calpol::ZeroMode::BenchOverride, latest-wins zero slot under its own portMUX; +928 B over 0.37.0, mostly the unchecked-zero log lines; static RAM 89,396 B, +16; **2,024 B under the C24 ceiling**) | 1,413,553 B | 89.9 % |
-| 0.38.0 `batterybuddy_wifi16` (+940 B over 0.37.0; static RAM 112,920 B, +16) | 2,006,797 B | 63.8 % of 3,145,728 B |
-| 0.39.0 `batterybuddy` (`cal temp`, CalTemp 0x1C, on 0.38.0; +1,972 B over 0.38.0; static RAM 89,404 B, +8; **ONLY 52 B UNDER THE C24 CEILING** - the next 4 MB feature must find bytes first) | 1,415,525 B | 90.0 % |
-| 0.39.0 `batterybuddy_wifi16` (+1,932 B over 0.38.0; static RAM 112,928 B, +8) | 2,008,729 B | 63.8 % of 3,145,728 B |
-| 0.40.0 `batterybuddy` (Rin EMA 5/95 with a 20-reading running-mean warm-up, temperature-gated jump verdict, linear SOH, new-battery R_new learned over 20 cranks; +560 B over 0.39.0, ~190 B of it log text; static RAM 89,404 B, unchanged; **508 B OVER THE C24 CEILING** - nothing else was trimmed to pay for it; Chris to decide, see the PR) | 1,416,085 B | 90.0 % |
-| 0.40.0 `batterybuddy_wifi16` (+560 B over 0.39.0; static RAM 112,928 B, unchanged) | 2,009,289 B | 63.9 % of 3,145,728 B |
-| 0.41.0 `batterybuddy` (rest-curve dip filter + 2-10 h projection, projection console-only; +3,332 B over 0.40.0 after replacing libm `powf` (1,720 B) with `ocvw::Windows::powPos`; static RAM 90,068 B, +664; **3,840 B OVER THE C24 CEILING**) | 1,419,417 B | 90.2 % |
-| 0.41.0 `batterybuddy_wifi16` (+3,408 B over 0.40.0; static RAM 113,592 B, +664) | 2,012,697 B | 64.0 % of 3,145,728 B |
-| + WiFi | 1,718,637 B | 109.3 % |
-| + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
+| 0.35.0 (16 MB table, 3 MiB slots; WiFi + TLS + HTTPClient + uplink; static RAM 108,600 B, +23,524 B over the 4 MB build) | 1,999,933 B | 63.6 % |
+| 0.36.0 (+2,128 B over 0.35.0; static RAM 108,640 B) | 2,002,061 B | 63.6 % |
+| 0.36.0 + remote console (static RAM 112,912 B, +4,272 B: 4 KB less heap for the uplink's PROVISIONAL 72 KB gate) | 2,005,781 B | 63.8 % |
+| 0.36.0 final (static RAM 112,904 B) | 2,005,545 B | 63.8 % |
+| 0.37.0 (static RAM 112,904 B, unchanged) | 2,005,857 B | 63.8 % |
+| 0.38.0 (+940 B over 0.37.0; static RAM 112,920 B, +16) | 2,006,797 B | 63.8 % |
+| 0.39.0 (+1,932 B over 0.38.0; static RAM 112,928 B, +8) | 2,008,729 B | 63.8 % |
+| 0.40.0 (+560 B over 0.39.0; static RAM 112,928 B, unchanged) | 2,009,289 B | 63.9 % |
+| 0.41.0 (+3,408 B over 0.40.0; static RAM 113,592 B, +664) | 2,012,697 B | 64.0 % |
+| 0.42.0 (the 4 MB env and table removed; comments and one OTA error string; +0 B over 0.41.0; static RAM 113,592 B, unchanged) | 2,012,697 B | 64.0 % |
 
-So WiFi does not fit on a 4 MB part. **From 0.35.0 it ships as a second build
-on a 16 MB module** - `batterybuddy_wifi16`, `partitions_wifi16.csv`, its own
-release channel; `docs/PLAN_WIFI_UPLINK.md` is the plan, the contract and the
-bench test. The 4 MB build compiles none of it (`BB_WIFI` 0). U3 is a **socketed** `ESP32-DEVKITC-32D` in
-two 19-pin `PPTC191LFBN-RC` headers, so a higher-flash DevKit drops in without a
-PCB revision. 0.19.0 reports `ESP.getFlashChipSize()` so the app can say which
-module is actually plugged in. Full analysis: `OPEN_WORK.md` section G in the
-app repo.
+The name keeps "wifi16" on purpose. **Releases go to `stable-wifi16` / `beta-wifi16`,
+not plain `stable`:** the app's `firmwareChannelFor` sends a board with GATT.WIFI there
+and a board without it to `stable`, so a release on `stable` would never reach this
+build and would be offered to any board still on old 4 MB firmware, whose slot cannot
+hold it. Plain `stable` is frozen at 0.41.0. `BB_WIFI` stays as the switch around the
+radio code; only `=1` is built. `docs/PLAN_WIFI_UPLINK.md` is the uplink's plan,
+contract and bench test. 0.19.0 reports `ESP.getFlashChipSize()` so the app can say
+which module a board carries.
+
+**A board on the old table needs one USB flash.** The partition table cannot arrive by
+OTA, and `spiffs` moves from 0x310000 to 0x610000, so its LittleFS starts empty: pull
+its cranks and logs first. NVS (calibration) stays at 0x9000 unless the flash is erased.
 
 ## What is measured, and the honesty rule that follows
 
@@ -234,17 +214,16 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
   Read `docs/RESET_INVESTIGATION_2026-10-01.md` before touching this. From
   0.29.0 every reset describes itself: `crash` on the console, and DeviceInfo
   bytes 16-29 to the app (src/CrashReport.h).
-- **Every panic leaves an ELF core dump** in the `coredump` partition (0x3F0000,
+- **Every panic leaves an ELF core dump** in the `coredump` partition (0x6F0000,
   64 KB; `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y`). Read it over USB without
   reflashing:
 
   ```bash
-  esptool.py --chip esp32 read_flash 0x3F0000 0x10000 coredump.bin
+  esptool.py --chip esp32 read_flash 0x6F0000 0x10000 coredump.bin
   esp-coredump --chip esp32 info_corefile --core coredump.bin --core-format raw firmware.elf
   ```
 
-  On the wifi16 build (16 MB table) the partition is at **0x6F0000**, not
-  0x3F0000. The ELF must be the exact build that crashed. Release CI keeps it as a run
+  Boards still on the old 4 MB table keep it at 0x3F0000. The ELF must be the exact build that crashed. Release CI keeps it as a run
   artifact from 0.28.0; earlier releases kept only the .bin. Symbolise a PC
   with `xtensa-esp32-elf-addr2line -pfiaC -e firmware.elf <pcs>`; the summary's
   PCs are IDF's minus 3, the faulting one included.
@@ -285,7 +264,7 @@ docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER STORAGE_POLICY
           RESET_INVESTIGATION_2026-10-01
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
           ocv_replay/ - the real-rest replay behind docs/OCV_DESPIKE_2026-10-27.md (bb-read, read-only)
-partitions_ota.csv   platformio.ini
+partitions_wifi16.csv   platformio.ini
 ```
 
 ## How to work
@@ -316,7 +295,13 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.41.0** (2026-10-27, renumbered 2026-11-03, on 0.40.0, NOT FLASHED; docs/OCV_DESPIKE_2026-10-27.md
+Current version: **0.42.0** (2026-11-03, on 0.41.0, NOT FLASHED: one build. The `batterybuddy` 4 MB
+env, `partitions_ota.csv` and the `PUBLISH_WIFI16` gate are gone; every merge publishes
+`batterybuddy_wifi16` to `stable-wifi16`. No firmware behaviour change from 0.41.0 for a board
+already on the 16 MB build: comments, and OTA's "no OTA partition" text. Notes below this line that
+say "both builds" or mention a 4 MB build are history.)
+
+0.41.0 (2026-10-27, renumbered 2026-11-03, on 0.40.0, NOT FLASHED; docs/OCV_DESPIKE_2026-10-27.md
 has the method and the real-data before/after. Two things, both in front of / beside the CDR
 windows, neither touching the 65-minute fit's guards:
 (1) DIP REMOVAL (src/RestDespike.h). Before this NOTHING removed a bad sample - looksLikeRelaxation

@@ -1,5 +1,14 @@
 # WiFi uplink on a 16 MB DevKit - plan, contract and test plan
 
+**Update 2026-11-03 (0.42.0): `batterybuddy_wifi16` is the only build.** Chris
+retired the 4 MB build; every board going forward is a 16 MB
+ESP32-WROOM-32E-N16 (IC2 on the V2.8 PCB). The `batterybuddy` env,
+`partitions_ota.csv` and the `PUBLISH_WIFI16` variable are gone, and each merge
+publishes to `stable-wifi16` unconditionally. The channel names stay, because the
+app asks a board with CHR_WIFI for that channel. The text below keeps the
+original 0.35.0 plan; where it describes two builds, this note wins. The bench
+steps in section 9 are still the only measurement of heap, power and range.
+
 Status 2026-10-22: **firmware 0.35.0 written and host-tested; nothing flashed.**
 The cloud half is LIVE: migration `20261022120000_wifi_uplink.sql` pushed and
 both edge functions deployed (probed: no-auth 401, unknown token 401, bad body
@@ -34,8 +43,9 @@ up over BLE from a new setup screen.
   boot") is unchanged. The server's time comes back in each response and is
   only logged.
 
-**The 4 MB boards are unaffected.** On Luke's car and the bench boards, the
-`batterybuddy` env builds the same sources with `BB_WIFI=0`. That build:
+**The 4 MB boards were unaffected in 0.35.0** (that build was retired in 0.42.0,
+see the note at the top). On Luke's car and the bench boards, the `batterybuddy`
+env built the same sources with `BB_WIFI=0`. That build:
 
 - has no radio code and no new characteristic;
 - does not handle the WiFi opcodes;
@@ -80,11 +90,11 @@ up over BLE from a new setup screen.
 
 ## 3. Firmware (this repo, branch `feat/wifi-uplink`)
 
-### 3.1 Two builds from one tree
+### 3.1 Two builds from one tree (0.35.0-0.41.0; one build since 0.42.0)
 
 | env | flash | app slots | spiffs (LittleFS) | WiFi | publishes to |
 |---|---|---|---|---|---|
-| `batterybuddy` (default) | 4 MB | 2 x 1.5 MiB | 0x310000, 896 KB | no (`BB_WIFI` 0) | `stable` / `beta` |
+| `batterybuddy` (retired 0.42.0) | 4 MB | 2 x 1.5 MiB | 0x310000, 896 KB | no (`BB_WIFI` 0) | `stable` / `beta` (frozen at 0.41.0) |
 | `batterybuddy_wifi16` | 16 MB | 2 x 3 MiB | 0x610000, 896 KB | yes (`BB_WIFI=1`) | `stable-wifi16` / `beta-wifi16` |
 
 `partitions_wifi16.csv`:
@@ -209,8 +219,7 @@ The token is exactly 32 bytes and not all zero.
 - `wifi forget`.
 - `wifi heap <free> <block>`.
 
-On a 4 MB build, `wifi` says it has no WiFi. The boot report gains a `WiFi`
-section and a summary row.
+The boot report gains a `WiFi` section and a summary row.
 
 ### 3.4 BLE contract additions (wifi16 only; `lib/Ble/src/BleWire.h`, `Opcodes.h`)
 
@@ -226,7 +235,7 @@ section and a summary row.
 
 - The "test in 2 s" is a debounce: the app sends the token and SetWifi back
   to back, and one test covers both.
-- A 4 MB build still logs `unhandled command` for all five.
+- Older 4 MB firmware still logs `unhandled command` for all five.
 
 **CHR_WIFI `b0a7000c-9e1f-4b3a-8c2d-1f4e5a6b7c8d`, READ | NOTIFY, 84 bytes.**
 It is repacked on every read and notified on every change. Its *presence* is
@@ -289,7 +298,7 @@ The **Status characteristic is unchanged.** Its WiFi bytes stay zero, so
 `statusReset6` stays the golden. The duty-cycled radio is "off" most of the
 time, and Status's old Disabled/Connected enum would have described it wrongly.
 
-### 3.5 What every 4 MB build keeps
+### 3.5 What every 4 MB build kept (0.35.0-0.41.0)
 
 `#if BB_WIFI` around:
 
@@ -398,18 +407,15 @@ tests drive with this repo's `kUplinkJson`.
 
 **Firmware tests:**
 
-- `firmware-test.yml` builds **both** envs on every PR.
-- `release_publish.py` takes the env, the bin path, the slot size and the
-  object prefix from the environment. Defaults are the 4 MB values, so the
-  existing step is unchanged.
+- `firmware-test.yml` builds `batterybuddy_wifi16` on every PR.
+- `release_publish.py` publishes that env's bin against its 3 MiB slot, and
+  refuses any channel but `stable-wifi16` / `beta-wifi16`.
 
 **Publish (`firmware-release.yml`):**
 
-- Publishes the 4 MB build exactly as before.
-- Publishes the wifi16 build to `<channel>-wifi16` **only when the repository
-  variable `PUBLISH_WIFI16` is `true`**.
-- Until Chris sets it, a merge publishes nothing new for wifi16, so the
-  migration and the app can land first.
+- Publishes the build to `<channel>-wifi16` on every merge that bumps the
+  version. A push always means `stable-wifi16`; a manual run can pick
+  `beta-wifi16`.
 
 ## 7. Security - what this adds to the accepted BLE risk (CLAUDE.md D2)
 
@@ -494,7 +500,7 @@ session.
   - `opcodes_vectors`: five WiFi opcodes and the collision check;
   - `scripts/test_partitions.py` (both tables);
   - the new pure headers in the gnu++11 list.
-- `pio run -e batterybuddy` and `pio run -e batterybuddy_wifi16`.
+- `pio run -e batterybuddy_wifi16`.
 
 **App:**
 
@@ -537,9 +543,9 @@ session.
    with no wifi16 board in the field: the setup entry appears only when
    CHR_WIFI exists.
 3. **Bench B0-B4 and B7-B8** on a USB-flashed wifi16 board.
-4. **Merge the firmware PR.** 0.35.0 goes to `stable` for the 4 MB boards.
-5. **Set `PUBLISH_WIFI16=true`** once the bench passes. From then on, merges
-   also publish to `stable-wifi16`.
+4. **Merge the firmware PR.** (Done in 0.35.0.)
+5. **Publishing to `stable-wifi16`** is unconditional since 0.42.0. The
+   `PUBLISH_WIFI16` gate this step used to set is gone.
 6. **B5, B6 and B9 on the car.**
 
 ## 11. Follow-ups, not built

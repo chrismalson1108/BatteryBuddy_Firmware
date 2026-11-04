@@ -7,7 +7,7 @@ def run(tmp):
     class Env:
         def subst(self, s): return str(tmp) if s == "$PROJECT_DIR" else s
         def BoardConfig(self):
-            return {"build.partitions": "partitions_ota.csv"}
+            return {"build.partitions": "partitions_wifi16.csv"}
     class Exited(Exception): pass
     g = {"Import": lambda _n: None,
          "env": Env(),
@@ -24,7 +24,7 @@ def run(tmp):
 
 def stage(csv_bytes, ini_bytes=b"[env]\n"):
     d = pathlib.Path(tempfile.mkdtemp())
-    (d / "partitions_ota.csv").write_bytes(csv_bytes)
+    (d / "partitions_wifi16.csv").write_bytes(csv_bytes)
     (d / "platformio.ini").write_bytes(ini_bytes)
     return d
 
@@ -34,7 +34,7 @@ WARN = "\u26a0\ufe0f".encode()
 fails = []
 
 # 1. FIXED: the real, cleaned file must pass.
-code, out = run(stage(pathlib.Path("partitions_ota.csv").read_bytes(),
+code, out = run(stage(pathlib.Path("partitions_wifi16.csv").read_bytes(),
                       pathlib.Path("platformio.ini").read_bytes()))
 if code != 0: fails.append(f"real files rejected (exit {code}):\n{out}")
 

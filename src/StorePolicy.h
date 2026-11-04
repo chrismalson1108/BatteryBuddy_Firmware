@@ -233,7 +233,7 @@ inline uint32_t seqSeed(uint32_t waveformRingSeq, uint32_t summaryRingSeq, uint3
   return best;
 }
 
-// LittleFS's block size on this partition (partitions_ota.csv / the ESP32's
+// LittleFS's block size on this partition (partitions_wifi16.csv / the ESP32's
 // 4 KB sectors). Only the estimate below reads it.
 constexpr uint32_t kFlashBlockBytes = 4096;
 

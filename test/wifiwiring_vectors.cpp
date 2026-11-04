@@ -7,7 +7,7 @@
 // ⚠️ WifiLink.cpp, Ble.cpp AND main.cpp NEED ARDUINO. The rules are in
 // WifiPolicy.h and host-tested there; what is pinned here is that the Arduino
 // half still obeys them, and the properties a review is most likely to miss:
-//   - the 4 MB build links no radio code (it would not fit its slot);
+//   - the radio code stays behind BB_WIFI, in the blocks this file reads;
 //   - TLS always verifies against the pinned roots - never setInsecure();
 //   - the password and the token are never logged and never readable over BLE;
 //   - no NVS write and no radio call on the Bluedroid task;
@@ -84,7 +84,7 @@ static std::string wifiBlocks(const std::string& s) {
   }
   return out;
 }
-/** `s` with every `#if BB_WIFI ... #endif` block removed: what a 4 MB build compiles. */
+/** `s` with every `#if BB_WIFI ... #endif` block removed: what a build with BB_WIFI 0 compiles. */
 static std::string withoutWifiBlocks(const std::string& s) {
   std::string out; size_t from = 0;
   for (size_t at = s.find("#if BB_WIFI"); at != std::string::npos; at = s.find("#if BB_WIFI", from)) {
@@ -107,7 +107,7 @@ int main() {
   boolv("the sources were found (run from the repository root)",
         !link.empty() && !ble.empty() && !mainCpp.empty() && !ini.empty() && !linkH.empty());
 
-  std::puts("\n-- a 4 MB build links no radio code --");
+  std::puts("\n-- the radio code stays behind BB_WIFI --");
   {
     const size_t split = link.find("#else");
     const std::string stubs = split == std::string::npos ? std::string() : link.substr(0, split);
@@ -216,7 +216,7 @@ int main() {
 
   std::puts("\n-- platformio.ini --");
   boolv("exactly one env passes -DBB_WIFI=1, the wifi16 one (test_partitions.py checks which)",
-        count(ini, "-DBB_WIFI=1") == 1 && has(ini, "build_flags = ${env:batterybuddy.build_flags} -DBB_WIFI=1"));
+        count(ini, "-DBB_WIFI=1") == 1 && has(ini, "build_flags = -Wall -Wextra -DBB_WIFI=1"));
 
   std::printf("\n%s (%d failures)\n", fails ? "FAILED" : "all ok", fails);
   return fails ? 1 : 0;

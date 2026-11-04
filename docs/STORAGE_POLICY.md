@@ -17,12 +17,14 @@ does not pair or authenticate in this firmware (an accepted, documented risk for
 
 ## Why both survive an OTA
 
-`partitions_ota.csv` puts the two app slots at `0x10000` and `0x190000`, and
+`partitions_wifi16.csv` puts the two app slots at `0x10000` and `0x310000`, and
 `nvs` and `spiffs` are separate partitions outside both. An update rewrites the
 inactive app slot and nothing else, so **calibration and every stored crank
-survive a firmware update untouched**. That is by construction, not luck — and
-it is the reason the OTA split was chosen to leave `spiffs` at its original
-offset rather than repacking the flash.
+survive a firmware update untouched**. That is by construction, not luck.
+
+Moving a board from the retired 4 MB table to this one is different. `spiffs`
+moves from `0x310000` to `0x610000`, so the first USB flash starts with an empty
+LittleFS at the new offset. Pull a board's cranks and logs before that flash.
 
 ## Why cranks are NOT in NVS
 

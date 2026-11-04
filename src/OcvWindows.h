@@ -436,8 +436,8 @@ class Windows {
   /**
    * k^n for 0 < k <= kMaxProjRatio and 0 <= n < 32: the whole part by
    * multiplication, the fraction a bit at a time by repeated square roots, to
-   * 1/256 of a window. ⚠️ NOT powf: libm's powf is 1.7 KB of flash on a 4 MB
-   * build with none to spare, and nothing else on the board calls it.
+   * 1/256 of a window. ⚠️ NOT powf: libm's powf is 1.7 KB of flash, and nothing
+   * else on the board calls it.
    */
   static float powPos(float k, float n) {
     float r = 1.0f;

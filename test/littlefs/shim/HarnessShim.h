@@ -13,7 +13,7 @@ extern "C" {
 
 namespace shim {
 
-// The board's spiffs partition (partitions_ota.csv: 0xE0000 bytes) in
+// The board's spiffs partition (partitions_wifi16.csv: 0xE0000 bytes) in
 // esp_littlefs's 4 KB blocks.
 constexpr uint32_t kBlockSize  = 4096;
 constexpr uint32_t kBlockCount = 0xE0000 / kBlockSize;   // 224

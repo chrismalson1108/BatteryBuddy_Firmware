@@ -172,9 +172,9 @@ CrashReport     Fault.set(FaultId::CrashLoop, ...) at boot from the RTC-held res
   ota, ...) -> {colour, count, period}`) in a new pure header, so it is
   host-tested and gnu++11-checked like the rest. Add it to
   `scripts/run_host_tests.sh`'s pure-header list.
-- **Flash:** a few hundred bytes. **The 4 MB build is 52 B under the C24 ceiling at
-  0.39.0**, so this needs bytes found first on the 4 MB build. On wifi16 (63.8 %)
-  there is no concern.
+- **Flash:** a few hundred bytes. No concern on the 3 MiB slot (CLAUDE.md flash
+  budget has the current figure). The 4 MB build this used to be limited by was
+  retired in 0.42.0.
 
 ---
 
@@ -241,9 +241,9 @@ garage while you are at work" is **not** delivered. That is what stage 2 is for.
 
 ### Stage 2: remote push (~1.5-3 weeks, plus Apple / Google account setup)
 
-What it gives: a notification when the phone is not near the car. This is **only
-meaningful for wifi16 boards.** A 4 MB board's data reaches the cloud only through a
-phone that has just synced, and that phone already ran stage 1.
+What it gives: a notification when the phone is not near the car. This depends on
+the board's WiFi uplink. A board with no uplink configured reaches the cloud only
+through a phone that has just synced, and that phone already ran stage 1.
 
 1. **Accounts and credentials (Chris):**
    - the paid Apple Developer Program (APNs key);
@@ -294,7 +294,7 @@ phone that has just synced, and that phone already ran stage 1.
 
 | # | Item | Repo | Size | Blocked on |
 |---|---|---|---|---|
-| 1 | LED policy (`ledpolicy::pick`, StatusLed) + TempSense suppression | firmware | 1-2 days | 4 MB flash bytes (52 B headroom at 0.39.0) |
+| 1 | LED policy (`ledpolicy::pick`, StatusLed) + TempSense suppression | firmware | 1-2 days | none (3 MiB slot) |
 | 2 | New FaultIds Store / ZeroUnverified / CrashLoop | firmware | 1 day | (1) |
 | 3 | RawState 128 B with the fault mask + contract tests both sides + uplink length | firmware + app + edge fn | 2 days | wire review |
 | 4 | Stage 1 local notifications | app | 2-3 days | native build (TestFlight, Chris) |

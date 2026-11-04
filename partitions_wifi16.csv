@@ -1,26 +1,38 @@
 # BatteryBuddy - wifi16 build: a 16 MB module, dual OTA with 3 MiB slots.
 #
-# !! THIS FILE MUST BE PURE ASCII (see partitions_ota.csv for the Windows
-# cp1252 failure; scripts/check_ascii.py checks the table of the env built).
+# !! THIS FILE MUST BE PURE ASCII. NO EM DASHES, NO WARNING EMOJI, NO GREEK MU.
+# PlatformIO parses it in _parse_partitions() with a plain open(), which on
+# Windows decodes as cp1252. A UTF-8 "warning sign + variation selector" ends
+# in byte 0x8F, which cp1252 does not define, and the build dies at the LINK
+# step with:
 #
-# Used ONLY by the batterybuddy_wifi16 env (platformio.ini), on a DevKitC
-# carrying an ESP32-WROOM-32E-N16 (16 MB, no PSRAM - docs/PLAN_WIFI_UPLINK.md
-# section 2). The 4 MB boards keep partitions_ota.csv; nothing here moves them.
+#   *** [checkprogsize] UnicodeDecodeError : 'charmap' codec can't decode
+#       byte 0x8f in position 93
 #
-# !! spiffs IS THE SAME 896 KB (0xE0000) AS ON THE 4 MB TABLE, ONLY HIGHER.
+# That traceback names checkprogsize and Action.py and never names this file,
+# so it reads as a broken toolchain rather than as a comment character. It
+# cost a build on 2026-09-25. Everything compiled and linked; only the
+# size-check step, which is the first thing to read the CSV, failed. macOS and
+# Linux default to UTF-8 and are entirely happy with it, so this cannot be
+# reproduced on the machine that wrote it. scripts/check_ascii.py fails the
+# build early if it comes back.
+#
+# The only partition table since 0.42.0: every board is an ESP32-WROOM-32E-N16
+# (16 MB, no PSRAM - IC2 on the V2.8 PCB; docs/PLAN_WIFI_UPLINK.md section 2).
+#
+# !! spiffs IS STILL 896 KB (0xE0000), THE SIZE IT ALWAYS WAS.
 # FlashLayout.h sizes every ring against exactly 224 blocks of 4 KB and the
 # storage harness proves the worst case fits that partition; keeping its size
 # keeps both true. Its OFFSET is free to differ: LittleFS finds the partition
-# by its label at run time. scripts/test_partitions.py pins both tables.
+# by its label at run time. scripts/test_partitions.py pins this table.
 #
-# !! WiFi + TLS + HTTPClient measured 1,887,965 B on 0.19.0 against a
-# 1,572,864 B slot (CLAUDE.md flash budget). Two 3 MiB slots hold it with room
-# and keep the OTA fallback image that rescues a bad update.
+# !! Two 3 MiB slots hold WiFi + TLS + HTTPClient with room and keep the OTA
+# fallback image that rescues a bad update (CLAUDE.md flash budget).
 #
-# !! THE FIRST FLASH OF THIS TABLE MUST BE OVER USB (pio run -e
-# batterybuddy_wifi16 -t upload). A partition table cannot arrive by OTA.
+# !! THE FIRST FLASH OF THIS TABLE MUST BE OVER USB (pio run -t upload). A
+# partition table cannot arrive by OTA.
 #
-# !! THE CORE DUMP MOVES: read it at 0x6F0000 on this table, not 0x3F0000.
+# !! THE CORE DUMP IS AT 0x6F0000 on this table.
 #
 # About 9 MB above 0x700000 is deliberately unallocated - room for a larger
 # log or waveform store later without moving anything below it.
