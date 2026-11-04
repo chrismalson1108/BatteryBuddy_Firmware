@@ -123,6 +123,8 @@ filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
 | 0.39.0 `batterybuddy_wifi16` (+1,932 B over 0.38.0; static RAM 112,928 B, +8) | 2,008,729 B | 63.8 % of 3,145,728 B |
 | 0.40.0 `batterybuddy` (Rin EMA 5/95 with a 20-reading running-mean warm-up, temperature-gated jump verdict, linear SOH, new-battery R_new learned over 20 cranks; +560 B over 0.39.0, ~190 B of it log text; static RAM 89,404 B, unchanged; **508 B OVER THE C24 CEILING** - nothing else was trimmed to pay for it; Chris to decide, see the PR) | 1,416,085 B | 90.0 % |
 | 0.40.0 `batterybuddy_wifi16` (+560 B over 0.39.0; static RAM 112,928 B, unchanged) | 2,009,289 B | 63.9 % of 3,145,728 B |
+| 0.41.0 `batterybuddy` (rest-curve dip filter + 2-10 h projection, projection console-only; +3,332 B over 0.40.0 after replacing libm `powf` (1,720 B) with `ocvw::Windows::powPos`; static RAM 90,068 B, +664; **3,840 B OVER THE C24 CEILING**) | 1,419,417 B | 90.2 % |
+| 0.41.0 `batterybuddy_wifi16` (+3,408 B over 0.40.0; static RAM 113,592 B, +664) | 2,012,697 B | 64.0 % of 3,145,728 B |
 | + WiFi | 1,718,637 B | 109.3 % |
 | + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
 
@@ -264,7 +266,7 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
-          CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot
+          CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot RestDespike
           WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink)
           WifiLink (Arduino; its radio half compiles only with BB_WIFI=1)
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h, CalCmd.h,
@@ -282,6 +284,7 @@ test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
 docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER STORAGE_POLICY
           RESET_INVESTIGATION_2026-10-01
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
+          ocv_replay/ - the real-rest replay behind docs/OCV_DESPIKE_2026-10-27.md (bb-read, read-only)
 partitions_ota.csv   platformio.ini
 ```
 
@@ -313,7 +316,36 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.40.0** (2026-10-27, on 0.39.0, NOT FLASHED: Rin and SOH. `est::smoothR0` is
+Current version: **0.41.0** (2026-10-27, renumbered 2026-11-03, on 0.40.0, NOT FLASHED; docs/OCV_DESPIKE_2026-10-27.md
+has the method and the real-data before/after. Two things, both in front of / beside the CDR
+windows, neither touching the 65-minute fit's guards:
+(1) DIP REMOVAL (src/RestDespike.h). Before this NOTHING removed a bad sample - looksLikeRelaxation
+and the settled test judge the whole fitted curve. Now the rest stream is binned to 10 s; a bin more
+than 0.04 % (~5 mV) off the line through the last 6 accepted bins that RETURNS within 3 bins (30 s)
+is replaced by linear interpolation; one that does not return is a real change and kept; a window
+with more than 10 % of its samples replaced uses its raw mean (7402's two-level noise). Current is
+not consulted (Chris). A window's result can now land up to ~40 s later while a dip is held.
+(2) THE 2-10 h PROJECTION, Method::Projected12h = 4 (a NEW ocvMethod value on RawState byte 72 and
+in the `ocvsnap` blob, which now decodes 1-4). The CDR windows are horizon 0 of six (65 min, 2, 4,
+6, 8, 10 h; settle H/13, windows 4H/13); each horizon from 2 h projects the geometric model to the
+12-HOUR READING (not the asymptote - 733a still falls at 12 h under its parasitic draw), refused
+only if not monotonic, steps growing (k > kMaxProjRatio 1.02; NOT kMaxDecayRatio, whose reason - an
+unbounded asymptote - a finite sum does not have) or out of band. The latest horizon that projects is
+published as a new reading (main.cpp compares ocv.horizon as well as the method); V0-V2 and
+ocvExtrapolated stay the 65-minute windows and fit for every method; lastOcvRestedS says the horizon.
+⚠️ NOT PUBLISHED YET: ocvw::kPublishProjection = false - the app stores every lastOcv* reading in
+ocv_readings with rested_s and NO method, and seeds SOC from rested_s >= 4 h as "measured at rest",
+so a projection would be taken for a measurement. Until the app decodes method 4 and records the
+method, main.cpp only prints each horizon ("OCV: 12h projection (not published) ..."); the wire,
+NVS and anchor are 0.39.0's plus the dip filter. Flip the flag in the same change as the app. Anchoring unchanged: Projected12h is kind
+Rested65 (only an unanchored counter). Uncertainty +/-(|V(12h) - V2| + 2 mV), derivable on the app
+from fields already on the wire. APP FOLLOW-UP: label method 4 (Diagnostics shows the raw number;
+restReadings skips it; diagnosticsView calls it 'board-65'). Real data, six clean 733a rests: dip
+removal changed accuracy by <1 mV mostly, mixed, one 8 mV worse - a safety net, not a gain; the
+projection is 18/15/18 mV mean |error| at 2/4/6 h where the board had published nothing, and no
+better than the terminal voltage at 8-10 h.)
+
+0.40.0 (2026-10-27, on 0.39.0, NOT FLASHED: Rin and SOH. `est::smoothR0` is
 5 % new / 95 % old (`kR0NewWeight`; it was the CDR's 0.25/0.75 EMA - never a median). SOH is
 `clamp(100 * (2 - R25 / R_new), 0, 100)` (was D3's ratio `R_new / R25`; the app's sohEstimation.ts
 and sohVectors.json still hold the ratio and must follow), on the PERSISTED Rin baseline's R25 -

@@ -97,8 +97,9 @@ void MonitorClass::print(const Aggregates &a, bool converting) {
     char rested[24];
     duration(rested, sizeof(rested), rs.restedS);
     if (rs.restedS < ocvw::kW2EndMs / 1000u)
-      b.line("  car    resting %s - OCV windows end at %lu min", rested,
-             (unsigned long)(ocvw::kW2EndMs / 60000u));
+      b.line("  car    resting %s - CDR windows end at %lu min, projections to %lu h", rested,
+             (unsigned long)(ocvw::kW2EndMs / 60000u),
+             (unsigned long)(ocvw::kHorizonEndMs[ocvw::kHorizons - 1] / 3600000u));
     else
       b.line("  car    resting %s", rested);
   } else {

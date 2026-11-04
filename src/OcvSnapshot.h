@@ -64,7 +64,7 @@ struct Snapshot {
   float    tempC = NAN;      // NaN is meaningful: no measured temperature (why it did not anchor)
   uint32_t epoch = 0;
   uint32_t restedS = 0;
-  uint8_t  method = 0;       // ocvw::Method: 1 Extrapolated, 2 TrueRested, 3 SettledTerminal
+  uint8_t  method = 0;       // ocvw::Method: 1 Extrapolated, 2 TrueRested, 3 SettledTerminal, 4 Projected12h
   float    v0 = NAN, v1 = NAN, v2 = NAN;
   float    extrapolated = NAN;
   bool     unanchored = false;
@@ -140,7 +140,7 @@ inline Decode decode(const uint8_t *b, size_t n, Snapshot *out) {
   Snapshot s;
   s.method = b[5];
   s.volts = detail::getF32(b, 8);
-  if (s.method < 1 || s.method > 3) return Decode::BadValue;
+  if (s.method < 1 || s.method > 4) return Decode::BadValue;   // 4: Projected12h, 0.41.0
   if (!(s.volts >= kMinVolts && s.volts <= kMaxVolts)) return Decode::BadValue;   // NaN fails too
   if (b[7] != 0 || (b[6] & (uint8_t)~(kFlagUnanchored | kFlagStampSynced))) return Decode::BadValue;
   s.unanchored  = (b[6] & kFlagUnanchored) != 0;
