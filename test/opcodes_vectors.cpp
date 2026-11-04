@@ -62,7 +62,7 @@ int main() {
   eq("SetAckedSeq",   CMD_SET_ACKED_SEQ,   0x0d);
   eq("SetDurableSeq", CMD_SET_DURABLE_SEQ, 0x0e);
   eq("ZeroCurrent",   CMD_ZERO_CURRENT,    0x10);
-  // 0.35.0, wifi16 builds (a 4 MB build still answers "unhandled command").
+  // 0.35.0, wifi16 builds (older 4 MB firmware still answers "unhandled command").
   eq("StartWifiProv (scan)",  CMD_START_WIFI_PROV,  0x06);
   eq("SetWifi",               CMD_SET_WIFI,         0x07);
   eq("ForgetWifi",            CMD_FORGET_WIFI,      0x0f);
@@ -119,7 +119,7 @@ int main() {
   for (unsigned w : wifi) for (unsigned o : other) if (w == o) clash = true;
   for (unsigned i = 0; i < 5; ++i) for (unsigned j = i + 1; j < 5; ++j) if (wifi[i] == wifi[j]) clash = true;
   yes("no WiFi opcode collides with another command (ForgetWifi/OtaBegin)", !clash);
-  yes("the header says a 4 MB build does not handle them", h.find("wifi16 BUILD ONLY") != std::string::npos);
+  yes("the header says only the wifi16 build handles them", h.find("wifi16 BUILD ONLY") != std::string::npos);
   yes("no Arduino include in Opcodes.h", h.find("Arduino.h") == std::string::npos);
 
   std::printf("\n-- the calibration opcodes (0.36.0) -----------------------------------\n");

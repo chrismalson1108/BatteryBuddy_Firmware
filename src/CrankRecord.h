@@ -38,7 +38,7 @@
 // heap scratch copy for reads - the ring of kCrankCapacity holds 96-byte
 // summaries, never waveforms. Flash: kMaxCranksOnDisk (12) x 32,864 B =
 // 394,368 B of the 917,504 B LittleFS partition (0xE0000 in
-// partitions_ota.csv), beside the sample log.
+// partitions_wifi16.csv), beside the sample log.
 constexpr uint16_t kWaveformPoints = 8192;
 
 // How many crank events are held in RAM. The contract reports this to the app

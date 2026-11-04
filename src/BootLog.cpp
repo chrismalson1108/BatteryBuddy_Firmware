@@ -1,7 +1,7 @@
 // BootLog - see BootLog.h.
 
 #include "BootLog.h"
-#include "WifiLink.h"   // the wifi16 row (0.35.0); absent on a 4 MB build
+#include "WifiLink.h"   // the wifi16 row (0.35.0)
 
 #include <Arduino.h>
 #include <Ble.h>

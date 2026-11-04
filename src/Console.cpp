@@ -136,7 +136,7 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "help") || is(line, "?")) { help(); return; }
 
-  // 0.35.0: the wifi16 uplink (WifiLink.cpp). On a 4 MB build it says it has none.
+  // 0.35.0: the wifi16 uplink (WifiLink.cpp).
   if (is(line, "wifi")) { wifi::console(arg); return; }
 
   if (is(line, "read")) {

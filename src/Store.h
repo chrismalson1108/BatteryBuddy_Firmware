@@ -2,7 +2,7 @@
 // the event does not take the record of it with them.
 //
 // ⚠️ NOT NVS, AND THE REASON MATTERS. NVS is 20 KB in this partition table
-// (partitions_ota.csv), it is a key-value config store with wear levelling, and
+// (partitions_wifi16.csv), it is a key-value config store with wear levelling, and
 // it is ALREADY shared between Calib, the clock floor, the SOC store and the OTA
 // counter. (It used to say "the BLE bonding database" here: there is no
 // bonding - nothing in lib/Ble pairs, encrypts or stores a key - and a comment

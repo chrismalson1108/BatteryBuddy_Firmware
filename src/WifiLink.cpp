@@ -5,7 +5,7 @@
 
 #if !BB_WIFI
 // ===========================================================================
-//  4 MB build: no radio code at all. These stubs are everything that links.
+//  BB_WIFI 0: no radio code at all. No env ships this since 0.42.0.
 // ===========================================================================
 namespace wifi {
 void begin() {}
@@ -19,8 +19,7 @@ void packLink(uint8_t *) {}
 void packScan(uint8_t *) {}
 bool takeLinkChanged() { return false; }
 void console(const char *) {
-  LOG("wifi: this is the 4 MB build - it has no WiFi. The 16 MB module needs the");
-  LOG("      batterybuddy_wifi16 build, flashed over USB once (docs/PLAN_WIFI_UPLINK.md).");
+  LOG("wifi: built without BB_WIFI - it has no WiFi. Build batterybuddy_wifi16.");
 }
 void bootFields() {}
 const char *summaryText(bool *ok) { if (ok) *ok = true; return ""; }

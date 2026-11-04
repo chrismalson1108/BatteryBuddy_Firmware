@@ -31,7 +31,7 @@
 //     a new boot image with boots == 0 and no net under it.
 //
 // WARNING: WHAT THIS CANNOT PROTECT AGAINST is a partition table change, which is why
-// partitions_ota.csv must be flashed over USB once. The running image cannot
+// partitions_wifi16.csv must be flashed over USB once. The running image cannot
 // rewrite the map it is executing from.
 //
 // ⚠️ NOR A USB-FLASHED IMAGE. The counter is armed only by finish(), i.e. only

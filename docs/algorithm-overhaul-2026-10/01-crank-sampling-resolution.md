@@ -230,9 +230,7 @@ During capture, the only memory touched is RAM. So:
      The scalars stay at 64 us regardless.
 2. **Is a partition change needed?** **Only to keep the full 64 us trace for a whole
    crank.**
-   - On the 4 MB board the answer is "impossible": every byte of the 4 MB map is
-     allocated.
-   - On the 16 MB board, `partitions_wifi16.csv` already notes "about 9 MB above
+   - `partitions_wifi16.csv` already notes "about 9 MB above
      0x700000 is deliberately unallocated - room for a larger log or waveform store
      later". A second data partition there, e.g. a dedicated `waves` LittleFS of
      2-4 MB, would hold full-resolution records **without moving the existing 896 KB
@@ -247,8 +245,7 @@ During capture, the only memory touched is RAM. So:
 
 - ESP32-WROOM-32E has no PSRAM. A WROVER is ruled out: GPIO16 is the LED's red
   channel, per `platformio.ini`.
-- Static RAM measured on 0.39.0: **89,404 B** on the 4 MB build and **112,928 B** on
-  wifi16 (CLAUDE.md flash budget table).
+- Static RAM measured on 0.39.0: **112,928 B** (CLAUDE.md flash budget table).
 - The free heap seen on 733a with a phone connected was **61,720 B**. The wifi16
   uplink is gated on 72 KB free and a 20 KB largest block (PLAN_WIFI_UPLINK.md).
 - `g_live` is already 32.9 KB, and Store's scratch copy is another 32.9 KB.
@@ -259,8 +256,7 @@ During capture, the only memory touched is RAM. So:
 - The pre-trigger ring has to cover 250 ms in time (the detector is ~80 ms late):
   - At 64 us that is **3,906 buckets x 4 B = 15.6 KB**, up from 3.9 KB, plus the
     PreLossRing beside it: 1.96 KB today, ~7.8 KB at 64 us (computed).
-  - That is affordable on the 4 MB build's static budget, but it eats into the wifi16
-    uplink's PROVISIONAL heap margin.
+  - That eats into the uplink's PROVISIONAL heap margin.
   - The wire caps `pre_points` at 1020 x 4 = 4080 (`packCrank` sends pre_points / 4).
     3,906 fits. **At 32 us, 7,812 does not, and that is a wire change.**
 
@@ -400,6 +396,6 @@ During capture, the only memory touched is RAM. So:
   - `src/CrankRecord.h` (kWaveformPoints, kPreBuckets, kAdcPeriodUs)
   - `src/AdcSense.cpp` (kClkinHz, kSpiHz, frame())
   - `src/Sampler.cpp` (task creation, per-sample body, compressWave, finishCrank)
-  - `partitions_ota.csv`, `partitions_wifi16.csv`
+  - `partitions_wifi16.csv`
 - Real data: `test/fixtures/crank_733a_75.csv` (0.31.2, 256 us, one conversion per
   point).

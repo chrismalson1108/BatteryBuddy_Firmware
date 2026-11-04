@@ -48,7 +48,7 @@ constexpr uint16_t kMaxCrankMetas = 512;
 namespace flash {
 
 constexpr uint32_t kBlockBytes      = 4096;                    // esp_littlefs block = flash sector
-constexpr uint32_t kPartitionBlocks = 0xE0000u / kBlockBytes;  // partitions_ota.csv `spiffs`: 224
+constexpr uint32_t kPartitionBlocks = 0xE0000u / kBlockBytes;  // partitions_wifi16.csv `spiffs`: 224
 
 /**
  * Blocks a file of `bytes` takes, rounded UP. LittleFS keeps a file as a CTZ

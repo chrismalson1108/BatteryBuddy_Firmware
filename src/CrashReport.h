@@ -68,8 +68,7 @@ enum LoopPhase : uint8_t {
   LP_OtaHealth    = 14,   // ota::pollHealth (one NVS write when the image confirms)
   LP_Yield        = 15,   // the delay(20) at the end of the pass
   // 0.35.0: wifi::poll - the uplink's decisions, NVS writes for new credentials
-  // and the hand-off to its own task. A stub on a 4 MB build, set all the same,
-  // so the step order and the phase values are one table for both builds.
+  // and the hand-off to its own task.
   // Called between StorePoll and StatusLed; the network I/O itself runs on the
   // uplink task, never here.
   LP_Wifi         = 16,
