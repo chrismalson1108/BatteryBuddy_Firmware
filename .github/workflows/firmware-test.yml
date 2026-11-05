@@ -66,8 +66,8 @@ jobs:
       - name: Install PlatformIO
         run: pip install platformio==6.2.0
 
-      # The one env: the 4 MB table and BB_WIFI=0 since 0.45.0. The radio half is
-      # not compiled now, so a change that breaks only it passes here.
+      # The one env: the 16 MB table with BB_WIFI=0 (stage A, 0.45.1). The radio
+      # half is not compiled, so a change that breaks only it passes here.
       - name: Build
         run: pio run -e batterybuddy_wifi16
 
