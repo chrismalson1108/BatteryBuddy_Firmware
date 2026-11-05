@@ -99,6 +99,12 @@ void ConsoleClass::poll() {
   }
 }
 
+size_t ConsoleClass::runRemote(char *line, char *out, size_t cap, bool *truncated) {
+  LOG.beginCapture(out, cap);
+  dispatch(line);
+  return LOG.endCapture(truncated);
+}
+
 /**
  * WARNING: A CONSOLE COMMAND MAY BLOCK loop() FOR AS LONG AS IT LIKES, AND
  * SINCE 0.23.0 THAT REBOOTS THE BOARD.
@@ -130,7 +136,7 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "help") || is(line, "?")) { help(); return; }
 
-  // 0.35.0: the wifi16 uplink (WifiLink.cpp). On a 4 MB build it says it has none.
+  // 0.35.0: the wifi16 uplink (WifiLink.cpp).
   if (is(line, "wifi")) { wifi::console(arg); return; }
 
   if (is(line, "read")) {
@@ -171,7 +177,7 @@ void ConsoleClass::dispatch(char *line) {
   // ⚠️ `adc` MUST PARK THE SAMPLER, LIKE EVERY OTHER DIAGNOSTIC BELOW. A
   // register read is TWO frames - RREG, then a NULL frame that carries the
   // answer (AdcSense.cpp, transact()) - and the part answers in whichever frame
-  // comes next. With the sampler running, its own NULL frames at 3906 Hz land
+  // comes next. With the sampler running, its own NULL frames at 7812 Hz land
   // between the two, take the response, and the console's collection frame
   // reads the following conversion's STATUS word instead. So ID / MODE / CLOCK
   // printed 0x05xx-ish values and said a correctly configured part was
@@ -205,7 +211,7 @@ void ConsoleClass::dispatch(char *line) {
   // Sampler.h states the contract - the sampler owns the ADC while it runs, and
   // the bring-up diagnostics stop() first. selftest and probe did; these two
   // did not. SPI.end() detaches the pins and sets _spi = NULL, while the
-  // sampler keeps driving CS from its DRDY notification at 3906 Hz, so about a
+  // sampler keeps driving CS from its DRDY notification at 7812 Hz, so about a
   // dozen CS releases land inside each hand-clocked frame and abort it at the
   // part. bitBangId then reports id 0x0000 and says "Not a peripheral problem"
   // - the wrong verdict, from the one tool you reach for when the board goes
@@ -257,7 +263,7 @@ void ConsoleClass::dispatch(char *line) {
   }
 
   // cal | cal volts <V> | cal shunt <ohms> [--ref] | cal itc <counts/degC> |
-  // cal self <mA> [--bypass] | cal reset
+  // cal self <mA> [--bypass] | cal temp <degC> | cal reset
   if (is(line, "cal")) {
     if (!arg) {
       LOG.section("Calibration");
@@ -323,8 +329,19 @@ void ConsoleClass::dispatch(char *line) {
       Calib.setCurrentTcCountsPerC(static_cast<float>(num));
       return;
     }
+    if (is(arg, "temp")) {
+      // An I2C read, not the ADC: no Sampler.stop() (0.39.0).
+      if (!parseNumber(val, &num)) {
+        LOG("usage: cal temp <degC>   (a reference AT the board)");
+        return;
+      }
+      TempSense.calibrateTemp(static_cast<float>(num));
+      LOG.section("Calibration");
+      Calib.print();
+      return;
+    }
     if (is(arg, "reset")) { Calib.reset(); LOG.section("Calibration"); Calib.print(); return; }
-    LOG("usage: cal | cal volts <V> | cal shunt <ohms> [--ref] | cal itc <n> | cal self <mA> [--bypass] | cal reset");
+    LOG("usage: cal | cal volts <V> | cal shunt <ohms> [--ref] | cal itc <n> | cal self <mA> [--bypass] | cal temp <degC> | cal reset");
     return;
   }
 
@@ -357,14 +374,16 @@ void ConsoleClass::dispatch(char *line) {
     }
     // `zero force` is console-only on purpose: an operator at a serial cable
     // can see the bench; a phone in a car park cannot. The BLE ZeroCurrent
-    // command keeps the strict band (ZeroGuard.h).
+    // command keeps the strict band (ZeroGuard.h). There is no BLE path: the
+    // remote console REFUSES this line (rcon::kConsoleOnly), and the draft
+    // opcode 0x18 was removed before 0.36.0 merged (it is refused).
     const bool force = arg && is(arg, "force");
     if ((arg && *arg && !force) || (nv && *nv)) { LOG("usage: zero  |  zero force  |  zero measure [n]"); return; }
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
     LOG("This is saved to NVS with the board temperature and survives a reflash.");
     if (force) LOG("FORCE: an offset outside the normal band will be stored (2 A ceiling).");
     const bool was = Sampler.running(); if (was) Sampler.stop();
-    AdcSense.zeroCurrent(256, force);
+    AdcSense.zeroCurrent(256, force ? calpol::ZeroMode::Force : calpol::ZeroMode::Strict);
     if (was) Sampler.start();
     return;
   }
@@ -542,7 +561,8 @@ void ConsoleClass::dispatch(char *line) {
     if (is(arg, "erase")) {
       // ⚠️ CONSOLE ONLY, NEVER BEHIND A BLE OPCODE. The dump is the evidence
       // of the last death and the GATT server is unauthenticated; the only
-      // way to erase it is a cable and this word. Pull it first (`crash`
+      // way to erase it is a cable and this word. The remote console (0.36.0)
+      // refuses it before dispatch() sees it (rcon::kConsoleOnly). Pull it first (`crash`
       // prints how). Idempotent: with no image on the partition the IDF
       // call fails and says so.
       crash::eraseCoredump();
@@ -584,7 +604,7 @@ void ConsoleClass::help() const {
   LOG("               board temperature (unstamped, flagged ZERO_FORCED) - bench only");
   LOG("zero measure   print the offset (n frames, default 1024) - stores NOTHING");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
-  LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal reset',");
+  LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal temp <degC>', 'cal reset',");
   LOG("               'cal self <mA> [--bypass]' (P7; --bypass only after the path test)");
   LOG("standby | wake ADC low-power state - refused while the sampler runs");
   LOG("sampler stop   hand the ADC to the console (stops ALL measurement)");

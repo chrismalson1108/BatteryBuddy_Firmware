@@ -266,7 +266,7 @@ int main() {
     c.duration_ms = 1402; c.r_int = 0.00873f; c.cca_est = 611;
     c.temp_c = 24.5f; c.sample_count = 5471;
     c.lost_samples = 3;
-    c.flags = stampFlags(kCflagWaveformStored | kCflagTempValid | kCflagSamplesLost, true, kCaptureRev, c.lost_samples);
+    c.flags = stampFlags(kCflagWaveformStored | kCflagTempValid | kCflagSamplesLost, true, 4, c.lost_samples);   // the app's golden: rev 4, whatever the board stamps now
     c.bucket_us = 512; c.pre_points = 488;
     c.t_vmin_ms = -187; c.t_ipeak_ms = -203; c.t_recover_ms = 811; c.t_catch_ms = 905;
     eq("stamped flags == 0x24C6 (REST_8H | rev 4 | lost class 2 | 0x46)", c.flags, 0x24C6);
@@ -920,7 +920,7 @@ int main() {
         srv.find("Store.") == std::string::npos && srv.find("delay(") == std::string::npos && srv.find("Preferences") == std::string::npos);
     yes("onConnect clears the parked bulk request, the cancel latch and the zero request",
         srv.find("g_bulk_op = 0") != std::string::npos && srv.find("g_bulk_cancel = false") != std::string::npos
-        && srv.find("g_zero_request = false") != std::string::npos);
+        && srv.find("takeZero(&dropped);") != std::string::npos);
     yes("onDisconnect does NOT latch g_bulk_cancel (it would abort the next session's first transfer)",
         srv.find("g_bulk_cancel = true") == std::string::npos);
     yes("RawStateCallbacks only repacks", raw.find("Store.") == std::string::npos && raw.find("publishRawState()") != std::string::npos);
@@ -966,7 +966,8 @@ int main() {
 
     // W1-024: a dropped notify is counted and the first one per connection logged.
     yes("an onStatus override exists", s.find("onStatus(BLECharacteristic") != std::string::npos);
-    yes("...installed on telemetry, bulk data and OTA status", countOf(s, "new NotifyStatusCallbacks(") == 3);
+    yes("...installed on telemetry, bulk data, OTA status and console out (0.36.0)",
+        countOf(s, "new NotifyStatusCallbacks(") == 4 && full.find("new NotifyStatusCallbacks(\"console out\")") != std::string::npos);
   }
 
   std::printf("\n-- fw-diag: every Bluedroid callback and every notify() leaves a BLE-phase crumb --\n");
@@ -1066,13 +1067,21 @@ int main() {
     yes("poll: LoopNotifyScope(BP_NotifyWifi) immediately before g_wifi->notify() (0.35.0)",
         poll.find("crash::LoopNotifyScope scope(crash::BP_NotifyWifi);") != std::string::npos
         && poll.find("crash::LoopNotifyScope scope(crash::BP_NotifyWifi);") < poll.find("g_wifi->notify()"));
-    yes("every ->notify() in Ble.cpp has a scope: 5 notify sites, 5 notify phases",
-        countOf(s, "->notify()") == 5 && countOf(s, "BP_Notify") == 5);
-    yes("the four loopTask notify sites are the ONLY LoopNotifyScopes, and they hold no BleScope",
-        countOf(s, "crash::LoopNotifyScope") == 4
+    // 0.36.0 added the sixth: the remote console's reply, pumpConsoleOut (loopTask).
+    const std::string pco = functionBody(full, "static void pumpConsoleOut() {");
+    yes("pumpConsoleOut: LoopNotifyScope(BP_NotifyConsole) before g_console_out->notify(), released before the delay(12) (0.36.0)",
+        pco.find("crash::LoopNotifyScope scope(crash::BP_NotifyConsole);") != std::string::npos
+        && pco.find("crash::LoopNotifyScope scope(crash::BP_NotifyConsole);") < pco.find("g_console_out->notify()")
+        && pco.find("g_console_out->notify()") < pco.find("delay(12)")
+        && pco.find("{\n      crash::LoopNotifyScope scope(crash::BP_NotifyConsole);") != std::string::npos);
+    yes("every ->notify() in Ble.cpp has a scope: 6 notify sites, 6 notify phases",
+        countOf(s, "->notify()") == 6 && countOf(s, "BP_Notify") == 6);
+    yes("the five loopTask notify sites are the ONLY LoopNotifyScopes, and they hold no BleScope",
+        countOf(s, "crash::LoopNotifyScope") == 5
         && countOf(tel, "crash::LoopNotifyScope") == 1 && countOf(poll, "crash::LoopNotifyScope") == 2
-        && countOf(sbf, "crash::LoopNotifyScope") == 1
-        && countOf(tel, "crash::BleScope") == 0 && countOf(poll, "crash::BleScope") == 0 && countOf(sbf, "crash::BleScope") == 0);
+        && countOf(sbf, "crash::LoopNotifyScope") == 1 && countOf(pco, "crash::LoopNotifyScope") == 1
+        && countOf(tel, "crash::BleScope") == 0 && countOf(poll, "crash::BleScope") == 0 && countOf(sbf, "crash::BleScope") == 0
+        && countOf(pco, "crash::BleScope") == 0);
     yes("no callback class touches loopTask's byte",
         countOf(cmd, "LoopNotifyScope") == 0 && countOf(cfg, "LoopNotifyScope") == 0 && countOf(bulk, "LoopNotifyScope") == 0
         && countOf(srv, "LoopNotifyScope") == 0 && countOf(raw, "LoopNotifyScope") == 0 && countOf(otad, "LoopNotifyScope") == 0

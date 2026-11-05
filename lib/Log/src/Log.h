@@ -12,6 +12,26 @@
 #pragma once
 #include <Arduino.h>
 #include <stdarg.h>
+#include "LogCapture.h"
+
+// Where every byte of LOG goes: Serial, and - while the calling task holds a
+// capture (Log::beginCapture) - that capture too. A Print, so print(float),
+// print(unsigned long) and the rest format through Print's own code exactly as
+// Serial.print did; each write() forwards to Serial as the same single call,
+// so a buffer still goes out under one UART lock. ⚠️ NOTHING IN THIS FILE OR
+// Log.cpp MAY CALL Serial DIRECTLY - a write that skips logOut() is missing
+// from the remote console's reply (test/remoteconsole_vectors.cpp pins it).
+class LogOut : public Print {
+ public:
+  size_t write(uint8_t c) override;
+  size_t write(const uint8_t *buf, size_t n) override;
+  using Print::write;
+};
+// A plain global, like Serial itself: it is constructed with the other globals,
+// exactly as early as the Serial it forwards to, and reached as directly - an
+// out-of-line accessor at every print site cost 11 KB of flash.
+extern LogOut g_log_out;   // Log.cpp
+inline LogOut &logOut() { return g_log_out; }
 
 // Wrap a 32-bit value to log it as zero-padded hex:  LOG("id", Hex(id))
 struct Hex {
@@ -39,12 +59,12 @@ class Log {
   // Every line is prefixed with [<millis>] so the log reads as a timeline.
   template <typename... Args>
   void operator()(const Args &...args) const {
-    if (sizeof...(args) == 0) { Serial.println(); return; }   // LOG() -> blank separator line
+    if (sizeof...(args) == 0) { logOut().println(); return; }   // LOG() -> blank separator line
     char ts[16];
     snprintf(ts, sizeof(ts), "[%9lu] ", (unsigned long)millis());
-    Serial.print(ts);
+    logOut().print(ts);
     write(args...);
-    Serial.println();
+    logOut().println();
   }
 
   // ---- the boot report's layout: sections of aligned fields ----------------
@@ -64,31 +84,42 @@ class Log {
   void field(const char *key, const Args &...args) const {
     char head[48];
     snprintf(head, sizeof(head), "[%9lu]   %-*s ", (unsigned long)millis(), kKeyWidth, key);
-    Serial.print(head);
+    logOut().print(head);
     write(args...);
-    Serial.println();
+    logOut().println();
   }
+
+  // ---- the remote console's capture (0.36.0, LogCapture.h) ------------------
+  //
+  // From beginCapture until endCapture, what THIS task logs is copied into buf
+  // as well as sent to Serial, unchanged. Lines other tasks log in the
+  // meantime - the sampler, Bluedroid's callbacks, the uplink - go to Serial
+  // only. One capture at a time, begun and ended on the same task (loopTask,
+  // in Console::runRemote). endCapture returns the length and says whether
+  // the text was cut (it then ends in logcap::kTruncMarker).
+  void   beginCapture(char *buf, size_t cap);
+  size_t endCapture(bool *truncated);
 
  private:
   // ---- format one value, picking a sensible representation for its type ----
-  static void one(bool v)      { Serial.print(v ? "true" : "false"); }
+  static void one(bool v)      { logOut().print(v ? "true" : "false"); }
   static void one(Utc u);      // Log.cpp: a pure calendar, no libc time functions
-  static void one(uint8_t v)   { Serial.print((unsigned)v); }  // plain print() would treat it as a char
-  static void one(int8_t v)    { Serial.print((int)v); }
+  static void one(uint8_t v)   { logOut().print((unsigned)v); }  // plain print() would treat it as a char
+  static void one(int8_t v)    { logOut().print((int)v); }
   static void one(Hex h) {
     char buf[11];
     snprintf(buf, sizeof(buf), "0x%08lX", (unsigned long)h.value);
-    Serial.print(buf);
+    logOut().print(buf);
   }
   template <typename T>
-  static void one(const T &v)  { Serial.print(v); }
+  static void one(const T &v)  { logOut().print(v); }
 
   // ---- walk the argument list, a space between items ----
   static void write() {}
   template <typename T, typename... Rest>
   static void write(const T &first, const Rest &...rest) {
     one(first);
-    if (sizeof...(rest) > 0) Serial.print(' ');
+    if (sizeof...(rest) > 0) logOut().print(' ');
     write(rest...);
   }
 };

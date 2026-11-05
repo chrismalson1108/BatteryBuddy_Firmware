@@ -40,6 +40,7 @@
 #include <Arduino.h>
 
 #include "VoltScale.h"   // kDividerRatio, kPgaLoadingTrim, kVoltageScale
+#include "CalibPolicy.h" // calpol::ZeroMode - which refusals a zero may waive (0.37.0)
 
 class AdcSenseClass {
  public:
@@ -61,6 +62,12 @@ class AdcSenseClass {
                  uint8_t cs_pin, uint8_t drdy_pin, uint8_t clkin_pin);
 
   bool isOnline() const { return online_; }
+  // The part answered but will not hold kAdcClockReg. Offline, and NOT the OTA
+  // confirm's "no ADC on this board": it must not confirm an image (OtaPolicy.h).
+  bool clockRefused() const { return clockRefused_; }
+  // Read CLOCK on the sampler path, reinit if it is not ours (RateWatch,
+  // CrankRecord.h). True when it re-initialised.
+  bool recheckClock();
   uint8_t drdyPin() const { return drdy_; }   // Sampler attaches its interrupt here
 
   // ---- measurements -------------------------------------------------------
@@ -88,7 +95,10 @@ class AdcSenseClass {
   // Measures the zero AND stamps the board temperature it was taken at, both
   // into NVS. Never call this automatically at boot: on a live vehicle it
   // would record whatever the alternator is pushing as "no current".
-  bool  zeroCurrent(uint16_t n = 256, bool force = false);
+  // mode (0.37.0, CalibPolicy.h): Strict = console `zero` / BLE ZeroCurrent;
+  // AllowNoTemp = BLE ZeroCurrentNoTemp, the temperature refusal waived and
+  // the offset band NOT; Force = console `zero force` only, both waived.
+  bool  zeroCurrent(uint16_t n = 256, calpol::ZeroMode mode = calpol::ZeroMode::Strict);
   int32_t currentZeroCounts() const;        // as stored
   int32_t effectiveZeroCounts() const { return zeroNow_; }   // temp-corrected
 
@@ -208,6 +218,8 @@ class AdcSenseClass {
   uint8_t cs_ = 0, drdy_ = 0, clkin_ = 0;
   uint8_t miso_ = 0, mosi_ = 0, sclk_ = 0;   // kept for the diagnostics above
   bool    online_   = false;
+  bool    clockRefused_ = false;
+  bool    writeClock();           // kAdcClockReg, up to 3 tries; false and clockRefused_ if none read back
   bool    awake_    = true;
   // Consecutive good frames whose data words were both exactly zero. See the
   // watchdog in poll(); a real conversion carries LSB noise, so a run of exact

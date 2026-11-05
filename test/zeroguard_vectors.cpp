@@ -5,6 +5,7 @@
 // lugs, so every one of these zeros is an OFFSET. The 0.28.0 band (2000 counts)
 // refused all three, and the board read about 0.3 A for ever. They must store.
 #include "../src/ZeroGuard.h"
+#include <cstdint>
 #include <cstdio>
 
 using namespace zeroguard;
@@ -43,8 +44,30 @@ int main() {
   check("-20000 forced is refused",            judge(-20000, true), Verdict::RefuseCeiling);
   check("-20000 unforced names the ceiling",   judge(-20000, false), Verdict::RefuseCeiling);
 
+  // 0.38.0 bench override (BLE 0x1B, no shunt installed): band AND ceiling
+  // waived, any count stored. Chris's no-shunt bench read -1146.997 A apparent
+  // on 0.37.0; at ~6990 counts/A that is about -8,017,500 counts, near the
+  // ADS131M02's 24-bit rail (+/-8,388,608).
+  check("override: 0 counts",                   judge(0, false, true),        Verdict::AcceptBenchOverride);
+  check("override: inside the band",            judge(3226, false, true),     Verdict::AcceptBenchOverride);
+  check("override: 1 A load, unforced",         judge(6990, false, true),     Verdict::AcceptBenchOverride);
+  check("override: +14001, one past the ceiling", judge(14001, false, true),  Verdict::AcceptBenchOverride);
+  check("override: -20000, forced too",         judge(-20000, true, true),    Verdict::AcceptBenchOverride);
+  check("override: -1146.997 A apparent (-8017509)", judge(-8017509, false, true), Verdict::AcceptBenchOverride);
+  check("override: the 24-bit rail (-8388608)", judge(-8388608, false, true), Verdict::AcceptBenchOverride);
+  check("override: INT32_MIN (no magnitude overflow)", judge(INT32_MIN, false, true), Verdict::AcceptBenchOverride);
+  check("override: INT32_MAX",                  judge(INT32_MAX, true, true), Verdict::AcceptBenchOverride);
+  check("same -8017509 without it: RefuseCeiling", judge(-8017509, true),     Verdict::RefuseCeiling);
+  check("default third arg is false (2-arg callers unchanged)", judge(14001, true), Verdict::RefuseCeiling);
+  bool neverCeiling = true;
+  for (int64_t c = -9000000; c <= 9000000; c += 997)
+    if (judge((int32_t)c, false, true) == Verdict::RefuseCeiling || judge((int32_t)c, true, true) == Verdict::RefuseCeiling)
+      neverCeiling = false;
+  std::printf("%-58s %s\n", "override never reaches RefuseCeiling (-9e6..9e6 sweep)", neverCeiling ? "ok" : "FAIL");
+  if (!neverCeiling) fails++;
+
   // Which verdicts write NVS.
-  if (!stores(Verdict::Accept) || !stores(Verdict::AcceptForced)
+  if (!stores(Verdict::Accept) || !stores(Verdict::AcceptForced) || !stores(Verdict::AcceptBenchOverride)
       || stores(Verdict::Refuse) || stores(Verdict::RefuseCeiling)) {
     std::printf("stores() mapping wrong  FAIL\n"); fails++;
   } else {

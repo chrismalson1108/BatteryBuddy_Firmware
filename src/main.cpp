@@ -13,7 +13,7 @@
 //   packets are binary and CRC-sealed; the app is the decoder.
 //
 // ADC: the Sampler owns the ADS131M02-Q1 and consumes every conversion at
-//   3906 SPS, both channels sampled simultaneously - the whole engineering
+//   7812 SPS, both channels sampled simultaneously - the whole engineering
 //   argument for dV/dI during a crank. AdcSense is the driver and the bring-up
 //   diagnostics; it polls on its own only while the sampler is stopped.
 //
@@ -55,14 +55,14 @@
 #include "Monitor.h"        // the ~1 Hz status block on the console -> Monitor.poll()
 #include "CrashReport.h"    // why the board last reset, over BLE -> crash::bootReport(), the loop() crumbs
 #include "BootLog.h"        // the boot report's title card and closing summary
-#include "WifiLink.h"       // the wifi16 build's uplink; stubs on a 4 MB build (0.35.0)
+#include "WifiLink.h"       // the uplink (0.35.0)
 
 // ⚠️ Estimate.h COPIES the crank flag bits that disqualify a crank from SOH,
 // because it must stay free of Sampler.h to run on a host. This is the one
 // place both headers are visible, so this is where the copy is held to the
 // original (B07). A new reject bit added to one side and not the other fails
 // here rather than admitting a crank the app refuses.
-static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart | kCflagSamplesLost),
+static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart),
               "SOH gate mask drifted from CrankRecord.h");
 
 
@@ -214,6 +214,11 @@ static bool            g_trip_open = false;
 static float           g_last_rest_temp = NAN;
 static ocvw::Windows   g_ocv;
 static ocvw::Method    g_last_ocv_method = ocvw::Method::None;
+// 0.41.0: the 12-hour projection is ONE method at five horizons (2-10 h), so a
+// later horizon is a new reading although the method has not changed.
+static uint8_t         g_last_ocv_horizon = 0;
+// The last horizon printed while ocvw::kPublishProjection is off.
+static uint8_t         g_ocv_logged_horizon = 0;
 // 0.34.0 (B2.6): the reading now in RawState lastOcv* did not re-anchor the
 // counter (est::ocvAnchorDecision refused it). Published as kRawOcvUnanchored
 // until the next reading replaces it. A clear bit means something only beside
@@ -289,7 +294,6 @@ static bool clockTrustedToStamp() {
 static uint32_t anchorStampNow() { return soc::anchorStampEpoch(Store.epochNow(), clk::secondsSinceSync()); }
 static uint32_t anchorAgeNow()   { return soc::anchorAgeNowEpoch(Store.epochNow(), clk::secondsSinceSync()); }
 
-static float           g_r0_smoothed = NAN;
 // ⚠️ THE RATING THE APP COMMISSIONED, NOT A GUESS. SOH is measured against what
 // a healthy battery of THIS rating should show, so with no rating there is no
 // scale and no SOH - which is why this starts at zero and gates the whole
@@ -373,18 +377,14 @@ static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq =
   if (c == rintrend::Recommission::Same) return;
   socstore::noteRinBaseline(b);
   if (c == rintrend::Recommission::Cleared) {
-    // ⚠️ THE SOH ESTIMATE DESCRIBED THE OLD BATTERY TOO. g_r0_smoothed carried
-    // its R0 at 0.75 weight into the new battery's first figure, and the
-    // published sohPct went on reporting the battery in the bin - a wrong
-    // number that looks right. NaN is "not valid" on the wire (TF_SOH_VALID
-    // clear) until this battery's first gated crank.
-    g_r0_smoothed = NAN;
+    // ⚠️ THE SOH ESTIMATE DESCRIBED THE OLD BATTERY TOO: the published sohPct
+    // went on reporting the battery in the bin - a wrong number that looks
+    // right. NaN is "not valid" on the wire (TF_SOH_VALID clear) until this
+    // battery's first gated crank.
     live::get().sohPct = NAN;
   }
   if (c != rintrend::Recommission::Cleared || !(hadBaseline || wasJumped)) return;
-  LOG(wasJumped ? "Rin trend: battery re-commissioned - baseline and sharp-rise flag cleared;"
-                : "Rin trend: battery re-commissioned - baseline cleared;",
-      "the next gated crank seeds a new one");
+  LOG("Rin trend: battery re-commissioned - baseline", wasJumped ? "and sharp-rise flag cleared" : "cleared");
 }
 
 /**
@@ -425,6 +425,7 @@ static const char* ocvMethodName(ocvw::Method m) {
     case ocvw::Method::TrueRested:      return "12h rest";
     case ocvw::Method::Extrapolated:    return "extrapolation";
     case ocvw::Method::SettledTerminal: return "settled window-2 mean";
+    case ocvw::Method::Projected12h:    return "12h projection";
     default:                            return "none";
   }
 }
@@ -444,22 +445,30 @@ static uint16_t capacityAhForWire() {
  *
  * Called with the boot-time re-evaluation of the newest crank too: fold()
  * recognises a record it already holds (seq + epoch) and changes nothing.
+ *
+ * Returns the R_new SOH divides by (rintrend::rNewOf the folded baseline).
  */
-static void noteRinTrend(const CrankMeta& m, float r25, float rNew) {
+static float noteRinTrend(const CrankMeta& m, float r25) {
   rintrend::Baseline b = socstore::rinBaseline();
-  const rintrend::Result r = rintrend::fold(b, r25, m.seq, m.epoch_s, g_battery_cca);
-  if (r.v == rintrend::Verdict::Duplicate) return;
+  const rintrend::Result r = rintrend::fold(b, r25, m.seq, m.epoch_s, g_battery_cca, m.temp_c);
+  const float rNew = rintrend::rNewOf(b, g_battery_cca);
+  if (r.v == rintrend::Verdict::Duplicate) return rNew;
   socstore::noteRinBaseline(b);
   char v[112];
   if (r.v == rintrend::Verdict::Seeded) {
     snprintf(v, sizeof(v), "crank #%lu: R25 %.2f mOhm - baseline seeded",
              (unsigned long)m.seq, r25 * 1000.0f);
   } else {
-    snprintf(v, sizeof(v), "crank #%lu: R25 %.2f mOhm vs baseline %.2f (%+.1f %%) - %s",
+    snprintf(v, sizeof(v), "crank #%lu: R25 %.2f mOhm vs baseline %.2f (%+.1f %%) - %s%s",
              (unsigned long)m.seq, r25 * 1000.0f, r.prevR25 * 1000.0f, r.deltaPct,
-             rintrend::verdictName(r.v));
+             rintrend::verdictName(r.v), r.tempApart ? " (temp apart)" : "");
   }
   LOG.field("Rin trend", v);
+  if (rintrend::learningNew(b) || r.froze) {
+    snprintf(v, sizeof(v), "new battery Rnew: %u/%u cranks averaged", (unsigned)b.meanN,
+             (unsigned)rintrend::kNewReadings);
+    LOG.field("", v);
+  }
   if (isfinite(r.perDay)) {
     const float eol = est::daysToEol(b.r25, rNew, r.perDay);
     if (isfinite(eol))
@@ -469,6 +478,7 @@ static void noteRinTrend(const CrankMeta& m, float r25, float rNew) {
       snprintf(v, sizeof(v), "dR0 %+.4f mOhm/day - not degrading", r.perDay * 1000.0f);
     LOG.field("", v);
   }
+  return rNew;
 }
 
 /**
@@ -486,9 +496,10 @@ static void noteRinTrend(const CrankMeta& m, float r25, float rNew) {
  * est::sohGate is the app's isMeasurementGrade in the same order, so the
  * console names the FIRST thing that disqualified the crank; the record is
  * then normalised with ITS temp_c, the temperature the resistance was measured
- * at, never the loop's and never a substitute. SOH is the ratio form the app
- * publishes (D3): R_new = 2.268/CCA, SOH = clamp(R_new / R25, 0, 1), on the
- * CDR's 0.25/0.75 smoothed R25.
+ * at, never the loop's and never a substitute. SOH (0.40.0) is
+ * clamp(100 * (2 - R25 / R_new), 0, 100) on the PERSISTED Rin baseline's R25
+ * (5 % / 95 % EMA, rintrend::fold), against rintrend::rNewOf: a new battery's
+ * own learned R_new, else 2.268/CCA. See Estimate.h and RinTrend.h.
  */
 static void evaluateCrankForSoh(const CrankMeta& m) {
   // ⚠️ NOT A CRANK THE PREVIOUS BATTERY TOOK. After a re-commission the Rin
@@ -520,14 +531,17 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
     return;
   }
   const float r25  = est::normaliseR0(m.r_int, m.temp_c);
-  const float rNew = est::rNewRuleOfThumb(cca);
-  g_r0_smoothed    = est::smoothR0(r25, g_r0_smoothed);
-  noteRinTrend(m, r25, rNew);
+  const float rNew = noteRinTrend(m, r25);
+  const rintrend::Baseline& base = socstore::rinBaseline();
   live::Estimates& est = live::get();
-  est.sohPct = est::sohRatioPct(g_r0_smoothed, rNew);
+  // ⚠️ NO SOH WHILE A NEW BATTERY LEARNS ITS R_new. Against the rule of thumb
+  // a sound new battery reads worn for 19 cranks and then jumps to 100 % when
+  // its own R_new is frozen - a number that is wrong until it is reset.
+  if (rintrend::learningNew(base)) { est.sohPct = NAN; return; }
+  est.sohPct = est::sohRatioPct(base.r25, rNew);
   char v[96];
-  snprintf(v, sizeof(v), "%.1f %% = Rnew %.2f / R25 %.2f mOhm (CCA %.0f)", est.sohPct,
-           rNew * 1000.0f, g_r0_smoothed * 1000.0f, cca);
+  snprintf(v, sizeof(v), "%.1f %% = 2 - R25 %.2f / Rnew %.2f mOhm (CCA %.0f)", est.sohPct,
+           base.r25 * 1000.0f, rNew * 1000.0f, cca);
   LOG.field("SOH", v);
   snprintf(v, sizeof(v), "from crank #%lu: Rint %.2f mOhm at %.1f C, rest %.2f V",
            (unsigned long)m.seq, m.r_int * 1000.0f, m.temp_c, m.v_rest);
@@ -643,7 +657,7 @@ void setup() {
   // 0.35.0: the wifi16 build's uplink. After BLE.begin() (its frames are
   // BLE's) and after the RawState fill (the reboot count goes up with every
   // post); no radio activity here - the first attempt is 60 s away, so a phone
-  // that connects at boot gets the board first. Nothing at all on a 4 MB build.
+  // that connects at boot gets the board first.
   if (wifi::kBuilt) {
     LOG.section("WiFi");
     wifi::begin();
@@ -980,7 +994,7 @@ static void pollEstimators() {
     g_soc.setQuiescent(st == car::State::Resting);
 
     // ⚠️ THE FULL-RATE MEAN OVER THIS PASS, NOT a.amps (audit item 18). a.amps
-    // is one 256 us conversion; the sampler integrated every conversion since
+    // is one 128 us conversion; the sampler integrated every conversion since
     // the last pass into its own accumulator. See soc::intervalAmps.
     //
     // ⚠️ AND ONLY WHAT THE CURRENT GUARD ACCEPTED (0.34.0, B4.7, SOC-2). The
@@ -1049,6 +1063,7 @@ static void pollEstimators() {
     if (g_resting_since_ms == 0) {
       g_resting_since_ms = now;
       g_ocv.reset();
+      g_ocv_logged_horizon = 0;
       // Capture the recovery curve at a resolution worth plotting - see the
       // note on Store::beginRestCapture.
       Store.beginRestCapture();
@@ -1070,7 +1085,17 @@ static void pollEstimators() {
     // busy loop, which is what kMinSamplesPerWindow refuses.
     g_ocv.add(restedMs, a.volts);
 
-    const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts());
+    // 0.41.0: the 2-10 h projection is computed and printed, not published, until
+    // the app can tell it from a measurement (ocvw::kPublishProjection).
+    if (!ocvw::kPublishProjection) {
+      const ocvw::Result pr = g_ocv.evaluate(NAN, true);
+      if (pr.method == ocvw::Method::Projected12h && pr.horizon > g_ocv_logged_horizon) {
+        g_ocv_logged_horizon = pr.horizon;
+        LOG("OCV: 12h projection (not published)", pr.volts, "V +/-", pr.uncertainty * 1000.0f,
+            "mV from", ocvw::kHorizonEndMs[pr.horizon] / 60000u, "min; dips removed", g_ocv.despikedBins());
+      }
+    }
+    const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts(), ocvw::kPublishProjection);
     if (ocv.method != ocvw::Method::None && isfinite(ocv.volts)) {
       // ⚠️ THE COMMISSIONED CHEMISTRY AND THE TEMPERATURE OF THIS READING
       // (cross:X-01, B08). The one-argument form was the Flooded BCI table
@@ -1117,7 +1142,7 @@ static void pollEstimators() {
       // is considered once, and g_last_ocv_method is set whatever the
       // decision, so a refused reading is not retried every pass on the same
       // number.
-      if (ocv.method != g_last_ocv_method) {
+      if (ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon) {
         // ⚠️ WHICH READINGS MAY MOVE THE COUNT (0.34.0, B2.6; src/OcvAnchor.h).
         // Every reading is published below. It anchors only with a measured
         // temperature, and a 65-minute result anchors only a counter that has no
@@ -1133,6 +1158,7 @@ static void pollEstimators() {
         }
         g_ocv_unanchored = !d.anchor;
         g_last_ocv_method = ocv.method;
+        g_last_ocv_horizon = ocv.horizon;
         g_last_rest_temp = g_temp_c;
 
         live::RawState& rs = live::raw();
@@ -1176,12 +1202,20 @@ static void pollEstimators() {
         LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
             ocvMethodName(ocv.method), "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ") -",
             est::anchorReasonName(d.reason));
+        // 0.41.0: which horizon, how sure, and how many 10 s bins the dip filter
+        // replaced this rest (RestDespike.h).
+        if (ocv.method == ocvw::Method::Projected12h)
+          LOG("OCV: projected from", ocvw::kHorizonEndMs[ocv.horizon] / 60000u, "min, +/-",
+              ocv.uncertainty * 1000.0f, "mV; dips removed", g_ocv.despikedBins());
       }
     }
   } else {
+    // Reset on the edge out of a rest, not every pass: the windows are ~1 KB now
+    // (six horizons and the dip filter), and the next rest resets them anyway.
+    if (g_resting_since_ms != 0) g_ocv.reset();
     g_resting_since_ms = 0;
     g_last_ocv_method = ocvw::Method::None;
-    g_ocv.reset();
+    g_last_ocv_horizon = 0;
     // WARNING: DO NOT END THE REST CAPTURE HERE. Sixty-five lines below,
     // Charging / RunningNotCharging / KeyOn all call Store.setDriveCapture(true),
     // which IS beginRestCapture() - and all three of those take this same
@@ -1311,6 +1345,9 @@ static void pollEstimators() {
   if (!haveReading) return;
 
   // ⚠️ SOH ONLY FROM A CRANK THAT PASSES THE GATE, AND ONLY FROM THE MAILBOX.
+  // The sampler's two crank lines, printed here so a print can never cost a conversion (Sampler.cpp, DeferredLog).
+  Sampler.printDeferredLog();
+
   // Sampler.takeFinishedCrank() hands over each finished, crank-gated record
   // exactly once, AFTER finishCrank has written it - the crankCount() diff it
   // replaces fired before the write and read the previous crank (W2-091).
@@ -1344,7 +1381,7 @@ static void pollEstimators() {
 
   if (st != g_last_state) {
     // ⚠️ THE SAMPLE RATE FOLLOWS THE STATE, AND THIS IS THE POWER SAVING. A
-    // parked car does not need 3906 conversions a second; 13 mA sustained is
+    // parked car does not need 7812 conversions a second; 13 mA sustained is
     // 9.4 Ah over a 30-day park. Key-on goes straight back to full rate so the
     // starter is never sampled slowly - a human takes at least half a second
     // between ACC and the starter, which is the margin this relies on.
@@ -1465,8 +1502,7 @@ void loop() {
 
   // 0.35.0: the wifi16 uplink's decisions and hand-off (WifiLink.h). The radio
   // work runs on the uplink's own task; this only samples, decides and
-  // starts it. Compiled out on a 4 MB build (wifi::kBuilt is a constant), but
-  // the phase is stamped on both so the step table is one table.
+  // starts it.
   crash::loopPhase(crash::LP_Wifi);
   if (wifi::kBuilt) {
     const Aggregates a = Sampler.snapshot();
@@ -1493,9 +1529,10 @@ void loop() {
   // setup(). Argument order is pollHealth's (uptime, passes, samples, adc),
   // which differs from confirmCriteria's - see Ota.h. Sampler.snapshot().samples
   // counts since the last resetWindow(), so an operator `window reset` only
-  // delays confirmation by ~70 s; it cannot confirm early. Cheap once confirmed.
+  // delays confirmation; it cannot confirm early. Cheap once confirmed.
   crash::loopPhase(crash::LP_OtaHealth);
-  ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline());
+  ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples,
+                  AdcSense.isOnline() || AdcSense.clockRefused());
 
   crash::loopPhase(crash::LP_Yield);
   delay(20);             // yield to the BLE stack

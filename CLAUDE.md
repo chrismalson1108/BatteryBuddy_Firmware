@@ -4,7 +4,7 @@ Loaded automatically in every session on this repo, local or cloud.
 
 ## What this is
 
-The **live** firmware for the BatteryBuddy V1 board: an ESP32 in a car's engine
+The **live** firmware for the BatteryBuddy board (the V2.8 PCB going forward): an ESP32 in a car's engine
 bay measuring a 12 V lead-acid battery's voltage, current and temperature, and
 serving it over BLE to an Expo app. PlatformIO / Arduino framework. Senior
 design project by Impulse Engineering (Chris Malson, Luke Voelker).
@@ -51,8 +51,7 @@ notices.
 ```bash
 scripts/run_host_tests.sh   # every test/*_vectors.cpp, the scripts/test_*.py, a gnu++11
                             # compile of each pure header, and the storage harness
-pio run                     # the real ESP32 build (4 MB); watch the flash percentage
-pio run -e batterybuddy_wifi16   # the 16 MB WiFi-uplink build (0.35.0); CI builds both
+pio run                     # the real ESP32 build (16 MB, env batterybuddy_wifi16, the only env)
 ```
 
 The storage harness (`test/littlefs/`, step 5, needs `gcc` as well as `g++`)
@@ -70,56 +69,55 @@ feature in a header passes every suite and fails only the ESP32 compile. The
 script's last step compiles each pure header as gnu++11 - add every new pure
 header to its list.
 
-⚠️ **A MERGE TO `main` PUBLISHES A STABLE RELEASE THAT EVERY PHONE IS OFFERED**
-(`.github/workflows/firmware-release.yml`). Merge only what Chris has flashed.
+⚠️ **A MERGE TO `main` PUBLISHES TO `stable-wifi16`, AND EVERY PHONE CONNECTED TO A
+BOARD ON THIS BUILD IS OFFERED IT** (`.github/workflows/firmware-release.yml`). Merge
+only what Chris has flashed.
 
 Flashing and anything touching the board is Chris's - a cloud session has no USB,
 no serial, and no ESP32.
 
-## Flash budget - the ceiling that decides features
+## Flash budget
 
-4 MB module, dual OTA: two 1.5 MB app slots plus 896 KB spiffs (the waveform
-filesystem) and nvs/otadata/coredump. Measured against the 1.5 MB slot:
+One target since 0.42.0: a 16 MB ESP32-WROOM-32E-N16 (IC2 on the V2.8 PCB), env
+`batterybuddy_wifi16`, `partitions_wifi16.csv`: two 3 MiB app slots (3,145,728 B),
+896 KB spiffs (the waveform filesystem), nvs/otadata/coredump, and about 9 MB
+unallocated above 0x700000. Chris retired the 4 MB build on 2026-11-03 ("all of the
+devices moving forward will be 16 MB flash"), and with it the 1.5 MB slot and its
+90 % "C24" ceiling. Their history is in git before 0.42.0.
 
-| build | image | slot |
+There is no invented ceiling: the hard limit is the slot, enforced by
+`board_upload.maximum_size` at link and by `scripts/release_publish.py` before upload.
+**Flash no longer decides features. Static RAM is the tighter budget** - the uplink's
+PROVISIONAL heap gate is 72 KB free / 20 KB largest block, unmeasured on hardware
+(docs/PLAN_WIFI_UPLINK.md). Record both in the table for every version.
+
+| build | image | % of slot |
 |---|---|---|
-| 0.19.0 | 1,321,717 B | 84.0 % |
-| 0.28.0 (CI-published bin, `firmware_releases.size_bytes`) | 1,356,144 B | 86.2 % |
-| 0.29.0 (local build, espressif32 6.9.0; CI's 7.1.3 bin differs by a few hundred bytes) | 1,367,488 B | 86.9 % |
-| 0.30.0 (local build, espressif32 7.1.3) | 1,370,669 B | 87.1 % |
-| 0.30.1 (local build, espressif32 7.1.3) | 1,372,437 B | 87.3 % |
-| 0.30.2 (local build, espressif32 7.1.3) | 1,372,421 B | 87.3 % |
-| 0.31.0 (local build, espressif32 7.1.3) | 1,374,649 B | 87.4 % |
-| 0.31.1 (local build, espressif32 7.1.3) | 1,375,617 B | 87.5 % |
-| 0.31.2 (local build, espressif32 7.1.3) | 1,375,893 B | 87.5 % |
-| 0.32.0 (local build, espressif32 7.1.3) | 1,375,929 B | 87.5 % |
-| 0.33.0 (local build, espressif32 7.1.3) | 1,383,157 B | 87.9 % |
-| 0.34.0 B1.8 FW-TEMP (local build, espressif32 7.1.3; +3,164 B over 0.33.0, incl. +552 B from the three review rounds; batch ceiling 90 % = 1,415,577 B, plan C24) | 1,386,321 B | 88.1 % |
-| 0.34.0 + B2.6 FW-ANCHOR (local build, espressif32 7.1.3; +4,856 B over B1.8, +8,020 B over 0.33.0; 24,400 B under the C24 ceiling) | 1,391,177 B | 88.4 % |
-| 0.34.0 + B2.6 review fixes (gains_v2_ guard, isKey reads, stamp-trust; +272 B over B2.6, +5,128 B over B1.8, +8,292 B over 0.33.0; 24,128 B under the C24 ceiling) | 1,391,449 B | 88.5 % |
-| 0.34.0 + B2.6 review fixes 2 (one-section anchor publish, age latch + clock allowance, clear() backup; +352 B over review fixes 1, +5,480 B over B1.8, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
-| 0.34.0 + B2.4 SHARED-VEC (host tests and scripts only, no src change; +0 B over B2.6 review fixes 2, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
-| 0.34.0 + B2.4 review fixes (host tests and scripts only, no src change; +0 B over B2.4, +8,644 B over 0.33.0; 23,776 B under the C24 ceiling) | 1,391,801 B | 88.5 % |
-| 0.34.0 + B3.6 carried fixes (B2.6 review notes: in-boot age, read-side allowance, clear() key by key; B2.4: raw-band refusal in evaluate(); -12 B over B2.4 review fixes) | 1,391,789 B | 88.5 % |
-| 0.34.0 + B3.6 FW-CAL (calibration provenance on the wire, `zero measure`, `cal self`, `cal shunt --ref`, calibratedAt, 256-frame BLE zero, zero hold; +3,912 B over the carried fixes, +3,900 B over B2.4 review fixes, +12,544 B over 0.33.0; 19,876 B under the C24 ceiling) | 1,395,701 B | 88.7 % |
-| 0.34.0 + B4.7 FW-SAMPLER (current plausibility guard on the SOC integrator, sign-aware crank gate + sign Fault, pre-trigger clip, crank stamps REST_8H / CAPTURE_REV / LOST_LOG2 with the engine clock, self-current subtraction gated on `--bypass`; review round 1: engine clock fed only a synced clock, eng_ep-only restore, CRC blanking flagged; review round 2: refs saved on the CURRENT_REFUSED edge, atomic Fault bits; +5,392 B over B3.6, +17,936 B over 0.33.0; 14,484 B under the C24 ceiling) | 1,401,093 B | 89.1 % |
-| 0.34.0 + B5.2 FW-LOG (a log row at every parked load transition, the last OCV reading across a reboot - published, never anchored (C9) - and a zero with no usable temperature refused unless forced; +3,276 B over B4.7 review round 2, +21,212 B over 0.33.0; 11,208 B under the C24 ceiling) | 1,404,369 B | 89.3 % |
-| 0.34.0 + B5.2 review round 1 (an edge inside the 10 s rate limit deferred, not dropped (`logtrigger::EdgeLogger`); a restore stamped on an unsynced clock refused; a snapshot cleared since boot not published; the measured 9.4-11.0 mA/degC drift in the comments and `cal itc` help; +480 B over B5.2, +3,756 B over B4.7 review round 2, +21,692 B over 0.33.0; 10,728 B under the C24 ceiling) | 1,404,849 B | 89.3 % |
-| 0.34.0 + B5.2 review round 2 (`soc` prints the newest OCV reading queued this boot; a restore older than the commissioned install date dropped; a requested row waits 1.1 s after the last, not 1.0 s (5 % clock correction); ZERO_FORCED's second meaning - a zero forced with no usable temperature - in the comments; reason-neutral BLE zero log; setup's unsynced-stamp line; +920 B over round 1, +4,676 B over B4.7 review round 2, +22,612 B over 0.33.0; 9,808 B under the C24 ceiling) | 1,405,769 B | 89.4 % |
-| 0.34.0 + PR #29 folded in (GPIO27 driven HIGH before the sensors, enabling V2.8's analog LDO; L11 is unconnected on earlier boards; +20 B over B5.2 review round 2, +22,632 B over 0.33.0; 9,788 B under the C24 ceiling) | 1,405,789 B | 89.4 % |
-| 0.35.0 `batterybuddy` (4 MB; WiFi code compiled out; +556 B over 0.34.1's 1,405,817 B - console and crash-phase strings; static RAM unchanged at 85,076 B) | 1,406,373 B | 89.4 % |
-| 0.35.0 `batterybuddy_wifi16` (16 MB table, 3 MiB slots; WiFi + TLS + HTTPClient + uplink; static RAM 108,600 B, +23,524 B over the 4 MB build) | 1,999,933 B | 63.6 % of 3,145,728 B |
-| + WiFi | 1,718,637 B | 109.3 % |
-| + WiFi + TLS + HTTPClient | 1,887,965 B | 120.0 % |
+| 0.35.0 (16 MB table, 3 MiB slots; WiFi + TLS + HTTPClient + uplink; static RAM 108,600 B, +23,524 B over the 4 MB build) | 1,999,933 B | 63.6 % |
+| 0.36.0 (+2,128 B over 0.35.0; static RAM 108,640 B) | 2,002,061 B | 63.6 % |
+| 0.36.0 + remote console (static RAM 112,912 B, +4,272 B: 4 KB less heap for the uplink's PROVISIONAL 72 KB gate) | 2,005,781 B | 63.8 % |
+| 0.36.0 final (static RAM 112,904 B) | 2,005,545 B | 63.8 % |
+| 0.37.0 (static RAM 112,904 B, unchanged) | 2,005,857 B | 63.8 % |
+| 0.38.0 (+940 B over 0.37.0; static RAM 112,920 B, +16) | 2,006,797 B | 63.8 % |
+| 0.39.0 (+1,932 B over 0.38.0; static RAM 112,928 B, +8) | 2,008,729 B | 63.8 % |
+| 0.40.0 (+560 B over 0.39.0; static RAM 112,928 B, unchanged) | 2,009,289 B | 63.9 % |
+| 0.41.0 (+3,408 B over 0.40.0; static RAM 113,592 B, +664) | 2,012,697 B | 64.0 % |
+| 0.42.0 (the 4 MB env and table removed; comments and one OTA error string; +0 B over 0.41.0; static RAM 113,592 B, unchanged) | 2,012,697 B | 64.0 % |
+| 0.43.0 (ADC OSR 512: 128 us, 7812.5 SPS; CLOCK written explicitly to 0x030A and read back; capture rev 4->5; OTA gate a confirm RATE over uptime; RateWatch; +16 B over 0.42.0; static RAM 113,608 B, +16; bench checks NOT performed, on Chris's instruction - see Current version) | 2,012,713 B | 64.0 % |
+| 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 
-So WiFi does not fit on a 4 MB part. **From 0.35.0 it ships as a second build
-on a 16 MB module** - `batterybuddy_wifi16`, `partitions_wifi16.csv`, its own
-release channel; `docs/PLAN_WIFI_UPLINK.md` is the plan, the contract and the
-bench test. The 4 MB build compiles none of it (`BB_WIFI` 0). U3 is a **socketed** `ESP32-DEVKITC-32D` in
-two 19-pin `PPTC191LFBN-RC` headers, so a higher-flash DevKit drops in without a
-PCB revision. 0.19.0 reports `ESP.getFlashChipSize()` so the app can say which
-module is actually plugged in. Full analysis: `OPEN_WORK.md` section G in the
-app repo.
+The name keeps "wifi16" on purpose. **Releases go to `stable-wifi16` / `beta-wifi16`,
+not plain `stable`:** the app's `firmwareChannelFor` sends a board with GATT.WIFI there
+and a board without it to `stable`, so a release on `stable` would never reach this
+build and would be offered to any board still on old 4 MB firmware, whose slot cannot
+hold it. Plain `stable` is frozen at 0.41.0. `BB_WIFI` stays as the switch around the
+radio code; only `=1` is built. `docs/PLAN_WIFI_UPLINK.md` is the uplink's plan,
+contract and bench test. 0.19.0 reports `ESP.getFlashChipSize()` so the app can say
+which module a board carries.
+
+**A board on the old table needs one USB flash.** The partition table cannot arrive by
+OTA, and `spiffs` moves from 0x310000 to 0x610000, so its LittleFS starts empty: pull
+its cranks and logs first. NVS (calibration) stays at 0x9000 unless the flash is erased.
 
 ## What is measured, and the honesty rule that follows
 
@@ -163,6 +161,22 @@ re-point or forget the uplink. The password and token are never readable back
 over BLE, but OTA can dump NVS. Encrypting provisioning is follow-up F2 in
 docs/PLAN_WIFI_UPLINK.md - worth little before D2's signed OTA.
 
+**0.36.0 widens it again:** the Developer Mode opcodes 0x13-0x17 let any
+central in range rewrite the voltage gain, shunt, self-current and itc, and
+reset every calibration to defaults. The app's hidden unlock gates its own UI,
+not the radio - which is why `zero force` got NO BLE path: a draft 0x18 was
+removed before merge and the value is reserved and refused. 0.37.0's
+ZeroCurrentNoTemp (0x1A) lets any central store a zero with no temperature
+stamp (ZERO_FORCED) - inside the offset band only, as 0x10 would. **0.38.0's ZeroCurrentBenchOverride
+(0x1B) has no band at all:** any central in range can store ANY reading as the
+current zero - band, 2 A ceiling and temperature waived, flagged ZERO_FORCED -
+which on an installed car silently zeroes real current. Chris chose it on
+2026-10-26, told why 0x18 was retired, for a bench board with no shunt
+installed; 0x18 stays retired and `zero force` console-only. The remote
+console (0x19) lets the same central run ANY console command but `crash erase`,
+`zero force` and the three bulk exports - `cal reset`, `log clear`, `crank
+clear`, `sampler stop`, `wifi psk|token|forget` among them.
+
 The two hardenings that shipped stop a malformed client, not an attacker:
 `ota::begin` refuses `crc32 == 0`, and SetTime is refused outside 2020..2100.
 The proposal is in the app repo's `OPEN_WORK.md`, "D2 - BLE/OTA authentication
@@ -202,17 +216,16 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
   Read `docs/RESET_INVESTIGATION_2026-10-01.md` before touching this. From
   0.29.0 every reset describes itself: `crash` on the console, and DeviceInfo
   bytes 16-29 to the app (src/CrashReport.h).
-- **Every panic leaves an ELF core dump** in the `coredump` partition (0x3F0000,
+- **Every panic leaves an ELF core dump** in the `coredump` partition (0x6F0000,
   64 KB; `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y`). Read it over USB without
   reflashing:
 
   ```bash
-  esptool.py --chip esp32 read_flash 0x3F0000 0x10000 coredump.bin
+  esptool.py --chip esp32 read_flash 0x6F0000 0x10000 coredump.bin
   esp-coredump --chip esp32 info_corefile --core coredump.bin --core-format raw firmware.elf
   ```
 
-  On the wifi16 build (16 MB table) the partition is at **0x6F0000**, not
-  0x3F0000. The ELF must be the exact build that crashed. Release CI keeps it as a run
+  Boards still on the old 4 MB table keep it at 0x3F0000. The ELF must be the exact build that crashed. Release CI keeps it as a run
   artifact from 0.28.0; earlier releases kept only the .bin. Symbolise a PC
   with `xtensa-esp32-elf-addr2line -pfiaC -e firmware.elf <pcs>`; the summary's
   PCs are IDF's minus 3, the faulting one included.
@@ -234,11 +247,12 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
-          CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot
+          CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot RestDespike
           WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink)
           WifiLink (Arduino; its radio half compiles only with BB_WIFI=1)
-lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h,
-          BulkStage.h (the resumable bulk stager)   Fault   Log
+lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h, CalCmd.h,
+          RemoteConsole.h, BulkStage.h (the resumable bulk stager)   Fault
+          Log (LogCapture.h: the remote console's capture tee)
 test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
           shared_vectors.h - GENERATED by the app repo's scripts/backtest/emit-firmware-vectors.mjs
           (plan B2.4): the canonical rows of its __tests__/fixtures/shared/*.json. Never edit it by
@@ -251,7 +265,8 @@ test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
 docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER STORAGE_POLICY
           RESET_INVESTIGATION_2026-10-01
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
-partitions_ota.csv   platformio.ini
+          ocv_replay/ - the real-rest replay behind docs/OCV_DESPIKE_2026-10-27.md (bb-read, read-only)
+partitions_wifi16.csv   platformio.ini
 ```
 
 ## How to work
@@ -273,7 +288,7 @@ partitions_ota.csv   platformio.ini
 - **Bump `kCaptureRev` (src/CrankRecord.h) on ANY change to what a crank record
   measures**: the trigger, the buckets, how v_rest / v_min / i_at_vmin are
   chosen, the r_int arithmetic, or the crank temperature source (plan section
-  4.3: 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33, 4 from 0.34.0). Every
+  4.3: 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33, 4 for 0.34-0.42, 5 from 0.43.0). Every
   record carries it in flags bits 8-11, and the app splits resistance trends at
   each revision; a change shipped under the old number pools two different
   measurements as one. test/guardratchet_vectors.cpp pins it any-change, so the
@@ -282,7 +297,142 @@ partitions_ota.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.35.0** (2026-10-22, branch `feat/wifi-uplink`, NOT FLASHED:
+Current version: **0.44.0** (2026-11-04, on 0.43.0, NOT FLASHED, NEVER MEASURED ON A BOARD. Two changes, both from FD2. (1) `samplerTask`
+no longer prints: the near-miss and trigger lines are noted under g_mux and printed by loopTask (`printDeferredLog`). Every
+crank since 0.29 lost conversions at exactly those two prints, so this should stop the loss; lost class on the first 0.44.0
+cranks is what proves it (`crank csv` for the count). (2) SAMPLES_LOST no longer refuses a crank at `est::sohGate`, a ratchet
+loosening on Chris's decision, 2026-11-04: every real crank since capture rev 2 carries the flag, so the gate refused them
+all and the linear SOH (0.40.0), the learned R_new and RIN_JUMP (0.31.0) had never run on a real crank. Evidence at the
+constant in `src/Estimate.h`. Capture rev stays 5: no board has recorded a rev 5 crank.)
+
+0.43.0 (2026-11-03, on 0.42.0, NOT FLASHED, NEVER MEASURED ON A BOARD. ⚠️ THE BENCH
+CHECKS WERE NOT PERFORMED BEFORE THIS MERGE, ON CHRIS'S EXPLICIT INSTRUCTION TO SHIP WITHOUT THEM: CLOCK
+readback, sampler counters at ~7812 SPS, a CS/DRDY scope trace, a phone sync with no resets, an OTA confirm
+from a real board, a real crank. The rate's CPU budget is reasoning from the code, not measurement. The ADC runs at OSR
+512 - 7812.5 SPS, 128 us - where it was left at the reset default OSR 1024, 3906.25 SPS, 256 us. configure()
+and `bitbang` (the two paths that send RESET) write CLOCK = 0x030A (`kAdcClockReg`, CrankRecord.h), 3 tries, and stay offline if
+it does not read back; `RateWatch` reads CLOCK during a run of late gaps and reinits a part that
+reset itself. kBucketSampInit is 2, so a stored point is still 256 us, the pre-ring still 977 points = 250 ms, and byte
+40-41 and the record format do not change; only DeviceInfo.sampleRateHz does (7812). Why not 64 us: 48 us of a
+frame is SCLK alone, kSpiHz is 2 MHz, polled on core 1 - the pass and loopTask share what is left. Why two per
+point: a 125 ms history moved v_rest 43-69 mV on the four real starts in test/fixtures, and all 90 started cranks in crank_events
+were long enough to compress back to 256 us anyway. kFastAlpha and kZeroFramesFast derive from the period; the rest
+EMA steps once per 256 us point. OtaPolicy's gate is a RATE now, > 6000 SPS over the uptime, so a sampler that
+cannot keep up rolls the OTA back, and a part refusing its CLOCK write does not count as "no ADC". USB-flashed
+boards have no such net. Capture revision 5: ⚠️ THE APP MUST ADD REV 5 TO APP_R_SEGMENT AND BOARD_R_SEGMENT
+(src/domain/firmwareTimeline.ts) BEFORE THIS REACHES A CAR, or these cranks land in the never-pooled 'null'
+segment and the headline SOH filters to it. Its "at 3906 SPS" label in crank/[id].tsx is stale too.)
+
+0.42.0 (2026-11-03, on 0.41.0, NOT FLASHED: one build. The `batterybuddy` 4 MB
+env, `partitions_ota.csv` and the `PUBLISH_WIFI16` gate are gone; every merge publishes
+`batterybuddy_wifi16` to `stable-wifi16`. No firmware behaviour change from 0.41.0 for a board
+already on the 16 MB build: comments, and OTA's "no OTA partition" text. Notes below this line that
+say "both builds" or mention a 4 MB build are history.)
+
+0.41.0 (2026-10-27, renumbered 2026-11-03, on 0.40.0, NOT FLASHED; docs/OCV_DESPIKE_2026-10-27.md
+has the method and the real-data before/after. Two things, both in front of / beside the CDR
+windows, neither touching the 65-minute fit's guards:
+(1) DIP REMOVAL (src/RestDespike.h). Before this NOTHING removed a bad sample - looksLikeRelaxation
+and the settled test judge the whole fitted curve. Now the rest stream is binned to 10 s; a bin more
+than 0.04 % (~5 mV) off the line through the last 6 accepted bins that RETURNS within 3 bins (30 s)
+is replaced by linear interpolation; one that does not return is a real change and kept; a window
+with more than 10 % of its samples replaced uses its raw mean (7402's two-level noise). Current is
+not consulted (Chris). A window's result can now land up to ~40 s later while a dip is held.
+(2) THE 2-10 h PROJECTION, Method::Projected12h = 4 (a NEW ocvMethod value on RawState byte 72 and
+in the `ocvsnap` blob, which now decodes 1-4). The CDR windows are horizon 0 of six (65 min, 2, 4,
+6, 8, 10 h; settle H/13, windows 4H/13); each horizon from 2 h projects the geometric model to the
+12-HOUR READING (not the asymptote - 733a still falls at 12 h under its parasitic draw), refused
+only if not monotonic, steps growing (k > kMaxProjRatio 1.02; NOT kMaxDecayRatio, whose reason - an
+unbounded asymptote - a finite sum does not have) or out of band. The latest horizon that projects is
+published as a new reading (main.cpp compares ocv.horizon as well as the method); V0-V2 and
+ocvExtrapolated stay the 65-minute windows and fit for every method; lastOcvRestedS says the horizon.
+⚠️ NOT PUBLISHED YET: ocvw::kPublishProjection = false - the app stores every lastOcv* reading in
+ocv_readings with rested_s and NO method, and seeds SOC from rested_s >= 4 h as "measured at rest",
+so a projection would be taken for a measurement. Until the app decodes method 4 and records the
+method, main.cpp only prints each horizon ("OCV: 12h projection (not published) ..."); the wire,
+NVS and anchor are 0.39.0's plus the dip filter. Flip the flag in the same change as the app. Anchoring unchanged: Projected12h is kind
+Rested65 (only an unanchored counter). Uncertainty +/-(|V(12h) - V2| + 2 mV), derivable on the app
+from fields already on the wire. APP FOLLOW-UP: label method 4 (Diagnostics shows the raw number;
+restReadings skips it; diagnosticsView calls it 'board-65'). Real data, six clean 733a rests: dip
+removal changed accuracy by <1 mV mostly, mixed, one 8 mV worse - a safety net, not a gain; the
+projection is 18/15/18 mV mean |error| at 2/4/6 h where the board had published nothing, and no
+better than the terminal voltage at 8-10 h.)
+
+0.40.0 (2026-10-27, on 0.39.0, NOT FLASHED: Rin and SOH. `est::smoothR0` is
+5 % new / 95 % old (`kR0NewWeight`; it was the CDR's 0.25/0.75 EMA - never a median). SOH is
+`clamp(100 * (2 - R25 / R_new), 0, 100)` (was D3's ratio `R_new / R25`; the app's sohEstimation.ts
+and sohVectors.json still hold the ratio and must follow), on the PERSISTED Rin baseline's R25 -
+the RAM-only `g_r0_smoothed` is gone (at 5 % it would have pinned SOH to the first crank after
+each reset). After ANY seed the first `kNewReadings` = 20 readings are a running mean (1/N; the
+20th weight is the EMA's 5 %). R_new is `rintrend::rNewOf`: after a battery swap (recommission()
+Cleared on a NEW INSTALL DATE, or a rating clear followed by a different date; a rating-only
+correction does not count) that warm-up mean is frozen at the 20th as the battery's R_new, and
+NO SOH is published while it learns; otherwise the 2.268/CCA rule of thumb. rintrend::fold
+judges a Jump/Drop only within `kJumpMaxTempDeltaC` = 10 degC of the baseline's own temperature
+(an EMA of crank temperatures with r25's weights); further apart it is Steady, still folded in,
+and the latch is left as it was. New NVS keys `rint`, `rinn` (meanN | 0x80 learning), `rinnew`
+(in clear()'s list; written right after the first r25 write, before the date - see saveRin).
+tempFactor/normaliseR0 unchanged. No wire change; the SOH value on the wire changes meaning.)
+
+0.39.0 (2026-10-26, on 0.38.0, NOT FLASHED: `cal temp <degC>` and BLE CalTemp 0x1C (f32 applied
+degC, both builds) fit a board-temperature OFFSET against a reference -
+Calib.tempOffsetC(), NVS key `toff`, |x| <= 10 degC, default 0, dated by
+calpol::onTrim like `cal itc`. TempSense.cachedCelsius() and readCelsius()
+add it, so telemetry, log rows, cranks and the zero's stamp all carry the
+calibrated value; readRaw() does not. Fitted against poll()'s UNCORRECTED
+median (never cachedCelsius), and refused while stuck, offline, outside -45..85
+degC, or when a fresh register read is more than kSpikeC off that median. 0x1C is NOT in Ble.cpp's 0x13-0x17 slots (0x18
+is retired for ever, 0x1B is 0.38.0's bench override): it shares their parse site and takes its own g_cal_temp slot. No wire
+change but the opcode. setTempOffsetC rebases the stored zero's T0 by the
+change, so itc's T - T0 - and the current zero - do not move. Motivated by a board reading ~2 degC high against a
+reference (29.19 / 28.6 vs 27.2 degC).)
+
+0.38.0 (2026-10-26, NOT FLASHED: ZeroCurrentBenchOverride
+0x1B, both builds, BLE only, for the app's Developer Mode - a current zero with
+EVERY check waived (offset band, the 2 A forced ceiling, the temperature; any
+reading stored, ZERO_FORCED), for a bench board with NO SHUNT INSTALLED, whose
+floating AIN0 read -1146.997 A apparent on 0.37.0 and which nothing, `zero
+force` included, could zero. `calpol::ZeroMode::BenchOverride`,
+`calpol::waivesCeiling()`, `zeroguard::Verdict::AcceptBenchOverride`. Chris's
+explicit decision of 2026-10-26, made knowing why 0x18 was retired (app PR
+#69: a phone cannot see the bench the way an operator at a serial cable can);
+0x18 stays retired and refused, `zero force` stays console-only, and 0x10 /
+0x1A / console `zero` are unchanged. Several zero opcodes queued before one
+loop pass run ONCE, as the LAST one sent - one overwritten pending slot under
+`g_zero_mux`, `calpol::latestQueuedZero` - so a guarded zero after a bench override is never
+widened (Chris, 2026-10-26; the first cut ran the widest). No wire change but the
+opcode.)
+
+0.37.0 (2026-10-25, NOT FLASHED: ZeroCurrentNoTemp 0x1A,
+both builds - ZeroCurrent with ONE refusal waived, the missing board
+temperature (stored unstamped, ZERO_FORCED, T0 0x80, as `zero force` does for
+that case); the OFFSET BAND IS NOT WAIVED. `zero force`'s one bool became
+`calpol::ZeroMode` {Strict, AllowNoTemp, Force}: waivesBand() is Force alone and
+is the only thing AdcSense passes as Calib's `force`; Ble.cpp passes Strict or
+AllowNoTemp, never Force (test/calib_vectors.cpp pins it and sweeps
+-20000..20000 counts: AllowNoTemp's band verdict is Strict's, never
+AcceptForced). No wire change but the opcode.)
+
+0.36.0 (2026-10-25: five CHR_COMMAND opcodes
+for the app's Developer Mode, both builds - CalVolts 0x13 (f32 V), CalShunt 0x14
+(f32 ohm, u8 ref), CalSelf 0x15 (f32 mA, u8 bypass), CalItc 0x16 (f32
+counts/degC), CalReset 0x17; floats IEEE-754 LE, flags 0/1, exact argLen,
+refused by `lib/Ble/src/CalCmd.h`; queued and run in servicePending() exactly
+as the console runs `cal`. ⚠️ 0x18 is CMD_RETIRED_ZERO_FORCE: a draft BLE
+`zero force`, removed by Chris before merge - Ble.cpp logs a refusal and does
+nothing, and test/calib_vectors.cpp pins that Ble.cpp has no forced zero at
+all (its one AdcSense.zeroCurrent call is ZeroCurrent 0x10's, strict band).
+Also a REMOTE CONSOLE: ConsoleLine 0x19 carries one console line (1-127
+printable ASCII) that loopTask runs through Console's own dispatch
+(`Console.runRemote`), and the text LOG printed comes back on CHR_CONSOLE_OUT
+b0a7000e (NOTIFY, [seq u8][flags u8: LAST 1, TRUNCATED 2, REFUSED 4][<= 128 B
+text]). LOG tees the calling task's bytes into a 4 KB capture
+(lib/Log/src/LogCapture.h); nothing in Log may call Serial directly any more.
+`crash erase` and `zero force` (rcon::kConsoleOnly) and `log csv` / `crank
+csv` / `crank dump` are refused before dispatch, checked against Console's own
+tokenizer by test/remoteconsole_vectors.cpp. Crash phase BP_NotifyConsole 17.)
+
+0.35.0 (2026-10-22, branch `feat/wifi-uplink`, NOT FLASHED:
 the WiFi uplink on a 16 MB DevKit, docs/PLAN_WIFI_UPLINK.md. Two builds from one
 tree: `batterybuddy` (4 MB, unchanged behaviour - only the version, the `wifi`
 console reply and two crash-phase names differ from 0.34.1) and

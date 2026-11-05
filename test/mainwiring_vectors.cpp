@@ -154,15 +154,30 @@ int main() {
   boolv("one boot-time loadCrankMeta(0) in setup()",           has(setupB, "Store.loadCrankMeta(0") && !has(pollB, "Store.loadCrankMeta("));
   boolv("g_last_soh_seq set from Store.highestCrankSeq() in setup()",
         has(setupB, "g_last_soh_seq = Store.highestCrankSeq()"));
-  boolv("est::sohGate / sohGateName / sohRatioPct / rNewRuleOfThumb in use",
+  // 0.40.0: R_new comes through rintrend::rNewOf - a new battery's learned
+  // R25, else est::rNewRuleOfThumb (pinned in rintrend_vectors.cpp).
+  boolv("est::sohGate / sohGateName / sohRatioPct / rintrend::rNewOf in use",
         has(mainCpp, "est::sohGate(") && has(mainCpp, "est::sohGateName(") &&
-        has(mainCpp, "est::sohRatioPct(") && has(mainCpp, "est::rNewRuleOfThumb("));
+        has(mainCpp, "est::sohRatioPct(") && has(mainCpp, "rintrend::rNewOf("));
   boolv("the CDR comparison forms are no longer the published SOH",
         !has(mainCpp, "est::sohFromR0(") && !has(mainCpp, "est::rNewFromCca("));
   boolv("R0 normalised with the RECORD's temp_c, never a 25 C substitute",
         has(mainCpp, "est::normaliseR0(m.r_int, m.temp_c)") && !has(functionBody(mainCpp, "static void evaluateCrankForSoh("), "25.0f") && !has(functionBody(mainCpp, "static void evaluateCrankForSoh("), "g_temp_c"));
   boolv("static_assert pins kSohRejectCflags against CrankRecord.h",
-        has(mainCpp, "static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart | kCflagSamplesLost)"));
+        has(mainCpp, "static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart)"));
+
+  std::puts("\n-- FD2: the conversion path never prints; loopTask prints what it noted --");
+  {
+    const std::string samplerCpp = readAll("src/Sampler.cpp");
+    const std::string task = functionBody(samplerCpp, "void samplerTask(");
+    boolv("samplerTask has a body to read", !task.empty());
+    boolv("no CRANK MISSED print on the conversion path", !has(task, "CRANK MISSED"));
+    boolv("no CRANK: triggered print on the conversion path", !has(task, "CRANK: triggered"));
+    boolv("the sampler notes the near miss", has(task, "g_deferred.miss = true"));
+    boolv("the sampler notes the trigger", has(task, "g_deferred.trig = true"));
+    boolv("printDeferredLog prints both", has(samplerCpp, "CRANK MISSED") && has(samplerCpp, "CRANK: triggered"));
+    boolv("loopTask calls printDeferredLog", has(mainCpp, "Sampler.printDeferredLog();"));
+  }
 
   std::puts("\n-- FW-04: the flash hold is decided every pass, before Store.poll() --");
   boolv("Store.setFlashHold(store::flashHold(...)) called",     has(mainCpp, "Store.setFlashHold(store::flashHold("));
@@ -173,8 +188,8 @@ int main() {
   boolv("ota::markHealthy() no longer called from setup()",     !has(setupB, "ota::markHealthy();"));
   boolv("rollback decision FIRST, then LOG.begin, then bootReport",
         before(setupB, "ota::beginAndCheckRollback();", "LOG.begin(") && before(setupB, "LOG.begin(", "ota::bootReport()"));
-  boolv("ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline()) in loop()",
-        has(loopB, "ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline())"));
+  boolv("ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, online or clock refused) in loop()",
+        has(loopB, "ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples,\n                  AdcSense.isOnline() || AdcSense.clockRefused());"));
 
   std::puts("\n-- FW-10 / FW-06: temperature is read whatever `mon` says; only the printing is gated --");
   boolv("TempSense.poll() runs before (outside) the monitorEnabled block",
@@ -198,14 +213,17 @@ int main() {
     // ⚠️ A WRITE-ONLY FIELD IN A STRUCT NAMED "Estimates" READS AS PUBLISHED.
     // r0Ohm was set in pollEstimators() and read by nothing - not the wire,
     // not the console - so a reader of Live.h believed the board published
-    // its smoothed R25. The SOH path keeps g_r0_smoothed; only the dead copy
-    // goes. If a reader is ever wanted, add the field back WITH the reader.
+    // its smoothed R25. Only the dead copy went; if a reader is ever wanted,
+    // add the field back WITH the reader.
     const std::string liveH = readAll("src/Live.h");
     boolv("src/Live.h readable",                                   !liveH.empty());
     boolv("Live.h no longer declares r0Ohm",                       !has(liveH, "r0Ohm"));
     boolv("main.cpp no longer writes est.r0Ohm",                   !has(mainCpp, "r0Ohm"));
-    boolv("...and SOH still comes from the smoothed R25 (g_r0_smoothed)",
-          has(mainCpp, "est::sohRatioPct(g_r0_smoothed, rNew)"));
+    // 0.40.0: the RAM-only g_r0_smoothed re-seeded at every boot (about one
+    // per app sync); at 5 % new weight that would pin SOH to the first crank
+    // after each reset. SOH reads the PERSISTED Rin baseline instead.
+    boolv("...and SOH comes from the persisted Rin baseline, g_r0_smoothed gone",
+          has(mainCpp, "est::sohRatioPct(base.r25, rNew)") && !has(mainCpp, "g_r0_smoothed"));
   }
 
   std::puts("\n-- fw-final: comments that would mislead the next diagnosis --");
@@ -425,7 +443,23 @@ int main() {
           && has(task, "if (!AdcSense.sampleNoWait()) { ++g_dropped; g_guard.restartBlanking(AdcSense.lastFailWasCrc()); continue; }")
           && has(task, "if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(false); }")
           && has(task, "if (!isfinite(v) || !isfinite(a)) { ++g_dropped; g_guard.restartBlanking(true); continue; }")
-          && count(task, "restartBlanking(") == 3);
+          && has(task, "if (g_rate_watch.note(dt_us) && AdcSense.recheckClock()) g_guard.restartBlanking(false);")
+          && count(task, "restartBlanking(") == 4);
+    {
+      // 0.43.0: every path that sends RESET writes the OSR back (a part left at 1024 stretches every trace 2x),
+      // and the OTA confirm does not read a refused write as "no ADC on this board".
+      const std::string adc = readAll("src/AdcSense.cpp");
+      const std::string cfg = functionBody(adc, "bool AdcSenseClass::configure(");
+      const std::string bit = functionBody(adc, "uint16_t AdcSenseClass::bitBangId() {");
+      boolv("configure() goes online only through writeClock()",
+            has(cfg, "online_ = ack_ok && id_ok && writeClock();"));
+      boolv("bitbang's RESET is followed by writeClock()",
+            has(bit, "bitBangFrame(kCmdReset, rx)") && has(bit, "if (online_) online_ = writeClock();"));
+      boolv("kCmdReset is sent on exactly those two paths",
+            count(adc, "transact(kCmdReset)") == 1 && count(adc, "bitBangFrame(kCmdReset") == 1);
+      boolv("the OTA gate counts a refused CLOCK as an ADC that is present",
+            has(loopB, "AdcSense.isOnline() || AdcSense.clockRefused()"));
+    }
     boolv("full scale follows the calibrated shunt",
           has(task, "const float fs = iguard::fullScaleAmps(Calib.shuntOhms());"));
     boolv("RawState byte 2 bit 6 follows the tracker's refusals since the anchor",
@@ -494,10 +528,19 @@ int main() {
   std::puts("\n-- item 17: a sharp Rin rise is detected per gated crank and published --");
   {
     const std::string soh = functionBody(mainCpp, "static void evaluateCrankForSoh(");
-    const std::string trend = functionBody(mainCpp, "static void noteRinTrend(");
+    const std::string trend = functionBody(mainCpp, "static float noteRinTrend(");
     boolv("evaluateCrankForSoh calls noteRinTrend on the normalised R25, after the gate",
-          before(soh, "if (gate != est::SohGate::Ok)", "noteRinTrend(m, r25, rNew);")
-          && before(soh, "est::normaliseR0(m.r_int, m.temp_c)", "noteRinTrend(m, r25, rNew);"));
+          before(soh, "if (gate != est::SohGate::Ok)", "noteRinTrend(m, r25);")
+          && before(soh, "est::normaliseR0(m.r_int, m.temp_c)", "noteRinTrend(m, r25);"));
+    boolv("0.40.0: noteRinTrend returns rintrend::rNewOf of the FOLDED baseline, on every path",
+          before(trend, "rintrend::fold(", "const float rNew = rintrend::rNewOf(b, g_battery_cca);")
+          && before(trend, "const float rNew = rintrend::rNewOf(b, g_battery_cca);", "if (r.v == rintrend::Verdict::Duplicate) return rNew;")
+          && trend.size() > 14 && trend.compare(trend.size() - 14, 14, "  return rNew;") == 0);
+    boolv("0.40.0: SOH is computed AFTER the fold, from the baseline it left",
+          before(soh, "noteRinTrend(m, r25);", "const rintrend::Baseline& base = socstore::rinBaseline();")
+          && before(soh, "const rintrend::Baseline& base = socstore::rinBaseline();", "est::sohRatioPct(base.r25, rNew)"));
+    boolv("0.40.0: noteRinTrend passes the crank's own temperature to fold()",
+          has(trend, "rintrend::fold(b, r25, m.seq, m.epoch_s, g_battery_cca, m.temp_c)"));
     boolv("noteRinTrend folds into the PERSISTED baseline and queues it for NVS",
           has(trend, "socstore::rinBaseline()") && has(trend, "rintrend::fold(")
           && has(trend, "socstore::noteRinBaseline(b);"));
@@ -541,9 +584,8 @@ int main() {
           && before(setupB, "refreshRinCommissioning(true, haveCrank ? m.seq : 0);", "if (haveCrank) evaluateCrankForSoh(m);"));
     boolv("refreshCapacity() latches g_battery_cca before it in pollEstimators",
           before(pollB, "refreshCapacity();", "refreshRinCommissioning();"));
-    boolv("0.31.2: a clear also drops the SOH smoother and the published SOH (the old battery's)",
-          before(rc, "if (c == rintrend::Recommission::Cleared) {", "g_r0_smoothed = NAN;")
-          && has(rc, "live::get().sohPct = NAN;"));
+    boolv("0.31.2: a clear also drops the published SOH (the old battery's)",
+          before(rc, "if (c == rintrend::Recommission::Cleared) {", "live::get().sohPct = NAN;"));
     const std::string sohB = functionBody(mainCpp, "static void evaluateCrankForSoh(");
     boolv("0.31.2: evaluateCrankForSoh refuses a crank the previous battery took, BEFORE the gate",
           before(sohB, "if (!isfinite(rb.r25) && rb.seq && m.seq <= rb.seq) {", "est::sohGate(")
@@ -631,7 +673,7 @@ int main() {
           !store.empty() && !ble.empty() && !adc.empty());
     const std::string row  = functionBody(store, "bool StoreClass::buildRow(LogSample *out) const {");
     const std::string tele = functionBody(ble, "void Ble::notifyTelemetry() {");
-    const std::string zero = functionBody(adc, "bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {");
+    const std::string zero = functionBody(adc, "bool AdcSenseClass::zeroCurrent(uint16_t n, calpol::ZeroMode mode) {");
     const std::string drift = functionBody(adc, "void AdcSenseClass::updateZeroForTemp() {");
     boolv("finishCrank, buildRow, notifyTelemetry, zeroCurrent and updateZeroForTemp found",
           !fin.empty() && !row.empty() && !tele.empty() && !zero.empty() && !drift.empty());
@@ -750,6 +792,14 @@ int main() {
             !anchorBranch.empty() && has(anchorBranch, "g_soc.setSoc(") && !has(anchorBranch, "g_last_ocv_method"));
       boolv("exactly one `g_last_ocv_method = ocv.method;` in main.cpp",
             count(mainCpp, "g_last_ocv_method = ocv.method;") == 1);
+      // 0.41.0: the 12-hour projection is one method at five horizons, so a new
+      // horizon must count as a new reading - and be latched beside the method.
+      boolv("0.41.0: a new horizon is a new reading (the method-change test also compares ocv.horizon)",
+            has(mainCpp, "if (ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon) {"));
+      boolv("...latched right after the method, whatever the decision",
+            has(ocvBlock, "g_last_ocv_method = ocv.method;\n        g_last_ocv_horizon = ocv.horizon;"));
+      boolv("...and cleared with the method when the rest ends",
+            has(mainCpp, "g_last_ocv_method = ocvw::Method::None;\n    g_last_ocv_horizon = 0;"));
     }
     // B2.6 review: bit 5 and byte 1 go out in the SAME seqlock section as
     // lastOcv*, so a BLE copy never pairs this reading with the last one's bit.

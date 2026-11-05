@@ -2,12 +2,13 @@
 // fails closed.
 //   c++ -std=c++17 -O1 -Wall -o /tmp/sohv test/soh_vectors.cpp && /tmp/sohv
 //
-// ⚠️ THE GOLDEN ROWS ARE COPIED VERBATIM FROM THE APP'S FIXTURE
-// BatteryBuddy/__tests__/fixtures/sohVectors.json (cross:X-02, D3,
-// 2026-10-01). The board published the CDR's linear SOH against a 5.4/CCA
-// endpoint while the phone published a resistance ratio against 2.268/CCA; a
-// battery read 100 % on one and 72.8 % on the other. Both now use the ratio
-// form against the same rule-of-thumb R_new and assert these rows.
+// ⚠️ 0.40.0 REDEFINED SOH (Chris, req #13, 2026-10-27): LINEAR in resistance,
+// SOH = clamp(100 * (2 - R25 / R_new), 0, 100) - 100 % new, 0 % at twice R_new.
+// Until 0.39 these rows were copied verbatim from the app's
+// __tests__/fixtures/sohVectors.json (cross:X-02, D3: the ratio form
+// R_new / R25). The app's fixture and sohEstimation.ts now hold these same
+// linear rows (scripts/check_shared_vectors.py --app). R_new is the same 2.268/CCA
+// rule of thumb on both sides, until a swapped battery learns its own.
 
 #include "../src/Estimate.h"
 #include <cstdio>
@@ -56,16 +57,37 @@ int main() {
        (12.6f - 7.2f) * kCcaDerate / 600.0f, 1e-9f);
   isnanv("R_new of an uncommissioned (0 CCA) battery is NaN", rNewRuleOfThumb(0.0f));
 
-  std::puts("\n-- the shared golden rows (r25 mOhm, cca -> %) --");
-  near("(3.78, 600) -> 100.0: a new battery", sohPct(3.78f, 600.0f), 100.0f, 0.05f);
-  near("(5.0, 600) -> 75.6", sohPct(5.0f, 600.0f), 75.6f, 0.05f);
-  near("(7.56, 600) -> 50.0", sohPct(7.56f, 600.0f), 50.0f, 0.05f);
-  near("(5.163, 625) -> 70.3: Lukesmobile's live median", sohPct(5.163f, 625.0f), 70.3f, 0.05f);
-  near("(4.9, 625) -> 74.06", sohPct(4.9f, 625.0f), 74.06f, 0.05f);
-  near("(3.6288, 625) -> 100.0", sohPct(3.6288f, 625.0f), 100.0f, 0.05f);
-  near("(7.2576, 625) -> 50.0", sohPct(7.2576f, 625.0f), 50.0f, 0.05f);
-  near("(10, 500) -> 45.36", sohPct(10.0f, 500.0f), 45.36f, 0.05f);
+  std::puts("\n-- the golden rows, linear form (r25 mOhm, cca -> %) --");
+  // R_new(600) = 3.780 mOhm, R_new(625) = 3.6288 mOhm, R_new(500) = 4.536 mOhm.
+  near("(3.78, 600) -> 100.0: R25 == R_new, a new battery", sohPct(3.78f, 600.0f), 100.0f, 0.05f);
+  near("(3.6288, 625) -> 100.0: R25 == R_new", sohPct(3.6288f, 625.0f), 100.0f, 0.05f);
+  near("(5.67, 600) -> 50.0: R25 == 1.5 R_new", sohPct(5.67f, 600.0f), 50.0f, 0.05f);
+  near("(5.4432, 625) -> 50.0: R25 == 1.5 R_new", sohPct(5.4432f, 625.0f), 50.0f, 0.05f);
+  near("(7.56, 600) -> 0.0: R25 == 2 R_new", sohPct(7.56f, 600.0f), 0.0f, 0.05f);
+  near("(7.2576, 625) -> 0.0: R25 == 2 R_new", sohPct(7.2576f, 625.0f), 0.0f, 0.05f);
+  near("(5.0, 600) -> 67.72", sohPct(5.0f, 600.0f), 67.72f, 0.05f);
+  near("(5.163, 625) -> 57.72: Lukesmobile's live median (D3 said 70.3)", sohPct(5.163f, 625.0f), 57.72f, 0.05f);
+  near("(4.9, 625) -> 64.97", sohPct(4.9f, 625.0f), 64.97f, 0.05f);
+  near("(10, 500) -> 0: beyond 2 R_new is clamped, not negative", sohPct(10.0f, 500.0f), 0.0f, 1e-6f);
+  near("(30, 600) -> 0: far beyond, still 0", sohPct(30.0f, 600.0f), 0.0f, 1e-6f);
   near("a battery better than new is clamped to 100", sohPct(2.0f, 600.0f), 100.0f, 1e-4f);
+  {
+    // Linear between the ends, and monotonic: 1 % of R_new is 1 point of SOH.
+    const float rn = rNewRuleOfThumb(600.0f);
+    float prev = 101.0f; bool mono = true, lin = true;
+    for (int i = 0; i <= 120; i++) {
+      const float k = 0.9f + i * 0.01f;            // R25 = 0.90 .. 2.10 R_new
+      const float soh = sohRatioPct(k * rn, rn);
+      if (!(soh <= prev)) mono = false;
+      const float want = k <= 1.0f ? 100.0f : (k >= 2.0f ? 0.0f : 100.0f * (2.0f - k));
+      if (std::fabs(soh - want) > 0.01f) lin = false;
+      prev = soh;
+    }
+    near("0.90..2.10 R_new: non-increasing in R25 (1 = yes)", mono ? 1.0f : 0.0f, 1.0f, 0.0f);
+    near("...and exactly 100 * (2 - k), clamped (1 = yes)", lin ? 1.0f : 0.0f, 1.0f, 0.0f);
+    // The published form IS the CDR's sohFromR0 arithmetic, given the same R_new.
+    near("sohRatioPct == sohFromR0 at 1.3 R_new", sohRatioPct(1.3f * rn, rn), sohFromR0(1.3f * rn, rn), 1e-3f);
+  }
   isnanv("no resistance, no health", sohRatioPct(NAN, rNewRuleOfThumb(600.0f)));
   isnanv("zero resistance, no health", sohRatioPct(0.0f, rNewRuleOfThumb(600.0f)));
   isnanv("no R_new, no health", sohRatioPct(0.005f, NAN));
@@ -93,10 +115,16 @@ int main() {
   gate("REST_UNCERTAIN refuses", sohGate(R, clean | kRestUncertain, true, T, V, 0, CCA), SohGate::BadFlags);
   gate("NO_START refuses", sohGate(R, clean | kNoStart, true, T, V, 0, CCA), SohGate::BadFlags);
   gate("CURRENT_CLIPPED refuses", sohGate(R, clean | kCurrentClipped, true, T, V, 0, CCA), SohGate::BadFlags);
-  gate("SAMPLES_LOST refuses", sohGate(R, clean | kSamplesLost, true, T, V, 0, CCA), SohGate::BadFlags);
+  // ⚠️ 0.44.0: ADMITTED, AS THE APP HAS SINCE JS BUILD 45 (Estimate.h has the evidence). Refusing it meant no real
+  // crank ever reached SOH or the Rin baseline: every crank since capture rev 2 carries the flag.
+  gate("SAMPLES_LOST alone is admitted", sohGate(R, clean | kSamplesLost, true, T, V, 0, CCA), SohGate::Ok);
+  // Real records, Luke v2.2 (device 1c8f5733cfae), firmware 0.39.0, 625 CCA: what the gate does with them now.
+  gate("real crank #10, flags 0x5446 (lost class 5) is admitted", sohGate(0.005203f, 0x5446, true, 50.44f, 12.648f, 0, 625.0f), SohGate::Ok);
+  gate("real crank #8, flags 0x54C6 (lost class 5, rested 8 h) is admitted", sohGate(0.005519f, 0x54C6, true, 30.44f, 12.648f, 0, 625.0f), SohGate::Ok);
+  gate("real crank #3, flags 0x544E: its REST_UNCERTAIN still refuses it", sohGate(0.006663f, 0x544E, true, 31.88f, 12.648f, 0, 625.0f), SohGate::BadFlags);
   gate("WAVEFORM_STORED alone is not a rejection", sohGate(R, kTempValid | kWaveformStored, true, T, V, 0, CCA), SohGate::Ok);
-  near("kSohRejectCflags is exactly those four bits", kSohRejectCflags,
-       kCurrentClipped | kRestUncertain | kNoStart | kSamplesLost, 0.0f);
+  near("kSohRejectCflags is exactly those three bits", kSohRejectCflags,
+       kCurrentClipped | kRestUncertain | kNoStart, 0.0f);
   // ⚠️ NO TEMPERATURE IS A REFUSAL, NEVER 25 C. The old gate substituted 25 C
   // when the sensor was absent, so a cold crank normalised as if warm and the
   // resistance rise of a sound battery in January was published as wear.

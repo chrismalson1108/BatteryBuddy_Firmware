@@ -76,8 +76,13 @@ class TempSenseClass {
    * Since 0.34.0 it is the MEDIAN of the last 3 good counts
    * (tempstuck::Filter), and NAN too while the window cannot say (a lone
    * reading, or two that disagree by more than kSpikeC).
+   *
+   * Since 0.39.0 it includes Calib.tempOffsetC() (`cal temp`), so every
+   * consumer - telemetry, log rows, cranks, the zero's stamp - sees the
+   * calibrated figure. Defined in TempSense.cpp so this header needs no
+   * Calib.h.
    */
-  float cachedCelsius() const { return lastC_; }
+  float cachedCelsius() const;
   /**
    * How long ago poll() published the current cachedCelsius(), in ms.
    * Meaningful only while cachedCelsius() is finite. Read on other tasks: the
@@ -88,6 +93,15 @@ class TempSenseClass {
   uint32_t cachedAgeMs() const { return millis() - liveMs_; }
   float readFahrenheit();    // NAN likewise
   int16_t readRaw();         // sign-extended 12-bit count, 1 LSB = 0.0625 C; INT16_MIN on a failed read
+
+  // `cal temp <degC>` / BLE CalTemp 0x1C (0.39.0): fit Calib's temperature
+  // offset so the reading matches `appliedC`, a reference thermometer at the
+  // board. Computed against the UNCORRECTED median (lastC_), never
+  // cachedCelsius(), so running it twice converges instead of compounding;
+  // a fresh register read must agree with it. Refuses while stuck,
+  // offline, with no published reading to check the read against, or for an
+  // applied temperature outside -45..85 degC. True when Calib stored it.
+  bool calibrateTemp(float appliedC);
 
   // ---- stuck-reading detector (TempStuck.h) ------------------------------
   // main.cpp says whether the engine is running before each poll(); the

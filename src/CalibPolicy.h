@@ -72,9 +72,12 @@ inline void onShunt(Provenance &p, bool ref, uint32_t stamp) {
  * stampable temperature accepted anyway is NOT forced: it would have been
  * stored without the word. The flag does not say which reason applies; T0 =
  * unknown (Config byte 29 = 0x80) alongside it means the temperature one.
+ * (0.38.0) A bench-override zero (AcceptBenchOverride) sets it too, always:
+ * nothing about that zero was checked.
  */
 inline void onZeroStored(Provenance &p, zeroguard::Verdict v, uint32_t stamp, bool forcedNoTemp = false) {
-  p.zeroForced = (v == zeroguard::Verdict::AcceptForced) || forcedNoTemp;
+  p.zeroForced = (v == zeroguard::Verdict::AcceptForced) || (v == zeroguard::Verdict::AcceptBenchOverride)
+                 || forcedNoTemp;
   p.calAt = stamp;
 }
 
@@ -89,12 +92,83 @@ inline void onZeroStored(Provenance &p, zeroguard::Verdict v, uint32_t stamp, bo
  *   - not stampable, not forced        -> Refuse: nothing stored (console and BLE alike);
  *   - not stampable, `zero force`      -> ForcedNoTemp: stored UNSTAMPED and ZERO_FORCED set
  *     (Config byte 28 bit 4), so the app can see the zero rests on an override.
- * `zero force` stays console-only (never BLE), and its band ceiling still applies.
+ * `zero force` stays console-only (never BLE), and its band ceiling still applies. From 0.37.0
+ * BLE ZeroCurrentNoTemp waives the temperature refusal ALONE - ZeroMode, below.
  * ------------------------------------------------------------------------------------------------- */
 enum class ZeroTemp : uint8_t { Stamp, Refuse, ForcedNoTemp };
 inline ZeroTemp zeroTempVerdict(bool tempStampable, bool force) {
   if (tempStampable) return ZeroTemp::Stamp;
   return force ? ZeroTemp::ForcedNoTemp : ZeroTemp::Refuse;
+}
+
+/* ---- which refusals a zero may waive (0.37.0) -------------------------------------------------- *
+ * `zero force` used to waive TWO refusals with one bool: the offset band
+ * (ZeroGuard: up to the 2 A ceiling - real current stored as "zero") and the
+ * missing temperature above (only later drift correction suffers). The band is
+ * the dangerous one, so `zero force` stays console-only and BLE has no path to
+ * it (0.36.0 retired 0x18). The temperature waiver alone is what a board with
+ * no answering sensor needs, and it is now a mode of its own:
+ *   Strict       console `zero`, BLE ZeroCurrent 0x10: the band, and a usable temperature;
+ *   AllowNoTemp  BLE ZeroCurrentNoTemp 0x1A: no temperature is stored UNSTAMPED and
+ *                ZERO_FORCED (ForcedNoTemp, as `zero force` does) - THE BAND IS NOT WAIVED;
+ *   Force        console `zero force` ONLY: both waived, the 2 A ceiling still refuses;
+ *   BenchOverride (0.38.0) BLE ZeroCurrentBenchOverride 0x1B, the app's Developer Mode:
+ *                the band, the CEILING and the temperature all waived - any count is
+ *                stored, ZERO_FORCED. For a board with NO SHUNT INSTALLED, where AIN0
+ *                floats near the rail and no plausibility check means anything; the
+ *                zero is bogus until a shunt is fitted and the board re-zeroed.
+ * BenchOverride is the only mode besides AllowNoTemp that BLE can reach, and it
+ * is WIDER than Force. Force itself stays console-only and unchanged, and 0x18
+ * stays retired: 0.36.0 removed a BLE `zero force` because a phone cannot see
+ * the bench the way an operator at a serial cable can, and Chris chose this
+ * bypass anyway on 2026-10-26, for the no-shunt bench alone (ZeroGuard.h).
+ * waivesBand() is true for Force and BenchOverride; AdcSense passes it - not
+ * the mode, not a bool of its own - as Calib::setCurrentZero's `force`, so
+ * Strict and AllowNoTemp cannot reach zeroguard's AcceptForced. waivesCeiling()
+ * is true for BenchOverride alone and goes in as `benchOverride` the same way. test/calib_vectors.cpp sweeps every
+ * count from -20000 to 20000 to show AllowNoTemp stores exactly what Strict
+ * would with a temperature, and nothing past the band.
+ * ------------------------------------------------------------------------------------------------- */
+enum class ZeroMode : uint8_t { Strict, AllowNoTemp, Force, BenchOverride };
+inline bool waivesBand(ZeroMode m) { return m == ZeroMode::Force || m == ZeroMode::BenchOverride; }
+inline bool waivesCeiling(ZeroMode m) { return m == ZeroMode::BenchOverride; }
+inline bool waivesTemp(ZeroMode m) {
+  return m == ZeroMode::AllowNoTemp || m == ZeroMode::Force || m == ZeroMode::BenchOverride;
+}
+
+/* ---- the queued BLE zero: the LAST request wins (Chris, 2026-10-26) ------------------------------ *
+ * The three zero opcodes (0x10 Strict, 0x1A AllowNoTemp, 0x1B BenchOverride) are
+ * written by the BLE task and run by loopTask one pass later. When more than one
+ * arrives before that pass, the one queued LAST is run - NOT the widest. A
+ * guarded ZeroCurrent sent after a bench override (from Diagnostics, or another
+ * central) is a request for a CHECKED zero and must not be silently widened to
+ * one that checks nothing. PR #39 first shipped widest-wins (bench override
+ * checked first); Chris chose latest-wins on 2026-10-26.
+ * Ble.cpp implements this contract by overwriting ONE pending slot
+ * (g_zero_pending_mode, then g_zero_pending) on every zero opcode, so the slot
+ * is always latestQueuedZero(whatever it held, the new request).
+ * ------------------------------------------------------------------------------------------------- */
+inline ZeroMode latestQueuedZero(ZeroMode previous, ZeroMode incoming) {
+  (void)previous;   // however wide it was
+  return incoming;
+}
+
+/** What a zero of `counts` taken in `mode` does - the temperature gate, then the band. */
+struct ZeroDecision {
+  ZeroTemp           temp;        // Refuse: nothing stored, Calib never asked
+  zeroguard::Verdict band;        // Calib::setCurrentZero's own verdict for these counts
+  bool               stores;      // temp != Refuse AND the band stores it
+  bool               zeroForced;  // ZERO_FORCED after storing (onZeroStored)
+};
+inline ZeroDecision decideZero(int32_t counts, bool tempStampable, ZeroMode mode) {
+  ZeroDecision d;
+  d.temp   = zeroTempVerdict(tempStampable, waivesTemp(mode));
+  d.band   = zeroguard::judge(counts, waivesBand(mode), waivesCeiling(mode));
+  d.stores = d.temp != ZeroTemp::Refuse && zeroguard::stores(d.band);
+  d.zeroForced = d.stores && (d.band == zeroguard::Verdict::AcceptForced
+                              || d.band == zeroguard::Verdict::AcceptBenchOverride
+                              || d.temp == ZeroTemp::ForcedNoTemp);
+  return d;
 }
 
 /** `cal volts` (a fitted trim) and `cal itc`: only the date moves. */

@@ -31,7 +31,7 @@
 //     a new boot image with boots == 0 and no net under it.
 //
 // WARNING: WHAT THIS CANNOT PROTECT AGAINST is a partition table change, which is why
-// partitions_ota.csv must be flashed over USB once. The running image cannot
+// partitions_wifi16.csv must be flashed over USB once. The running image cannot
 // rewrite the map it is executing from.
 //
 // ⚠️ NOR A USB-FLASHED IMAGE. The counter is armed only by finish(), i.e. only
@@ -124,7 +124,7 @@ void markHealthy();
 /**
  * Call on EVERY pass of loop(), after the watchdog is fed. Confirms the image
  * (markHealthy(), once) the first time ota::confirmCriteria() holds: 90 s of
- * uptime, at least 1000 loop passes, and the sampler past 270 000 conversions
+ * uptime, at least 1000 loop passes, and the sampler averaging over 6000 SPS
  * since boot unless there is no ADC. Cheap when there is nothing to do.
  *
  * ⚠️ NEVER WHILE AN UPDATE IS IN FLIGHT OR ARMED (OtaPolicy.h
@@ -136,7 +136,7 @@ void markHealthy();
  * `samplesSinceBoot` is Sampler.snapshot().samples. ⚠️ That counter is reset
  * by resetWindow() (Sampler::begin and the console's window reset), so an
  * operator reset during the first minute only delays confirmation by the
- * ~70 s it takes to pass 270 000 again; it cannot confirm early.
+ * time the average takes to climb back over 6000 SPS; it cannot confirm early.
  */
 void pollHealth(uint32_t uptimeMs, uint32_t loopPasses, uint32_t samplesSinceBoot, bool adcOnline);
 

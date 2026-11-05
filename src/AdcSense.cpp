@@ -19,11 +19,11 @@
 //                     count, so a 2-channel part reads 0x22xx)
 //              01 STATUS  02 MODE (0x0510)  03 CLOCK (0x030E)  04 GAIN1 (0x0000)
 //
-// Reset defaults are exactly what this board wants - both channels enabled,
-// gain 1 (full scale +/-1.2 V), OSR 1024, high-resolution mode - so configure()
-// deliberately writes NO configuration registers. Fewer writes, fewer ways to
-// be subtly wrong; if you need to change OSR or gain later, writeRegister()
-// verifies by reading back.
+// Reset defaults are what this board wants - both channels enabled, gain 1
+// (full scale +/-1.2 V), high-resolution mode - EXCEPT THE OSR: configure()
+// writes CLOCK to kAdcClockReg (OSR 512, CrankRecord.h) and nothing else, and
+// refuses to come online if it does not read back. Every other register stays
+// at its default: fewer writes, fewer ways to be subtly wrong.
 
 #include "AdcSense.h"
 
@@ -34,6 +34,7 @@
 #include <Fault.h>
 
 #include "Calib.h"
+#include "CrankRecord.h"   // kAdcOsr, kAdcClockReg, kAdcPeriodUs: the rate the waveform time axis assumes
 #include "TempSense.h"
 #include "ZeroTemp.h"   // the drift correction and its hold (0.34.0, host-tested)
 
@@ -49,9 +50,9 @@ constexpr size_t   kFrameLen = kWords * 3;  // 24-bit words
 // CLKIN. The datasheet's nominal is 8.192 MHz; LEDC cannot synthesise that
 // cleanly from the 80 MHz APB, so we run 8.000 MHz - inside the 0.3-8.4 MHz
 // high-resolution range. Everything derived from the clock scales with it:
-// the output data rate is fCLKIN / 2 / OSR = 8.0e6 / 2 / 1024 = 3906.25 SPS,
-// not the datasheet's 4 kSPS, and Sampler.h's kAdcPeriodUs = 256 us is that
-// period exactly.
+// the output data rate is fCLKIN / 2 / OSR = 8.0e6 / 2 / 512 = 7812.5 SPS,
+// not the datasheet's 8 kSPS, and CrankRecord.h's kAdcPeriodUs = 128 us is that
+// period exactly (the static_assert below holds them together).
 //
 // !! THE 2.3% DOES NOT ENTER THE COULOMB COUNT. This comment used to say it
 // did and to want an 8.192 MHz oscillator before trusting one. Neither
@@ -64,6 +65,8 @@ constexpr size_t   kFrameLen = kWords * 3;  // 24-bit words
 constexpr uint32_t kClkinHz      = 8000000UL;
 constexpr uint8_t  kClkinBits    = 2;   // 80 MHz / 8 MHz leaves ~3 bits; 2 is safe
 constexpr uint8_t  kClkinChannel = 0;   // LEDC channel
+static_assert(2u * kAdcOsr * 1000000u / kClkinHz == kAdcPeriodUs,
+              "kAdcPeriodUs assumes this CLKIN");
 
 // ---- commands / registers --------------------------------------------------
 constexpr uint16_t kCmdNull    = 0x0000;
@@ -197,13 +200,13 @@ constexpr float kCsaGainVperV = 10.0f;
 //
 //      full scale   +/-1.2 V / 10 V/V / 100 uOhm = +/-1200 A
 //      per count    143.05 nV / 10 / 100 uOhm    = 143.05 uA
-//      noise        5.35 uVrms at OSR 1024 gain 1 (datasheet Table 7-1)
-//                   -> 5.35 mA rms, about 35 mA peak-to-peak
-//      averaged     3906 samples (1 s) -> 5.35 mA / sqrt(3906) = 0.09 mA rms
+//      noise        7.56 uVrms at OSR 512 gain 1 (datasheet Table 7-1)
+//                   -> 7.56 mA rms, about 50 mA peak-to-peak
+//      averaged     7812 samples (1 s) -> 7.56 mA / sqrt(7812) = 0.09 mA rms
 //
 //    So RESOLUTION is not the limit anywhere: cranking at 400 A uses a third
-//    of range, and a 50 mA parasitic draw is still ~350 counts and nine times
-//    the rms noise.
+//    of range, and a 50 mA parasitic draw is still ~350 counts and over six
+//    times the single-conversion rms noise.
 //
 //    The limit is the amplifier's OFFSET, which divides by the shunt exactly
 //    as signal does. The MAX40056 is chopper-stabilised, so it is far better
@@ -271,10 +274,10 @@ constexpr uint32_t kPollIntervalMs = 1000;
 // Ten seconds at the 1 Hz poll. Long enough that no transient trips it, short
 // enough that a park does not spend the night reporting zero.
 constexpr uint16_t kZeroFramesBeforeReinit = 10;
-// The same fault seen from the sampler, which runs at 3906 SPS rather than the
+// The same fault seen from the sampler, which runs at 7812 SPS rather than the
 // ~50 Hz poll() sees. About half a second of continuous zeros on both channels.
-constexpr uint16_t kZeroFramesFast = 2000;
-constexpr uint32_t kDrdyTimeoutUs  = 5000;    // ~19 sample periods at 3906 SPS
+constexpr uint16_t kZeroFramesFast = (uint16_t)(512000u / kAdcPeriodUs);
+constexpr uint32_t kDrdyTimeoutUs  = 5000;    // ~39 sample periods at 7812 SPS
 
 const char* const kRule = "----------------------------------------";
 
@@ -361,6 +364,24 @@ bool AdcSenseClass::writeRegister(uint8_t addr, uint16_t value) {
   return got == value;
 }
 
+// ⚠️ THREE TRIES, BECAUSE A REFUSAL LATCHES THE PART OFFLINE: on the sampler's
+// self-heal path nothing would ever reinit it again, so one corrupted read-back
+// (the hazard probeCrc retries for) must not be what stops a parked car measuring.
+bool AdcSenseClass::writeClock() {
+  for (uint8_t i = 0; i < 3; ++i)
+    if (writeRegister(kRegClock, kAdcClockReg)) { clockRefused_ = false; return true; }
+  clockRefused_ = true;
+  return false;
+}
+
+bool AdcSenseClass::recheckClock() {
+  if (readRegister(kRegClock) == kAdcClockReg) return false;
+  if (reinits_ < 0xFFFF) ++reinits_;
+  LOG("AdcSense: CLOCK lost its OSR - re-initialising (reinit #", reinits_, ")");
+  reinit();
+  return true;
+}
+
 bool AdcSenseClass::waitDrdy(uint32_t timeout_us) {
   const uint32_t start = micros();
   while (digitalRead(drdy_) == HIGH) {            // DRDY is active low
@@ -428,7 +449,12 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
 
   const bool ack_ok = (ack == kRstAck);
   const bool id_ok  = ((id >> 8) == kIdHighByte);
-  online_ = ack_ok && id_ok;
+  // ⚠️ A RESET PUT THE PART BACK AT OSR 1024, so every configure() - the sampler
+  // path's reinit too - writes this. A part that will not take it is not online:
+  // it would convert at half the rate the waveform's time axis is computed from.
+  // Conversions after the write are unsettled; the guard's start blanking and
+  // probeCrc's CRC-only look do not care.
+  online_ = ack_ok && id_ok && writeClock();
 
   if (online_) probeCrc();
   zeroNow_ = Calib.currentZeroCounts();   // from NVS; NOT measured at boot
@@ -448,10 +474,7 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
     // CS, an unpowered core, a dead die and a genuine short to ground ALL
     // produce. It does not discriminate, and reading it as "held low" sent
     // this bring-up looking for a bridge when it had no evidence of one.
-    LOG.field("", "0x0000 says only that nothing drove MISO - NOT that the net is");
-    LOG.field("", "held low. ADC_MISO has no pull-up, so an open joint reads zero");
-    LOG.field("", "too. Run 'selftest': it applies its own pulls and can tell an");
-    LOG.field("", "open net from a held-low one.");
+    LOG.field("", "0x0000 does NOT mean held low (no pull-up on MISO): run 'selftest'");
   }
   Fault.set(FaultId::Adc, !online_);
   return online_;
@@ -595,8 +618,7 @@ void AdcSenseClass::printCrc() {
   LOG("  ok", crcOk_, " bad", crcBad_, " worst consecutive bad", crcWorst_);
   LOG("  zero-frame reinits since boot", reinits_, "(the app's Config shows the same, capped at 255)");
   LOG("  last frame: device sent", hex16(crcLastRx_), " we computed", hex16(crcLastCalc_));
-  LOG("  NOTE a passing CRC proves the twelve bytes arrived intact.");
-  LOG("       It says nothing about whether they mean the right thing:");
+  LOG("  NOTE a passing CRC proves only that the bytes arrived intact:");
   // Kept, not deleted, when the stale constant went: the caveat is the honest
   // part. The shunt is a CHOSEN value, not a measured one, until somebody
   // checks it against a meter, and an unzeroed current channel carries up to
@@ -648,7 +670,7 @@ bool AdcSenseClass::wake() {
   awake_ = (r == kCmdWakeup);
   if (!awake_) { LOG("AdcSense: WAKEUP refused, got", hex16(r)); return false; }
   // The digital filter needs to refill before the first conversion is valid;
-  // at OSR 1024 and 3906 SPS that is a few milliseconds. Throw the first
+  // at OSR 512 and 7812 SPS that is a few milliseconds. Throw the first
   // frames away rather than publishing a settling reading as a measurement.
   delay(5);
   for (int i = 0; i < 4; ++i) sample();
@@ -737,8 +759,8 @@ bool AdcSenseClass::sampleNoWait() {
   // state machine and the permanent log ring.
   //
   // WARNING: A DIFFERENT THRESHOLD FROM poll()'s, BECAUSE THE RATES DIFFER BY
-  // TWO ORDERS OF MAGNITUDE. Ten polls at ~50 Hz is 200 ms; ten frames at 3906
-  // SPS is 2.6 ms, which a transient could produce. kZeroFramesFast is about
+  // TWO ORDERS OF MAGNITUDE. Ten polls at ~50 Hz is 200 ms; ten frames at 7812
+  // SPS is 1.3 ms, which a transient could produce. kZeroFramesFast is about
   // half a second of continuous zeros on both channels - the board is POWERED
   // from the node its divider taps, so raw_v_ cannot legitimately be 0 at all.
   //
@@ -856,7 +878,7 @@ bool AdcSenseClass::measureZero(uint16_t n) {
   return true;
 }
 
-bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
+bool AdcSenseClass::zeroCurrent(uint16_t n, calpol::ZeroMode mode) {
   if (!online_ || n == 0) return false;
   int64_t sum = 0;
   uint16_t got = 0;
@@ -886,21 +908,29 @@ bool AdcSenseClass::zeroCurrent(uint16_t n, bool force) {
       zero * kVoltsPerCount * 1000.0f, "mV at the ADC,",
       zero * kVoltsPerCount * ampsPerVolt(), "A apparent )");
 
-  // ⚠️ NO USABLE TEMPERATURE, NO ZERO - UNLESS FORCED (0.34.0, B5.2; calpol::zeroTempVerdict).
+  // ⚠️ NO USABLE TEMPERATURE, NO ZERO - UNLESS WAIVED (0.34.0, B5.2; calpol::decideZero).
   // The stamp is what every later drift correction runs from (9.4-11.0 mA/degC
   // measured on the two boards), so an unstamped zero is an offset nobody can
   // correct. Console `zero` and BLE ZeroCurrent alike; the app already refuses
-  // to send it then. `zero force` stores it unstamped with ZERO_FORCED set.
-  const calpol::ZeroTemp zt = calpol::zeroTempVerdict(stampOk, force);
-  if (zt == calpol::ZeroTemp::Refuse) {
+  // to send it then. `zero force` (console) and, from 0.37.0, BLE
+  // ZeroCurrentNoTemp store it unstamped with ZERO_FORCED set.
+  const calpol::ZeroDecision zd = calpol::decideZero(zero, stampOk, mode);
+  if (zd.temp == calpol::ZeroTemp::Refuse) {
     LOG("  zero REFUSED - no usable board temperature (",
         TempSense.stuck() ? "the reading is held STUCK" : "NaN or stale",
         "): drift could never be corrected from it. Re-zero once `temp` reads live;"
-        " on a bench, `zero force` stores it unstamped and flagged ZERO_FORCED.");
+        " on a bench, `zero force` or the app's no-temperature zero stores it unstamped"
+        " and flagged ZERO_FORCED.");
     return false;
   }
-  if (!Calib.setCurrentZero(zero, t, force, zt == calpol::ZeroTemp::ForcedNoTemp)) {
-    LOG("  zero NOT stored - the previous one is still in use.");
+  // ⚠️ THE BAND OVERRIDE IS waivesBand(mode) AND NOTHING ELSE: true for Force
+  // (console `zero force`) and BenchOverride (BLE 0x1B, 0.38.0) alone, so
+  // AllowNoTemp meets Calib's band exactly as Strict does - an out-of-band
+  // offset is refused, not stored blind. The CEILING override is
+  // waivesCeiling(mode): BenchOverride alone, for a board with no shunt.
+  if (!Calib.setCurrentZero(zero, t, calpol::waivesBand(mode), zd.temp == calpol::ZeroTemp::ForcedNoTemp,
+                            calpol::waivesCeiling(mode))) {
+    LOG("  zero NOT stored - the previous one stays.");
     return false;
   }
   zeroNow_ = Calib.currentZeroCounts();
@@ -1141,7 +1171,7 @@ void AdcSenseClass::selfTest() {
 
   // --- 2. DRDY -------------------------------------------------------------
   // The better witness of the two: a different pin on a different net, and a
-  // converting part pulses it at fCLKIN/2/OSR = 3906 Hz whether or not anybody
+  // converting part pulses it at fCLKIN/2/OSR = 7812 Hz whether or not anybody
   // reads SPI. So DRDY says whether the DIE is running; MISO says whether its
   // answer can get back to us. Two independent facts, two different repairs.
   // DRDY is NOT chip-select gated - the datasheet's high-impedance rule is
@@ -1166,7 +1196,7 @@ void AdcSenseClass::selfTest() {
   LOG("  DRDY GPIO", drdy_, "(U2 pin 13)");
   LOG("     CS high:", netWord(drdy_hi));
   LOG("     CS low :", netWord(drdy_lo));
-  LOG("     ", edges, "edges in 100 ms - a converting part gives about 780");
+  LOG("     ", edges, "edges in 100 ms - a converting part gives about 1560");
 
   SPI.begin(sclk_, miso_, mosi_, -1);
 
@@ -1191,20 +1221,16 @@ void AdcSenseClass::selfTest() {
     LOG("           The fault is in the SPI transfer itself. Run 'bitbang'.");
   } else if (responds) {
     LOG("  VERDICT: THE PART IS ALIVE. DOUT is high-Z with CS high and driven");
-    LOG("           with CS low - datasheet 8.5.1.1, and exactly what a working");
-    LOG("           ADS131M02 does. A bridge cannot imitate that, because a");
-    LOG("           bridge does not know where CS is. So U2 has its digital");
-    LOG("           supply, its output driver works, and it sees chip select.");
+    LOG("           with CS low (datasheet 8.5.1.1), which no bridge can imitate.");
+    LOG("           U2 has its digital supply, a working driver, and sees CS.");
     LOG("           It is not dead, and it is not bridged.");
     LOG("");
     if (drdy_hi == 'Z' && drdy_lo == 'Z') {
       // DRDY carries NO information when its own pin is disconnected, and
       // saying "DRDY is not pulsing, so the part is not converting" from a
       // floating pin is circular. The part may be converting perfectly.
-      LOG("           DRDY is floating in BOTH CS states, so pin 13 is almost");
-      LOG("           certainly not connected - and that means DRDY tells us");
-      LOG("           NOTHING about whether the part is converting. Do not read");
-      LOG("           a quiet DRDY as a stopped part when the pin is open.");
+      LOG("           DRDY floats in BOTH CS states, so pin 13 is almost certainly");
+      LOG("           open: a quiet DRDY says NOTHING about whether it converts.");
       LOG("");
       LOG("           So the live question is why a part that drives DOUT sends");
       LOG("           only zeros. The answer that fits every reading is that it");
@@ -1326,6 +1352,9 @@ uint16_t AdcSenseClass::bitBangId() {
     LOG("  Silent here too. Not a peripheral problem - run 'selftest'.");
   }
   LOG(kRule);
+  // ⚠️ THAT RESET PUT THE PART BACK AT OSR 1024, and Console restarts the sampler
+  // straight after this: without the write every later trace is 2x short.
+  if (online_) online_ = writeClock();
   return id;
 }
 

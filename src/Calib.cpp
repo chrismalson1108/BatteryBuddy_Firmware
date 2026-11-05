@@ -35,6 +35,9 @@ constexpr const char *kKeyShVer  = "shver";   // bool: `cal shunt --ref`
 constexpr const char *kKeyZForce = "izforce"; // bool: the zero rests on `zero force` (band or no temperature)
 constexpr const char *kKeyISelf  = "iself";   // float A, 0..0.2: `cal self`, 0 = not measured
 constexpr const char *kKeyIBypas = "ibypass"; // bool: P7's path test says it bypasses the shunt (C15)
+// 0.39.0: the board-temperature offset, degC added to the P3T1755's reading.
+constexpr const char *kKeyTOff   = "toff";    // float degC, |x| <= kMaxTempOffsetC; absent = 0
+constexpr float kMaxTempOffsetC = 10.0f;
 
 // Bumped only if the stored layout changes meaning. A board carrying an older
 // magic is reset to defaults rather than reinterpreted, because silently
@@ -105,6 +108,10 @@ void CalibClass::load() {
   prov_.selfBypass    = prefs.isKey(kKeyIBypas) && prefs.getBool(kKeyIBypas, false);
   const float self    = prefs.isKey(kKeyISelf) ? prefs.getFloat(kKeyISelf, 0.0f) : 0.0f;
   prov_.selfA = calpol::selfCurrentOk(self) ? self : 0.0f;
+  // isKey() first, as above: no 0.38 store has it. Out of range reads 0 - the
+  // setter could never have stored it, so it is not a calibration.
+  const float toff    = prefs.isKey(kKeyTOff) ? prefs.getFloat(kKeyTOff, 0.0f) : 0.0f;
+  t_off_c_ = (isfinite(toff) && fabsf(toff) <= kMaxTempOffsetC) ? toff : 0.0f;
 
   if (migrating) migrateStoredTrim(magic);
   else           repairMigratedDefault();
@@ -240,7 +247,8 @@ bool CalibClass::save() {
          && prefs.putBool (kKeyShVer,  prov_.shuntVerified)
          && prefs.putBool (kKeyZForce, prov_.zeroForced)
          && prefs.putFloat(kKeyISelf,  prov_.selfA)
-         && prefs.putBool (kKeyIBypas, prov_.selfBypass);
+         && prefs.putBool (kKeyIBypas, prov_.selfBypass)
+         && prefs.putFloat(kKeyTOff,   t_off_c_);
 
   // Read one value back before stamping the magic. A commit can report success
   // and still not land; this costs a single NVS read on a path that only runs
@@ -264,6 +272,7 @@ bool CalibClass::reset() {
   i_zero_   = 0;
   i_zero_c_ = NAN;
   i_tc_     = 0.0f;
+  t_off_c_  = 0.0f;
   zeroed_   = false;
   // Defaults are not a calibration. Left in RAM, these would be written
   // straight back by save() below, and a reset board would go on reporting a
@@ -320,6 +329,25 @@ bool CalibClass::setVoltOffset(float v) {
   return ok;
 }
 
+bool CalibClass::setTempOffsetC(float c) {
+  // An offset this large means the SENSOR or its wiring is wrong, not the
+  // calibration - or the reference is not at the board.
+  if (!isfinite(c) || fabsf(c) > kMaxTempOffsetC) {
+    LOG("Calib: refusing a temperature offset of", c, "degC - over 10 means the sensor is wrong");
+    return false;
+  }
+  // ⚠️ THE ZERO'S STAMP MOVES WITH THE OFFSET. i_zero_c_ was cachedCelsius()
+  // when the zero was taken, i.e. on the OLD offset; left alone, every later
+  // T - T0 would carry the change and, with itc set, the drift correction
+  // would jump by itc x it. Rebased, T - T0 is unchanged and so is the zero.
+  if (isfinite(i_zero_c_)) i_zero_c_ += c - t_off_c_;
+  t_off_c_ = c;
+  calpol::onTrim(prov_, stampNow());
+  const bool ok = save();
+  LOG("Calib: temperature offset =", c, ok ? "degC (saved)" : "degC (NOT SAVED)");
+  return ok;
+}
+
 bool CalibClass::setShuntOhms(float r, bool verified) {
   if (!isfinite(r) || !(r > 0.0f) || r > 1.0f) {
     LOG("Calib: refusing a shunt of", r, "ohm - expected something like 0.0001");
@@ -346,8 +374,8 @@ bool CalibClass::setSelfCurrent(float amps, bool bypassConfirmed) {
 // The one setter that had no validation at all, guarding the one number this
 // whole module exists to protect. A zero far outside the amplifier's possible
 // offset is not an offset - it is current flowing while somebody typed `zero`.
-bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool forcedNoTemp) {
-  const zeroguard::Verdict v = zeroguard::judge(counts, force);
+bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool forcedNoTemp, bool benchOverride) {
+  const zeroguard::Verdict v = zeroguard::judge(counts, force, benchOverride);
   if (v == zeroguard::Verdict::RefuseCeiling) {
     LOG("Calib: refusing a current zero of", counts, "counts - past even the forced");
     LOG("       ceiling of", zeroguard::kForceCeilingCounts, "counts (2 A). No offset is");
@@ -365,6 +393,12 @@ bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool fo
   if (v == zeroguard::Verdict::AcceptForced)
     LOG("Calib: FORCED zero of", counts, "counts - outside the offset band. Every"
         " current reading now assumes this was taken with nothing connected.");
+  if (v == zeroguard::Verdict::AcceptBenchOverride) {
+    LOG("Calib: BENCH OVERRIDE zero of", counts, "counts - NOTHING was checked: not the");
+    LOG("       offset band, not the 2 A ceiling. This is NOT a measured offset; it is");
+    LOG("       for a board with no shunt installed. Every current reading is bogus");
+    LOG("       until a real shunt is fitted and the board is zeroed again.");
+  }
   i_zero_   = counts;
   // Only a REAL temperature is stored as the stamp. A garbage reading from a
   // half-dead sensor would poison every later drift correction, so anything
@@ -419,6 +453,8 @@ void CalibClass::print() const {
     LOG.field("current tempco", "off - offset drift is NOT corrected, see 'cal itc'");
   else
     LOG.field("current tempco", i_tc_, "counts/degC");
+  const float toff = t_off_c_;
+  LOG.field("temp offset degC", toff);
   // 0.34.0 (B3.6): what the values rest on. Utc(0) prints "never": no date, or
   // the clock was not synced when the last step ran.
   LOG.field("provenance", prov_.shuntVerified ? "shunt verified (--ref)" : "shunt NOT verified",

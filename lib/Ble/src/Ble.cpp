@@ -2,6 +2,8 @@
 #include "Opcodes.h"     // CMD_* / BULK_* / FRAME_* / BULK_ERR_*, pinned by test/opcodes_vectors.cpp
 #include "BleWire.h"     // the packers and SIZE_*/TF_* - pure, pinned by test/wire_vectors.cpp
 #include "BulkStage.h"   // the frame-boundary carry of a streamed transfer, pinned by test/bulkpack_vectors.cpp
+#include "CalCmd.h"      // the 0x13-0x17 calibration args, decoded and refused - pinned by test/opcodes_vectors.cpp
+#include "RemoteConsole.h"   // CMD_CONSOLE_LINE's refusals and CHR_CONSOLE_OUT's frames - test/remoteconsole_vectors.cpp
 
 #include "../../../src/CarState.h"
 #include "../../../src/Live.h"
@@ -25,6 +27,7 @@
 #include "../../../src/TempSense.h"
 #include "../../../src/Calib.h"
 #include "../../../src/AdcSense.h"
+#include "../../../src/Console.h"   // Console.runRemote, the remote console (0.36.0)
 #include "../../../src/Store.h"
 #include "../../../src/Clock.h"   // clk::secondsSinceSync, for TF_TIME_SYNCED
 #include "../../../src/WifiLink.h"   // wifi16 builds: the uplink behind CHR_WIFI and the WiFi opcodes (0.35.0)
@@ -61,6 +64,8 @@ static constexpr const char *CHR_RAW_STATE    = BB_UUID("000b");   // READ
 static constexpr const char *CHR_WIFI         = BB_UUID("000c");   // READ|NOTIFY, 84 B
 static constexpr const char *CHR_WIFI_SCAN    = BB_UUID("000d");   // READ, 184 B
 #endif
+// 0.36.0, both builds: the remote console's reply (RemoteConsole.h for the frame).
+static constexpr const char *CHR_CONSOLE_OUT  = BB_UUID("000e");   // NOTIFY, 2 + <= 128 B
 
 // ⚠️ OTA DATA IS ITS OWN CHARACTERISTIC AND NOT AN OPCODE ON CHR_COMMAND.
 // A command frame is opcode + argLen + arg + crc16, and argLen is ONE BYTE -
@@ -85,6 +90,7 @@ static BLECharacteristic *g_raw_state   = nullptr;
 static BLECharacteristic *g_wifi        = nullptr;
 static BLECharacteristic *g_wifi_scan   = nullptr;
 #endif
+static BLECharacteristic *g_console_out = nullptr;
 static void notifyOtaStatus();   // defined with the OTA block, below
 
 /* -------------------------------------------------------------------------- *
@@ -257,8 +263,91 @@ static void endTransfer() {
 }
 /** Set by the BLE task on BULK_ABORT; honoured by loopTask in pumpBulk. */
 static volatile bool g_bulk_cancel = false;
-/** Set by the BLE task on CMD_ZERO_CURRENT; performed by loopTask in poll(). */
-static volatile bool g_zero_request = false;
+/**
+ * The queued zero: ONE pending slot, written by the BLE task on ZeroCurrent 0x10
+ * (Strict), ZeroCurrentNoTemp 0x1A (AllowNoTemp, 0.37.0) or
+ * ZeroCurrentBenchOverride 0x1B (BenchOverride, 0.38.0) through queueZero(), and
+ * taken by loopTask in poll() through takeZero(). Every zero opcode OVERWRITES
+ * it with calpol::latestQueuedZero(what it held, the new request) - the LAST
+ * request wins, never the widest (Chris, 2026-10-26). Mode first, then the flag.
+ * Force is never written here.
+ * ⚠️ BOTH HALVES UNDER g_zero_mux. Without it a request written while loopTask
+ * was between clearing the flag and reading the mode ran in this pass AND the
+ * next - two stored zeros for one request, an unchecked one included.
+ */
+static portMUX_TYPE              g_zero_mux          = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool             g_zero_pending      = false;                      // under g_zero_mux
+static volatile calpol::ZeroMode g_zero_pending_mode = calpol::ZeroMode::Strict;   // under g_zero_mux
+static void queueZero(calpol::ZeroMode m) {
+  portENTER_CRITICAL(&g_zero_mux);
+  g_zero_pending_mode = calpol::latestQueuedZero(g_zero_pending_mode, m);   // mode first...
+  g_zero_pending      = true;                                               // ...then the flag
+  portEXIT_CRITICAL(&g_zero_mux);
+}
+/** The queued zero's mode, taken and cleared in one step; false if none. The
+ *  slot's mode goes back to Strict, so a flag set without a mode is never wide. */
+static bool takeZero(calpol::ZeroMode *out) {
+  portENTER_CRITICAL(&g_zero_mux);
+  const bool pending = g_zero_pending;
+  *out = g_zero_pending_mode;
+  g_zero_pending      = false;
+  g_zero_pending_mode = calpol::ZeroMode::Strict;
+  portEXIT_CRITICAL(&g_zero_mux);
+  return pending;
+}
+/**
+ * The calibration commands, 0x13-0x17 (0.36.0). Set by the BLE task, performed
+ * by loopTask in servicePending() - Calib's setters write NVS and calibrateVolts
+ * reads ADC frames, neither of which this task may do. ONE SLOT PER OPCODE, so
+ * a cal volts and a cal shunt written in the same breath both land; a second
+ * write of the same opcode before the pass replaces the first (last value
+ * wins, as for SetAckedSeq). Value first, then the flag.
+ */
+static constexpr uint8_t kCalSlots = CMD_CAL_RESET - CMD_CAL_VOLTS + 1;
+static volatile bool  g_cal_request[kCalSlots] = {};
+static volatile float g_cal_value[kCalSlots]   = {};
+static volatile bool  g_cal_flag[kCalSlots]    = {};
+/**
+ * CalTemp 0x1C (0.39.0) has its OWN slot, like the zero requests: it is not
+ * contiguous with 0x13-0x17 - 0x18 after them is retired for ever - so
+ * `op - CMD_CAL_VOLTS` would index past kCalSlots. Value first, then the flag.
+ */
+static volatile bool  g_cal_temp_request = false;
+static volatile float g_cal_temp_value   = 0.0f;
+
+/*
+ * The remote console (0.36.0): CMD_CONSOLE_LINE in, CHR_CONSOLE_OUT out.
+ *
+ * ⚠️ THE LINE IS COPIED HERE AND RUN ON loopTask. A console command reads the
+ * ADC, writes NVS, stops the sampler, erases LittleFS files - nothing the
+ * Bluedroid task may do - and some run for seconds (`probe` holds the loop
+ * 48 s, under dispatch()'s own LoopWdtPause). So onWrite copies the bytes
+ * under g_con_mux and servicePending() runs them, like every other command.
+ *
+ * ONE LINE QUEUED, ONE REPLY IN FLIGHT. A line written while the previous
+ * reply is still going out waits (g_con_pending); a line written while one is
+ * already waiting is dropped and answered once with rcon::kBusyText, after the
+ * waiting line's own reply - the app sends the next line after FLAG_LAST.
+ * A line over 127 bytes cannot be copied and is answered with a refusal; it
+ * was written before any line still waiting, so it is answered first.
+ *
+ * The bytes are never logged (the line may be `wifi psk <password>`): the
+ * serial log gets the first two words, rcon::auditPrefix.
+ */
+static portMUX_TYPE  g_con_mux = portMUX_INITIALIZER_UNLOCKED;
+static char          g_con_line[rcon::kMaxLine + 1];   // under g_con_mux
+static uint8_t       g_con_line_len = 0;               // under g_con_mux
+static bool          g_con_pending  = false;           // under g_con_mux: a line waits in g_con_line
+static bool          g_con_busy     = false;           // under g_con_mux: a line was dropped behind it
+static bool          g_con_too_long = false;           // under g_con_mux: a line over 127 bytes was refused
+static volatile bool g_con_reset    = false;           // onConnect: drop the last session's reply
+// The reply - loopTask only.
+static char    g_con_out[rcon::kOutBytes];
+static size_t  g_con_out_len    = 0;
+static size_t  g_con_out_off    = 0;
+static uint8_t g_con_out_seq    = 0;
+static uint8_t g_con_out_flags  = 0;    // TRUNCATED / REFUSED, on every frame of this reply
+static bool    g_con_out_active = false;
 
 
 Ble BLE;
@@ -417,7 +506,17 @@ class ServerCallbacks : public BLEServerCallbacks {
     // learn whether a zero took, and a zero nobody is waiting on is noise.
     g_bulk_op = 0;
     g_bulk_cancel = false;
-    g_zero_request = false;
+    calpol::ZeroMode dropped;
+    takeZero(&dropped);   // a zero nobody is waiting on is noise
+    for (uint8_t i = 0; i < kCalSlots; ++i) g_cal_request[i] = false;   // the same: nobody is waiting on it
+    g_cal_temp_request = false;
+    // The console's line and reply belong to the session that wrote them.
+    portENTER_CRITICAL(&g_con_mux);
+    g_con_pending = g_con_busy = g_con_too_long = false;
+    rcon::wipe(g_con_line, sizeof g_con_line);
+    g_con_line_len = 0;
+    portEXIT_CRITICAL(&g_con_mux);
+    g_con_reset = true;                      // loopTask drops a reply still going out
     g_notify_fail_count = 0;
     g_notify_fail_logged = false;
     LOG("BLE: app connected");
@@ -673,9 +772,86 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
       // whether the zero took, so doing it one poll later changes nothing the
       // app can observe.
       case CMD_ZERO_CURRENT:
-        g_zero_request = true;
+        queueZero(calpol::ZeroMode::Strict);
         LOG("BLE: zero current requested - queued for loop()");
         break;
+      // 0.37.0: the same zero with the no-temperature refusal waived, and ONLY
+      // that one - the offset band still refuses (calpol::ZeroMode::AllowNoTemp;
+      // `zero force`'s band override has no BLE path). Queued for the same reasons.
+      case CMD_ZERO_CURRENT_NO_TEMP:
+        queueZero(calpol::ZeroMode::AllowNoTemp);
+        LOG("BLE: zero current (no temperature needed) requested - queued for loop()");
+        break;
+      // 0.38.0: the bench override - band, 2 A ceiling and temperature ALL
+      // waived, any reading stored (calpol::ZeroMode::BenchOverride), for a
+      // board with no shunt installed. Developer Mode only, Chris's 2026-10-26
+      // decision; NOT the retired 0x18 below, which stays refused. Queued for
+      // the same reasons as ZeroCurrent.
+      case CMD_ZERO_CURRENT_BENCH_OVERRIDE:
+        queueZero(calpol::ZeroMode::BenchOverride);
+        LOG("BLE: zero current BENCH OVERRIDE (nothing checked) requested - queued for loop()");
+        break;
+
+      // The console's `cal ...` (0.36.0), for the app's Developer Mode. Queued
+      // like ZeroCurrent above, for the same reasons: NVS writes and ADC frames
+      // belong to loopTask. calcmd::parse refuses a wrong argLen, a NaN/inf, or
+      // a flag byte other than 0/1; the RANGE checks are Calib's and
+      // AdcSense's own, shared with the console.
+      // CalTemp 0x1C (0.39.0) shares the parse and the log lines - one call
+      // site instead of two, ~300 B - but NOT
+      // the slot arithmetic: `op - CMD_CAL_VOLTS` is out of range for it (0x18
+      // between is retired for ever), so it is stored in its own slot first.
+      case CMD_CAL_VOLTS:
+      case CMD_CAL_SHUNT:
+      case CMD_CAL_SELF:
+      case CMD_CAL_ITC:
+      case CMD_CAL_RESET:
+      case CMD_CAL_TEMP: {
+        calcmd::Request req;
+        const calcmd::Parse pr = calcmd::parse(op, arg, arglen, &req);
+        if (pr != calcmd::Parse::Ok) {
+          LOG("BLE: calibration command", op, "refused -", calcmd::name(pr), "(argLen", arglen, ")");
+          break;
+        }
+        if (op == CMD_CAL_TEMP) {
+          g_cal_temp_value   = req.value;   // value first...
+          g_cal_temp_request = true;        // ...then the flag
+        } else {
+          const uint8_t i = op - CMD_CAL_VOLTS;   // 0x13-0x17 only: CalTemp took the branch above
+          g_cal_value[i]   = req.value;   // value first...
+          g_cal_flag[i]    = req.flag;
+          g_cal_request[i] = true;        // ...then the flag
+        }
+        LOG("BLE: calibration command", op, "requested - queued for loop()");
+        break;
+      }
+
+      // ⚠️ REFUSED, ALWAYS. `zero force` is console-only (Console.cpp); the
+      // draft opcode that reached it over BLE was removed before 0.36.0 merged.
+      // A named refusal, not "unhandled", so an app built against the draft is
+      // visible in the log for what it is. Nothing is queued.
+      case CMD_RETIRED_ZERO_FORCE:
+        LOG("BLE: zero force is console-only - opcode 0x18 refused, nothing done");
+        break;
+
+      // The remote console: COPIED, never run here - see the block at g_con_mux.
+      // No refusal is decided here but the length (a line that cannot be
+      // copied whole is never cut); rcon::check runs on loopTask.
+      case CMD_CONSOLE_LINE: {
+        portENTER_CRITICAL(&g_con_mux);
+        if (g_con_pending) {
+          g_con_busy = true;
+        } else if (arglen > rcon::kMaxLine) {
+          g_con_too_long = true;
+        } else {
+          memcpy(g_con_line, arg, arglen);
+          g_con_line_len = arglen;
+          g_con_pending  = true;
+        }
+        portEXIT_CRITICAL(&g_con_mux);
+        LOG("BLE: console line,", arglen, "bytes - queued for loop()");   // never the bytes
+        break;
+      }
 
       // ⚠️ DECLARED, LOGGED, NOT IMPLEMENTED - AND NOT "UNHANDLED". The opcode is
       // in the contract and the simulator answers it (it reboots), so the next
@@ -898,8 +1074,7 @@ class WifiReadCallbacks : public BLECharacteristicCallbacks {
  * notifyTelemetry ON PURPOSE AND CALLS THE SAME PURE HELPERS (telemetryFlags,
  * packTelemetry, cachedCelsius) - only the volts/amps source differs: with no
  * phone connected nobody drains Sampler::intervalMean, so WifiLink keeps a
- * one-second mean and passes it in. notifyTelemetry itself is untouched, so a
- * 4 MB build's telemetry is byte for byte what 0.34 sent.
+ * one-second mean and passes it in. notifyTelemetry itself is untouched.
  */
 bool Ble::uplinkFrames(UplinkFrames *out, float idleVolts, float idleAmps) const {
   if (!out) return false;
@@ -1027,7 +1202,7 @@ void Ble::begin() {
   // so on the build that needs it the controller is started here, BLE-only,
   // the way ESP-IDF's own GATT-server example does; btStart() inside
   // BLEDevice::init then finds it ENABLED and returns. The heap it gives back
-  // is printed below, so the first boot measures it. A 4 MB build is untouched.
+  // is printed below, so the first boot measures it.
   {
     const uint32_t before = (uint32_t)esp_get_free_heap_size();
     bool bleOnly = false;
@@ -1135,6 +1310,13 @@ void Ble::begin() {
   }
 #endif
 
+  // 0.36.0: the remote console's reply. Declared LAST of all, so a handle
+  // budget running short loses the Developer Mode terminal, not OTA or WiFi.
+  // 13 characteristics and 6 descriptors are 13*2 + 6 + 1 = 33 handles of 48.
+  g_console_out = svc->createCharacteristic(CHR_CONSOLE_OUT, BLECharacteristic::PROPERTY_NOTIFY);
+  g_console_out->addDescriptor(new BLE2902());
+  g_console_out->setCallbacks(new NotifyStatusCallbacks("console out"));
+
   // ---- DeviceInfo, static for the life of a boot (codec.ts offsets) --------
   {
     DeviceInfoInputs in = {};
@@ -1146,7 +1328,7 @@ void Ble::begin() {
     // Byte 5: which module is actually plugged in (4/8/16 MB) - see BleWire.h.
     in.flashMb = (uint8_t)(ESP.getFlashChipSize() / (1024u * 1024u));
     memcpy(in.mac, mac, 6);                // deviceId, 6 bytes
-    in.sampleRateHz  = 3906;
+    in.sampleRateHz  = kAdcSampleRateHz;
     in.crankCapacity = kCrankCapacity;
     // Bytes 16-29: why the board last reset - the task the watchdog found
     // starved, the phases, the core-dump PC, the time since the connect and
@@ -1179,7 +1361,7 @@ void Ble::notifyTelemetry() {
 
   const Aggregates a = Sampler.snapshot();
   // ⚠️ The MEAN since the last push, not a.volts/a.amps - those are the single
-  // most recent conversion and carry the ADC's whole 35 mA peak-to-peak noise
+  // most recent conversion and carry the ADC's whole 50 mA peak-to-peak noise
   // through a 100 uOhm shunt. See Sampler::intervalMean.
   float mv = a.volts, ma = a.amps; uint32_t mn = 0;
   Sampler.intervalMean(&mv, &ma, &mn);
@@ -1691,6 +1873,159 @@ static void serviceBulk() {
   crash::bulkReq(0);
 }
 
+/** Take one queued calibration request; false if that slot is empty. */
+static bool takeCal(uint8_t op, float *value, bool *flag) {
+  const uint8_t i = op - CMD_CAL_VOLTS;
+  if (!g_cal_request[i]) return false;
+  g_cal_request[i] = false;            // cleared first: a rewrite during the work is kept
+  *value = g_cal_value[i];
+  *flag  = g_cal_flag[i];
+  return true;
+}
+
+/**
+ * The calibration commands (0x13-0x17), each exactly as the console runs it
+ * (Console.cpp `cal`): the one that reads ADC frames - cal volts - stops the
+ * sampler around the read, because the sampler owns the ADC while it runs;
+ * the four Calib setters do not, as the console's do not.
+ * RESET FIRST, so a reset and a value queued in the same pass leave the value
+ * standing (the app cannot order them more finely than one poll anyway).
+ * Each prints what the console prints; the app learns the outcome from Config.
+ */
+static void serviceCalibration() {
+  float v; bool f;
+  if (takeCal(CMD_CAL_RESET, &v, &f)) {
+    const bool ok = Calib.reset();
+    LOG("BLE: cal reset ->", ok ? "defaults saved" : "NOT SAVED (see the Calib line above)");
+  }
+  if (takeCal(CMD_CAL_VOLTS, &v, &f)) {
+    const bool was = Sampler.running(); if (was) Sampler.stop();
+    const bool ok = AdcSense.calibrateVolts(v);
+    if (was) Sampler.start();
+    LOG("BLE: cal volts", v, "->", ok ? "stored" : "REFUSED (reason in the cal lines above)");
+  }
+  if (takeCal(CMD_CAL_SHUNT, &v, &f)) {
+    const bool ok = Calib.setShuntOhms(v, f);
+    LOG("BLE: cal shunt", f ? "--ref ->" : "->", ok ? "stored" : "REFUSED / not saved");
+  }
+  if (takeCal(CMD_CAL_SELF, &v, &f)) {
+    const bool ok = Calib.setSelfCurrent(v / 1000.0f, f);
+    LOG("BLE: cal self", v, f ? "mA --bypass ->" : "mA ->", ok ? "stored" : "REFUSED / not saved");
+  }
+  if (takeCal(CMD_CAL_ITC, &v, &f)) {
+    const bool ok = Calib.setCurrentTcCountsPerC(v);
+    LOG("BLE: cal itc ->", ok ? "stored" : "REFUSED / not saved");
+  }
+  // CalTemp 0x1C: its own slot (not takeCal - see g_cal_temp_request). An I2C
+  // read, not the ADC, so the sampler is left running, as the console does.
+  if (g_cal_temp_request) {
+    g_cal_temp_request = false;          // cleared first: a rewrite during the work is kept
+    const float t = g_cal_temp_value;
+    const bool ok = TempSense.calibrateTemp(t);
+    LOG("BLE: cal temp ", t, "->", ok ? "stored" : "REFUSED (reason in the cal lines above)");   // cal volts' LOG types
+  }
+}
+
+/** Arm a reply of g_con_out[0..len) for pumpConsoleOut. loopTask only. */
+static void startConsoleReply(size_t len, uint8_t flags) {
+  g_con_out_len    = len;
+  g_con_out_off    = 0;
+  g_con_out_seq    = 0;
+  g_con_out_flags  = flags;
+  g_con_out_active = true;
+}
+static void startConsoleRefusal(const char *text) {
+  const size_t n = strlen(text);
+  memcpy(g_con_out, text, n);              // every refusal text is far under kOutBytes
+  startConsoleReply(n, rcon::kFlagRefused);
+}
+static void endConsoleReply() {
+  g_con_out_active = false;
+  g_con_out_len = g_con_out_off = 0;
+}
+
+/**
+ * The remote console's line, if one waits and no reply is still going out.
+ * Order: a too-long refusal (written before any waiting line), the waiting
+ * line, then the busy answer for a line dropped behind it. One per pass.
+ */
+static void serviceConsole() {
+  if (g_con_reset) { g_con_reset = false; endConsoleReply(); }
+  if (g_con_out_active) return;            // its reply first; the line keeps
+
+  char    line[rcon::kMaxLine + 1];
+  uint8_t n = 0;
+  bool tooLong = false, have = false, busy = false;
+  portENTER_CRITICAL(&g_con_mux);
+  if (g_con_too_long) {
+    g_con_too_long = false; tooLong = true;
+  } else if (g_con_pending) {
+    n = g_con_line_len;
+    memcpy(line, g_con_line, n);
+    rcon::wipe(g_con_line, sizeof g_con_line);
+    g_con_pending = false; have = true;
+  } else if (g_con_busy) {
+    g_con_busy = false; busy = true;
+  }
+  portEXIT_CRITICAL(&g_con_mux);
+
+  if (tooLong) {
+    LOG("BLE console: refused - longer than", rcon::kMaxLine, "bytes");
+    startConsoleRefusal(rcon::refusalText(rcon::Verdict::TooLong));
+    return;
+  }
+  if (busy) {
+    LOG("BLE console: a line was dropped - another was still queued");
+    startConsoleRefusal(rcon::kBusyText);
+    return;
+  }
+  if (!have) return;
+
+  line[n] = '\0';
+  char who[32];
+  rcon::auditPrefix(line, n, who, sizeof who);
+  const rcon::Verdict v = rcon::check(reinterpret_cast<const uint8_t *>(line), n);
+  if (v != rcon::Verdict::Run) {
+    LOG("BLE console: refused:", who, "-", rcon::verdictName(v));
+    startConsoleRefusal(rcon::refusalText(v));
+  } else {
+    LOG("BLE console: running:", who);
+    bool truncated = false;
+    crash::loopPhase(crash::LP_Console);   // a death inside a command names the console, as at the serial prompt
+    const size_t len = Console.runRemote(line, g_con_out, sizeof g_con_out, &truncated);
+    crash::loopPhase(crash::LP_BlePending);
+    startConsoleReply(len, truncated ? rcon::kFlagTruncated : 0);
+  }
+  rcon::wipe(line, sizeof line);           // it may have been `wifi psk <password>`
+}
+
+/**
+ * Send up to kFramesPerPass frames of the reply, paced like the bulk pump
+ * (delay(12) per frame, sendBulkFrame): at most ~100 ms of one loop() pass, a
+ * 4 KB reply over four passes. Never the whole reply in one go.
+ */
+static void pumpConsoleOut() {
+  if (!g_con_out_active) return;
+  if (!g_console_out) { endConsoleReply(); return; }
+  for (uint8_t i = 0; i < rcon::kFramesPerPass; ++i) {
+    const size_t left = g_con_out_len - g_con_out_off;
+    const size_t k    = left > rcon::kChunk ? rcon::kChunk : left;
+    const bool   last = g_con_out_off + k >= g_con_out_len;   // an empty reply is one empty LAST frame
+    uint8_t f[rcon::kFrameMax];
+    const size_t fn = rcon::packFrame(g_con_out_seq, (uint8_t)(g_con_out_flags | (last ? rcon::kFlagLast : 0)),
+                                      g_con_out + g_con_out_off, k, f);
+    g_console_out->setValue(f, fn);
+    {
+      crash::LoopNotifyScope scope(crash::BP_NotifyConsole);   // the notify, not the pacing delay below
+      g_console_out->notify();
+    }
+    delay(12);
+    g_con_out_off += k;
+    ++g_con_out_seq;
+    if (last) { endConsoleReply(); return; }
+  }
+}
+
 /**
  * Perform what the callbacks only requested. loopTask, from Ble::poll, BEFORE
  * the connected check: a command written just before a disconnect is still
@@ -1725,16 +2060,31 @@ static void servicePending() {
   }
   // The queued zero, done where the sampler can be stopped first. Before the
   // bulk pump, because it is short and the app is waiting on a Config re-read.
-  if (g_zero_request) {
-    g_zero_request = false;
+  // Three opcodes, one zero: ZeroCurrent is Strict, ZeroCurrentNoTemp
+  // AllowNoTemp, ZeroCurrentBenchOverride (0.38.0) BenchOverride. Several
+  // written before one pass run ONCE, as the LAST one sent - queueZero
+  // overwrites the slot through calpol::latestQueuedZero. Chris's
+  // decision of 2026-10-26, replacing the widest-wins order PR #39 first had:
+  // a guarded zero sent after a bench override is never widened to unchecked.
+  // ⚠️ NEVER the Force mode here: `zero force` is console-only and unchanged
+  // (0.36.0 retired its BLE opcode 0x18: a phone cannot see the bench the way
+  // an operator at a serial cable can). BenchOverride is a NEW mode, wider
+  // than Force - band, ceiling and temperature all waived - that Chris chose
+  // on 2026-10-26, knowing that history, for a board with no shunt installed.
+  calpol::ZeroMode mode;
+  if (takeZero(&mode)) {                               // taken first: a rewrite during the work is kept
     const bool was = Sampler.running();
     if (was) Sampler.stop();
-    // 256 frames, as the console's `zero` (0.34.0, B3.6; it was 64): 65 ms at
-    // 3906 SPS, 0.33 mA rms of noise left in the zero instead of 0.67 mA.
-    const bool ok = AdcSense.zeroCurrent(256);
+    // 256 frames, as the console's `zero` (0.34.0, B3.6; it was 64): 33 ms at
+    // 7812 SPS, 0.47 mA rms of noise left in the zero (0.33 mA at OSR 1024).
+    const bool ok = AdcSense.zeroCurrent(256, mode);
     if (was) Sampler.start();
-    LOG("BLE: zero current ->", ok ? "stored" : "REFUSED (reason in the AdcSense / Calib lines above; none = ADC offline)");
+    LOG("BLE: zero current", mode == calpol::ZeroMode::BenchOverride ? "(BENCH OVERRIDE, nothing checked) ->"
+                             : mode == calpol::ZeroMode::AllowNoTemp   ? "(no temperature needed) ->" : "->",
+        ok ? "stored" : "REFUSED (reason in the AdcSense / Calib lines above; none = ADC offline)");
   }
+  serviceCalibration();
+  serviceConsole();
   if (g_reboot_request) {
     g_reboot_request = false;
     LOG("BLE: rebooting");
@@ -1761,11 +2111,16 @@ void Ble::poll() {
     // phone could take its Header as the answer to a NEW request (seen in the
     // field 2026-10-01: a ListCranks in flight in a session that sent none).
     if (g_xfer.phase != BulkXfer::Phase::Idle) endTransfer();
+    if (g_con_out_active) endConsoleReply();   // the console's reply dies with the link too
     return;
   }
 
   crash::loopPhase(crash::LP_BleBulk);
   serviceBulk();
+  // The remote console's reply. Under LP_BleTelemetry, the step that owns the
+  // notifies; BP_NotifyConsole names the call.
+  crash::loopPhase(crash::LP_BleTelemetry);
+  pumpConsoleOut();
 #if BB_WIFI
   // CHR_WIFI changed (a result, a state, a scan): push it, so the setup
   // screen follows a test without polling. Under LP_BleTelemetry, the step

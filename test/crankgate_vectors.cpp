@@ -133,7 +133,7 @@ int main() {
 
   std::printf("\n--- the 0.34.0 stamps: flags bits 7-15 (plan 4.1) ---\n");
   eq("kCflagRest8h is bit 7 (0x80)", kCflagRest8h, 0x80);
-  eq("kCaptureRev is 4 (plan 4.3: 0.34.0, crank temperature from the cached median)", kCaptureRev, 4);
+  eq("kCaptureRev is 5 (plan 4.3: 4 from 0.34.0; 5 from 0.43.0, OSR 512 and min-of-two buckets)", kCaptureRev, 5);
   eq("lost 0     -> class 0",  lostLog2(0), 0);
   eq("lost 1     -> class 1",  lostLog2(1), 1);
   eq("lost 2     -> class 2",  lostLog2(2), 2);
@@ -144,9 +144,10 @@ int main() {
   eq("lost 65535 -> class 15", lostLog2(65535), 15);
   eq("lost 0xFFFFFF (the running ceiling) -> 15", lostLog2(kLostCountCeiling), 15);
   // The firmware-emitted wire vector crankRecord034Stamped: crankRecord2's 0x0046 + REST_8H + rev 4 + 3 lost.
-  eq("stampFlags(0x0046, rest8h, 4, 3) == 0x24C6", stampFlags(0x0046, true, kCaptureRev, 3), 0x24C6);
+  eq("stampFlags(0x0046, rest8h, 4, 3) == 0x24C6", stampFlags(0x0046, true, 4, 3), 0x24C6);
+  eq("...and this firmware's revision moves only the rev nibble: 0x25C6", stampFlags(0x0046, true, kCaptureRev, 3), 0x25C6);
   eq("bits 0-6 kept, 7-15 replaced: stampFlags(0xFFFF, false, 4, 0) == 0x047F", stampFlags(0xFFFF, false, 4, 0), 0x047F);
-  eq("stampFlags never touches kSohRejectCflags' bits (0x0059)", stampFlags(0x0000, true, 15, 65535) & 0x0059, 0);
+  eq("stampFlags never touches bits 0, 3, 4 or 6 (0x0059)", stampFlags(0x0000, true, 15, 65535) & 0x0059, 0);
   eq("an unstamped record (0.33) has bits 7-15 zero: 0x0046 & 0xFF80", 0x0046 & 0xFF80, 0);
 
   std::printf("\n--- REST_8H: 8 h since the engine last ran, on a synced clock ---\n");
@@ -325,13 +326,43 @@ int main() {
   // contract's: a gap of up to two ADC periods is jitter, beyond that every
   // whole period past the first is a conversion that never reached the record.
   eq("dt 0 (first conversion of the boot)             -> 0", lostConversions(0), 0);
-  eq("dt 256 us (exactly one period)                  -> 0", lostConversions(256), 0);
-  eq("dt 300 us (late, but nothing missed)            -> 0", lostConversions(300), 0);
-  eq("dt 512 us (the contract's jitter ceiling)       -> 0", lostConversions(512), 0);
-  eq("dt 513 us                                       -> 1", lostConversions(513), 1);
-  eq("dt 768 us (two periods missing)                 -> 2", lostConversions(768), 2);
-  // A 46 ms stall: 179 periods elapsed, one of them is the conversion we got.
-  eq("dt 46000 us (a 46 ms stall)                     -> 178", lostConversions(46000), 178);
+  eq("dt 128 us (exactly one period)                  -> 0", lostConversions(128), 0);
+  eq("dt 150 us (late, but nothing missed)            -> 0", lostConversions(150), 0);
+  eq("dt 256 us (the contract's jitter ceiling)       -> 0", lostConversions(256), 0);
+  eq("dt 257 us                                       -> 1", lostConversions(257), 1);
+  eq("dt 384 us (two periods missing)                 -> 2", lostConversions(384), 2);
+  // A 46 ms stall: 359 periods elapsed, one of them is the conversion we got.
+  eq("dt 46000 us (a 46 ms stall)                     -> 358", lostConversions(46000), 358);
+
+  std::printf("\n--- the conversion rate (0.43.0): CLOCK register, period, stored width ---\n");
+  eq("kAdcClockReg is the reset default 0x030E but for OSR 010b", kAdcClockReg, 0x030A);
+  eq("  channels and power mode unchanged from reset", kAdcClockReg & 0xFFE3, 0x030E & 0xFFE3);
+  eq("  its OSR field decodes to kAdcOsr", 128u << ((kAdcClockReg >> 2) & 7u), kAdcOsr);
+  eq("  turbo mode off", kAdcClockReg & 0x20, 0);
+  eq("kAdcPeriodUs = 2 x OSR / 8 MHz", kAdcPeriodUs, 2u * kAdcOsr / 8u);
+  eq("DeviceInfo's rate is the whole part of 1e6 / period", kAdcSampleRateHz, 1000000u / kAdcPeriodUs);
+  eq("a stored point stays 256 us, so byte 40 stays 4 x 64 us", (uint32_t)kBucketSampInit * kAdcPeriodUs, 256u);
+  yes("the pre-ring still spans 250 ms (rest window, ms)", kPreBuckets * kBucketSampInit * kAdcPeriodUs >= 250000u, true);
+  yes("the pre-ring still fits byte 41's cap of 1020", kPreBuckets <= 1020, true);
+
+  std::printf("\n--- RateWatch: when to ask the part whether it is still at OSR 512 ---\n");
+  {
+    RateWatch w;
+    bool fired = false;
+    for (int k = 0; k < 1000; ++k) fired = w.note(128) || fired;
+    yes("a healthy 128 us never asks", fired, false);
+    for (int k = 0; k < 63; ++k) fired = w.note(256) || fired;
+    yes("63 gaps of 256 us: not yet", fired, false);
+    yes("the 64th asks (a part back at OSR 1024)", w.note(256), true);
+    for (int k = 0; k < 63; ++k) fired = w.note(256) || fired;
+    yes("then a fresh run, not one read per conversion", fired, false);
+    yes("...and asks again", w.note(256), true);
+    for (int k = 0; k < 63; ++k) w.note(256);
+    w.note(128);
+    for (int k = 0; k < 63; ++k) fired = w.note(256) || fired;
+    yes("one on-time gap restarts the run", fired, false);
+    yes("192 us is still on time, 193 is late", RateWatch::kLateUs == 192, true);
+  }
 
   std::printf("\n--- losses in the pre-trigger history the record opens with ---\n");
   // ⚠️ THE LOSS THAT MATTERS IS USUALLY BEFORE THE TRIGGER. On all 15 genuine
@@ -344,32 +375,32 @@ int main() {
   {
     static PreLossRing r;
     r.reset();
-    for (int k = 0; k < kPreBuckets; ++k) { r.addGap(256); r.closeBucket(); }
+    for (int k = 0; k < kPreBuckets; ++k) { r.addGap(128); r.closeBucket(); }
     eq("977 clean buckets                              -> seed 0", r.seed(kPreBuckets), 0);
 
     // The reviewer's case: a 46 ms stall over the inrush trough, ending 31
     // buckets (about 8 ms) before the trigger.
     r.reset();
-    for (int k = 0; k < 900; ++k) { r.addGap(256); r.closeBucket(); }
+    for (int k = 0; k < 900; ++k) { r.addGap(128); r.closeBucket(); }
     r.addGap(46000); r.closeBucket();
-    for (int k = 0; k < 31; ++k) { r.addGap(256); r.closeBucket(); }
-    eq("46 ms stall ending 8 ms before the trigger      -> 178", r.seed(kPreBuckets), 178);
+    for (int k = 0; k < 31; ++k) { r.addGap(128); r.closeBucket(); }
+    eq("46 ms stall ending 8 ms before the trigger      -> 358", r.seed(kPreBuckets), 358);
 
     // Boundary: the gap's bucket is the OLDEST one the record will hold...
     r.reset();
-    for (int k = 0; k < 50; ++k) { r.addGap(256); r.closeBucket(); }
+    for (int k = 0; k < 50; ++k) { r.addGap(128); r.closeBucket(); }
     r.addGap(46000); r.closeBucket();
-    for (int k = 0; k < kPreBuckets - 1; ++k) { r.addGap(256); r.closeBucket(); }
-    eq("gap in the oldest bucket still in the window    -> 178", r.seed(kPreBuckets), 178);
+    for (int k = 0; k < kPreBuckets - 1; ++k) { r.addGap(128); r.closeBucket(); }
+    eq("gap in the oldest bucket still in the window    -> 358", r.seed(kPreBuckets), 358);
     // ...and one bucket later it has rolled out of the ring, so out of the record.
-    r.addGap(256); r.closeBucket();
+    r.addGap(128); r.closeBucket();
     eq("gap one bucket older than the window            -> 0", r.seed(kPreBuckets), 0);
 
     // Only the buckets the record is seeded with count.
     r.reset();
-    for (int k = 0; k < 500; ++k) { r.addGap(256); r.closeBucket(); }
-    r.addGap(768); r.closeBucket();
-    for (int k = 0; k < 200; ++k) { r.addGap(256); r.closeBucket(); }
+    for (int k = 0; k < 500; ++k) { r.addGap(128); r.closeBucket(); }
+    r.addGap(384); r.closeBucket();
+    for (int k = 0; k < 200; ++k) { r.addGap(128); r.closeBucket(); }
     eq("gap 201 buckets back, record seeded with 100    -> 0", r.seed(100), 0);
     eq("gap 201 buckets back, record seeded with 201    -> 2", r.seed(201), 2);
     eq("seed asks for more than the ring holds          -> all of it", r.seed(kWaveformPoints), 2);
@@ -378,20 +409,20 @@ int main() {
     // conversion closes into the ring before the trigger test runs; at wider
     // buckets it sits in the open bucket. Both are in the record.
     r.reset();
-    for (int k = 0; k < kPreBuckets; ++k) { r.addGap(256); r.closeBucket(); }
+    for (int k = 0; k < kPreBuckets; ++k) { r.addGap(128); r.closeBucket(); }
     r.addGap(46000); r.closeBucket();
-    eq("trigger conversion ends a stall (closed bucket) -> 178", r.seed(kPreBuckets), 178);
+    eq("trigger conversion ends a stall (closed bucket) -> 358", r.seed(kPreBuckets), 358);
     r.reset();
-    for (int k = 0; k < kPreBuckets; ++k) { r.addGap(256); r.closeBucket(); }
+    for (int k = 0; k < kPreBuckets; ++k) { r.addGap(128); r.closeBucket(); }
     r.addGap(46000);
-    eq("trigger conversion ends a stall (open bucket)   -> 178", r.seed(kPreBuckets), 178);
+    eq("trigger conversion ends a stall (open bucket)   -> 358", r.seed(kPreBuckets), 358);
 
     // Two stalls in the window add; a stall past a u16 saturates rather than
     // wrapping to a small number.
     r.reset();
     r.addGap(46000); r.closeBucket();
-    r.addGap(768);   r.closeBucket();
-    eq("two gaps in the window add                      -> 180", r.seed(kPreBuckets), 180);
+    r.addGap(384);   r.closeBucket();
+    eq("two gaps in the window add                      -> 360", r.seed(kPreBuckets), 360);
     r.reset();
     r.addGap(30000000u); r.closeBucket();   // 30 s parked
     eq("a 30 s gap saturates its bucket                 -> 65535", r.seed(kPreBuckets), 65535);

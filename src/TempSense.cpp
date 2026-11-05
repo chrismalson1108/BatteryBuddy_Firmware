@@ -30,6 +30,7 @@
 #include <P3T1755.h>
 
 #include "I2cRegs.h"
+#include "Calib.h"     // tempOffsetC(): `cal temp` (0.39.0)
 
 TempSenseClass TempSense;   // the shared instance declared in TempSense.h
 
@@ -214,19 +215,54 @@ float TempSenseClass::readCelsius() {
   uint16_t reg = 0;
   if (!readTempReg(&reg))
     return NAN;
-  return tempstuck::celsiusFromReg(reg);
+  // The same offset as cachedCelsius(), so the console's instant `read`
+  // agrees with what every consumer publishes.
+  return tempstuck::celsiusFromReg(reg) + Calib.tempOffsetC();
 }
 
+float TempSenseClass::cachedCelsius() const {
+  // NaN + offset is NaN: a withheld reading stays withheld.
+  return lastC_ + Calib.tempOffsetC();
+}
+
+// No offset here on purpose: it is readCelsius()'s, so it already has it.
 float TempSenseClass::readFahrenheit() {
   const float c = readCelsius();
   return isnan(c) ? NAN : (c * 9.0f / 5.0f + 32.0f);
 }
 
+// Deliberately NOT offset (0.39.0): the raw count is the bus-debugging escape
+// hatch (`probe`), and a calibrated "raw" value would lie about the register.
 int16_t TempSenseClass::readRaw() {
   uint16_t reg = 0;
   if (!readTempReg(&reg))
     return INT16_MIN;   // outside the 12-bit range, so it cannot be a count
   return tempstuck::countFromReg(reg);
+}
+
+// One-point offset fit, in calibrateVolts' shape (AdcSense.cpp): the error is
+// measured against the RAW register with Calib's offset excluded, so running
+// it twice converges instead of compounding.
+// The fit is against poll()'s median of three (lastC_, which never has the
+// offset in it), not one transfer: this bus has delivered an ACKed garbage
+// read (the field's 41.25 C), and a single read is what a glitch corrupts.
+// A fresh register read must still answer and agree with it within kSpikeC,
+// so a sensor that died since the last poll cannot be calibrated.
+// The stored zero's T0 is rebased by Calib.setTempOffsetC itself.
+bool TempSenseClass::calibrateTemp(float appliedC) {
+  uint16_t reg = 0;
+  // Every refusal is this one line: what was asked, and what the sensor said.
+  // -45..85 degC also rejects NAN; stuck or offline is no reading at all.
+  bool ok = appliedC >= -45.0f && appliedC <= 85.0f && !stuck_ && dev_ != nullptr && readTempReg(&reg);
+  const float raw    = ok ? tempstuck::celsiusFromReg(reg) : NAN;
+  const float median = lastC_;
+  ok = ok && fabsf(raw - median) <= tempstuck::kSpikeC;   // false for a NaN median
+  LOG("cal: applied", appliedC, "degC, measured", median, "degC");
+  if (!ok) {
+    LOG("cal: NOT APPLIED - out of -45..85, stuck, offline, or the read is off the median (`temp`)");
+    return false;
+  }
+  return Calib.setTempOffsetC(appliedC - median);
 }
 
 // ---------------------------------------------------------------------------
@@ -348,12 +384,13 @@ void TempSenseClass::printStatus() {
     return;
   }
 
-  const float   c   = tempstuck::celsiusFromReg(reg);
-  const float   f   = c * 9.0f / 5.0f + 32.0f;
+  const float   c   = tempstuck::celsiusFromReg(reg);   // raw: lastLogC_'s basis, as poll()'s
+  const float   off = Calib.tempOffsetC();               // shown as consumers see it (0.39.0)
+  const float   f   = (c + off) * 9.0f / 5.0f + 32.0f;
   const int16_t raw = tempstuck::countFromReg(reg);
 
   char v[48];
-  snprintf(v, sizeof(v), "%.2f C   %.2f F%s", c, f, stuck_ ? "   STUCK - withheld" : "");
+  snprintf(v, sizeof(v), "%.2f C   %.2f F%s", c + off, f, stuck_ ? "   STUCK - withheld" : "");
   LOG.field("temperature", v);
   if (haveC)
     LOG.field("", "P3T1755 at", hexByte(addr_), "- raw", raw, "counts, conversion",
