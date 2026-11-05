@@ -18,7 +18,7 @@ namespace fwver {
 
 constexpr uint8_t kMajor = 0;
 constexpr uint8_t kMinor = 44;
-constexpr uint8_t kPatch = 0;
+constexpr uint8_t kPatch = 1;   // TEST BUILD: 0.44.0 with PR #45 reverted (OSR 1024). Not for main: a merge publishes.
 
 /** Compile date, so a flashed board can be told apart from its own source. */
 constexpr const char* kBuildDate = __DATE__ " " __TIME__;
