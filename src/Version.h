@@ -18,7 +18,7 @@ namespace fwver {
 
 constexpr uint8_t kMajor = 0;
 constexpr uint8_t kMinor = 45;
-constexpr uint8_t kPatch = 2;   // TEST BUILD, stage B: 16 MB table, BB_WIFI=1, OSR 1024. A merge publishes.
+constexpr uint8_t kPatch = 3;   // TEST BUILD, stage C: 16 MB, BB_WIFI=1, OSR 512 with the sampler bounded. A merge publishes.
 
 /** Compile date, so a flashed board can be told apart from its own source. */
 constexpr const char* kBuildDate = __DATE__ " " __TIME__;

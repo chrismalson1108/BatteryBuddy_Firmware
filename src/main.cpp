@@ -13,7 +13,7 @@
 //   packets are binary and CRC-sealed; the app is the decoder.
 //
 // ADC: the Sampler owns the ADS131M02-Q1 and consumes every conversion at
-//   3906 SPS, both channels sampled simultaneously - the whole engineering
+//   7812 SPS, both channels sampled simultaneously - the whole engineering
 //   argument for dV/dI during a crank. AdcSense is the driver and the bring-up
 //   diagnostics; it polls on its own only while the sampler is stopped.
 //
@@ -699,6 +699,16 @@ void setup() {
   // there anything to fetch" signal) - but only if it is called. Inside this
   // block it was not, and that board reported 0. It refuses to start the
   // task itself when the ADC is offline.
+  //
+  // ⚠️ THE WATCHDOG IS ARMED BEFORE THE SAMPLER STARTS (0.45.3, stage C). It was
+  // armed at the end of setup(), so a sampler that took core 1 from loopTask
+  // inside Sampler.begin() hung the board with no reset, no crash report and a
+  // dark LED - 0.44.0 on 1c8f5733cfae. Now loopTask is watched from here: if it
+  // cannot finish setup() and feed within 10 s the board panics, says why on
+  // the next boot (CrashReport.h), and an OTA image rolls back. What is left of
+  // setup() after this line is milliseconds of work.
+  esp_task_wdt_init(10, true);   // 10 s, panic on expiry
+  enableLoopWDT();               // subscribes loopTask and resets it each pass
   Sampler.begin();
 
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
@@ -754,9 +764,6 @@ void setup() {
    * BOUNDED (see padTo in Store.cpp). Arming a panic watchdog over a genuine
    * infinite loop converts a hang into a reboot loop, which is not a recovery.
    * ----------------------------------------------------------------------- */
-  esp_task_wdt_init(10, true);   // 10 s, panic on expiry
-  enableLoopWDT();               // subscribes loopTask and resets it each pass
-
   // ⚠️ WHY THE BOARD LAST RESET IS ON THE TITLE CARD, by name and in words. It
   // used to be this line ("Boot: reset reason N"): Luke's outage could not be
   // told apart from a brownout, a panic, a watchdog or his own power cycle -
@@ -778,6 +785,29 @@ void setup() {
  * continuous from the first accessory load onward - a starter is never sampled
  * through a standby gap that this code opened.
  */
+// ⚠️ THE ADC's CLOCK IS CHECKED HERE, ON loopTask, NEVER ON THE SAMPLER (0.45.3).
+// A run of late conversions (RateWatch, CrankRecord.h) means either the part
+// reset itself back to OSR 1024 - every time axis would read 2x short - or the
+// sampler is running behind. Telling them apart needs a CLOCK read, which needs
+// the SPI bus, so the sampler is stopped around it, as for a zero. At most once
+// per 10 s, so a sampler that is merely behind costs one read per 10 s.
+static uint32_t g_rate_check_ms = 0;
+static void serviceRateWatch() {
+  // Never during a crank: stopping the sampler is a ~5 ms hole (its park
+  // delay), and it could land on the trough. The flag waits for the crank to
+  // end, because it is only taken after this check.
+  if (Sampler.snapshot().cranking) return;
+  if (!Sampler.takeRateSuspect()) return;
+  const uint32_t now = millis();
+  if (g_rate_check_ms != 0 && now - g_rate_check_ms < 10000) return;
+  g_rate_check_ms = now;
+  const bool was = Sampler.running();
+  if (was) Sampler.stop();
+  const bool reinit = AdcSense.recheckClock();   // re-initialises and logs when CLOCK lost its OSR
+  if (was) Sampler.start();
+  if (!reinit) LOG("Sampler: a run of late conversions, CLOCK still holds the OSR - the sampler is behind");
+}
+
 static void applyDuty(car::State st) {
   const car::Duty d = car::dutyFor(st);
   if (d.periodMs == 0) {
@@ -994,7 +1024,7 @@ static void pollEstimators() {
     g_soc.setQuiescent(st == car::State::Resting);
 
     // ⚠️ THE FULL-RATE MEAN OVER THIS PASS, NOT a.amps (audit item 18). a.amps
-    // is one 256 us conversion; the sampler integrated every conversion since
+    // is one 128 us conversion; the sampler integrated every conversion since
     // the last pass into its own accumulator. See soc::intervalAmps.
     //
     // ⚠️ AND ONLY WHAT THE CURRENT GUARD ACCEPTED (0.34.0, B4.7, SOC-2). The
@@ -1347,6 +1377,7 @@ static void pollEstimators() {
   // ⚠️ SOH ONLY FROM A CRANK THAT PASSES THE GATE, AND ONLY FROM THE MAILBOX.
   // The sampler's two crank lines, printed here so a print can never cost a conversion (Sampler.cpp, DeferredLog).
   Sampler.printDeferredLog();
+  serviceRateWatch();
 
   // Sampler.takeFinishedCrank() hands over each finished, crank-gated record
   // exactly once, AFTER finishCrank has written it - the crankCount() diff it
@@ -1381,7 +1412,7 @@ static void pollEstimators() {
 
   if (st != g_last_state) {
     // ⚠️ THE SAMPLE RATE FOLLOWS THE STATE, AND THIS IS THE POWER SAVING. A
-    // parked car does not need 3906 conversions a second; 13 mA sustained is
+    // parked car does not need 7812 conversions a second; 13 mA sustained is
     // 9.4 Ah over a 30-day park. Key-on goes straight back to full rate so the
     // starter is never sampled slowly - a human takes at least half a second
     // between ACC and the starter, which is the margin this relies on.
@@ -1529,9 +1560,10 @@ void loop() {
   // setup(). Argument order is pollHealth's (uptime, passes, samples, adc),
   // which differs from confirmCriteria's - see Ota.h. Sampler.snapshot().samples
   // counts since the last resetWindow(), so an operator `window reset` only
-  // delays confirmation by ~70 s; it cannot confirm early. Cheap once confirmed.
+  // delays confirmation; it cannot confirm early. Cheap once confirmed.
   crash::loopPhase(crash::LP_OtaHealth);
-  ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline());
+  ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples,
+                  AdcSense.isOnline() || AdcSense.clockRefused());
 
   crash::loopPhase(crash::LP_Yield);
   delay(20);             // yield to the BLE stack

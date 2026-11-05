@@ -188,8 +188,8 @@ int main() {
   boolv("ota::markHealthy() no longer called from setup()",     !has(setupB, "ota::markHealthy();"));
   boolv("rollback decision FIRST, then LOG.begin, then bootReport",
         before(setupB, "ota::beginAndCheckRollback();", "LOG.begin(") && before(setupB, "LOG.begin(", "ota::bootReport()"));
-  boolv("ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline()) in loop()",
-        has(loopB, "ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, AdcSense.isOnline())"));
+  boolv("ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples, online or clock refused) in loop()",
+        has(loopB, "ota::pollHealth(millis(), ++g_loop_passes, Sampler.snapshot().samples,\n                  AdcSense.isOnline() || AdcSense.clockRefused());"));
 
   std::puts("\n-- FW-10 / FW-06: temperature is read whatever `mon` says; only the printing is gated --");
   boolv("TempSense.poll() runs before (outside) the monitorEnabled block",
@@ -444,6 +444,28 @@ int main() {
           && has(task, "if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(false); }")
           && has(task, "if (!isfinite(v) || !isfinite(a)) { ++g_dropped; g_guard.restartBlanking(true); continue; }")
           && count(task, "restartBlanking(") == 3);
+    // 0.45.3 (stage C): the sampler only NOTES a run of late conversions; the CLOCK read and any reinit
+    // run on loopTask with the sampler stopped (main.cpp serviceRateWatch), never in the conversion path.
+    boolv("the sampler notes a late run and never reads CLOCK itself",
+          has(task, "if (g_rate_watch.note(dt_us)) g_rate_suspect = true;") && !has(task, "recheckClock"));
+    boolv("the sampler is bounded: it yields core 1 past sbudget::kMaxBusyUs without blocking",
+          has(task, "if (sbudget::overBudget(micros(), g_last_block_us)) {")
+          && has(task, "vTaskDelay(sbudget::kYieldTicks);"));
+    {
+      // 0.43.0: every path that sends RESET writes the OSR back (a part left at 1024 stretches every trace 2x),
+      // and the OTA confirm does not read a refused write as "no ADC on this board".
+      const std::string adc = readAll("src/AdcSense.cpp");
+      const std::string cfg = functionBody(adc, "bool AdcSenseClass::configure(");
+      const std::string bit = functionBody(adc, "uint16_t AdcSenseClass::bitBangId() {");
+      boolv("configure() goes online only through writeClock()",
+            has(cfg, "online_ = ack_ok && id_ok && writeClock();"));
+      boolv("bitbang's RESET is followed by writeClock()",
+            has(bit, "bitBangFrame(kCmdReset, rx)") && has(bit, "if (online_) online_ = writeClock();"));
+      boolv("kCmdReset is sent on exactly those two paths",
+            count(adc, "transact(kCmdReset)") == 1 && count(adc, "bitBangFrame(kCmdReset") == 1);
+      boolv("the OTA gate counts a refused CLOCK as an ADC that is present",
+            has(loopB, "AdcSense.isOnline() || AdcSense.clockRefused()"));
+    }
     boolv("full scale follows the calibrated shunt",
           has(task, "const float fs = iguard::fullScaleAmps(Calib.shuntOhms());"));
     boolv("RawState byte 2 bit 6 follows the tracker's refusals since the anchor",
@@ -574,6 +596,18 @@ int main() {
     boolv("0.31.2: evaluateCrankForSoh refuses a crank the previous battery took, BEFORE the gate",
           before(sohB, "if (!isfinite(rb.r25) && rb.seq && m.seq <= rb.seq) {", "est::sohGate(")
           && before(sohB, "if (!isfinite(rb.r25) && rb.seq && m.seq <= rb.seq) {", "est.sohPct ="));
+    boolv("0.45.3: the task watchdog is armed and loopTask subscribed BEFORE Sampler.begin() starts the sampler",
+          before(setupB, "esp_task_wdt_init(10, true);", "\n  Sampler.begin();")
+          && before(setupB, "enableLoopWDT();", "\n  Sampler.begin();")
+          && count(setupB, "esp_task_wdt_init(") == 1);
+    {
+      const std::string rw = functionBody(mainCpp, "static void serviceRateWatch() {");
+      boolv("0.45.3: loop's estimator pass services the rate watch on loopTask: stop, read CLOCK, restart",
+            before(rw, "Sampler.stop();", "AdcSense.recheckClock()")
+            && before(rw, "AdcSense.recheckClock()", "if (was) Sampler.start();"));
+      boolv("  never during a crank, and the flag is kept until the crank ends",
+            before(rw, "if (Sampler.snapshot().cranking) return;", "Sampler.takeRateSuspect()"));
+    }
     boolv("0.31.2: Sampler.begin() runs whether or not the ADC is online (it seeds crankCount first)",
           before(setupB, "if (AdcSense.isOnline()) {", "\n  Sampler.begin();")
           && !has(setupB, "\n    Sampler.begin();"));

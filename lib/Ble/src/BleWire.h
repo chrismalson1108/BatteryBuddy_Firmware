@@ -48,7 +48,7 @@ constexpr uint8_t  CONTRACT_VERSION = 2;
 
 // ⚠️ THE 44-BYTE RECORD HAD NO ROOM LEFT AND THE FIRMWARE WAS MEASURING MORE
 // THAN IT COULD SEND. v_max, i_max, i_at_vmin and the four phase times are all
-// taken at 3906 SPS and none of them fit, so the phone could show a dip depth
+// taken at full rate and none of them fit, so the phone could show a dip depth
 // and a duration and nothing about the shape of the event. 64 bytes carries
 // them; bytes 40-41 keep the time axis they already had.
 constexpr size_t   SIZE_CRANK_RECORD = 64;
