@@ -62,7 +62,7 @@
 // place both headers are visible, so this is where the copy is held to the
 // original (B07). A new reject bit added to one side and not the other fails
 // here rather than admitting a crank the app refuses.
-static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart | kCflagSamplesLost),
+static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart),
               "SOH gate mask drifted from CrankRecord.h");
 
 

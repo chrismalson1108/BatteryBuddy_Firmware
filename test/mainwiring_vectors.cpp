@@ -164,7 +164,7 @@ int main() {
   boolv("R0 normalised with the RECORD's temp_c, never a 25 C substitute",
         has(mainCpp, "est::normaliseR0(m.r_int, m.temp_c)") && !has(functionBody(mainCpp, "static void evaluateCrankForSoh("), "25.0f") && !has(functionBody(mainCpp, "static void evaluateCrankForSoh("), "g_temp_c"));
   boolv("static_assert pins kSohRejectCflags against CrankRecord.h",
-        has(mainCpp, "static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart | kCflagSamplesLost)"));
+        has(mainCpp, "static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart)"));
 
   std::puts("\n-- FW-04: the flash hold is decided every pass, before Store.poll() --");
   boolv("Store.setFlashHold(store::flashHold(...)) called",     has(mainCpp, "Store.setFlashHold(store::flashHold("));

@@ -542,6 +542,9 @@ Full write-up: docs/FIELD_2026-10-02_0.30.md. In short:
 
 - **FD1 - FIXED in 0.30.0, confirmed in the field.** Cranks #19 (0.30.0) and #20 (0.30.1) on Lukesmobile
   both saved with their waveforms uploaded, and the restart counter did not move after either.
+- **FD2, 2026-11-04 update: still open, but no longer stops health (0.44.0).** `est::sohGate` stopped refusing the flag on
+  Chris's decision, matching app JS build 45. Why every crank loses conversions is still unexplained. The size is now on
+  the record (lost class, flags bits 12-15): class 5, 16-31 conversions, on almost every rev 4 crank.
 - **FD2 - STILL OPEN, and now the top item.** Both 0.30.x cranks are flags 70 = WAVEFORM_STORED |
   TEMP_VALID | SAMPLES_LOST, so they are still rejected for state of health (kSohRejectCflags). The lost
   count (CrankRecord::lost_samples) is not on the BLE wire, so read it from the serial console

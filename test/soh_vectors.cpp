@@ -6,9 +6,9 @@
 // SOH = clamp(100 * (2 - R25 / R_new), 0, 100) - 100 % new, 0 % at twice R_new.
 // Until 0.39 these rows were copied verbatim from the app's
 // __tests__/fixtures/sohVectors.json (cross:X-02, D3: the ratio form
-// R_new / R25). THE APP'S FIXTURE AND sohEstimation.ts STILL HOLD THE RATIO
-// FORM - the app must adopt these rows before the two sides agree again. R_new
-// is still the same 2.268/CCA rule of thumb on both sides.
+// R_new / R25). The app's fixture and sohEstimation.ts now hold these same
+// linear rows (scripts/check_shared_vectors.py --app). R_new is the same 2.268/CCA
+// rule of thumb on both sides, until a swapped battery learns its own.
 
 #include "../src/Estimate.h"
 #include <cstdio>
@@ -115,10 +115,16 @@ int main() {
   gate("REST_UNCERTAIN refuses", sohGate(R, clean | kRestUncertain, true, T, V, 0, CCA), SohGate::BadFlags);
   gate("NO_START refuses", sohGate(R, clean | kNoStart, true, T, V, 0, CCA), SohGate::BadFlags);
   gate("CURRENT_CLIPPED refuses", sohGate(R, clean | kCurrentClipped, true, T, V, 0, CCA), SohGate::BadFlags);
-  gate("SAMPLES_LOST refuses", sohGate(R, clean | kSamplesLost, true, T, V, 0, CCA), SohGate::BadFlags);
+  // ⚠️ 0.44.0: ADMITTED, AS THE APP HAS SINCE JS BUILD 45 (Estimate.h has the evidence). Refusing it meant no real
+  // crank ever reached SOH or the Rin baseline: every crank since capture rev 2 carries the flag.
+  gate("SAMPLES_LOST alone is admitted", sohGate(R, clean | kSamplesLost, true, T, V, 0, CCA), SohGate::Ok);
+  // Real records, Luke v2.2 (device 1c8f5733cfae), firmware 0.39.0, 625 CCA: what the gate does with them now.
+  gate("real crank #10, flags 0x5446 (lost class 5) is admitted", sohGate(0.005203f, 0x5446, true, 50.44f, 12.648f, 0, 625.0f), SohGate::Ok);
+  gate("real crank #8, flags 0x54C6 (lost class 5, rested 8 h) is admitted", sohGate(0.005519f, 0x54C6, true, 30.44f, 12.648f, 0, 625.0f), SohGate::Ok);
+  gate("real crank #3, flags 0x544E: its REST_UNCERTAIN still refuses it", sohGate(0.006663f, 0x544E, true, 31.88f, 12.648f, 0, 625.0f), SohGate::BadFlags);
   gate("WAVEFORM_STORED alone is not a rejection", sohGate(R, kTempValid | kWaveformStored, true, T, V, 0, CCA), SohGate::Ok);
-  near("kSohRejectCflags is exactly those four bits", kSohRejectCflags,
-       kCurrentClipped | kRestUncertain | kNoStart | kSamplesLost, 0.0f);
+  near("kSohRejectCflags is exactly those three bits", kSohRejectCflags,
+       kCurrentClipped | kRestUncertain | kNoStart, 0.0f);
   // ⚠️ NO TEMPERATURE IS A REFUSAL, NEVER 25 C. The old gate substituted 25 C
   // when the sensor was absent, so a cold crank normalised as if warm and the
   // resistance rise of a sound battery in January was published as wear.
