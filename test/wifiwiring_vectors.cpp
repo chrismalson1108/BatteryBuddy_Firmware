@@ -215,9 +215,9 @@ int main() {
   }
 
   std::puts("\n-- platformio.ini --");
-  // 0.45.0, Chris 2026-11-05: no WiFi for now, and it does not fit the 1.5 MiB slot.
-  boolv("no env passes -DBB_WIFI=1; the one env builds with -DBB_WIFI=0 (test_partitions.py checks it)",
-        count(ini, "-DBB_WIFI=1") == 0 && has(ini, "build_flags = -Wall -Wextra -DBB_WIFI=0"));
+  // Stage B (0.45.2): WiFi back on the 16 MB table. 0.45.0-0.45.1 built BB_WIFI=0.
+  boolv("exactly one env passes -DBB_WIFI=1, the wifi16 one (test_partitions.py checks which)",
+        count(ini, "-DBB_WIFI=1") == 1 && has(ini, "build_flags = -Wall -Wextra -DBB_WIFI=1"));
 
   std::printf("\n%s (%d failures)\n", fails ? "FAILED" : "all ok", fails);
   return fails ? 1 : 0;
