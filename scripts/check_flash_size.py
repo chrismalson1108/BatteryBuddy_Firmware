@@ -31,17 +31,47 @@ Pure ASCII, like every script PlatformIO runs (see check_ascii.py).
 import os
 import re
 import subprocess
+import sys
 
 Import("env")  # noqa: F821 - injected by PlatformIO
 
 _DETECTED = re.compile(r"Detected flash size:\s*(\d+)\s*MB")
 _SIZE = re.compile(r"^\s*(\d+)\s*MB\s*$")
+_MAC = re.compile(r"MAC:\s*([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
+_DEVICE = re.compile(r"Device:\s*([0-9a-fA-F]{4})")
 
 
 def parse_detected_mb(text):
     """The MB figure from esptool flash_id output, or None if it is absent."""
     m = _DETECTED.search(text or "")
     return int(m.group(1)) if m else None
+
+
+def board_id(text):
+    """The app's Device ID for the chip esptool talked to, or None.
+
+    The app shows the Bluetooth MAC (esp_read_mac ESP_MAC_BT), which ESP-IDF
+    derives as the base MAC with 2 added to its last byte (mod 256), and esptool
+    prints the base MAC. So the board is named the way the app names it.
+    """
+    m = _MAC.search(text or "")
+    if not m:
+        return None
+    b = [int(x, 16) for x in m.group(1).split(":")]
+    b[5] = (b[5] + 2) & 0xFF
+    return "".join("%02x" % x for x in b)
+
+
+def chip_line(text):
+    """'Device ID 1c8f5733cfae, flash ID 4016' from esptool output, as far as it says."""
+    parts = []
+    bid = board_id(text)
+    if bid:
+        parts.append("Device ID %s (as the app shows it)" % bid)
+    d = _DEVICE.search(text or "")
+    if d:
+        parts.append("flash ID %s" % d.group(1).lower())
+    return ", ".join(parts)
 
 
 def parse_size_mb(value):
@@ -88,9 +118,13 @@ def _check(source, target, env):
         out = ""
         print("flash size check: esptool did not run (%s)." % exc)
     status, message = verdict(required, parse_detected_mb(out))
+    who = chip_line(out)
+    if who:
+        print("flash size check: the board on %s is %s." % (port, who))
     print(message)
+    sys.stdout.flush()   # before Exit, or SCons's own line lands in the middle of the message
     if status == "refuse":
         env.Exit(1)
 
 
-env.AddPreAction("upload", _check)  # noqa: F821
+env.AddPreAction("upload", env.VerboseAction(_check, "Checking the flash chip size"))  # noqa: F821
