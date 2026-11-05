@@ -1,0 +1,7 @@
+{
+  "name": "Fault",
+  "version": "0.1.0",
+  "description": "Shared fault registry: any module raises/clears its own fault bit from its .cpp; Fault.any() lights the status LED red.",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}

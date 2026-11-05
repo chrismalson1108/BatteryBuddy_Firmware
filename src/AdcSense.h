@@ -1,0 +1,165 @@
+// AdcSense - TI ADS131M02-Q1 external ADC: battery voltage + shunt current.
+//
+// One module per IC, same shape as TempSense: `AdcSenseClass` is the type,
+// `AdcSense` the shared instance. main.cpp owns the pin numbers and passes
+// them in.
+//
+//   void setup() { AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
+//                                     PIN_ADC_CS, PIN_ADC_READY, PIN_ADC_CLKIN); }
+//   void loop()  { AdcSense.poll(); }
+//
+// WHAT IT MEASURES (both channels sampled SIMULTANEOUSLY - that is the whole
+// reason this part is on the board rather than the ESP32's own SAR ADC):
+//
+//   CH0  current  AIN0P = MAX40056U OUT, AIN0N = MAX40056U REF
+//                 The amplifier outputs REF + gain x Vshunt, and the ADC
+//                 measures OUT - REF, so wherever REF sits cancels out.
+//   CH1  voltage  AIN1P = battery through the R4/R5 divider, AIN1N = AGND
+//                 through R6. R6 (931R) is there to match the divider's
+//                 933R source impedance, NOT to divide - see kVoltsPerCount.
+//
+// ⚠️ 0x0000 IS NOT EVIDENCE OF A SHORT. There is no pull-up on ADC_MISO (the
+// net is R15.2 and U2.15 only, through a 33R series resistor) and the ESP32
+// disables its internal pulls on a pin handed to SPI.begin(). So a floating
+// MISO cannot read 0xFFFF here, and every high-impedance fault - open DOUT
+// joint, CS not arriving, unpowered digital core, dead die - reads 0x0000
+// exactly like a genuine short to ground does. Use selfTest(), which applies
+// its own pull-up and pull-down and CAN tell those apart. V2 should carry a
+// 100k pull-up on ADC_MISO so that the distinction means something.
+//
+// ⚠️ CLKIN MUST BE RUNNING BEFORE THE FIRST SPI BYTE. The ADS131M02-Q1 clocks
+// its serial interface from CLKIN ("An LVCMOS clock must be provided at the
+// CLKIN pin continuously when the device is running in normal operation",
+// datasheet 8.3.5). With no clock the part is not slow or wrong, it is mute -
+// every read comes back 0x0000 or 0xFFFF and it looks like a dead chip or a
+// wiring fault. configure() therefore starts the LEDC clock first, always.
+//
+// Datasheet: ADS131M02-Q1, SBASAE7, August 2022.
+
+#pragma once
+#include <Arduino.h>
+
+class AdcSenseClass {
+ public:
+  // ---- one-time setup -----------------------------------------------------
+  // Starts CLKIN, brings up SPI, resets the ADC and verifies it answered.
+  // Returns true when the device acknowledged the reset AND reported a
+  // plausible ID. Call once from setup().
+  bool configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_pin,
+                 uint8_t cs_pin, uint8_t drdy_pin, uint8_t clkin_pin);
+
+  bool isOnline() const { return online_; }
+
+  // ---- measurements -------------------------------------------------------
+  // sample() reads one conversion frame. Returns false if DRDY never asserted
+  // within the timeout (which is the symptom of a stopped CLKIN). volts() and
+  // amps() return the most recent good frame, or NAN before there is one.
+  bool  sample();
+  float volts() const;        // battery volts at the connector
+  float amps() const;         // shunt current, + into the battery (charging)
+  float shuntMillivolts() const;   // raw drop across the shunt, for sanity checks
+
+  int32_t rawCurrentCounts() const { return raw_i_; }   // signed 24-bit
+  int32_t rawVoltageCounts() const { return raw_v_; }
+
+  // ---- calibration --------------------------------------------------------
+  // Average n frames with NO current flowing and keep the result as the zero.
+  // The amplifier's own offset plus the ADC's is worth real amps once divided
+  // by a 100 uOhm shunt, so this is measured, never assumed.
+  bool  zeroCurrent(uint16_t n = 256);
+  void  setCurrentZeroCounts(int32_t counts) { i_zero_ = counts; }
+  int32_t currentZeroCounts() const { return i_zero_; }
+
+  // ---- power ---------------------------------------------------------------
+  // STANDBY drops the analog supply from 1.8 mA to 0.3 uA and the digital from
+  // 270 uA to 1 uA. On a parked car that is not a rounding error: the whole
+  // board is about 13 mA off the battery, which is 9.4 Ah over a 30-day park.
+  // Conversions stop while in standby; wake() resumes them.
+  bool standby();
+  bool wake();
+  bool isAwake() const { return awake_; }
+
+  // ---- frame integrity ------------------------------------------------------
+  // The device CRCs every output frame and it cannot be turned off. Until the
+  // driver checked it, a garbled frame read as a plausible measurement - which
+  // on a board with mis-wired SPI or a stopped CLKIN is the worst thing this
+  // code could do. configure() probes which CRC variant the part is actually
+  // using and only then arms enforcement; an unproven CRC never blocks bring-up.
+  uint32_t crcOkCount()  const { return crcOk_; }
+  uint32_t crcBadCount() const { return crcBad_; }
+  uint32_t crcWorstRun() const { return crcWorst_; }
+  bool     crcProven()   const { return crcProven_; }
+  bool     crcEnforced() const { return crcEnforce_; }
+  void     setCrcEnforce(bool on) { crcEnforce_ = on; }
+  bool     lastFailWasCrc() const { return lastFailCrc_; }
+  void     printCrc();
+  void     setClkin(bool on);   // stop/start CLKIN, to prove it with a DMM
+  void     printRawFrame();     // dump the 12 received bytes verbatim
+
+  // ---- bring-up diagnostics --------------------------------------------------
+  // "The ADC did not answer" has several causes that all read 0x0000, and the
+  // log cannot tell them apart. These three separate them with no scope, no
+  // probe and no extra hardware - which is the whole constraint on this bench.
+  //
+  //   selfTest()   asks the two nets the PART drives (MISO, DRDY) whether
+  //                anything is driving them, and prints a verdict.
+  //   bitBangId()  clocks a frame by hand at ~60 kHz, bypassing the SPI
+  //                peripheral, to rule the peripheral itself in or out.
+  //   probeNets()  holds each net the ESP32 drives at a known level, long
+  //                enough to get a multimeter on the far end at the chip.
+  void     selfTest();
+  uint16_t bitBangId();
+  void     probeNets();
+
+  // bridgeTest() hunts SOLDER BRIDGES electrically. U2 is a TSSOP-20 on 0.65 mm
+  // pitch, hand-soldered and then reworked, and pins 12..17 - CS, DRDY, SCLK,
+  // DOUT, DIN, CLKIN - are six CONSECUTIVE pins that are also exactly the six
+  // the ESP32 can reach. So every adjacent pair in the highest-risk run is
+  // testable from firmware, and the test works even if the die is dead: it is
+  // measuring copper and solder, not silicon.
+  void     bridgeTest();
+
+  // ---- raw register access ------------------------------------------------
+  uint16_t readRegister(uint8_t addr);
+  bool     writeRegister(uint8_t addr, uint16_t value);   // verifies by reading back
+
+  // ---- loop service + logging (-> LOG) ------------------------------------
+  // Call every loop(). Self-rate-limited (~1 Hz): takes a frame, raises or
+  // clears Fault(FaultId::Adc), and reprints the status block when a reading
+  // moves or the link state changes.
+  void poll();
+
+  void printStatus();      // the ---- separated debug block, unconditional
+  void printRegisters();   // ID / STATUS / MODE / CLOCK / GAIN1, decoded
+
+ private:
+  void    probeCrc();                                 // learn the part's CRC variant
+  bool    frame(const uint8_t *tx, uint8_t *rx);      // one 4-word SPI frame
+  uint16_t transact(uint16_t cmd);                    // command, then read its response
+  bool    waitDrdy(uint32_t timeout_us);
+
+  uint16_t bitBangFrame(uint16_t cmd, uint8_t *rx_out);
+
+  uint8_t cs_ = 0, drdy_ = 0, clkin_ = 0;
+  uint8_t miso_ = 0, mosi_ = 0, sclk_ = 0;   // kept for the diagnostics above
+  bool    online_   = false;
+  bool    awake_    = true;
+  bool    haveData_ = false;
+  int32_t raw_i_ = 0, raw_v_ = 0;
+  int32_t i_zero_ = 0;            // counts at zero current, from zeroCurrent()
+  uint16_t crcPoly_     = 0x1021; // CCITT; probeCrc() may adopt ANSI
+  uint8_t  crcCover_    = 9;      // bytes of the frame the CRC covers
+  bool     crcEnforce_  = false;  // armed ONLY by a frame the part actually sent
+  bool     crcProven_   = false;
+  uint32_t crcOk_       = 0;
+  uint32_t crcBad_      = 0;
+  uint32_t crcRun_      = 0;      // current consecutive-bad run
+  uint32_t crcWorst_    = 0;      // worst run seen
+  uint16_t crcLastRx_   = 0;
+  uint16_t crcLastCalc_ = 0;
+  bool     lastFailCrc_ = false;  // last sample() failure was CRC, not DRDY
+  float   lastLogV_ = NAN;        // last voltage printStatus() reported
+  uint32_t lastPollMs_ = 0;       // poll() rate-limit clock
+};
+
+extern AdcSenseClass AdcSense;   // the one shared instance
