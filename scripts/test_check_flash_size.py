@@ -116,6 +116,7 @@ code, out, _, _ = run_upload("16MB", ESPTOOL_16MB)
 check("a 16 MB chip under a 16 MB build goes ahead", code == 0 and "ok" in out)
 code, out, _, _ = run_upload("16MB", ESPTOOL_BUSY)
 check("an unreadable chip only warns; the upload goes ahead", code == 0 and "could not read" in out)
+check("  and it shows what esptool said instead of only a guess", "Could not open COM12" in out)
 code, out, calls, _ = run_upload("16MB", ESPTOOL_4MB, port="")
 check("no port: not checked, esptool not run", code == 0 and not calls)
 
