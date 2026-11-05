@@ -35,11 +35,13 @@ import urllib.request
 from pathlib import Path
 
 BIN = Path(".pio/build/batterybuddy_wifi16/firmware.bin")
-# app0/app1 are 0x180000 in partitions_ota.csv (0.45.0) and 0x300000 on a board
-# still on partitions_wifi16.csv, so the smaller one is what an image must fit.
-# An image over it cannot be flashed, and finding out on the device wastes a
-# whole BLE transfer.
-APP_PARTITION_BYTES = 0x180000
+# app0/app1 are 0x300000 in partitions_wifi16.csv. With WiFi (stage B, 0.45.2)
+# the image needs that slot. A board on partitions_ota.csv (0.45.0 by USB, or a
+# 4 MB DevKit) runs a build with no GATT.WIFI, so its app asks plain `stable`
+# and is never offered this channel; Ota.cpp's beginAllowed refuses an image
+# bigger than the running slot all the same. An image over 0x300000 cannot be
+# flashed, and finding out on the device wastes a whole BLE transfer.
+APP_PARTITION_BYTES = 0x300000
 STEM = "batterybuddy-wifi16"
 
 # !! ONE BUILD SINCE 0.42.0, AND IT PUBLISHES ONLY TO THE CHANNELS THE APP ASKS

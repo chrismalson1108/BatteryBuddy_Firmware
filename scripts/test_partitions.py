@@ -1,4 +1,4 @@
-"""The partition tables, and the platformio.ini env that uses one (0.45.1, stage A).
+"""The partition tables, and the platformio.ini env that uses one (0.45.2, stage B).
 
 Run from the repository root (scripts/run_host_tests.sh does):
     python3 scripts/test_partitions.py
@@ -106,12 +106,12 @@ def main():
           "post:scripts/check_flash_size.py" in ini)
     mm = re.search(r"board_upload\.maximum_size\s*=\s*(\d+)", env)
     check("the env's size check is the wifi16 table's app slot", mm is not None and int(mm.group(1)) == w16["app0"]["size"])
-    check("the env builds with BB_WIFI=0", "build_flags = -Wall -Wextra -DBB_WIFI=0" in env)
+    check("the env builds with BB_WIFI=1 (stage B)", "build_flags = -Wall -Wextra -DBB_WIFI=1" in env)
 
     # ---- the publisher ----
     pub = (ROOT / "scripts/release_publish.py").read_text(encoding="utf-8")
-    check("release_publish.py's slot is partitions_ota.csv's app slot, the smaller of the two",
-          f'APP_PARTITION_BYTES = {hex(four["app0"]["size"])}' in pub)
+    check("release_publish.py's slot is partitions_wifi16.csv's app slot (a WiFi image needs it)",
+          f'APP_PARTITION_BYTES = {hex(w16["app0"]["size"])}' in pub)
     check("release_publish.py reads this env's bin", '.pio/build/batterybuddy_wifi16/firmware.bin' in pub)
     for wf in ("firmware-test.yml", "firmware-release.yml"):
         y = (ROOT / ".github/workflows" / wf).read_text(encoding="utf-8")

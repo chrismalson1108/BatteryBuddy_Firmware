@@ -66,8 +66,8 @@ jobs:
       - name: Install PlatformIO
         run: pip install platformio==6.2.0
 
-      # The one env: the 16 MB table with BB_WIFI=0 (stage A, 0.45.1). The radio
-      # half is not compiled, so a change that breaks only it passes here.
+      # The one env: the 16 MB table with BB_WIFI=1 (stage B, 0.45.2). A change
+      # that breaks only the radio half - which no host suite can compile - fails here.
       - name: Build
         run: pio run -e batterybuddy_wifi16
 
