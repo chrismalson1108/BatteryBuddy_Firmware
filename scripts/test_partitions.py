@@ -61,7 +61,7 @@ def main():
     m = re.search(r"kPartitionBlocks\s*=\s*(0x[0-9A-Fa-f]+)u?\s*/\s*kBlockBytes", flash_layout)
     check("FlashLayout.h sizes its rings against a literal partition size", m is not None)
 
-    # ---- the 4 MB table: the one the env builds since 0.45.0 ----
+    # ---- the 4 MB table: 0.45.0's, and every board USB-flashed with it ----
     check("4 MB: nvs at 0x9000, 0x5000", (four["nvs"]["off"], four["nvs"]["size"]) == (0x9000, 0x5000))
     check("4 MB: otadata at 0xe000, 0x2000", (four["otadata"]["off"], four["otadata"]["size"]) == (0xE000, 0x2000))
     check("4 MB: two OTA slots, ota_0 and ota_1",
@@ -77,7 +77,7 @@ def main():
           four["coredump"]["off"] == 0x3F0000 and four["coredump"]["size"] == 0x10000)
     contiguous_and_bounded(four, 4 * 1024 * 1024, "4 MB")
 
-    # ---- the wifi16 table: unused by the env, still on every board flashed with 0.35-0.44 ----
+    # ---- the wifi16 table: the env's again from 0.45.1 (stage A), and on every board flashed with 0.35-0.44 ----
     for n in ("nvs", "otadata"):
         check(f"wifi16: {n} identical to the 4 MB table", w16[n] == four[n])
     check("wifi16: two OTA slots, ota_0 and ota_1",

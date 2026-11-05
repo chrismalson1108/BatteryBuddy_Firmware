@@ -249,7 +249,7 @@ bool begin(uint32_t totalBytes, uint32_t crc32) {
   if (!nvs_open) { fail("no rollback counter - update over USB"); return false; }
 
   const esp_partition_t *target = esp_ota_get_next_update_partition(nullptr);
-  if (!target) { fail("no OTA partition - flash partitions_ota.csv over USB"); return false; }
+  if (!target) { fail("no OTA partition - flash the partition table over USB"); return false; }
   if (!beginAllowed(totalBytes, target->size, crc32)) {
     // Refused BEFORE Update.begin() and before a byte is transferred, so the
     // phone learns in one round trip rather than after a multi-minute upload.

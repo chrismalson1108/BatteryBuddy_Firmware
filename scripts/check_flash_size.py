@@ -85,8 +85,8 @@ def verdict(required_mb, detected_mb):
     if required_mb is None:
         return "unknown", "flash size check: board_upload.flash_size is not set; not checked."
     if detected_mb is None:
-        return "unknown", ("flash size check: could not read the chip (is a serial monitor holding the port?). "
-                           "Not checked; the upload will try anyway.")
+        return "unknown", ("flash size check: could not read the chip, so it is NOT checked; the upload will try "
+                           "anyway. A serial monitor holding the port is the usual cause.")
     if detected_mb < required_mb:
         return "refuse", (
             "\n*** REFUSED: this board's flash chip reads %d MB, and this build is for %d MB.\n"
@@ -110,14 +110,18 @@ def _check(source, target, env):
     esptool = os.path.join(env.PioPlatform().get_package_dir("tool-esptoolpy") or "", "esptool.py")
     mcu = env.BoardConfig().get("build.mcu", "esp32")
     cmd = [env.subst("$PYTHONEXE"), esptool, "--chip", mcu, "--port", port, "flash_id"]
-    print("flash size check: reading the chip on %s ..." % port)
+    print("flash size check: reading the chip on %s (if it sits at Connecting..., hold BOOT and tap EN) ..." % port)
     try:
         out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              universal_newlines=True, timeout=90).stdout
     except Exception as exc:  # the port vanished, esptool missing, a timeout
         out = ""
         print("flash size check: esptool did not run (%s)." % exc)
-    status, message = verdict(required, parse_detected_mb(out))
+    detected = parse_detected_mb(out)
+    status, message = verdict(required, detected)
+    if detected is None and out.strip():
+        # A failed read only warns, so show what esptool actually said rather than a guess.
+        print("flash size check: esptool said:\n    " + "\n    ".join(out.strip().splitlines()[-4:]))
     who = chip_line(out)
     if who:
         print("flash size check: the board on %s is %s." % (port, who))
