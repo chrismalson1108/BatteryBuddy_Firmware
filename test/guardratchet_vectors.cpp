@@ -153,8 +153,11 @@ int main() {
   }
 
   // kSohRejectCflags: a MASK, so the ratchet is "every pinned bit still set". More bits refuse more cranks
-  // (tighter); a cleared bit lets a clipped, uncertain, failed or holed crank into the health figure.
-  const uint16_t required = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 6);   // clipped | rest-uncertain | no-start | samples-lost
+  // (tighter); a cleared bit lets a clipped, uncertain or failed crank into the health figure.
+  // ⚠️ LOOSENED ON CHRIS'S DECISION, 2026-11-04, 0.44.0: samples-lost (1 << 6) is no longer pinned. He asked whether the
+  // lost samples matter to R and said to omit the flag if they do not. Every real crank since capture rev 2 carries it,
+  // so the gate refused them all and SOH and RIN_JUMP never ran; the evidence is at the constant.
+  const uint16_t required = (1u << 0) | (1u << 3) | (1u << 4);   // clipped | rest-uncertain | no-start
   const bool allSet = (est::kSohRejectCflags & required) == required;
   if (!allSet) fails++;
   std::printf("%-34s pinned 0x%04x now 0x%04x  every pinned bit set: %s\n", "est.kSohRejectCflags", required,

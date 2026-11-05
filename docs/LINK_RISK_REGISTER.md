@@ -542,6 +542,12 @@ Full write-up: docs/FIELD_2026-10-02_0.30.md. In short:
 
 - **FD1 - FIXED in 0.30.0, confirmed in the field.** Cranks #19 (0.30.0) and #20 (0.30.1) on Lukesmobile
   both saved with their waveforms uploaded, and the restart counter did not move after either.
+- **FD2, 2026-11-04: cause found in the stored traces, fix in 0.44.0, unproven until a board runs it.** The holes start at
+  the two prints `samplerTask` used to make: the near miss, at the first conversion 0.3 V below rest (usually about 20 ms
+  before the trigger, on the pre-crank sag), and the trigger. Across 104 full-rate traces the step leaving each is 3-6x its
+  neighbours, and on the 7 where the 0.3 V crossing lands on the dip's own fall the next point is up to 4 V lower. Both
+  prints moved to loopTask. **F6 stays open for the rest:** 733a #106 lost a further 28 ms mid-crank, a different cause.
+  Check: lost class on the first 0.44.0 cranks, and `crank csv` for the count.
 - **FD2 - STILL OPEN, and now the top item.** Both 0.30.x cranks are flags 70 = WAVEFORM_STORED |
   TEMP_VALID | SAMPLES_LOST, so they are still rejected for state of health (kSohRejectCflags). The lost
   count (CrankRecord::lost_samples) is not on the BLE wire, so read it from the serial console

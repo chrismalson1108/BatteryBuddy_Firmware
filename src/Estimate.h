@@ -215,12 +215,12 @@ inline float normaliseR0(float rMeasured, float tempC) {
  * "SOH = 0 % when R0 is twice R_new" endpoint, and the same arithmetic as the
  * comparison-only sohFromR0 below. Above 100 % is clamped: a battery reading
  * below its R_new is "as new", not healthier than new. kSohReplaceBelow is
- * still the D3 RATIO threshold (0.65 ratio = 46 % on this scale) - the app's
- * bands must be restated before either side quotes a percentage threshold.
+ * still the D3 RATIO threshold (0.65 ratio = 46 % on this scale). The app has
+ * restated its bands at the same resistance: replace 46.2 %, watch 75 %.
  *
  * CCA_DERATE = 0.42 is a rule of thumb (+/-30 %) and is presented as such in
- * the app. test/soh_vectors.cpp pins the golden rows; the app's
- * __tests__/fixtures/sohVectors.json still holds the D3 ratio rows.
+ * the app. test/soh_vectors.cpp pins the golden rows, and the app's
+ * __tests__/fixtures/sohVectors.json holds the same linear rows.
  * ------------------------------------------------------------------ */
 constexpr float kCcaDerate      = 0.42f;
 constexpr float kSohReplaceBelow = 0.65f;   // and watch below 0.80
@@ -276,12 +276,31 @@ enum class SohGate : uint8_t {
 
 /**
  * The crank flags that disqualify a crank from SOH, as CrankRecord.h numbers
- * them: CurrentClipped (1<<0) | RestUncertain (1<<3) | NoStart (1<<4) |
- * SamplesLost (1<<6). Copied, not included - this header must stay free of
- * Sampler.h and CrankRecord.h so it runs on a host - and main.cpp
- * static_asserts the copy against the originals (B07).
+ * them: CurrentClipped (1<<0) | RestUncertain (1<<3) | NoStart (1<<4). Copied,
+ * not included - this header must stay free of Sampler.h and CrankRecord.h so
+ * it runs on a host - and main.cpp static_asserts the copy against the
+ * originals (B07).
+ *
+ * ⚠️ SAMPLES_LOST (1<<6) IS NOT A REFUSAL ANY MORE (0.44.0). It was, and it
+ * stopped this whole path: evaluateCrankForSoh returns at this gate, before the
+ * Rin baseline, R_new and SOH, and 99 of 99 cranks in the fleet since capture
+ * rev 2 carry the flag (FD2, 2026-10-02). So the linear SOH of 0.40.0
+ * and the RIN_JUMP alert of 0.31.0 have never run on a real crank, and 338
+ * RawState rows and the alerts table show none. The app dropped this same gate
+ * in JS build 45 on Chris's decision; the firmware never followed.
+ * Evidence, 104 full-rate started cranks with a stored trace (92 flagged): the
+ * stored minimum equals the record's v_min on all 104, and on 87 of the 92 flagged
+ * the whole fall into the trough is there, sample by sample. On the other 5 the
+ * near-miss print landed on the fall and took the trough with it; those read r_int
+ * 2-4 % low against their neighbours, about the normal scatter, and an EMA at 5 %
+ * new cannot be moved far by one crank. Limit: every crank from #14 on carries the
+ * flag, so no clean crank from the same firmware exists to compare against; the
+ * step from the unflagged #1-#13 coincides with the 0.29 capture change (app
+ * OPEN_WORK R7). The two prints are gone from the conversion path (Sampler.cpp,
+ * DeferredLog), which is the fix for the loss itself; the flag stays on the record,
+ * and lost class on the first 0.44.0 cranks is what proves it.
  */
-constexpr uint16_t kSohRejectCflags = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 6);
+constexpr uint16_t kSohRejectCflags = (1u << 0) | (1u << 3) | (1u << 4);
 
 constexpr float kSohMinRestV   = 11.0f;
 constexpr float kSohMinSocPct  = 70.0f;

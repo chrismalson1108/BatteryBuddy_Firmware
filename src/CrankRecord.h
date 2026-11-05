@@ -254,15 +254,17 @@ constexpr uint16_t kCflagPreSignFix     = 1 << 5;
 // ⚠️ THE CRANK LOST CONVERSIONS WHILE IT WAS BEING RECORDED (lost_samples > 0).
 // Its waveform has a hole the trace does not show, and its v_min, i_at_vmin and
 // therefore r_int may be from either side of it rather than from the dip. On
-// the wire as CFlag.SAMPLES_LOST; the app refuses a record carrying it as a
-// health measurement. Bit 6 is the first free one - bit 5 is kCflagPreSignFix.
+// the wire as CFlag.SAMPLES_LOST. Neither the app (JS build 45) nor est::sohGate
+// (0.44.0) refuses a crank for it: every crank since capture rev 2 carries it, so
+// refusing it stopped health altogether (FD2). Bit 6 is the first free one - bit 5
+// is kCflagPreSignFix.
 constexpr uint16_t kCflagSamplesLost    = 1 << 6;
 
 /* ---- the 0.34.0 stamps: crank flags bits 7-15 (plan 4.1, B4.7 SOH-4 / TEM-8) ------------------------- *
  * Spare bits of the u16 the record and the wire already carry (CrankRecord bytes 38-39), so no offset
  * moves, the flash layout is unchanged and a record written before 0.34.0 reads zeros there. The app reads
  * them only when CAPTURE_REV is non-zero (codec.ts captureRevFromFlags): a zero revision means "not
- * stamped", never "rested under 8 h, nothing lost". kSohRejectCflags (Estimate.h, bits 0/3/4/6) is not
+ * stamped", never "rested under 8 h, nothing lost". kSohRejectCflags (Estimate.h, bits 0/3/4) is not
  * touched by any of them.
  * ------------------------------------------------------------------------------------------------------ */
 // Bit 7: 8 h or more since the engine last ran, on a synced clock (crank::rest8h below).

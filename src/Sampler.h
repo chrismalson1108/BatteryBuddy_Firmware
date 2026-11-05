@@ -138,6 +138,8 @@ class SamplerClass {
   // and then read "the newest" off flash - the count moves before the record
   // is written, so that read returns the PREVIOUS crank.
   bool takeFinishedCrank(CrankMeta *out);
+  // What the sampler noted but may not print from its own task. loopTask only.
+  void printDeferredLog();
   // Forgets the RAM ring of summaries. ⚠️ ONLY REQUESTS IT: the sampler task
   // performs the clear at the top of its next pass when no crank is
   // recording, because it is the task that writes the ring. Returns at once,

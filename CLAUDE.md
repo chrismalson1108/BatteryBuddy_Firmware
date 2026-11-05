@@ -104,6 +104,7 @@ PROVISIONAL heap gate is 72 KB free / 20 KB largest block, unmeasured on hardwar
 | 0.41.0 (+3,408 B over 0.40.0; static RAM 113,592 B, +664) | 2,012,697 B | 64.0 % |
 | 0.42.0 (the 4 MB env and table removed; comments and one OTA error string; +0 B over 0.41.0; static RAM 113,592 B, unchanged) | 2,012,697 B | 64.0 % |
 | 0.43.0 (ADC OSR 512: 128 us, 7812.5 SPS; CLOCK written explicitly to 0x030A and read back; capture rev 4->5; OTA gate a confirm RATE over uptime; RateWatch; +16 B over 0.42.0; static RAM 113,608 B, +16; bench checks NOT performed, on Chris's instruction - see Current version) | 2,012,713 B | 64.0 % |
+| 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 
 The name keeps "wifi16" on purpose. **Releases go to `stable-wifi16` / `beta-wifi16`,
 not plain `stable`:** the app's `firmwareChannelFor` sends a board with GATT.WIFI there
@@ -296,7 +297,15 @@ partitions_wifi16.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.43.0** (2026-11-03, on 0.42.0, NOT FLASHED, NEVER MEASURED ON A BOARD. ⚠️ THE BENCH
+Current version: **0.44.0** (2026-11-04, on 0.43.0, NOT FLASHED, NEVER MEASURED ON A BOARD. Two changes, both from FD2. (1) `samplerTask`
+no longer prints: the near-miss and trigger lines are noted under g_mux and printed by loopTask (`printDeferredLog`). Every
+crank since 0.29 lost conversions at exactly those two prints, so this should stop the loss; lost class on the first 0.44.0
+cranks is what proves it (`crank csv` for the count). (2) SAMPLES_LOST no longer refuses a crank at `est::sohGate`, a ratchet
+loosening on Chris's decision, 2026-11-04: every real crank since capture rev 2 carries the flag, so the gate refused them
+all and the linear SOH (0.40.0), the learned R_new and RIN_JUMP (0.31.0) had never run on a real crank. Evidence at the
+constant in `src/Estimate.h`. Capture rev stays 5: no board has recorded a rev 5 crank.)
+
+0.43.0 (2026-11-03, on 0.42.0, NOT FLASHED, NEVER MEASURED ON A BOARD. ⚠️ THE BENCH
 CHECKS WERE NOT PERFORMED BEFORE THIS MERGE, ON CHRIS'S EXPLICIT INSTRUCTION TO SHIP WITHOUT THEM: CLOCK
 readback, sampler counters at ~7812 SPS, a CS/DRDY scope trace, a phone sync with no resets, an OTA confirm
 from a real board, a real crank. The rate's CPU budget is reasoning from the code, not measurement. The ADC runs at OSR

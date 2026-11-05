@@ -147,7 +147,7 @@ int main() {
   eq("stampFlags(0x0046, rest8h, 4, 3) == 0x24C6", stampFlags(0x0046, true, 4, 3), 0x24C6);
   eq("...and this firmware's revision moves only the rev nibble: 0x25C6", stampFlags(0x0046, true, kCaptureRev, 3), 0x25C6);
   eq("bits 0-6 kept, 7-15 replaced: stampFlags(0xFFFF, false, 4, 0) == 0x047F", stampFlags(0xFFFF, false, 4, 0), 0x047F);
-  eq("stampFlags never touches kSohRejectCflags' bits (0x0059)", stampFlags(0x0000, true, 15, 65535) & 0x0059, 0);
+  eq("stampFlags never touches bits 0, 3, 4 or 6 (0x0059)", stampFlags(0x0000, true, 15, 65535) & 0x0059, 0);
   eq("an unstamped record (0.33) has bits 7-15 zero: 0x0046 & 0xFF80", 0x0046 & 0xFF80, 0);
 
   std::printf("\n--- REST_8H: 8 h since the engine last ran, on a synced clock ---\n");
