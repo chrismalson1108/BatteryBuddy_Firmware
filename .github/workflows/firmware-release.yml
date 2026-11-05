@@ -68,6 +68,7 @@ on:
       - 'scripts/**'
       - 'platformio.ini'
       - 'partitions_wifi16.csv'
+      - 'partitions_ota.csv'
       - '.github/workflows/firmware-release.yml'
       - '.github/workflows/firmware-test.yml'
   workflow_dispatch:

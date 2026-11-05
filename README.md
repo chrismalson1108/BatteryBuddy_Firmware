@@ -22,7 +22,8 @@ procedure. `crank list` does not print `lost_samples`; use `crank csv` or
 
 ```
 platformio.ini        one env (batterybuddy_wifi16); extra_scripts run the pre-build guards
-partitions_wifi16.csv 16 MB, dual OTA: two 3 MiB app slots + 896 KB LittleFS + NVS
+partitions_ota.csv    the table in use (0.45.0): two 1.5 MiB app slots + 896 KB LittleFS + NVS, 4 MB
+partitions_wifi16.csv 16 MB, two 3 MiB slots; unused while WiFi is off
 lib/
   Ble/                the GATT server and the byte-exact wire codec (the contract)
   Fault/              one shared "is anything wrong" flag (drives the red LED)
@@ -60,7 +61,7 @@ The flash / monitor port is auto-detected - just have one ESP plugged in. With
 multiple serial devices attached, pass `--upload-port COMx` / `-p COMx` or set
 `upload_port` / `monitor_port` in `platformio.ini`.
 
-The first flash after any change to `partitions_wifi16.csv` must be over USB: a
+The first flash after any change of partition table must be over USB: a
 partition table cannot arrive through the OTA mechanism it defines. A
 USB-flashed image is also **not** covered by the three-boot OTA rollback (see
 `docs/STORAGE_POLICY.md`).

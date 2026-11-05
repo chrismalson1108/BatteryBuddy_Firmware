@@ -62,12 +62,6 @@ class AdcSenseClass {
                  uint8_t cs_pin, uint8_t drdy_pin, uint8_t clkin_pin);
 
   bool isOnline() const { return online_; }
-  // The part answered but will not hold kAdcClockReg. Offline, and NOT the OTA
-  // confirm's "no ADC on this board": it must not confirm an image (OtaPolicy.h).
-  bool clockRefused() const { return clockRefused_; }
-  // Read CLOCK on the sampler path, reinit if it is not ours (RateWatch,
-  // CrankRecord.h). True when it re-initialised.
-  bool recheckClock();
   uint8_t drdyPin() const { return drdy_; }   // Sampler attaches its interrupt here
 
   // ---- measurements -------------------------------------------------------
@@ -218,8 +212,6 @@ class AdcSenseClass {
   uint8_t cs_ = 0, drdy_ = 0, clkin_ = 0;
   uint8_t miso_ = 0, mosi_ = 0, sclk_ = 0;   // kept for the diagnostics above
   bool    online_   = false;
-  bool    clockRefused_ = false;
-  bool    writeClock();           // kAdcClockReg, up to 3 tries; false and clockRefused_ if none read back
   bool    awake_    = true;
   // Consecutive good frames whose data words were both exactly zero. See the
   // watchdog in poll(); a real conversion carries LSB noise, so a run of exact

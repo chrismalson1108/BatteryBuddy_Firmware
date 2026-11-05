@@ -74,25 +74,25 @@ W16 = ".pio/build/batterybuddy_wifi16/firmware.bin"
 OLD_4MB = ".pio/build/batterybuddy/firmware.bin"
 
 # ---- the two channels --------------------------------------------------------------
-code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {W16: 2_000_000})
+code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {W16: 1_400_000})
 check("stable-wifi16 publishes (exit 0)", code == 0)
 check("the object is stable-wifi16/batterybuddy-wifi16-0.35.0-<sha>.bin",
       any("/storage/v1/object/firmware/stable-wifi16/batterybuddy-wifi16-0.35.0-" in u for u, _ in reqs))
 rows = [json.loads(b) for u, b in reqs if "/rest/v1/firmware_releases" in u]
-check("the row is channel stable-wifi16, size 2,000,000",
-      len(rows) == 1 and rows[0]["channel"] == "stable-wifi16" and rows[0]["size_bytes"] == 2_000_000)
-code, out, reqs = publish({"CHANNEL": "beta-wifi16"}, {W16: 2_000_000})
+check("the row is channel stable-wifi16, size 1,400,000",
+      len(rows) == 1 and rows[0]["channel"] == "stable-wifi16" and rows[0]["size_bytes"] == 1_400_000)
+code, out, reqs = publish({"CHANNEL": "beta-wifi16"}, {W16: 1_400_000})
 check("beta-wifi16 publishes", code == 0)
 
 # ---- the slot -----------------------------------------------------------------------
-code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {W16: 0x300000})
-check("an image exactly 3 MiB is accepted", code == 0)
-code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {W16: 0x300000 + 1})
-check("one byte over 3 MiB is refused before any upload", code != 0 and not reqs)
+code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {W16: 0x180000})
+check("an image exactly 1.5 MiB (partitions_ota.csv's slot) is accepted", code == 0)
+code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {W16: 0x180000 + 1})
+check("one byte over 1.5 MiB is refused before any upload", code != 0 and not reqs)
 
 # ---- the crossings that would offer this image to the wrong board ------------------
 for ch in ("stable", "beta", "stable-wifi8", ""):
-    code, out, reqs = publish({"CHANNEL": ch}, {W16: 2_000_000})
+    code, out, reqs = publish({"CHANNEL": ch}, {W16: 1_400_000})
     check(f"channel {ch!r} is REFUSED, nothing uploaded", code != 0 and not reqs and "refusing channel" in out)
 code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {OLD_4MB: 1_400_000})
 check("with only a stale 4 MB bin on disk it is refused (never publishes the wrong bin)", code != 0 and not reqs)

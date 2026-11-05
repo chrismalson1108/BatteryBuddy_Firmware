@@ -19,7 +19,7 @@ void packLink(uint8_t *) {}
 void packScan(uint8_t *) {}
 bool takeLinkChanged() { return false; }
 void console(const char *) {
-  LOG("wifi: built without BB_WIFI - it has no WiFi. Build batterybuddy_wifi16.");
+  LOG("wifi: this build has no WiFi (BB_WIFI=0 since 0.45.0).");
 }
 void bootFields() {}
 const char *summaryText(bool *ok) { if (ok) *ok = true; return ""; }
