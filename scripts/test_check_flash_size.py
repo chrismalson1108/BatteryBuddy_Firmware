@@ -43,6 +43,9 @@ class Env:
                 return "/pkg/tool-esptoolpy"
         return P()
 
+    def VerboseAction(self, fn, _text):
+        return fn
+
     def AddPreAction(self, target, fn):
         self.actions.append((target, fn))
 
@@ -98,9 +101,15 @@ check("verdict: 16 MB chip, 4 MB build -> ok (ESP-IDF uses the header's size)", 
 check("verdict: unreadable chip -> unknown, never refuse", g["verdict"](16, None)[0] == "unknown")
 check("registers exactly one pre-upload action", [t for t, _ in load(Env()).get("env").actions] == ["upload"])
 
+check("board id: base MAC cf:ac -> the app's 1c8f5733cfae (BT MAC = base + 2)", g["board_id"](ESPTOOL_4MB) == "1c8f5733cfae")
+check("board id: the last byte wraps, no carry (ff -> 01)", g["board_id"]("MAC: 00:11:22:33:44:ff") == "001122334401")
+check("board id: no MAC line -> None", g["board_id"](ESPTOOL_BUSY) is None)
+check("chip line names the board and the flash ID", g["chip_line"](ESPTOOL_4MB) == "Device ID 1c8f5733cfae (as the app shows it), flash ID 4016")
+
 # ---- the action, end to end with esptool faked ----
 code, out, calls, _ = run_upload("16MB", ESPTOOL_4MB)
 check("a 4 MB chip under a 16 MB build stops the upload (exit 1)", code == 1 and "REFUSED" in out)
+check("  and the refusal names the board the way the app does", "Device ID 1c8f5733cfae" in out)
 check("  and it asked the chip read-only, with flash_id on the upload port",
       calls and calls[0][-1] == "flash_id" and "--port" in calls[0] and calls[0][calls[0].index("--port") + 1] == "COM12")
 code, out, _, _ = run_upload("16MB", ESPTOOL_16MB)
