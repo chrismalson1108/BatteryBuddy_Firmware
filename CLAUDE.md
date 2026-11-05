@@ -51,7 +51,7 @@ notices.
 ```bash
 scripts/run_host_tests.sh   # every test/*_vectors.cpp, the scripts/test_*.py, a gnu++11
                             # compile of each pure header, and the storage harness
-pio run                     # the real ESP32 build (16 MB, env batterybuddy_wifi16, the only env)
+pio run                     # the real ESP32 build (4 MB layout, no WiFi, env batterybuddy_wifi16, the only env)
 ```
 
 The storage harness (`test/littlefs/`, step 5, needs `gcc` as well as `g++`)
@@ -78,18 +78,19 @@ no serial, and no ESP32.
 
 ## Flash budget
 
-One target since 0.42.0: a 16 MB ESP32-WROOM-32E-N16 (IC2 on the V2.8 PCB), env
-`batterybuddy_wifi16`, `partitions_wifi16.csv`: two 3 MiB app slots (3,145,728 B),
-896 KB spiffs (the waveform filesystem), nvs/otadata/coredump, and about 9 MB
-unallocated above 0x700000. Chris retired the 4 MB build on 2026-11-03 ("all of the
-devices moving forward will be 16 MB flash"), and with it the 1.5 MB slot and its
-90 % "C24" ceiling. Their history is in git before 0.42.0.
+Since 0.45.0 (Chris, 2026-11-05): one target, env `batterybuddy_wifi16`, `partitions_ota.csv`:
+two 1.5 MiB app slots (1,572,864 B), 896 KB spiffs at 0x310000 (the waveform filesystem),
+nvs/otadata, core dump at 0x3F0000, under a **4 MB header**, with WiFi compiled out
+(`BB_WIFI=0`). The 16 MB header of 0.35-0.44 crash-loops a 4 MB module before `setup()`
+(`spi_flash: Detected size(4096k) smaller than the size in the binary image header(16384k).
+Probe failed.`, then `assert failed: do_core_init`), so no LED and no Bluetooth. ESP-IDF
+refuses only a chip SMALLER than the header, so a 4 MB header boots on a 4 MB and a 16 MB
+module alike. 0.42.0-0.44.0 were 16 MB only, on `partitions_wifi16.csv`.
 
-There is no invented ceiling: the hard limit is the slot, enforced by
-`board_upload.maximum_size` at link and by `scripts/release_publish.py` before upload.
-**Flash no longer decides features. Static RAM is the tighter budget** - the uplink's
-PROVISIONAL heap gate is 72 KB free / 20 KB largest block, unmeasured on hardware
-(docs/PLAN_WIFI_UPLINK.md). Record both in the table for every version.
+The hard limit is the slot, enforced by `board_upload.maximum_size` at link and by
+`scripts/release_publish.py` before upload. **At 90 % of 1.5 MiB, flash decides features
+again**: WiFi does not fit beside the rest (0.44.0 with it was 2,012,929 B). Record image and
+static RAM in the table for every version.
 
 | build | image | % of slot |
 |---|---|---|
@@ -105,19 +106,30 @@ PROVISIONAL heap gate is 72 KB free / 20 KB largest block, unmeasured on hardwar
 | 0.42.0 (the 4 MB env and table removed; comments and one OTA error string; +0 B over 0.41.0; static RAM 113,592 B, unchanged) | 2,012,697 B | 64.0 % |
 | 0.43.0 (ADC OSR 512: 128 us, 7812.5 SPS; CLOCK written explicitly to 0x030A and read back; capture rev 4->5; OTA gate a confirm RATE over uptime; RateWatch; +16 B over 0.42.0; static RAM 113,608 B, +16; bench checks NOT performed, on Chris's instruction - see Current version) | 2,012,713 B | 64.0 % |
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
+| 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 
-The name keeps "wifi16" on purpose. **Releases go to `stable-wifi16` / `beta-wifi16`,
-not plain `stable`:** the app's `firmwareChannelFor` sends a board with GATT.WIFI there
-and a board without it to `stable`, so a release on `stable` would never reach this
-build and would be offered to any board still on old 4 MB firmware, whose slot cannot
-hold it. Plain `stable` is frozen at 0.41.0. `BB_WIFI` stays as the switch around the
-radio code; only `=1` is built. `docs/PLAN_WIFI_UPLINK.md` is the uplink's plan,
-contract and bench test. 0.19.0 reports `ESP.getFlashChipSize()` so the app can say
-which module a board carries.
+The name keeps "wifi16" on purpose. **Releases go to `stable-wifi16` / `beta-wifi16`**
+(firmware-release.yml, `CHANNELS` in release_publish.py). ⚠️ **FROM 0.45.0 THAT REACHES
+ONLY BOARDS STILL RUNNING A WIFI BUILD.** The app's `firmwareChannelFor` sends a board with
+GATT.WIFI to `stable-wifi16` and a board without it to plain `stable`, and 0.45.0 has no
+GATT.WIFI: a board running it asks `stable`, which is frozen at 0.41.0, and is told it is up
+to date. Before the next release, publish to `stable` as well (this image fits a 1.5 MiB slot)
+or change the app's rule; otherwise it ships to nobody, silently. `BB_WIFI` stays as the
+switch around the radio code, and `partitions_wifi16.csv` stays for when it returns.
+`docs/PLAN_WIFI_UPLINK.md` is the uplink's plan, contract and bench test.
+`ESP.getFlashChipSize()` (DeviceInfo.flashMb) reads the chip's JEDEC ID in this core
+(Esp.cpp, arduino-esp32 2.0.17), so a 16 MB module on 0.45.0 still reports 16, and the
+app's WiFi screens then offer a 16 MB board "the wifi16 build" that no env builds now.
 
-**A board on the old table needs one USB flash.** The partition table cannot arrive by
-OTA, and `spiffs` moves from 0x310000 to 0x610000, so its LittleFS starts empty: pull
-its cranks and logs first. NVS (calibration) stays at 0x9000 unless the flash is erased.
+**A board takes its table only by USB, and moving tables empties its crank store.** OTA
+cannot change the table. A board on `partitions_wifi16.csv` that takes 0.45.0 by OTA keeps
+its 3 MiB slots and its LittleFS at 0x610000 (found by label). USB-flashing it moves
+`spiffs` to 0x310000, where LittleFS is formatted empty, and **syncing first is not
+enough**: the crank counter then restarts at #1, the app inserts by (device, seq) with
+INSERT OR IGNORE, and every new crank up to the old highest seq is dropped as a duplicate.
+Prefer OTA. If it must be USB: sync, then `crank clear` (it writes the seq floor to NVS,
+Store.cpp clearCranks), then flash. NVS (calibration, the floor) stays at 0x9000 unless
+the flash is erased.
 
 ## What is measured, and the honesty rule that follows
 
@@ -288,7 +300,10 @@ partitions_wifi16.csv   platformio.ini
 - **Bump `kCaptureRev` (src/CrankRecord.h) on ANY change to what a crank record
   measures**: the trigger, the buckets, how v_rest / v_min / i_at_vmin are
   chosen, the r_int arithmetic, or the crank temperature source (plan section
-  4.3: 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33, 4 for 0.34-0.42, 5 from 0.43.0). Every
+  4.3: 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33, 4 for 0.34-0.42 and again from 0.45.0,
+  5 for 0.43-0.44, OSR 512, never recorded on a board. 0.45.0 is the 0.42.0 capture plus
+  0.44.0's no-print fix, which removes lost conversions that read r_int 2-4 % low on a
+  few earlier cranks; it stays 4 so the app pools it, a call for Chris). Every
   record carries it in flags bits 8-11, and the app splits resistance trends at
   each revision; a change shipped under the old number pools two different
   measurements as one. test/guardratchet_vectors.cpp pins it any-change, so the
@@ -297,7 +312,16 @@ partitions_wifi16.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.44.0** (2026-11-04, on 0.43.0, NOT FLASHED, NEVER MEASURED ON A BOARD. Two changes, both from FD2. (1) `samplerTask`
+Current version: **0.45.0** (2026-11-05, on 0.44.0, on Chris's instruction after a module on
+Luke's laptop crash-looped under 0.44.0 and its clock-only test build. Three changes. (1) PR #45
+is reverted: the ADC is back at its reset default, OSR 1024, 3906.25 SPS, 256 us; no CLOCK
+write, no `RateWatch`, `kBucketSampInit` 1, capture revision 4, and the OTA confirm gate back
+to > 3000 SPS. 0.44.0's FD2 print fix and SAMPLES_LOST change stay. (2) `BB_WIFI=0`: no
+uplink, no CHR_WIFI, no WiFi opcodes. (3) The 4 MB table and header (flash budget, above).
+NOT FLASHED. No board has reported running anything from 0.40.0 to 0.44.0, so their changes
+are as unproven on hardware as this one.)
+
+0.44.0 (2026-11-04, on 0.43.0, NOT FLASHED, NEVER MEASURED ON A BOARD. Two changes, both from FD2. (1) `samplerTask`
 no longer prints: the near-miss and trigger lines are noted under g_mux and printed by loopTask (`printDeferredLog`). Every
 crank since 0.29 lost conversions at exactly those two prints, so this should stop the loss; lost class on the first 0.44.0
 cranks is what proves it (`crank csv` for the count). (2) SAMPLES_LOST no longer refuses a crank at `est::sohGate`, a ratchet

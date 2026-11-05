@@ -304,7 +304,7 @@ void printReport() {
     LOG.field("app ELF sha256", sha, "- match `esptool.py image_info --version 2 firmware.bin`");
   }
   LOG.field("to decode", "needs the EXACT firmware.elf of the crashed build (release runs keep it):");
-  LOG.field("", "esptool.py --chip esp32 read_flash 0x3F0000 0x10000 coredump.bin");
+  LOG.field("", "esptool.py --chip esp32 read_flash 0x3F0000 0x10000 coredump.bin (0x6F0000 on the 16 MB table)");
   LOG.field("", "esp-coredump --chip esp32 info_corefile --core coredump.bin --core-format raw firmware.elf");
   LOG.field("", "then `crash erase` clears it.");
 }

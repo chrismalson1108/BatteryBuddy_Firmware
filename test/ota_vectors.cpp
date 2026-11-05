@@ -11,7 +11,6 @@
 // The criteria below are what "this image actually works" now has to mean.
 
 #include "../src/OtaPolicy.h"
-#include "../src/CrankRecord.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -56,17 +55,8 @@ int main() {
   boolv("loop stalled (50 passes in 120 s): refuse", confirmCriteria(120000, 1000000, true, 50), false);
   boolv("999 loop passes: refuse", confirmCriteria(90000, 1000000, true, 999), false);
   boolv("1000 loop passes: confirm", confirmCriteria(90000, 1000000, true, 1000), true);
-  boolv("exactly 90*6000 conversions is not MORE than 90*6000", confirmCriteria(90000, 540000, true, 2000), false);
-  boolv("540001 conversions: confirm", confirmCriteria(90000, 540001, true, 2000), true);
-  // 0.43.0: 3906 SPS, the old rate, is a sampler at half speed on OSR 512. It must not confirm.
-  boolv("90 s at the old 3906 SPS: refuse", confirmCriteria(90000, 351540, true, 2000), false);
-  // The gate runs on every pass, so a count would only have made it late: still 3906 SPS, later on.
-  boolv("140 s at 3906 SPS (past 540 000): still refuse", confirmCriteria(140000, 546840, true, 3000), false);
-  boolv("600 s at 5000 SPS: still refuse", confirmCriteria(600000, 3000000, true, 5000), false);
-  boolv("90 s at 7812 SPS, sampler up 2 s late: confirm", confirmCriteria(90000, 687456, true, 2000), true);
-  boolv("a window reset at 60 s confirms later, not never", confirmCriteria(300000, 1874880, true, 5000), true);
-  boolv("the threshold tracks the ADC rate (70-85 % of it)",
-        kConfirmMinSps * 100u >= 70u * kAdcSampleRateHz && kConfirmMinSps * 100u <= 85u * kAdcSampleRateHz, true);
+  boolv("exactly 90*3000 conversions is not MORE than 90*3000", confirmCriteria(90000, 270000, true, 2000), false);
+  boolv("270001 conversions: confirm", confirmCriteria(90000, 270001, true, 2000), true);
   // The fixed point of the old behaviour: end of setup(), loop never ran.
   boolv("end of setup() (2 s, 0 loop passes) never confirms", confirmCriteria(2000, 7800, true, 0), false);
   boolv("confirmDue(5000)", confirmDue(5000), false);

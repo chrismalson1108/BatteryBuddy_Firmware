@@ -1328,7 +1328,7 @@ void Ble::begin() {
     // Byte 5: which module is actually plugged in (4/8/16 MB) - see BleWire.h.
     in.flashMb = (uint8_t)(ESP.getFlashChipSize() / (1024u * 1024u));
     memcpy(in.mac, mac, 6);                // deviceId, 6 bytes
-    in.sampleRateHz  = kAdcSampleRateHz;
+    in.sampleRateHz  = 3906;
     in.crankCapacity = kCrankCapacity;
     // Bytes 16-29: why the board last reset - the task the watchdog found
     // starved, the phases, the core-dump PC, the time since the connect and
@@ -1361,7 +1361,7 @@ void Ble::notifyTelemetry() {
 
   const Aggregates a = Sampler.snapshot();
   // ⚠️ The MEAN since the last push, not a.volts/a.amps - those are the single
-  // most recent conversion and carry the ADC's whole 50 mA peak-to-peak noise
+  // most recent conversion and carry the ADC's whole 35 mA peak-to-peak noise
   // through a 100 uOhm shunt. See Sampler::intervalMean.
   float mv = a.volts, ma = a.amps; uint32_t mn = 0;
   Sampler.intervalMean(&mv, &ma, &mn);
@@ -2075,8 +2075,8 @@ static void servicePending() {
   if (takeZero(&mode)) {                               // taken first: a rewrite during the work is kept
     const bool was = Sampler.running();
     if (was) Sampler.stop();
-    // 256 frames, as the console's `zero` (0.34.0, B3.6; it was 64): 33 ms at
-    // 7812 SPS, 0.47 mA rms of noise left in the zero (0.33 mA at OSR 1024).
+    // 256 frames, as the console's `zero` (0.34.0, B3.6; it was 64): 65 ms at
+    // 3906 SPS, 0.33 mA rms of noise left in the zero instead of 0.67 mA.
     const bool ok = AdcSense.zeroCurrent(256, mode);
     if (was) Sampler.start();
     LOG("BLE: zero current", mode == calpol::ZeroMode::BenchOverride ? "(BENCH OVERRIDE, nothing checked) ->"

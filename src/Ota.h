@@ -124,7 +124,7 @@ void markHealthy();
 /**
  * Call on EVERY pass of loop(), after the watchdog is fed. Confirms the image
  * (markHealthy(), once) the first time ota::confirmCriteria() holds: 90 s of
- * uptime, at least 1000 loop passes, and the sampler averaging over 6000 SPS
+ * uptime, at least 1000 loop passes, and the sampler past 270 000 conversions
  * since boot unless there is no ADC. Cheap when there is nothing to do.
  *
  * ⚠️ NEVER WHILE AN UPDATE IS IN FLIGHT OR ARMED (OtaPolicy.h
@@ -136,7 +136,7 @@ void markHealthy();
  * `samplesSinceBoot` is Sampler.snapshot().samples. ⚠️ That counter is reset
  * by resetWindow() (Sampler::begin and the console's window reset), so an
  * operator reset during the first minute only delays confirmation by the
- * time the average takes to climb back over 6000 SPS; it cannot confirm early.
+ * ~70 s it takes to pass 270 000 again; it cannot confirm early.
  */
 void pollHealth(uint32_t uptimeMs, uint32_t loopPasses, uint32_t samplesSinceBoot, bool adcOnline);
 

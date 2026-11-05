@@ -35,9 +35,11 @@ import urllib.request
 from pathlib import Path
 
 BIN = Path(".pio/build/batterybuddy_wifi16/firmware.bin")
-# app0/app1 are 0x300000 in partitions_wifi16.csv. An image over that cannot be
-# flashed, and finding out on the device wastes a whole BLE transfer.
-APP_PARTITION_BYTES = 0x300000
+# app0/app1 are 0x180000 in partitions_ota.csv (0.45.0) and 0x300000 on a board
+# still on partitions_wifi16.csv, so the smaller one is what an image must fit.
+# An image over it cannot be flashed, and finding out on the device wastes a
+# whole BLE transfer.
+APP_PARTITION_BYTES = 0x180000
 STEM = "batterybuddy-wifi16"
 
 # !! ONE BUILD SINCE 0.42.0, AND IT PUBLISHES ONLY TO THE CHANNELS THE APP ASKS
@@ -45,6 +47,9 @@ STEM = "batterybuddy-wifi16"
 # stable-wifi16 / beta-wifi16 and a board without it to plain stable, so a row on
 # plain stable would never reach this build and would be offered to any board
 # still on the retired 4 MB image, whose 1.5 MiB slot cannot hold it.
+# !! FROM 0.45.0 (BB_WIFI=0) A BOARD RUNNING THIS BUILD HAS NO CHR_WIFI, so its
+# app asks plain `stable` and will not see the next release published here.
+# Decide that before the next release (CLAUDE.md, flash budget).
 CHANNELS = ("stable-wifi16", "beta-wifi16")
 
 

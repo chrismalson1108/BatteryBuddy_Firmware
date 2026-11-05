@@ -266,7 +266,7 @@ int main() {
     c.duration_ms = 1402; c.r_int = 0.00873f; c.cca_est = 611;
     c.temp_c = 24.5f; c.sample_count = 5471;
     c.lost_samples = 3;
-    c.flags = stampFlags(kCflagWaveformStored | kCflagTempValid | kCflagSamplesLost, true, 4, c.lost_samples);   // the app's golden: rev 4, whatever the board stamps now
+    c.flags = stampFlags(kCflagWaveformStored | kCflagTempValid | kCflagSamplesLost, true, kCaptureRev, c.lost_samples);
     c.bucket_us = 512; c.pre_points = 488;
     c.t_vmin_ms = -187; c.t_ipeak_ms = -203; c.t_recover_ms = 811; c.t_catch_ms = 905;
     eq("stamped flags == 0x24C6 (REST_8H | rev 4 | lost class 2 | 0x46)", c.flags, 0x24C6);
