@@ -1,4 +1,4 @@
-"""The partition tables, and the platformio.ini env that uses one (0.45.0).
+"""The partition tables, and the platformio.ini env that uses one (0.45.1, stage A).
 
 Run from the repository root (scripts/run_host_tests.sh does):
     python3 scripts/test_partitions.py
@@ -99,10 +99,13 @@ def main():
     env = env_block(ini, "batterybuddy_wifi16")
     check("exactly one env, batterybuddy_wifi16", re.findall(r"^\[env:([^\]]+)\]", ini, re.M) == ["batterybuddy_wifi16"])
     check("default env is batterybuddy_wifi16", re.search(r"^default_envs\s*=\s*batterybuddy_wifi16\s*$", ini, re.M) is not None)
-    check("the env uses partitions_ota.csv", "board_build.partitions = partitions_ota.csv" in env)
-    check("the env tells the uploader 4MB, which no module is smaller than", "board_upload.flash_size = 4MB" in env)
+    # Stage A (0.45.1): the 16 MB table again, with the upload guard that refuses a smaller chip.
+    check("the env uses partitions_wifi16.csv", "board_build.partitions = partitions_wifi16.csv" in env)
+    check("the env tells the uploader 16MB", "board_upload.flash_size = 16MB" in env)
+    check("the env runs check_flash_size.py before an upload (a 16 MB header crash-loops a 4 MB chip)",
+          "post:scripts/check_flash_size.py" in ini)
     mm = re.search(r"board_upload\.maximum_size\s*=\s*(\d+)", env)
-    check("the env's size check is the 4 MB table's app slot", mm is not None and int(mm.group(1)) == four["app0"]["size"])
+    check("the env's size check is the wifi16 table's app slot", mm is not None and int(mm.group(1)) == w16["app0"]["size"])
     check("the env builds with BB_WIFI=0", "build_flags = -Wall -Wextra -DBB_WIFI=0" in env)
 
     # ---- the publisher ----
