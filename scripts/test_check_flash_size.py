@@ -35,7 +35,8 @@ class Env:
         pass
 
     def subst(self, s):
-        return {"$UPLOAD_PORT": self.port, "$PYTHONEXE": sys.executable}.get(s, s)
+        return {"$UPLOAD_PORT": self.port, "$PYTHONEXE": sys.executable,
+                "$PROJECT_DIR": str(pathlib.Path(".").resolve())}.get(s, s)
 
     def PioPlatform(self):
         class P:
@@ -106,6 +107,9 @@ check("board id: the last byte wraps, no carry (ff -> 01)", g["board_id"]("MAC: 
 check("board id: no MAC line -> None", g["board_id"](ESPTOOL_BUSY) is None)
 check("chip line names the board and the flash ID", g["chip_line"](ESPTOOL_4MB) == "Device ID 1c8f5733cfae (as the app shows it), flash ID 4016")
 
+check("version: parsed from Version.h's three constants",
+      g["parse_version"]("constexpr uint8_t kMajor = 0;\nconstexpr uint8_t kMinor = 45;\nconstexpr uint8_t kPatch = 3;") == "0.45.3")
+check("version: a missing constant -> None", g["parse_version"]("kMajor = 0; kMinor = 45;") is None)
 # ---- the action, end to end with esptool faked ----
 code, out, calls, _ = run_upload("16MB", ESPTOOL_4MB)
 check("a 4 MB chip under a 16 MB build stops the upload (exit 1)", code == 1 and "REFUSED" in out)
@@ -114,6 +118,8 @@ check("  and it asked the chip read-only, with flash_id on the upload port",
       calls and calls[0][-1] == "flash_id" and "--port" in calls[0] and calls[0][calls[0].index("--port") + 1] == "COM12")
 code, out, _, _ = run_upload("16MB", ESPTOOL_16MB)
 check("a 16 MB chip under a 16 MB build goes ahead", code == 0 and "ok" in out)
+check("the upload names the firmware version it is about to write (this tree's src/Version.h)",
+      "upload: firmware %s (src/Version.h)" % g["parse_version"](pathlib.Path("src/Version.h").read_text(encoding="utf-8")) in out)
 code, out, _, _ = run_upload("16MB", ESPTOOL_BUSY)
 check("an unreadable chip only warns; the upload goes ahead", code == 0 and "could not read" in out)
 check("  and it shows what esptool said instead of only a guess", "Could not open COM12" in out)
