@@ -600,9 +600,14 @@ int main() {
           before(setupB, "esp_task_wdt_init(10, true);", "\n  Sampler.begin();")
           && before(setupB, "enableLoopWDT();", "\n  Sampler.begin();")
           && count(setupB, "esp_task_wdt_init(") == 1);
-    boolv("0.45.3: loop's estimator pass services the rate watch on loopTask",
-          has(functionBody(mainCpp, "static void serviceRateWatch() {"), "Sampler.stop();")
-          && has(functionBody(mainCpp, "static void serviceRateWatch() {"), "AdcSense.recheckClock()"));
+    {
+      const std::string rw = functionBody(mainCpp, "static void serviceRateWatch() {");
+      boolv("0.45.3: loop's estimator pass services the rate watch on loopTask: stop, read CLOCK, restart",
+            before(rw, "Sampler.stop();", "AdcSense.recheckClock()")
+            && before(rw, "AdcSense.recheckClock()", "if (was) Sampler.start();"));
+      boolv("  never during a crank, and the flag is kept until the crank ends",
+            before(rw, "if (Sampler.snapshot().cranking) return;", "Sampler.takeRateSuspect()"));
+    }
     boolv("0.31.2: Sampler.begin() runs whether or not the ADC is online (it seeds crankCount first)",
           before(setupB, "if (AdcSense.isOnline()) {", "\n  Sampler.begin();")
           && !has(setupB, "\n    Sampler.begin();"));

@@ -793,6 +793,10 @@ void setup() {
 // per 10 s, so a sampler that is merely behind costs one read per 10 s.
 static uint32_t g_rate_check_ms = 0;
 static void serviceRateWatch() {
+  // Never during a crank: stopping the sampler is a ~5 ms hole (its park
+  // delay), and it could land on the trough. The flag waits for the crank to
+  // end, because it is only taken after this check.
+  if (Sampler.snapshot().cranking) return;
   if (!Sampler.takeRateSuspect()) return;
   const uint32_t now = millis();
   if (g_rate_check_ms != 0 && now - g_rate_check_ms < 10000) return;
