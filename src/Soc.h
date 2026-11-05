@@ -89,13 +89,13 @@ inline int tempBand(float tempC) {
  *
  * ⚠️ THE MEAN, NOT ONE CONVERSION (audit item 18, 2026-10-09). The loop runs
  * at most every 50 ms and used to integrate snapshot().amps - the single most
- * recent 256 us conversion - times the whole 50 ms. The ADC converts 3906
- * times a second, so 194 of every 195 readings were thrown away and the
+ * recent 256 us conversion - times the whole 50 ms. The ADC converted 3906
+ * times a second then, so 194 of every 195 readings were thrown away and the
  * counter integrated a 0.5 % sample of the current. Unbiased for steady
  * current, but anything that moves faster than the loop - injector and
  * ignition pulses, PWM fans, alternator ripple, a module waking - was aliased
  * rather than averaged, and the park mean inherited every single sample's
- * ~35 mA peak-to-peak noise.
+ * ~50 mA peak-to-peak noise.
  *
  * Mean x wall-clock dt, rather than the amp-seconds alone, so a sampler gap
  * longer than its 100 ms cut-off is filled at the interval's mean instead of

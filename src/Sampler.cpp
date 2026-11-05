@@ -16,6 +16,7 @@
 #include "CurrentGuard.h"   // which conversions the SOC counter may integrate (0.34.0, B4.7)
 #include "Soc.h"            // soc::clockAllowanceS / clockAllowanceReadS
 #include "CrashReport.h"   // the sampler's feed stamp and phase crumbs for the watchdog ISR
+#include "SamplerBudget.h"  // the bound that keeps core 1 for loopTask (0.45.3, stage C)
 #include "TempSense.h"
 #include "Store.h"
 
@@ -60,12 +61,12 @@ volatile uint32_t g_samples = 0, g_dropped = 0;
 // record and no second full-rate buffer behind it: each bucket keeps the
 // LOWEST voltage it saw and the current from that same conversion. A mean
 // would average the trough away, and the trough is the entire point of the
-// record. At kBucketSampInit a bucket is ONE conversion, so for the first
-// 2.097 s (8192 x 256 us) nothing is decimated at all.
+// record. At kBucketSampInit a bucket is TWO conversions (see CrankRecord.h for
+// why), so the first 2.097 s (8192 x 256 us) is held at that width.
 // ⚠️ THE WIDTH IS NOT A CONSTANT. It starts at kBucketSampInit and DOUBLES each
 // time the 8192 points fill (compressWave), so the stored resolution is the
 // finest the event's own length allows instead of one width chosen for the
-// longest crank anybody might ever take: a 4 s crank ends at 2 conversions
+// longest crank anybody might ever take: a 4 s crank ends at 4 conversions
 // (512 us) per point.
 // Mean current over the quiet pre-trigger window, set at trigger and read by
 // finishCrank's load gate. NAN when there was not enough history to judge.
@@ -138,7 +139,7 @@ volatile float g_v_rest = NAN;
 // the fast one the wrong way: no gap. Two floats and no thresholds that depend
 // on the make of car.
 volatile float g_v_fast = NAN;
-constexpr float kFastAlpha = 0.0032f;   // ~80 ms at 3906 SPS
+constexpr float kFastAlpha = (float)kAdcPeriodUs * 1e-6f / 0.08f;   // ~80 ms, per conversion
 
 // Deepest (rest - v) seen, triggered or not, plus the voltage at that moment.
 // ⚠️ A crank that does not fire the trigger used to leave NO TRACE AT ALL: the
@@ -200,6 +201,20 @@ uint32_t g_lost_this_crank = 0;
 // closeBucket, emptied beside it when a crank finishes. See PreLossRing in
 // CrankRecord.h for why the count cannot start at the trigger. 1.96 KB.
 PreLossRing g_pre_loss;
+RateWatch   g_rate_watch;
+// ⚠️ SET HERE, READ ON loopTask (0.45.3). 0.43.0-0.44.0 read CLOCK - and on a
+// mismatch re-initialised the ADC, with prints - from this task, inside the
+// conversion path. Now this task only notes a run of late conversions; loop()
+// stops the sampler, reads CLOCK and restarts it (main.cpp serviceRateWatch).
+volatile bool g_rate_suspect = false;
+// The bound (SamplerBudget.h): when this task last really blocked, and what its
+// passes cost. g_pass has its own lock, g_pass_mux, so the measurement never
+// takes g_mux - the conversion path's lock - outside the arithmetic it guards.
+portMUX_TYPE g_pass_mux = portMUX_INITIALIZER_UNLOCKED;
+uint32_t g_last_block_us = 0;
+uint32_t g_pass_start_us = 0;
+bool     g_pass_blocked = true;
+sbudget::PassStats g_pass;
 // ⚠️ THE CONVERSION PATH NEVER PRINTS (0.44.0, FD2). Every crank since 0.29 lost conversions at exactly two places,
 // and they are the two lines that used to print from this task: the near miss, at the first conversion 0.3 V below
 // rest, and the trigger. In 104 stored traces the step leaving each of those conversions is 3-6x its neighbours, and
@@ -499,6 +514,14 @@ static void samplerTask(void *) {
     esp_task_wdt_reset();
     crash::samplerFed();   // the same feed, in RTC memory, for the watchdog ISR's verdict (CrashReport.h)
     crash::samplerPhase(crash::SP_Top);
+    // The pass that just ended, from its wake to here (SamplerBudget.h).
+    if (g_pass_start_us) {
+      const uint32_t us = micros() - g_pass_start_us;
+      portENTER_CRITICAL(&g_pass_mux);
+      g_pass.add(us, g_pass_blocked);
+      portEXIT_CRITICAL(&g_pass_mux);
+      g_pass_start_us = 0;
+    }
     // Honoured here, before the parked check, so a stopped sampler still
     // clears - and never mid-crank, so a record cannot be half in the ring.
     if (g_clear_request && !g_in_crank) {
@@ -513,16 +536,32 @@ static void samplerTask(void *) {
       g_parked = true;
       crash::samplerPhase(crash::SP_Parked);
       vTaskDelay(pdMS_TO_TICKS(5));
+      g_last_block_us = micros();
       continue;
     }
     g_parked = false;
+
+    // ⚠️ THE BOUND (SamplerBudget.h). Never more than kMaxBusyUs on core 1 without
+    // blocking: past it, give loopTask the core. The conversions missed meanwhile
+    // are counted from the gap like any other loss.
+    if (sbudget::overBudget(micros(), g_last_block_us)) {
+      portENTER_CRITICAL(&g_pass_mux);
+      ++g_pass.yields;
+      portEXIT_CRITICAL(&g_pass_mux);
+      vTaskDelay(sbudget::kYieldTicks);
+      g_last_block_us = micros();
+    }
 
     // Wait for DRDY. The timeout is generous - if the ADC stops converting we
     // want to notice, not spin.
     // The phase crumbs below are set at step boundaries - one store each, four
     // per conversion at most - never inside the arithmetic.
     crash::samplerPhase(crash::SP_WaitDrdy);
-    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)) == 0) continue;
+    const uint32_t wait_us = micros();
+    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)) == 0) { g_last_block_us = micros(); continue; }
+    g_pass_start_us = micros();
+    g_pass_blocked = sbudget::blocked(g_pass_start_us - wait_us);
+    if (g_pass_blocked) g_last_block_us = g_pass_start_us;
     if (!g_want_run) continue;
 
     crash::samplerPhase(crash::SP_Sample);
@@ -530,7 +569,7 @@ static void samplerTask(void *) {
     // returns false - restarts the guard's blanking: the conversions after a
     // reinit are the filter settling, not current (CurrentGuard.h). Only a
     // CRC failure's blanking counts toward CURRENT_REFUSED: the plan blanks
-    // after a start or a re-init, and each CRC blanking is a ~2.3 ms hole.
+    // after a start or a re-init, and each CRC blanking is a ~1.2 ms hole.
     if (!AdcSense.sampleNoWait()) { ++g_dropped; g_guard.restartBlanking(AdcSense.lastFailWasCrc()); continue; }
     crash::samplerPhase(crash::SP_Accumulate);
     if (g_blank_request) { g_blank_request = false; g_guard.restartBlanking(false); }
@@ -578,6 +617,11 @@ static void samplerTask(void *) {
     // trigger conversion's included - and the record will open with the
     // pre-trigger history, where every real crank's trough has been. Counting
     // only inside the crank missed a stall over the trough entirely.
+    // A part back at OSR 1024 reads as no losses at all: see RateWatch. A reinit
+    // is the filter settling, blanked as sampleNoWait's own reinit is.
+    // Noted only: the CLOCK read happens on loopTask (g_rate_suspect, above).
+    if (g_rate_watch.note(dt_us)) g_rate_suspect = true;
+
     if (g_in_crank)
       g_lost_this_crank = addLost(g_lost_this_crank, lostConversions(dt_us));
     else
@@ -589,7 +633,10 @@ static void samplerTask(void *) {
     if (isnan(g_v_fast)) g_v_fast = v;
     else g_v_fast += (v - g_v_fast) * kFastAlpha;
     if (isnan(g_v_rest)) { g_v_rest = v; g_rest_quiet_since_ms = millis(); }
-    else if (!g_in_crank) g_v_rest += (v - g_v_rest) * 0.000085f;
+    // ~3 s, stepped once per 256 us point (kBucketSampInit is 2): a per-conversion
+    // alpha of half this would double the float dead band to ~11 mV at 12 V, and
+    // this is the fallback v_rest. The bucket width only moves during a crank.
+    else if (!g_in_crank && g_bucket_fill == 0) g_v_rest += (v - g_v_rest) * 0.000085f;
 
     // ---- bucket accumulation, whether or not a crank is running -------------
     // ⚠️ THIS USED TO LIVE INSIDE THE in-crank BRANCH, which is why the record
@@ -597,7 +644,7 @@ static void samplerTask(void *) {
     // construction. Running it always costs one comparison per sample and keeps
     // kPreBuckets of history ready for the next crank.
     if (isnan(g_bucket_vmin) || v < g_bucket_vmin) { g_bucket_vmin = v; g_bucket_i = a; }
-    // Counted, not timed - see kBucketSampInit. A conversion is 256 us, so this
+    // Counted, not timed - see kBucketSampInit. A conversion is 128 us, so this
     // closes on an exact boundary instead of the first sample past one.
     if (++g_bucket_fill >= g_bucket_samp) {
       g_bucket_fill = 0;
@@ -714,7 +761,7 @@ static void samplerTask(void *) {
         }
       }
     } else {
-      // Each extreme stamps the time it was set. Taken here, at 3906 SPS, not
+      // Each extreme stamps the time it was set. Taken here, at 7812 SPS, not
       // read back off the stored waveform buckets - see CrankMeta.
       const uint32_t since_ms = (now_us - g_crank_start_us) / 1000u;
       g_crank_len_ms = since_ms;
@@ -746,7 +793,7 @@ static void samplerTask(void *) {
           v > (g_v_rest - kRecoverBandV))
         g_live.t_recover_ms = (int32_t)since_ms;
 
-      // Saturate: a uint16_t wraps after 16.8 s at 3906 SPS, and a 20-second
+      // Saturate: a uint16_t wraps after 8.4 s at 7812 SPS, and a 20-second
       // no-start would report a few hundred samples - which reads as a trivial
       // event rather than the worst one the battery has had.
       if (g_live.sample_count < 65535) ++g_live.sample_count;
@@ -872,7 +919,7 @@ bool SamplerClass::begin() {
 
   resetWindow();
   start();
-  LOG.field("sampler", "running at ~3906 SPS on core 1, DRDY interrupt on GPIO",
+  LOG.field("sampler", "running at ~7812 SPS on core 1, DRDY interrupt on GPIO",
             AdcSense.drdyPin());
   return true;
 }
@@ -990,6 +1037,12 @@ uint16_t SamplerClass::crankCount() const { return (uint16_t)g_seq; }
 uint32_t SamplerClass::lastSeq() const { return g_seq; }
 uint8_t  SamplerClass::cranksStored() const { return g_crank_used; }
 
+bool SamplerClass::takeRateSuspect() {
+  const bool s = g_rate_suspect;
+  g_rate_suspect = false;
+  return s;
+}
+
 void SamplerClass::printDeferredLog() {
   DeferredLog d;
   portENTER_CRITICAL(&g_mux);
@@ -1093,6 +1146,16 @@ void SamplerClass::printStatus() const {
   LOG("  charge  ", (float)(a.net_as / 3600.0), "Ah since anchored  (rest V",
       g_v_rest, ")");
   LOG("  cranks", g_seq, "recorded,", g_crank_used, "held of", kCrankCapacity);
+  {
+    // Since the last `sampler`: what a pass costs against the conversion period.
+    sbudget::PassStats p;
+    portENTER_CRITICAL(&g_pass_mux);
+    p = g_pass;
+    g_pass = sbudget::PassStats();
+    portEXIT_CRITICAL(&g_pass_mux);
+    LOG("  pass    mean", p.meanUs(), "us, max", p.maxUs, "us (period", kAdcPeriodUs, "us) over", p.passes,
+        "passes;", p.unblocked, "never blocked;", p.yields, "yields to loopTask");
+  }
   LOG("  rest", g_v_rest, "V   fast", g_v_fast, "V   gap",
       (isnan(g_v_rest) || isnan(g_v_fast)) ? 0.0f : (g_v_rest - g_v_fast), "V");
   LOG("  fires when the gap exceeds", dip_v_, "V and voltage is under",
@@ -1183,7 +1246,7 @@ void printCrankPhases(const CrankMeta *c) {
     LOG("  timing    not recorded - this record predates the summary fields");
   }
 
-  snprintf(b, sizeof(b), "  total     %lu ms recorded, %u raw samples at 3906 SPS",
+  snprintf(b, sizeof(b), "  total     %lu ms recorded, %u raw samples",
            (unsigned long)c->duration_ms, c->sample_count);
   LOG(b);
 

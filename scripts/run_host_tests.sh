@@ -87,7 +87,7 @@ echo "== [4/6] pure headers compile as gnu++11 (the board's standard)"
 n11=0
 for h in src/Estimate.h src/OcvWindows.h src/RestWindow.h src/VoltScale.h \
          src/CrankSlots.h src/Soc.h src/CarState.h src/Live.h \
-         src/CrankRecord.h src/CrankGate.h src/CrankAnalysis.h \
+         src/CrankRecord.h src/CrankGate.h src/CrankAnalysis.h src/SamplerBudget.h \
          src/StorePolicy.h src/ClockMath.h src/OtaPolicy.h src/Crc32.h \
          src/LogSample.h src/LogCodec.h src/CrankLayouts.h src/CrashReport.h src/SocStore.h src/ZeroGuard.h \
          src/FlashLayout.h src/RinTrend.h src/I2cRegs.h src/TempStuck.h src/OcvAnchor.h \
