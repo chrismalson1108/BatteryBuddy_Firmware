@@ -74,6 +74,17 @@ def chip_line(text):
     return ", ".join(parts)
 
 
+def parse_version(text):
+    """'0.45.3' from src/Version.h's kMajor/kMinor/kPatch, or None."""
+    parts = []
+    for k in ("kMajor", "kMinor", "kPatch"):
+        m = re.search(r"\b%s\s*=\s*(\d+)" % k, text or "")
+        if not m:
+            return None
+        parts.append(m.group(1))
+    return ".".join(parts)
+
+
 def parse_size_mb(value):
     """'16MB' -> 16. None for anything else."""
     m = _SIZE.match(str(value or ""))
@@ -98,6 +109,14 @@ def verdict(required_mb, detected_mb):
 
 
 def _check(source, target, env):
+    # Say what is about to be written, before anything else: the board reports
+    # the same number on its boot banner and to the app (DeviceInfo).
+    try:
+        with open(os.path.join(env.subst("$PROJECT_DIR"), "src", "Version.h"), encoding="utf-8") as f:
+            ver = parse_version(f.read())
+    except OSError:
+        ver = None
+    print("upload: firmware %s (src/Version.h)" % (ver or "UNKNOWN - src/Version.h unreadable"))
     if os.environ.get("BB_SKIP_FLASH_CHECK") == "1":
         print("flash size check: skipped (BB_SKIP_FLASH_CHECK=1).")
         return
