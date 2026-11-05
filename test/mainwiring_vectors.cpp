@@ -166,6 +166,19 @@ int main() {
   boolv("static_assert pins kSohRejectCflags against CrankRecord.h",
         has(mainCpp, "static_assert(est::kSohRejectCflags == (kCflagCurrentClipped | kCflagRestUncertain | kCflagNoStart)"));
 
+  std::puts("\n-- FD2: the conversion path never prints; loopTask prints what it noted --");
+  {
+    const std::string samplerCpp = readAll("src/Sampler.cpp");
+    const std::string task = functionBody(samplerCpp, "void samplerTask(");
+    boolv("samplerTask has a body to read", !task.empty());
+    boolv("no CRANK MISSED print on the conversion path", !has(task, "CRANK MISSED"));
+    boolv("no CRANK: triggered print on the conversion path", !has(task, "CRANK: triggered"));
+    boolv("the sampler notes the near miss", has(task, "g_deferred.miss = true"));
+    boolv("the sampler notes the trigger", has(task, "g_deferred.trig = true"));
+    boolv("printDeferredLog prints both", has(samplerCpp, "CRANK MISSED") && has(samplerCpp, "CRANK: triggered"));
+    boolv("loopTask calls printDeferredLog", has(mainCpp, "Sampler.printDeferredLog();"));
+  }
+
   std::puts("\n-- FW-04: the flash hold is decided every pass, before Store.poll() --");
   boolv("Store.setFlashHold(store::flashHold(...)) called",     has(mainCpp, "Store.setFlashHold(store::flashHold("));
   boolv("g_left_key_ms tracked; never-left passes UINT32_MAX",  has(mainCpp, "g_left_key_ms") && has(mainCpp, "UINT32_MAX"));

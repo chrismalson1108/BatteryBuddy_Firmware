@@ -1345,6 +1345,9 @@ static void pollEstimators() {
   if (!haveReading) return;
 
   // ⚠️ SOH ONLY FROM A CRANK THAT PASSES THE GATE, AND ONLY FROM THE MAILBOX.
+  // The sampler's two crank lines, printed here so a print can never cost a conversion (Sampler.cpp, DeferredLog).
+  Sampler.printDeferredLog();
+
   // Sampler.takeFinishedCrank() hands over each finished, crank-gated record
   // exactly once, AFTER finishCrank has written it - the crankCount() diff it
   // replaces fired before the write and read the previous crank (W2-091).

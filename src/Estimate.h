@@ -284,19 +284,21 @@ enum class SohGate : uint8_t {
  * ⚠️ SAMPLES_LOST (1<<6) IS NOT A REFUSAL ANY MORE (0.44.0). It was, and it
  * stopped this whole path: evaluateCrankForSoh returns at this gate, before the
  * Rin baseline, R_new and SOH, and 99 of 99 cranks in the fleet since capture
- * rev 2 carry the flag (FD2, open since 2026-10-02). So the linear SOH of 0.40.0
+ * rev 2 carry the flag (FD2, 2026-10-02). So the linear SOH of 0.40.0
  * and the RIN_JUMP alert of 0.31.0 have never run on a real crank, and 338
  * RawState rows and the alerts table show none. The app dropped this same gate
  * in JS build 45 on Chris's decision; the firmware never followed.
- * Evidence, and its limit, 733a's 106 cranks: every crank from #14 on carries
- * the flag, so no clean crank from the same firmware exists to compare against.
- * Among the flagged, the size of the loss does not visibly move R: unstamped
- * median 5.29 mOhm (n = 87), lost class 5 (16-31 conversions, n = 4) 5.33, class 8
- * (128-255, n = 1) 5.40. The step from the unflagged #1-#13 (5.00) coincides with
- * the 0.29 capture change and cannot be separated from it (app OPEN_WORK R7). An
- * EMA at 5 % new cannot be moved far by one crank. The flag stays on the record,
- * and FD2 is still open: this stops throwing the measurement away, it does not
- * explain why conversions are lost.
+ * Evidence, 104 full-rate started cranks with a stored trace (92 flagged): the
+ * stored minimum equals the record's v_min on all 104, and on 87 of the 92 flagged
+ * the whole fall into the trough is there, sample by sample. On the other 5 the
+ * near-miss print landed on the fall and took the trough with it; those read r_int
+ * 2-4 % low against their neighbours, about the normal scatter, and an EMA at 5 %
+ * new cannot be moved far by one crank. Limit: every crank from #14 on carries the
+ * flag, so no clean crank from the same firmware exists to compare against; the
+ * step from the unflagged #1-#13 coincides with the 0.29 capture change (app
+ * OPEN_WORK R7). The two prints are gone from the conversion path (Sampler.cpp,
+ * DeferredLog), which is the fix for the loss itself; the flag stays on the record,
+ * and lost class on the first 0.44.0 cranks is what proves it.
  */
 constexpr uint16_t kSohRejectCflags = (1u << 0) | (1u << 3) | (1u << 4);
 

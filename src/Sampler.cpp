@@ -201,6 +201,20 @@ uint32_t g_lost_this_crank = 0;
 // CrankRecord.h for why the count cannot start at the trigger. 1.96 KB.
 PreLossRing g_pre_loss;
 RateWatch   g_rate_watch;
+// ⚠️ THE CONVERSION PATH NEVER PRINTS (0.44.0, FD2). Every crank since 0.29 lost conversions at exactly two places,
+// and they are the two lines that used to print from this task: the near miss, at the first conversion 0.3 V below
+// rest, and the trigger. In 104 stored traces the step leaving each of those conversions is 3-6x its neighbours, and
+// when the 0.3 V crossing lands on the dip's own fall the trace loses the fall outright (733a #94: 12.118 to 8.210 V
+// in one point), trough included, reading r_int 2-4 % low. A line is dozens of driver writes while DRDY keeps firing,
+// and the notification is cleared, not queued. So this task only notes what happened, under g_mux; loopTask prints
+// it (printDeferredLog).
+struct DeferredLog {
+  bool  miss = false, miss_low = false, miss_fell = false;
+  float miss_v = NAN, miss_rest = NAN, miss_fast = NAN;
+  bool  trig = false;
+  float trig_v = NAN, trig_rest = NAN;
+};
+DeferredLog g_deferred;
 // Set once the draw has been real, so the catch test cannot fire on the
 // current ringing either side of zero as the starter disengages.
 bool g_catch_armed = false;
@@ -685,7 +699,11 @@ static void samplerTask(void *) {
         g_lost_this_crank = g_pre_loss.seed(g_pre_points);
         g_catch_armed = false;
         g_crank_len_ms = 0;
-        LOG("CRANK: triggered at", v, "V (rest", g_live.v_rest, "V)");
+        portENTER_CRITICAL(&g_mux);
+        g_deferred.trig = true;
+        g_deferred.trig_v = v;
+        g_deferred.trig_rest = g_live.v_rest;
+        portEXIT_CRITICAL(&g_mux);
       } else if (!isnan(g_v_rest) && (g_v_rest - v) > 0.3f) {
         // A NEAR MISS, reported once every few seconds so a real crank that
         // failed to trip the detector says so with the numbers needed to fix
@@ -693,14 +711,14 @@ static void samplerTask(void *) {
         const uint32_t ms = millis();
         if (ms - g_last_miss_ms > 3000) {
           g_last_miss_ms = ms;
-          LOG("CRANK MISSED: dipped to", v, "V from a rest of", g_v_rest,
-              "V - a drop of", g_v_rest - v, "V");
-          LOG("  fast average", g_v_fast, "V vs rest", g_v_rest,
-              "V - needs a gap over", Sampler.dipVolts(), "V");
-          if (!low)  LOG("  the CEILING test failed: above", Sampler.triggerVolts(),
-                         "V, so this looks like a running engine, not a crank.");
-          if (!fell) LOG("  the FALL was too small or too slow. Try: crank dip",
-                         (float)((g_v_rest - g_v_fast) * 0.7f));
+          portENTER_CRITICAL(&g_mux);
+          g_deferred.miss = true;
+          g_deferred.miss_low = low;
+          g_deferred.miss_fell = fell;
+          g_deferred.miss_v = v;
+          g_deferred.miss_rest = g_v_rest;
+          g_deferred.miss_fast = g_v_fast;
+          portEXIT_CRITICAL(&g_mux);
         }
       }
     } else {
@@ -979,6 +997,26 @@ void SamplerClass::anchorCoulomb(double amp_seconds) {
 uint16_t SamplerClass::crankCount() const { return (uint16_t)g_seq; }
 uint32_t SamplerClass::lastSeq() const { return g_seq; }
 uint8_t  SamplerClass::cranksStored() const { return g_crank_used; }
+
+void SamplerClass::printDeferredLog() {
+  DeferredLog d;
+  portENTER_CRITICAL(&g_mux);
+  d = g_deferred;
+  g_deferred.miss = false;
+  g_deferred.trig = false;
+  portEXIT_CRITICAL(&g_mux);
+  if (d.miss) {
+    LOG("CRANK MISSED: dipped to", d.miss_v, "V from a rest of", d.miss_rest,
+        "V - a drop of", d.miss_rest - d.miss_v, "V");
+    LOG("  fast average", d.miss_fast, "V vs rest", d.miss_rest,
+        "V - needs a gap over", dipVolts(), "V");
+    if (!d.miss_low)  LOG("  the CEILING test failed: above", triggerVolts(),
+                          "V, so this looks like a running engine, not a crank.");
+    if (!d.miss_fell) LOG("  the FALL was too small or too slow. Try: crank dip",
+                          (float)((d.miss_rest - d.miss_fast) * 0.7f));
+  }
+  if (d.trig) LOG("CRANK: triggered at", d.trig_v, "V (rest", d.trig_rest, "V)");
+}
 
 bool SamplerClass::takeFinishedCrank(CrankMeta *out) {
   if (!out) return false;
