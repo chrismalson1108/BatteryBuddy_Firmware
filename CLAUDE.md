@@ -117,15 +117,19 @@ to date. Before the next release, publish to `stable` as well (this image fits a
 or change the app's rule; otherwise it ships to nobody, silently. `BB_WIFI` stays as the
 switch around the radio code, and `partitions_wifi16.csv` stays for when it returns.
 `docs/PLAN_WIFI_UPLINK.md` is the uplink's plan, contract and bench test.
-`ESP.getFlashChipSize()` (DeviceInfo.flashMb) reads the image HEADER, not the chip, so a
-board USB-flashed with 0.45.0 reports 4 MB whatever module it carries; `esptool.py
-flash_id` reads the chip.
+`ESP.getFlashChipSize()` (DeviceInfo.flashMb) reads the chip's JEDEC ID in this core
+(Esp.cpp, arduino-esp32 2.0.17), so a 16 MB module on 0.45.0 still reports 16, and the
+app's WiFi screens then offer a 16 MB board "the wifi16 build" that no env builds now.
 
 **A board takes its table only by USB, and moving tables empties its crank store.** OTA
 cannot change the table. A board on `partitions_wifi16.csv` that takes 0.45.0 by OTA keeps
 its 3 MiB slots and its LittleFS at 0x610000 (found by label). USB-flashing it moves
-`spiffs` to 0x310000, so LittleFS starts empty there: sync the phone first. NVS
-(calibration) stays at 0x9000 unless the flash is erased.
+`spiffs` to 0x310000, where LittleFS is formatted empty, and **syncing first is not
+enough**: the crank counter then restarts at #1, the app inserts by (device, seq) with
+INSERT OR IGNORE, and every new crank up to the old highest seq is dropped as a duplicate.
+Prefer OTA. If it must be USB: sync, then `crank clear` (it writes the seq floor to NVS,
+Store.cpp clearCranks), then flash. NVS (calibration, the floor) stays at 0x9000 unless
+the flash is erased.
 
 ## What is measured, and the honesty rule that follows
 
@@ -297,7 +301,9 @@ partitions_wifi16.csv   platformio.ini
   measures**: the trigger, the buckets, how v_rest / v_min / i_at_vmin are
   chosen, the r_int arithmetic, or the crank temperature source (plan section
   4.3: 1 before 0.29.0, 2 for 0.29-0.30, 3 for 0.31-0.33, 4 for 0.34-0.42 and again from 0.45.0,
-  which restores that capture exactly, 5 for 0.43-0.44, OSR 512, never recorded on a board). Every
+  5 for 0.43-0.44, OSR 512, never recorded on a board. 0.45.0 is the 0.42.0 capture plus
+  0.44.0's no-print fix, which removes lost conversions that read r_int 2-4 % low on a
+  few earlier cranks; it stays 4 so the app pools it, a call for Chris). Every
   record carries it in flags bits 8-11, and the app splits resistance trends at
   each revision; a change shipped under the old number pools two different
   measurements as one. test/guardratchet_vectors.cpp pins it any-change, so the

@@ -5,7 +5,7 @@
 
 #if !BB_WIFI
 // ===========================================================================
-//  BB_WIFI 0: no radio code at all. No env ships this since 0.42.0.
+//  BB_WIFI 0: no radio code at all. The shipping build since 0.45.0.
 // ===========================================================================
 namespace wifi {
 void begin() {}

@@ -4,8 +4,8 @@
 //   wifi::begin();            // setup(), after BLE.begin()
 //   wifi::poll(in);           // loop(), every pass, under crash::LP_Wifi
 //
-// ⚠️ THE ONE ENV PASSES BB_WIFI=1 (platformio.ini); NOTHING SHIPS WITH BB_WIFI 0
-// SINCE 0.42.0, WHEN THE 4 MB BUILD WAS RETIRED. WifiLink.cpp compiles its radio
+// ⚠️ THE ONE ENV PASSES BB_WIFI=0 SINCE 0.45.0 (platformio.ini): WiFi is off and
+// does not fit the 1.5 MiB slot. 0.35.0-0.44.0 shipped BB_WIFI=1. WifiLink.cpp compiles its radio
 // half only under BB_WIFI, Ble.cpp creates the two characteristics only under
 // BB_WIFI, and the stubs keep main.cpp, Console and BootLog free of #ifs.
 //
