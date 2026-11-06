@@ -42,6 +42,39 @@ bool parseNumber(const char *txt, double *out) {
 // Case-insensitive whole-word compare; the input is already NUL-terminated.
 bool is(const char *a, const char *b) { return strcasecmp(a, b) == 0; }
 
+// `crank floor [n]` (0.46.0). With no n it reads; with n it RAISES the NVS
+// crank-seq floor, never lowers it. For a board whose crank store was wiped -
+// a USB flash that moved LittleFS - and whose phone already holds #1..#k:
+// `crank floor k` makes the next start #k+1, which the phone keeps instead of
+// dropping as a duplicate. Destroys nothing, so the remote console runs it.
+// Refused while the flash is held: an NVS write is a flash write, and a crank
+// may be about to start (StorePolicy.h).
+void crankFloor(const char *txt) {
+  if (txt) {
+    uint32_t n = 0;
+    if (!store::parseSeqFloor(txt, &n)) {
+      LOG("usage: crank floor [n]   n = 1 ..", store::kMaxSeqFloor,
+          "- the highest crank number the phone already holds");
+      return;
+    }
+    const uint32_t was = Store.seqFloor();
+    if (n <= was) {
+      LOG("crank floor: already #", was, "- it only rises; nothing written");
+    } else if (Store.flashHeld() || Sampler.inCrank()) {
+      LOG("refused: a crank is plausible (flash held) - nothing written. Try again with the engine off.");
+      return;
+    } else if (!Store.raiseSeqFloor(n)) {
+      LOG("crank floor: NOT raised - the NVS write failed; still #", Store.seqFloor());
+      return;
+    } else {
+      LOG("crank floor: raised from #", was, "to #", n, "(NVS)");
+    }
+  }
+  const uint32_t floor = Store.seqFloor();
+  LOG("crank floor #", floor, "  highest stored #", Store.highestStoredSeq(),
+      "  next crank #", store::nextSeq(Sampler.lastSeq(), floor));
+}
+
 // Strips a trailing " <flag>" word from txt and says whether it was there, so
 // `cal shunt 0.0001 --ref` parses its number with parseNumber's strictness.
 bool takeFlag(char *txt, const char *flag) {
@@ -487,16 +520,18 @@ void ConsoleClass::dispatch(char *line) {
     if (is(arg, "clear")) { Sampler.clearCranks(); Store.clearCranks(); return; }
     if (is(arg, "csv"))   { Sampler.printCrankCsv(); return; }
     if (is(arg, "dump")) { LOG("usage: crank dump 0   (0 = most recent)"); return; }
-    // "crank dump N"
+    if (is(arg, "floor")) { crankFloor(nullptr); return; }
+    // "crank dump N", "crank floor N"
     char *num = strchr(arg, ' ');
     if (num) { *num = '\0'; ++num; while (*num == ' ') ++num; }
     if (is(arg, "dump") && num) { Sampler.printCrank((uint8_t)atoi(num)); return; }
+    if (is(arg, "floor") && num) { crankFloor(*num ? num : nullptr); return; }
     if (is(arg, "trigger") && num) {
       Sampler.setTrigger((float)atof(num), 12.0f, 500);
       return;
     }
     if (is(arg, "dip") && num) { Sampler.setDipVolts((float)atof(num)); return; }
-    LOG("usage: crank [list] | crank csv | crank dump <n> | crank clear");
+    LOG("usage: crank [list] | crank csv | crank dump <n> | crank clear | crank floor [n]");
     LOG("       crank dip <volts>      how far the 80 ms average must fall below");
     LOG("                              the 3 s average. Lower it to catch a");
     LOG("                              shallower crank. Default 0.4");
@@ -620,6 +655,7 @@ void ConsoleClass::help() const {
   LOG("crank          list stored cranks");
   LOG("crank csv      every stored crank as one CSV table (the report export)");
   LOG("crank dump <n> one crank's full waveform as CSV (n=0 is the newest)");
+  LOG("crank floor [n] numbering floor, highest stored, next #; n RAISES it (never lowers)");
   LOG("ble            BLE name, service UUID and stream rate");
   LOG("wifi           the wifi16 uplink: state, last attempt, heap; 'wifi' lists its commands");
   LOG("store          LittleFS usage, cranks on flash, log rows");

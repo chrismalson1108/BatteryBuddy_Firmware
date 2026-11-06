@@ -345,7 +345,7 @@ void scenarioSteady() {
   uint32_t e = 1790000000u, seq = 0;
   uint64_t rowErases = 0, crankErases = 0, rowsTimed = 0, cranksTimed = 0;
   uint32_t minFree = shim::kBlockCount;
-  bool allLanded = true;
+  bool allLanded = true, floorFollows = true;
   for (int day = 0; day < 60; ++day) {
     for (int i = 0; i < 1440; ++i) {
       const uint64_t before = shim::stats().erases;
@@ -355,6 +355,7 @@ void scenarioSteady() {
       if (i % 480 == 240) {
         const uint64_t b2 = shim::stats().erases;
         allLanded &= saveCrank(m, ++seq);
+        floorFollows &= Store.seqFloor() >= seq;
         crankErases += shim::stats().erases - b2;
         ++cranksTimed;
         const uint32_t f = shim::freeBlocks();
@@ -365,6 +366,7 @@ void scenarioSteady() {
     check(bootStore(), "daily reboot");
   }
   check(allLanded, "every row and every crank landed");
+  check(floorFollows, "the NVS seq floor was at or above every crank's seq after its save (0.46.0)");
   verify(m, "after 60 days");
   check(shim::coreErrors() == errs, "no core error lines in 60 days");
   const double perRow = (double)rowErases / (double)rowsTimed;
@@ -456,6 +458,9 @@ void scenarioPowercut() {
       const bool meta = Store.metaCount() && Store.loadMeta(0, &newest) && newest.seq == seq;
       const bool wave = Store.findSlotBySeq(seq) >= 0;
       check(!wave || meta, "a waveform is never on flash without its summary");
+      // 0.46.0: the number was reserved in NVS before the first flash write,
+      // so wherever the cut fell, the next boot numbers above it.
+      check(Store.seqFloor() >= seq, "the seq floor covers the cut crank (reserved before any file)");
       if (meta) after.metas.push_back(seq);
       if (wave) after.waves.push_back(seq);
     } else {
@@ -544,6 +549,117 @@ void scenarioRollback() {
   for (uint32_t s : newer.waves) older.waves.push_back(s);
   for (uint32_t r : newer.rows) older.rows.push_back(r);
   verify(older, "after the re-upgrade (both eras, in order)");
+}
+
+/**
+ * What the board numbers its next crank after a boot: Sampler::begin seeds
+ * g_seq from the higher ring (highestMetaSeq folds the floor in), and
+ * finishCrank takes store::nextSeq over that and the floor.
+ */
+uint32_t nextAfterBoot() {
+  const uint32_t wave = Store.highestCrankSeq(), meta = Store.highestMetaSeq();
+  return store::nextSeq(wave > meta ? wave : meta, Store.seqFloor());
+}
+
+/**
+ * 0.46.0: the NVS crank-seq floor follows every saved crank, outlives a wiped
+ * or moved LittleFS, leaves a gap - never a reuse - when the power goes
+ * between it and the files, and `crank floor <n>` (raiseSeqFloor) repairs a
+ * board whose NVS never had one. Board 1c8f5733cfae, 2026-11-05: a USB flash
+ * moved LittleFS, numbering restarted at #1, and the phone dropped two starts.
+ */
+void scenarioFloor() {
+  std::printf("== floor: the crank-seq floor follows every crank and outlives the store (0.46.0)\n");
+  const uint32_t errs = shim::coreErrors();
+  shim::eraseNvs();
+  shim::formatFlash();
+  Model m;
+  check(bootStore(), "a blank partition and a blank NVS");
+  check(Store.seqFloor() == 0 && nextAfterBoot() == 1, "nothing anywhere: the first crank is #1");
+  bool follows = true, locked = true;
+  for (uint32_t s = 1; s <= 30; ++s) {
+    const uint32_t takes = shim::mutexTakes();
+    saveCrank(m, s);
+    follows &= Store.seqFloor() == s;
+    locked &= shim::mutexTakes() > takes && !shim::mutexHeld();
+  }
+  check(follows, "the floor equals the seq of every crank just saved (#1-#30)");
+  check(locked, "...each raise took the floor mutex and gave it back");
+  verify(m, "after thirty cranks");
+  check(bootStore(), "a reboot");
+  check(Store.seqFloor() == 30 && nextAfterBoot() == 31, "the floor is read back from NVS (#30); next #31");
+  const uint32_t w0 = shim::nvsWrites();
+  check(Store.raiseSeqFloor(12) && Store.seqFloor() == 30, "raiseSeqFloor(12) under #30: true, the floor is NOT lowered");
+  check(Store.raiseSeqFloor(30) && shim::nvsWrites() == w0, "...and neither it nor an equal value writes NVS");
+
+  // A wiped or moved LittleFS (a USB flash to another table's offset): NVS keeps the floor.
+  shim::formatFlash();
+  check(bootStore(), "LittleFS formatted empty, NVS kept");
+  check(Store.highestStoredSeq() == 0 && Store.metaCount() == 0, "nothing stored");
+  check(nextAfterBoot() == 31, "numbering continues at #31, not #1");
+  Model wiped;
+  check(saveCrank(wiped, 31), "crank #31 saved on the wiped store");
+  verify(wiped, "the first crank after the wipe");
+  check(Store.seqFloor() == 31, "...and the floor follows it");
+
+  // The power goes between the floor write and the files, at points all
+  // through the save. NVS writes are not flash operations in this shim, so op
+  // 1 is the first LittleFS write AFTER the floor. Each trial takes the next
+  // seq from the same base image, so the rings stop at #31 every time.
+  const std::vector<uint8_t> base = shim::image();
+  shim::resetStats();
+  {
+    Model sizing = wiped;
+    saveCrank(sizing, 999);
+  }
+  const uint64_t ops = shim::flashOps();
+  // The sizing run raised the floor to #999; put NVS back to where the base
+  // image's board had it (#31), the one way a floor goes down: an NVS erase.
+  shim::eraseNvs();
+  shim::setImage(base);
+  check(bootStore() && Store.raiseSeqFloor(31) && Store.seqFloor() == 31, "NVS back at #31 after the sizing run");
+  int trials = 0, fired = 0, gapOrLanded = 0, gaps = 0;
+  for (uint32_t t = 0; t < 24; ++t) {
+    const uint32_t seq = 32 + t;
+    shim::setImage(base);
+    check(bootStore(), "boot the base image");
+    const uint64_t cut = t == 0 ? 1 : 1 + (ops * t) / 24;
+    shim::resetStats();
+    Model scratch = wiped;
+    if (setjmp(shim::cutPoint()) == 0) {
+      shim::armCut(cut);
+      saveCrank(scratch, seq);
+    } else {
+      ++fired;
+    }
+    shim::disarmCut();
+    ++trials;
+    check(bootStore(), "boot after a cut inside the save");
+    CrankMeta newest{};
+    const bool landed = Store.metaCount() && Store.loadMeta(0, &newest) && newest.seq == seq;
+    if (!landed) ++gaps;
+    if (Store.seqFloor() == seq && nextAfterBoot() == seq + 1 && Store.highestStoredSeq() <= seq) ++gapOrLanded;
+  }
+  note("%d of %d cuts inside a crank save: the next crank is the cut one + 1 (%d left a gap, the rest landed)",
+       gapOrLanded, trials, gaps);
+  check(fired == trials, "every armed cut fired inside the save");
+  check(gapOrLanded == trials, "after every cut the floor holds the cut crank's seq and the next is one above it");
+  check(gaps > 0, "...and at least one cut left a gap (the floor written, no summary) - the case this exists for");
+
+  // The repair: a board whose store was wiped and whose NVS never had a floor
+  // (anything before 0.46.0 that never ran `crank clear`). The phone holds #1-#11.
+  shim::eraseNvs();
+  shim::formatFlash();
+  check(bootStore(), "a wiped store and no floor (the 2026-11-05 board)");
+  check(nextAfterBoot() == 1, "without a floor it would number #1 - the phone drops it");
+  check(Store.raiseSeqFloor(11) && Store.seqFloor() == 11, "`crank floor 11`");
+  check(nextAfterBoot() == 12, "...the next crank is #12");
+  check(Store.raiseSeqFloor(5) && Store.seqFloor() == 11, "`crank floor 5` afterwards: true, floor stays #11 (never lowered)");
+  check(bootStore() && Store.seqFloor() == 11 && nextAfterBoot() == 12, "...and it survives a reboot");
+  Model repaired;
+  check(saveCrank(repaired, 12), "crank #12 saved");
+  check(Store.seqFloor() == 12 && nextAfterBoot() == 13, "the floor follows it: #12, next #13");
+  check(!shim::mutexHeld() && shim::coreErrors() == errs, "the floor mutex is free and was never taken twice");
 }
 
 }  // namespace
@@ -822,10 +938,11 @@ int main(int argc, char **argv) {
       {"board", scenarioBoard},   {"migrate", scenarioMigrate},   {"steady", scenarioSteady},
       {"powercut", scenarioPowercut}, {"full", scenarioFull},     {"rollback", scenarioRollback},
       {"torn", scenarioTorn},     {"probe", scenarioProbe},   {"request", scenarioRequest},
+      {"floor", scenarioFloor},
   };
   std::vector<std::string> run;
   for (int i = 1; i < argc; ++i) run.push_back(argv[i]);
-  if (run.empty()) run = {"board", "migrate", "steady", "full", "torn", "rollback", "probe", "request", "powercut"};
+  if (run.empty()) run = {"board", "migrate", "steady", "full", "torn", "rollback", "probe", "request", "powercut", "floor"};
   for (const auto &name : run) {
     auto it = all.find(name);
     if (it == all.end()) { std::printf("unknown scenario %s\n", name.c_str()); return 2; }

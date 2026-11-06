@@ -107,7 +107,7 @@ uint32_t    g_seq = 0;                     // monotonic crank sequence number
 
 // ⚠️ THE CRANK THAT JUST FINISHED, HANDED TO loopTask BY VALUE. The estimator
 // used to notice crankCount() change and then read "the newest record" back
-// off flash. But ++g_seq happens BEFORE Store.saveCrank, which takes seconds,
+// off flash. But the seq is assigned BEFORE Store.saveCrank, which takes seconds,
 // so the newest record on flash at that moment was the PREVIOUS crank: every
 // SOH figure was one crank behind, and the new crank was marked seen without
 // ever being evaluated. finishCrank posts its own summary here
@@ -332,7 +332,12 @@ void finishCrank() {
   g_live.pre_points   = g_pre_points;
   g_live.duration_ms  = (micros() - g_crank_start_us) / 1000u;
   g_live.uptime_ms    = millis();
-  g_live.seq          = ++g_seq;
+  // ⚠️ ABOVE THE NVS FLOOR AS WELL AS THE COUNTER (0.46.0). `crank floor <n>`
+  // raises Store's floor on loopTask while this board runs; the next start
+  // must take n + 1 without a reboot. Store.saveCrank then reserves this seq
+  // in NVS before writing either file (store::nextSeq, StorePolicy.h).
+  g_seq               = store::nextSeq(g_seq, Store.seqFloor());
+  g_live.seq          = g_seq;
   g_live.flags       |= kCflagWaveformStored;
 
   // ⚠️ THE CRANK'S OWN TIME, TAKEN NOW - not at transfer. See CrankRecord.

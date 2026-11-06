@@ -192,7 +192,8 @@ int main() {
     }
     const char* run[] = { "help", "?", "cal", "cal volts 12.6", "zero", "zero measure", "zero measure 2048", "crash",
                           "crash erasee", "zero forced", "zeroforce", "log", "log every 60", "crank", "crank list",
-                          "crank clear", "temp conf", "wifi psk hunter22", "sampler stop", "ble" };
+                          "crank clear", "temp conf", "wifi psk hunter22", "sampler stop", "ble",
+                          "crank floor", "crank floor 11", "CRANK  FLOOR 11" };
     for (const char* l : run) {
       char what[96]; std::snprintf(what, sizeof what, "'%s' -> Run", l);
       yes(what, chk(l) == rcon::Verdict::Run);
@@ -287,6 +288,33 @@ int main() {
     yes("a frame (130 B + 3 B ATT) fits iOS's usual 185-byte MTU", rcon::kFrameMax + 3 <= 185);
     yes("kFramesPerPass x delay(12) stays under kBulkBudgetMs (150)", rcon::kFramesPerPass * 12 <= 150);
     yes("CMD_CONSOLE_LINE is 0x19", CMD_CONSOLE_LINE == 0x19);
+  }
+
+  // 0.46.0: `crank floor [n]` is FOR the remote console. On a board whose crank
+  // store was wiped, the person types `crank floor 11` in the app so new starts
+  // begin at #12 and the phone keeps them. It only raises a number and
+  // destroys nothing, so it must never be on either refusal list.
+  std::puts("\n-- crank floor (0.46.0): over the remote console, parsed by Console -----");
+  {
+    for (const char* d : rcon::kConsoleOnly)
+      yes("'crank floor' is not a console-only prefix", !rcon::startsWithWords("crank floor 11", 14, d));
+    for (const char* d : rcon::kSerialOnlyExports)
+      yes("'crank floor' is not a serial-only export prefix", !rcon::startsWithWords("crank floor 11", 14, d));
+    const std::string conC = readAll("src/Console.cpp");
+    const std::string disp = functionBody(conC, "void ConsoleClass::dispatch(char *line) {");
+    yes("dispatch: bare `crank floor` reads (crankFloor(nullptr)) before the argument split",
+        before(disp, "if (is(arg, \"floor\")) { crankFloor(nullptr); return; }", "char *num = strchr(arg, ' ');"));
+    yes("dispatch: `crank floor <n>` passes the number (a trailing space alone reads)",
+        has(disp, "if (is(arg, \"floor\") && num) { crankFloor(*num ? num : nullptr); return; }"));
+    const std::string cf = functionBody(conC, "void crankFloor(const char *txt) {");
+    yes("crankFloor parses with store::parseSeqFloor (digits only, 1..kMaxSeqFloor)", has(cf, "store::parseSeqFloor(txt, &n)"));
+    yes("...never lowers: n <= the floor writes nothing", before(cf, "if (n <= was)", "Store.raiseSeqFloor(n)"));
+    yes("...refuses the write while the flash is held or a crank records",
+        before(cf, "Store.flashHeld() || Sampler.inCrank()", "Store.raiseSeqFloor(n)"));
+    yes("...says when the NVS write failed", has(cf, "NOT raised"));
+    yes("...prints floor, highest stored and next (store::nextSeq over Sampler.lastSeq())",
+        has(cf, "Store.highestStoredSeq()") && has(cf, "store::nextSeq(Sampler.lastSeq(), floor)"));
+    yes("help lists `crank floor [n]`", has(functionBody(conC, "void ConsoleClass::help() const {"), "crank floor [n]"));
   }
 
   std::puts("\n-- sizing: `help` fits the reply buffer, stamps and CRLFs included -------");

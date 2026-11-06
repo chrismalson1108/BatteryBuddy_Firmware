@@ -16,6 +16,16 @@ void delay(uint32_t ms);      // advances that clock; never sleeps
 typedef void *TaskHandle_t;
 inline TaskHandle_t xTaskGetCurrentTaskHandle() { return reinterpret_cast<TaskHandle_t>(1); }
 
+// FreeRTOS's mutex, for Store's crank-seq floor (0.46.0): one task here, so a
+// take always succeeds. Counted, so the harness can see the floor writes ran
+// under it and that every take was given back (shim::floorLocks()).
+typedef void *SemaphoreHandle_t;
+#define portMAX_DELAY 0xFFFFFFFFu
+#define pdTRUE 1
+SemaphoreHandle_t xSemaphoreCreateMutex();
+int xSemaphoreTake(SemaphoreHandle_t m, uint32_t ticks);
+int xSemaphoreGive(SemaphoreHandle_t m);
+
 // Print: the formatting half, as Arduino's Print - lib/Log's LogOut (0.36.0)
 // derives from it, so every print() ends in a write() the sink can tee.
 class Print {

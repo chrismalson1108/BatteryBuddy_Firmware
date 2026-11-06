@@ -428,9 +428,55 @@ bool clock_ns_open = false;
 void openClockNs() {
   if (!clock_ns_open) clock_ns_open = clock_prefs.begin(kClockNs, false);
 }
+
+// ⚠️ THE FLOOR HAS WRITERS ON TWO TASKS FROM 0.46.0 (Store::raiseSeqFloor):
+// saveCrank on the sampler task, clearCranks and `crank floor` on loopTask.
+// Each is read-compare-write; unserialised, a lower value can land last and
+// the floor goes DOWN. A mutex, created by begin() before the sampler task
+// exists, never g_mux: an NVS write cannot run inside a critical section.
+// Held only for one compare and one NVS write, never across a LittleFS walk.
+SemaphoreHandle_t g_floor_mux = nullptr;
+struct FloorLock {
+  FloorLock()  { if (g_floor_mux) xSemaphoreTake(g_floor_mux, portMAX_DELAY); }
+  ~FloorLock() { if (g_floor_mux) xSemaphoreGive(g_floor_mux); }
+};
 }  // namespace
 
 bool StoreClass::begin() {
+  // Before the mount, which can fail: saveCrank reserves its seq even with
+  // LittleFS down, and the console's `crank floor` works without it.
+  if (!g_floor_mux) {
+    g_floor_mux = xSemaphoreCreateMutex();
+    if (!g_floor_mux) LOG("Store: WARNING - no mutex for the crank-seq floor; its writes are unserialised this boot");
+  }
+  // ⚠️ THE CLOCK FLOOR IS clk::begin()'s, NOT STORE'S. Store used to restore
+  // its own "last_epoch" into a RAM member here; clk::begin reads that legacy
+  // key and "floor" and adopts the max as a floor (see Clock.cpp), so the
+  // member went with the setEpochAtBoot rename. What Store still keeps in this
+  // namespace are the durability watermarks.
+  openClockNs();
+  if (clock_ns_open) {
+    acked_seq_   = clock_prefs.getUInt("acked", 0);
+    durable_seq_ = clock_prefs.getUInt("durable", 0);
+    // ⚠️ IF THESE ARE LOST, NOTHING IS DELETED THAT SHOULD NOT BE. Both
+    // defaulting to 0 means no waveform qualifies as durable, so the ring
+    // falls back to overwriting the oldest - the behaviour it had before any
+    // of this existed. Losing the watermarks costs capacity, never data.
+    // The floor - the last crank saved (0.46.0), or what a clearCranks() or
+    // the 0.30 migration left - so the sequence continues past it rather than
+    // restarting at #1 (store::seqSeed). Read BEFORE the mount: a partition
+    // that will not mount, or mounts freshly formatted, must not reseed 0.
+    seq_floor_ = clock_prefs.getUInt(kSeqFloorKey, 0);
+  } else {
+    // ⚠️ SAID LOUDLY, BECAUSE THE FAILURE IS SILENT DOWNSTREAM. Without this
+    // namespace the floor a clearCranks() left is unknown, so a board emptied by
+    // a clear would number its next crank #1 - and the phone keys cranks by
+    // (device, seq) with INSERT OR IGNORE, so it would drop every new crank as a
+    // duplicate. 0.25.0's data has one boot where NVS failed to open.
+    LOG("Store: WARNING - the 'bbclock' NVS namespace did not open: the crank-number floor, the "
+        "acked and durable watermarks are unavailable this boot, and a cleared board may reuse crank numbers");
+  }
+
   // format-on-fail: a board with a fresh or corrupted partition should come up
   // logging rather than silently not logging.
   if (!LittleFS.begin(true)) {
@@ -454,32 +500,6 @@ bool StoreClass::begin() {
   held_.reset();
   row_requested_ = false;
 
-  // ⚠️ THE CLOCK FLOOR IS clk::begin()'s, NOT STORE'S. Store used to restore
-  // its own "last_epoch" into a RAM member here; clk::begin reads that legacy
-  // key and "floor" and adopts the max as a floor (see Clock.cpp), so the
-  // member went with the setEpochAtBoot rename. What Store still keeps in this
-  // namespace are the durability watermarks.
-  openClockNs();
-  if (clock_ns_open) {
-    acked_seq_   = clock_prefs.getUInt("acked", 0);
-    durable_seq_ = clock_prefs.getUInt("durable", 0);
-    // ⚠️ IF THESE ARE LOST, NOTHING IS DELETED THAT SHOULD NOT BE. Both
-    // defaulting to 0 means no waveform qualifies as durable, so the ring
-    // falls back to overwriting the oldest - the behaviour it had before any
-    // of this existed. Losing the watermarks costs capacity, never data.
-    // The floor a clearCranks() (or the 0.30 migration) left behind, so the
-    // sequence continues past it rather than restarting at #1 (store::seqSeed).
-    seq_floor_ = clock_prefs.getUInt(kSeqFloorKey, 0);
-  } else {
-    // ⚠️ SAID LOUDLY, BECAUSE THE FAILURE IS SILENT DOWNSTREAM. Without this
-    // namespace the floor a clearCranks() left is unknown, so a board emptied by
-    // a clear would number its next crank #1 - and the phone keys cranks by
-    // (device, seq) with INSERT OR IGNORE, so it would drop every new crank as a
-    // duplicate. 0.25.0's data has one boot where NVS failed to open.
-    LOG("Store: WARNING - the 'bbclock' NVS namespace did not open: the crank-number floor, the "
-        "acked and durable watermarks are unavailable this boot, and a cleared board may reuse crank numbers");
-  }
-
   migrateLegacy();
 
   char v[96];
@@ -495,7 +515,7 @@ bool StoreClass::begin() {
     snprintf(v, sizeof(v), "%u waveforms, %u summaries", (unsigned)crankCount(), (unsigned)metaCount());
   LOG.field("cranks", v);
   if (seq_floor_)
-    LOG.field("", "numbering continues above #", seq_floor_, "(the floor kept in NVS)");
+    LOG.field("", "numbering continues above #", (uint32_t)seq_floor_, "(the floor kept in NVS)");
   snprintf(v, sizeof(v), "%lu rows, one every %u s", (unsigned long)logRows(), (unsigned)log_interval_s_);
   LOG.field("log", v);
   return true;
@@ -559,10 +579,7 @@ void StoreClass::migrateLegacy() {
   // finds none of its files and would number the next crank #1 - which the
   // phone drops as a duplicate. 0.29.x seeds from this floor when its rings are
   // empty (highestMetaSeq), so its next crank continues the sequence.
-  const uint32_t floor = store::seqSeed(highestCrankSeq(), highestMetaSeq(), seq_floor_);
-  if (floor > seq_floor_ && clock_ns_open &&
-      clock_prefs.putUInt(kSeqFloorKey, floor) == sizeof(uint32_t))
-    seq_floor_ = floor;
+  raiseSeqFloor(store::seqSeed(highestCrankSeq(), highestMetaSeq(), seq_floor_));
   LOG.field("", "done in", millis() - t0, "ms");
 }
 
@@ -936,6 +953,30 @@ bool StoreClass::saveWaveform(const CrankRecord &c, uint32_t *slotOut) {
 }
 
 bool StoreClass::saveCrank(const CrankRecord &c) {
+  // ⚠️ THE NUMBER IS RESERVED BEFORE ANYTHING IS WRITTEN, MOUNTED OR NOT
+  // (0.46.0). The NVS floor goes up to this crank's seq FIRST - the order
+  // clearCranks uses - so a cut before either file lands leaves a gap at this
+  // seq, never a reuse, and a LittleFS that is later wiped or moved by a USB
+  // flash to another table's offset continues above it instead of restarting
+  // at #1 (store::nextSeq). Board 1c8f5733cfae lost two starts to exactly that
+  // on 2026-11-05: the phone drops a repeated (device, seq) as a duplicate.
+  //
+  // WHY HERE, ON THE SAMPLER TASK. The seq is assigned in finishCrank on this
+  // task and saveCrank is the next thing it does; the BLE task never touches
+  // flash, and loopTask would see the crank only after the save. It is part of
+  // the save the flash hold exempts (StorePolicy.h): the crank is over, and
+  // the LittleFS writes below are seconds of the same flash.
+  // COST: one 32 B NVS entry per kept start (nvs_set_u32 writes nothing when
+  // the value is unchanged, and the floor only rises). The SOC store and the
+  // clock floor already write ~300 entries a day to the same 20 KB partition;
+  // a few starts a day add about 1 %. Time: one entry, plus a 4 KB page erase
+  // when a page fills (about one start in a hundred) - milliseconds, against
+  // the 10 s watchdog and the dozen LittleFS erases that follow.
+  // A FAILED WRITE DOES NOT STOP THE SAVE: the crank is the measurement. It is
+  // said, because the board then relies on the rings alone for this number.
+  if (!raiseSeqFloor(c.seq))
+    LOG("Store: !! crank #", c.seq, "- the NVS seq floor could not be raised to it (still #", (uint32_t)seq_floor_,
+        "); a wiped store would number from there");
   if (!mounted_) return false;
   // ⚠️ THIS RUNS ON THE SAMPLER TASK, AGAINST ITS 10 s PANIC WATCHDOG. It used
   // to be O(ring): three in-place writes, each copying to the end of its file -
@@ -1104,6 +1145,28 @@ uint32_t StoreClass::highestMetaSeq() const {
   return 0;                            // nothing accepted and no floor: seeds nothing
 }
 
+uint32_t StoreClass::highestMetaRingSeq() const {
+  // The same walk as highestMetaSeq, without the floor: for `crank floor`,
+  // which prints the two apart. Never used to seed the counter.
+  const uint16_t n = metaCount();
+  CrankMeta m;
+  for (uint16_t i = 0; i < n; ++i)
+    if (loadMeta(i, &m)) return m.seq;
+  return 0;
+}
+
+uint32_t StoreClass::highestStoredSeq() const {
+  return store::seqSeed(highestCrankSeq(), highestMetaRingSeq(), 0);
+}
+
+bool StoreClass::raiseSeqFloor(uint32_t n) {
+  FloorLock lock;
+  if (n <= seq_floor_) return true;   // never lowered; an equal value is not rewritten
+  if (!clock_ns_open || clock_prefs.putUInt(kSeqFloorKey, n) != sizeof(uint32_t)) return false;
+  seq_floor_ = n;
+  return true;
+}
+
 // How long clearCranks waits for a crank in progress before refusing. The
 // capture window is about 2 s and the save after it now well under one.
 constexpr uint32_t kClearCranksWaitMs = 3000;
@@ -1135,13 +1198,20 @@ void StoreClass::clearCranks() {
   // folds the previous floor into), written before any file is touched so a
   // brownout mid-clear keeps it; a floor that will not write means the next
   // boot could not be trusted to number cranks, so nothing is deleted at all.
-  const uint32_t newFloor = store::seqSeed(highestCrankSeq(), highestMetaSeq(), seq_floor_);
-  if (!clock_ns_open || clock_prefs.putUInt(kSeqFloorKey, newFloor) != sizeof(uint32_t)) {
-    LOG("Store: NOT cleared - the crank-seq floor #", newFloor, "could not be written to NVS,"
-        " and a clear without it would renumber new cranks from #1 (the phone drops those).");
-    return;
+  // The rings are read OUTSIDE the floor lock (flash reads), then folded with
+  // the floor under it, so a crank the sampler reserved meanwhile is kept.
+  const uint32_t waveSeq = highestCrankSeq(), metaSeq = highestMetaSeq();
+  uint32_t newFloor = 0;
+  {
+    FloorLock lock;
+    newFloor = store::seqSeed(waveSeq, metaSeq, seq_floor_);
+    if (!clock_ns_open || clock_prefs.putUInt(kSeqFloorKey, newFloor) != sizeof(uint32_t)) {
+      LOG("Store: NOT cleared - the crank-seq floor #", newFloor, "could not be written to NVS,"
+          " and a clear without it would renumber new cranks from #1 (the phone drops those).");
+      return;
+    }
+    seq_floor_ = newFloor;
   }
-  seq_floor_ = newFloor;
 
   // ⚠️ BOTH RINGS. BULK_LIST_CRANKS serves the 512-entry summary ring, so a
   // clear that removed only the twelve waveform slots left the phone listing
@@ -1498,7 +1568,7 @@ void StoreClass::printStatus() const {
       flash::kWaveformWriteBlocks + flash::kReserveBlocks, ")");
   LOG("  waveforms", crankCount(), "of", kMaxCranksOnDisk, " summaries", metaCount(),
       "of", kMaxCrankMetas);
-  if (seq_floor_) LOG("  crank numbering floor #", seq_floor_, "(kept in NVS)");
+  if (seq_floor_) LOG("  crank numbering floor #", (uint32_t)seq_floor_, "(kept in NVS)");
   LOG("  log rows", logRows(), "of", store::kMaxLogRows, " every", log_interval_s_, "s");
   if (log_row_fails_) LOG("  !! log row writes FAILED this boot:", log_row_fails_, "(those rows were not kept)");
   if (waveform_refusals_)
