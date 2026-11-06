@@ -22,10 +22,12 @@
 # encoding is cp1252, so a Linux runner cannot reproduce it natively. The guard
 # inspects bytes rather than relying on the decoder, so it fails here too.
 #
-# !! A MERGE TO main PUBLISHES A STABLE RELEASE. A push (as opposed to a manual
-# run) always uses the `stable-wifi16` channel, and every phone connected to a
-# board running this build is then offered it. That is Chris's policy decision (kept as it is; only
-# workflow_dispatch can choose `beta`), so the protection has to be in front of
+# !! A MERGE TO main PUBLISHES A STABLE RELEASE, TO BOTH STABLE CHANNELS. A push
+# (as opposed to a manual run) publishes the one image to `stable-wifi16` AND
+# plain `stable` (0.46.0), so every phone connected to any board is offered it,
+# with or without WiFi firmware. That is Chris's policy decision (only
+# workflow_dispatch can choose `beta`, which publishes to `beta-wifi16` AND
+# `beta`), so the protection has to be in front of
 # the merge: the `test` job below builds the firmware and runs every host suite
 # before `publish` may start, and firmware-test.yml runs the same thing on each
 # pull request so a failure is seen before the merge rather than after it.
@@ -132,18 +134,23 @@ jobs:
         id: ver
         run: python3 scripts/release_version.py >> "$GITHUB_OUTPUT"
 
-      # !! THE CHANNEL IS <channel>-wifi16 AND THAT IS NOT A LEFTOVER. The app
-      # picks it from the board: CHR_WIFI variant 1 asks for stable-wifi16 and
-      # no CHR_WIFI asks for plain `stable` (firmwareUpdate.ts firmwareChannelFor).
-      # A release on plain `stable` would never reach a board running this
-      # build, and would be offered to any board still on the retired 4 MB
-      # image, whose 1.5 MiB slot cannot hold it. Plain `stable` is frozen; its
-      # last row is 0.41.0.
-      - name: Refuse a version that did not increment
+      # !! BOTH CHANNELS OF THE TIER, ONE IMAGE (0.46.0). The app picks the
+      # channel from the board (firmwareUpdate.ts firmwareChannelFor): CHR_WIFI
+      # variant 1 asks `<tier>-wifi16`, no CHR_WIFI asks plain `<tier>`. 0.45.0
+      # and 0.46.0 are built with BB_WIFI=0 and have no CHR_WIFI, so a board
+      # running them asks plain `stable` - frozen at 0.41.0 until this - while a
+      # board still on a 0.35-0.44 WiFi build asks `stable-wifi16`. One channel
+      # alone would ship to half the boards and tell the rest they are up to
+      # date; release_publish.py refuses a lone channel. The image fits the
+      # smaller 1.5 MiB slot (release_publish.py refuses one that does not), so
+      # it is safe for every board that asks plain `stable`.
+      # The version gate runs on EACH channel before anything is built or
+      # uploaded, and the publish inserts both rows in one statement.
+      - name: Refuse a version that did not increment on either channel
         env:
           URL: ${{ secrets.SUPABASE_URL }}
           KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          CHANNEL: ${{ format('{0}-wifi16', inputs.channel || 'stable') }}
+          CHANNELS: ${{ format('{0}-wifi16 {0}', inputs.channel || 'stable') }}
           CODE: ${{ steps.ver.outputs.version_code }}
           VERSION: ${{ steps.ver.outputs.version }}
         run: python3 scripts/release_check.py
@@ -155,7 +162,7 @@ jobs:
         env:
           URL: ${{ secrets.SUPABASE_URL }}
           KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          CHANNEL: ${{ format('{0}-wifi16', inputs.channel || 'stable') }}
+          CHANNELS: ${{ format('{0}-wifi16 {0}', inputs.channel || 'stable') }}
           CODE: ${{ steps.ver.outputs.version_code }}
           VERSION: ${{ steps.ver.outputs.version }}
           GIT_SHA: ${{ github.sha }}

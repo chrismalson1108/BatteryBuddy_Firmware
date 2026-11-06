@@ -48,36 +48,51 @@ def latest_code(url: str, key: str, channel: str) -> tuple[int | None, str | Non
     return int(rows[0]["version_code"]), rows[0]["version"]
 
 
-def main() -> None:
-    url = os.environ["URL"].rstrip("/")
-    key = os.environ["KEY"]
-    channel = os.environ["CHANNEL"]
-    code = int(os.environ["CODE"])
-    version = os.environ["VERSION"]
-
+def check_one(url: str, key: str, channel: str, code: int, version: str) -> bool:
+    """True when `version` may go to `channel`; prints why not otherwise."""
     live_code, live_version = latest_code(url, key, channel)
 
     if live_code is None:
         print(f"release_check.py: {channel} channel is empty; {version} is the first release.")
-        return
+        return True
 
     print(f"release_check.py: live {channel} is {live_version} (code {live_code}); "
           f"this build is {version} (code {code}).")
 
     if code > live_code:
-        return
+        return True
 
     same = code == live_code
     print("::error::" + (
         f"Version {version} is already published on the {channel} channel."
         if same else
-        f"Version {version} is OLDER than the live {live_version}."
+        f"Version {version} is OLDER than the live {live_version} on the {channel} channel."
     ))
+    return False
+
+
+def main() -> None:
+    url = os.environ["URL"].rstrip("/")
+    key = os.environ["KEY"]
+    # !! FROM 0.46.0 A RELEASE GOES TO TWO CHANNELS (release_publish.py TIERS),
+    # so CHANNELS names both and EACH is gated: the image is published to both
+    # or to neither, and a version that is not newer on either one would be
+    # invisible there. Every channel is checked before the verdict, so the log
+    # names all that refuse. CHANNEL (one) is still read when CHANNELS is unset.
+    channels = (os.environ.get("CHANNELS") or "").replace(",", " ").split() or [os.environ["CHANNEL"]]
+    code = int(os.environ["CODE"])
+    version = os.environ["VERSION"]
+
+    ok = [check_one(url, key, ch, code, version) for ch in channels]
+    if all(ok):
+        return
+
     print(
-        "\nBump kMajor/kMinor/kPatch in src/Version.h and push again.\n"
-        "\nThis is refused rather than warned about because the app compares"
+        "\nBump kMajor/kMinor/kPatch in src/Version.h and push again."
+        "\n\nThis is refused rather than warned about because the app compares"
         "\nversion codes: republishing at or below the live version makes every"
         "\nphone report 'up to date' and install nothing, with no error anywhere."
+        "\nNothing was published on ANY channel."
         "\n\nTo withdraw a bad release instead, set withdrawn_at on its row - the"
         "\napp then takes the newest release that is not withdrawn.",
         file=sys.stderr,
