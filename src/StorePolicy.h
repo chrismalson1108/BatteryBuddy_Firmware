@@ -256,10 +256,13 @@ inline uint32_t nextSeq(uint32_t lastSeq, uint32_t floor) {
 /**
  * The highest floor `crank floor <n>` may set. The floor only ever rises, so a
  * typo cannot be taken back, and a value near 2^32 would wrap the counter to
- * seq 0, which every loader refuses (crankMetaSane). A million starts is
- * centuries of driving; nothing real is near it.
+ * seq 0, which every loader refuses (crankMetaSane). 65,535 starts is
+ * decades of driving; nothing real is near it.
  */
-constexpr uint32_t kMaxSeqFloor = 1000000u;
+// ⚠️ 65,535, NOT A ROUND MILLION: crankCount goes to the app as a u16 (BleWire.h, bytes 24-25). A floor above it
+// wraps the count the app compares against what it holds, and the app would refetch from 0 on every sync for ever
+// - set by one typo, or by any BLE central through the unauthenticated remote console, undone only by an NVS erase.
+constexpr uint32_t kMaxSeqFloor = 65535u;
 
 /**
  * `crank floor <n>`'s argument: decimal digits only, trailing spaces allowed,

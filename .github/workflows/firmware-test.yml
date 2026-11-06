@@ -71,6 +71,14 @@ jobs:
       - name: Build
         run: pio run -e batterybuddy_wifi16
 
+      # The link checks the 3 MiB wifi16 slot, but the release goes to boards on the 4 MB table too, whose slot is
+      # 1.5 MiB (release_publish.py APP_PARTITION_BYTES). Fail the PR here rather than leave main unpublishable.
+      - name: Image fits the smaller (1.5 MiB) slot
+        run: |
+          size=$(stat -c %s .pio/build/batterybuddy_wifi16/firmware.bin)
+          echo "firmware.bin: $size B of 1572864"
+          test "$size" -le 1572864
+
       - name: Record the resolved toolchain
         if: always()
         run: |

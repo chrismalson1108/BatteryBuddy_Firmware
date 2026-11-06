@@ -270,12 +270,13 @@ int main() {
         }
     boolv("nextSeq(seqSeed(w, m, f), f) is above every ring and the floor (8000 cases)", above, true);
 
-    eq("kMaxSeqFloor is 1,000,000", kMaxSeqFloor, 1000000);
+    eq("kMaxSeqFloor is 65,535: crankCount is a u16 on the wire", kMaxSeqFloor, 65535);
     uint32_t v = 7;
     boolv("parse '11' -> 11", parseSeqFloor("11", &v) && v == 11, true);
     boolv("parse '11  ' (trailing spaces) -> 11", parseSeqFloor("11  ", &v) && v == 11, true);
     boolv("parse '1' -> 1", parseSeqFloor("1", &v) && v == 1, true);
-    boolv("parse '1000000' (the ceiling) -> accepted", parseSeqFloor("1000000", &v) && v == 1000000, true);
+    boolv("parse '65535' (the ceiling) -> accepted", parseSeqFloor("65535", &v) && v == 65535, true);
+    boolv("parse '65536' (would wrap the u16 crankCount) -> refused", parseSeqFloor("65536", &v), false);
     v = 7;
     const char *bad[] = {"", " 11", "0", "-1", "+11", "11x", "1 1", "0x0b", "1e3", "1000001",
                          "4294967295", "4294967307", "99999999999999999999", "eleven", "11.0"};
