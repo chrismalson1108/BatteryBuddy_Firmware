@@ -51,7 +51,7 @@ notices.
 ```bash
 scripts/run_host_tests.sh   # every test/*_vectors.cpp, the scripts/test_*.py, a gnu++11
                             # compile of each pure header, and the storage harness
-pio run                     # the real ESP32 build (4 MB layout, no WiFi, env batterybuddy_wifi16, the only env)
+pio run                     # the real ESP32 build (16 MB table, no WiFi, env batterybuddy_wifi16, the only env)
 ```
 
 The storage harness (`test/littlefs/`, step 5, needs `gcc` as well as `g++`)
@@ -69,8 +69,8 @@ feature in a header passes every suite and fails only the ESP32 compile. The
 script's last step compiles each pure header as gnu++11 - add every new pure
 header to its list.
 
-⚠️ **A MERGE TO `main` PUBLISHES TO `stable-wifi16`, AND EVERY PHONE CONNECTED TO A
-BOARD ON THIS BUILD IS OFFERED IT** (`.github/workflows/firmware-release.yml`). Merge
+⚠️ **A MERGE TO `main` PUBLISHES TO `stable-wifi16` AND `stable`, AND EVERY PHONE
+CONNECTED TO ANY BOARD IS OFFERED IT** (`.github/workflows/firmware-release.yml`). Merge
 only what Chris has flashed.
 
 Flashing and anything touching the board is Chris's - a cloud session has no USB,
@@ -78,19 +78,21 @@ no serial, and no ESP32.
 
 ## Flash budget
 
-Since 0.45.0 (Chris, 2026-11-05): one target, env `batterybuddy_wifi16`, `partitions_ota.csv`:
-two 1.5 MiB app slots (1,572,864 B), 896 KB spiffs at 0x310000 (the waveform filesystem),
-nvs/otadata, core dump at 0x3F0000, under a **4 MB header**, with WiFi compiled out
-(`BB_WIFI=0`). The 16 MB header of 0.35-0.44 crash-loops a 4 MB module before `setup()`
-(`spi_flash: Detected size(4096k) smaller than the size in the binary image header(16384k).
-Probe failed.`, then `assert failed: do_core_init`), so no LED and no Bluetooth. ESP-IDF
-refuses only a chip SMALLER than the header, so a 4 MB header boots on a 4 MB and a 16 MB
-module alike. 0.42.0-0.44.0 were 16 MB only, on `partitions_wifi16.csv`.
+Since 0.46.0 (Chris, 2026-11-05: "I just want this to work consistently"): one build every
+board runs. Env `batterybuddy_wifi16`, `partitions_wifi16.csv`: two 3 MiB app slots, 896 KB
+spiffs at 0x610000 (the waveform filesystem), nvs/otadata, core dump at 0x6F0000, under a
+**16 MB header**, with WiFi compiled out (`BB_WIFI=0`). A 16 MB header crash-loops a 4 MB
+module before `setup()` (`spi_flash: Detected size(4096k) smaller than the size in the binary
+image header(16384k). Probe failed.`), so `scripts/check_flash_size.py` reads the chip before
+every USB upload and refuses a smaller one, and prints the version it is about to write.
+0.45.0 alone used `partitions_ota.csv` (4 MB, 1.5 MiB slots); boards flashed with it keep
+that table and take 0.46.0 by OTA (an OTA never touches the bootloader or the table).
 
-The hard limit is the slot, enforced by `board_upload.maximum_size` at link and by
-`scripts/release_publish.py` before upload. **At 90 % of 1.5 MiB, flash decides features
-again**: WiFi does not fit beside the rest (0.44.0 with it was 2,012,929 B). Record image and
-static RAM in the table for every version.
+**The image must fit the SMALLER slot, 1.5 MiB (1,572,864 B)**, because the same image goes to
+boards on both tables. `scripts/release_publish.py` (`APP_PARTITION_BYTES`) refuses one that
+does not; the link limit (`board_upload.maximum_size`) is this table's 3 MiB. **At 90 % of
+1.5 MiB, flash decides features again**: WiFi does not fit (0.44.0 with it was 2,012,929 B).
+Record image and static RAM in the table for every version.
 
 | build | image | % of slot |
 |---|---|---|
@@ -107,29 +109,30 @@ static RAM in the table for every version.
 | 0.43.0 (ADC OSR 512: 128 us, 7812.5 SPS; CLOCK written explicitly to 0x030A and read back; capture rev 4->5; OTA gate a confirm RATE over uptime; RateWatch; +16 B over 0.42.0; static RAM 113,608 B, +16; bench checks NOT performed, on Chris's instruction - see Current version) | 2,012,713 B | 64.0 % |
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
+| 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
 
-The name keeps "wifi16" on purpose. **Releases go to `stable-wifi16` / `beta-wifi16`**
-(firmware-release.yml, `CHANNELS` in release_publish.py). ⚠️ **FROM 0.45.0 THAT REACHES
-ONLY BOARDS STILL RUNNING A WIFI BUILD.** The app's `firmwareChannelFor` sends a board with
-GATT.WIFI to `stable-wifi16` and a board without it to plain `stable`, and 0.45.0 has no
-GATT.WIFI: a board running it asks `stable`, which is frozen at 0.41.0, and is told it is up
-to date. Before the next release, publish to `stable` as well (this image fits a 1.5 MiB slot)
-or change the app's rule; otherwise it ships to nobody, silently. `BB_WIFI` stays as the
-switch around the radio code, and `partitions_wifi16.csv` stays for when it returns.
-`docs/PLAN_WIFI_UPLINK.md` is the uplink's plan, contract and bench test.
-`ESP.getFlashChipSize()` (DeviceInfo.flashMb) reads the chip's JEDEC ID in this core
-(Esp.cpp, arduino-esp32 2.0.17), so a 16 MB module on 0.45.0 still reports 16, and the
-app's WiFi screens then offer a 16 MB board "the wifi16 build" that no env builds now.
+**Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
+`stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
+`TIERS` in release_publish.py, which refuses a lone channel and inserts both rows in one
+statement; `release_check.py` gates each channel). The app's `firmwareChannelFor` asks
+`stable-wifi16` of a board with GATT.WIFI and plain `stable` of one without: 0.45.0/0.46.0
+have none, boards still on 0.35-0.44 WiFi builds do. Plain `stable` was frozen at 0.41.0
+before this. Turning `BB_WIFI` back on makes an image that cannot go to plain `stable` - a
+channel decision as well as a flash one. `docs/PLAN_WIFI_UPLINK.md` is the uplink's plan.
+`ESP.getFlashChipSize()` (DeviceInfo.flashMb) reads the chip's JEDEC ID in this core, so a
+16 MB module reports 16, and the app's WiFi screens may offer it "the wifi16 build" that no
+env builds now.
 
-**A board takes its table only by USB, and moving tables empties its crank store.** OTA
-cannot change the table. A board on `partitions_wifi16.csv` that takes 0.45.0 by OTA keeps
-its 3 MiB slots and its LittleFS at 0x610000 (found by label). USB-flashing it moves
-`spiffs` to 0x310000, where LittleFS is formatted empty, and **syncing first is not
-enough**: the crank counter then restarts at #1, the app inserts by (device, seq) with
-INSERT OR IGNORE, and every new crank up to the old highest seq is dropped as a duplicate.
-Prefer OTA. If it must be USB: sync, then `crank clear` (it writes the seq floor to NVS,
-Store.cpp clearCranks), then flash. NVS (calibration, the floor) stays at 0x9000 unless
-the flash is erased.
+**A board takes its table only by USB, and moving tables empties its crank store.** USB-flashing
+moves `spiffs` between 0x310000 and 0x610000 (found by label), where LittleFS mounts whatever
+is there or formats it empty. **From 0.46.0 crank numbering survives that**: `Store::saveCrank`
+raises the NVS floor (`bbclock`/`seqfloor`) to each crank's seq before writing either file,
+and the counter seeds from max(both rings, floor), so a wiped store continues above the last
+crank the board ever recorded. Only an NVS erase (`erase_flash`) restarts it. Boards whose
+store was wiped BEFORE running 0.46.0 have no floor: `crank floor <n>` (console or the app's
+remote console) raises it to the phone's highest seq for that board, so the next start is
+n + 1 and is not dropped by the app's INSERT OR IGNORE on (device, seq). Board 1c8f5733cfae
+lost two starts that way on 2026-11-05.
 
 ## What is measured, and the honesty rule that follows
 
@@ -218,7 +221,7 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
   proven: `temp conf` shows the SD bit, and a `TempSense: re-init` log line
   says what Conf held when it tripped.
 - **Seven of eight cranks were false.** `finishCrank()` gates at the top, before
-  `++g_seq`: `kMinCrankAmps`, `kMaxCrankRestV`, `kMinCrankVminV`.
+  the seq is assigned: `kMinCrankAmps`, `kMaxCrankRestV`, `kMinCrankVminV`.
 - `AdcSense::begin()` had to become `reinit()` - ADL resolves `begin()` to
   `std::begin`.
 - **The ~13 s connect-time resets (0.23.0-0.25.0) are NOT solved.** They are real
@@ -278,7 +281,7 @@ docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER STORAGE_POLICY
           RESET_INVESTIGATION_2026-10-01
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
           ocv_replay/ - the real-rest replay behind docs/OCV_DESPIKE_2026-10-27.md (bb-read, read-only)
-partitions_wifi16.csv   platformio.ini
+partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.ini
 ```
 
 ## How to work
@@ -312,12 +315,24 @@ partitions_wifi16.csv   platformio.ini
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.45.0** (2026-11-05, on 0.44.0, on Chris's instruction after a module on
+Current version: **0.46.0** (2026-11-05, on 0.45.0 and stage A's 0.45.1; NOT FLASHED. The one
+build every board runs. (1) The 16 MB table and header again, `BB_WIFI=0`, ADC OSR 1024,
+capture revision 4, with stage A's upload guard (`scripts/check_flash_size.py`). (2) Crank
+numbering survives a wiped or moved LittleFS: `Store::saveCrank` raises the NVS seq floor to
+each crank's seq first (under a FreeRTOS mutex shared with `clearCranks` and `crank floor`;
+never lowered), `finishCrank` numbers with `store::nextSeq(g_seq, floor)`, and `Store::begin`
+reads the floor before the mount. A cut between the floor and the files leaves a gap, never a
+reuse (storage harness `floor`). (3) Console `crank floor [n]`: prints the floor, the highest
+stored seq and the next; `n` raises it (1..1,000,000, refused while the flash is held); runs
+over the remote console. (4) Releases go to both channels of a tier (flash budget). No wire
+change. Boards that lost numbering before 0.46.0 need `crank floor <phone's highest seq>`.)
+
+0.45.0 (2026-11-05, on 0.44.0, on Chris's instruction after a module on
 Luke's laptop crash-looped under 0.44.0 and its clock-only test build. Three changes. (1) PR #45
 is reverted: the ADC is back at its reset default, OSR 1024, 3906.25 SPS, 256 us; no CLOCK
 write, no `RateWatch`, `kBucketSampInit` 1, capture revision 4, and the OTA confirm gate back
 to > 3000 SPS. 0.44.0's FD2 print fix and SAMPLES_LOST change stay. (2) `BB_WIFI=0`: no
-uplink, no CHR_WIFI, no WiFi opcodes. (3) The 4 MB table and header (flash budget, above).
+uplink, no CHR_WIFI, no WiFi opcodes. (3) The 4 MB table and header, `partitions_ota.csv` (0.46.0 went back to 16 MB).
 NOT FLASHED. No board has reported running anything from 0.40.0 to 0.44.0, so their changes
 are as unproven on hardware as this one.)
 

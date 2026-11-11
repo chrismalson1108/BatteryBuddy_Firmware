@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""release_publish.py, the one build (0.42.0).
+"""release_publish.py: one image, both channels of a tier (0.46.0).
 
 The publisher is the one place the image could be filed where the app would
-never offer it to a board running it, or would offer it to a board without WiFi
-firmware - the app asks for plain 'stable' only when the board has no CHR_WIFI.
-So the channel, the slot size and the object name are tested against a stubbed
-Supabase rather than trusted.
+never offer it to a board running it. The app asks `stable-wifi16` of a board
+WITH CHR_WIFI and plain `stable` of one WITHOUT; 0.45.0 and 0.46.0 have no
+CHR_WIFI, so publishing to the wifi16 channel alone shipped to nobody running
+them. RE-PINNED for 0.46.0 (the decision changed, Chris 2026-11-05): plain
+`stable` / `beta` used to be refused outright; now a release must go to BOTH
+channels of its tier, a lone channel of either kind is refused, and both rows
+go in one insert. The slot check (1.5 MiB, the smaller table's) is unchanged
+and is what makes plain `stable` safe. Tested against a stubbed Supabase.
 
   python3 scripts/test_release_publish.py
 """
@@ -48,7 +52,7 @@ def publish(env_extra, bins):
     old_cwd, old_env = os.getcwd(), dict(os.environ)
     os.environ.update(URL="https://x.supabase.co", KEY="k", VERSION="0.35.0", CODE=str(0x002300),
                       GIT_SHA="abc123", NOTES="test")
-    for k in ("CHANNEL", "GITHUB_STEP_SUMMARY"):
+    for k in ("CHANNEL", "CHANNELS", "GITHUB_STEP_SUMMARY"):
         os.environ.pop(k, None)
     os.environ.update(env_extra)
     urllib.request.urlopen = fake
@@ -73,28 +77,60 @@ def publish(env_extra, bins):
 W16 = ".pio/build/batterybuddy_wifi16/firmware.bin"
 OLD_4MB = ".pio/build/batterybuddy/firmware.bin"
 
-# ---- the two channels --------------------------------------------------------------
-code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {W16: 1_400_000})
-check("stable-wifi16 publishes (exit 0)", code == 0)
-check("the object is stable-wifi16/batterybuddy-wifi16-0.35.0-<sha>.bin",
-      any("/storage/v1/object/firmware/stable-wifi16/batterybuddy-wifi16-0.35.0-" in u for u, _ in reqs))
-rows = [json.loads(b) for u, b in reqs if "/rest/v1/firmware_releases" in u]
-check("the row is channel stable-wifi16, size 1,400,000",
-      len(rows) == 1 and rows[0]["channel"] == "stable-wifi16" and rows[0]["size_bytes"] == 1_400_000)
-code, out, reqs = publish({"CHANNEL": "beta-wifi16"}, {W16: 1_400_000})
-check("beta-wifi16 publishes", code == 0)
+def uploads(reqs):
+    return [u for u, _ in reqs if "/storage/v1/object/firmware/" in u]
 
-# ---- the slot -----------------------------------------------------------------------
-code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {W16: 0x180000})
+
+def inserts(reqs):
+    return [json.loads(b) for u, b in reqs if "/rest/v1/firmware_releases" in u]
+
+
+# ---- a push to main: one image, stable-wifi16 AND stable --------------------------
+code, out, reqs = publish({"CHANNELS": "stable-wifi16 stable"}, {W16: 1_400_000})
+check("stable-wifi16 + stable publishes (exit 0)", code == 0)
+ups = uploads(reqs)
+check("two objects: stable-wifi16/... and stable/..., the same image name",
+      len(ups) == 2
+      and any("/firmware/stable-wifi16/batterybuddy-wifi16-0.35.0-" in u for u in ups)
+      and any("/firmware/stable/batterybuddy-wifi16-0.35.0-" in u for u in ups))
+check("...the same bytes in both (one sha in both names)",
+      len({u.rsplit("-", 1)[1] for u in ups}) == 1)
+ins = inserts(reqs)
+check("ONE insert carrying both rows (a bulk insert is one statement: both or neither)",
+      len(ins) == 1 and isinstance(ins[0], list) and len(ins[0]) == 2)
+if len(ins) == 1 and isinstance(ins[0], list) and len(ins[0]) == 2:
+    a, b = ins[0]
+    check("the rows are stable-wifi16 and stable", sorted([a["channel"], b["channel"]]) == ["stable", "stable-wifi16"])
+    check("...identical but for channel and bin_path (same version, code, sha256, crc32, size)",
+          all(a[k] == b[k] for k in ("version", "version_code", "sha256", "crc32", "size_bytes", "git_sha")))
+    check("...each bin_path under its own channel", all(r["bin_path"].startswith(r["channel"] + "/") for r in (a, b)))
+    check("...size 1,400,000", a["size_bytes"] == 1_400_000)
+check("every object is uploaded BEFORE the insert (a row never points at a missing object)",
+      [("/storage/" in u) for u, _ in reqs] == [True, True, False])
+code, out, reqs = publish({"CHANNELS": "stable,stable-wifi16"}, {W16: 1_400_000})
+check("order and commas do not matter (stable,stable-wifi16 accepted)", code == 0 and len(uploads(reqs)) == 2)
+
+# ---- a manual run: beta-wifi16 AND beta ---------------------------------------------
+code, out, reqs = publish({"CHANNELS": "beta-wifi16 beta"}, {W16: 1_400_000})
+ins = inserts(reqs)
+check("beta-wifi16 + beta publishes, both rows",
+      code == 0 and len(ins) == 1 and sorted(r["channel"] for r in ins[0]) == ["beta", "beta-wifi16"])
+
+# ---- the slot: the smaller table's, 1.5 MiB, for every channel ----------------------
+code, out, reqs = publish({"CHANNELS": "stable-wifi16 stable"}, {W16: 0x180000})
 check("an image exactly 1.5 MiB (partitions_ota.csv's slot) is accepted", code == 0)
-code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {W16: 0x180000 + 1})
-check("one byte over 1.5 MiB is refused before any upload", code != 0 and not reqs)
+code, out, reqs = publish({"CHANNELS": "stable-wifi16 stable"}, {W16: 0x180000 + 1})
+check("one byte over 1.5 MiB is refused before any upload, on either channel", code != 0 and not reqs)
 
-# ---- the crossings that would offer this image to the wrong board ------------------
-for ch in ("stable", "beta", "stable-wifi8", ""):
-    code, out, reqs = publish({"CHANNEL": ch}, {W16: 1_400_000})
-    check(f"channel {ch!r} is REFUSED, nothing uploaded", code != 0 and not reqs and "refusing channel" in out)
-code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {OLD_4MB: 1_400_000})
+# ---- the shapes that would ship to half the boards, or to the wrong ones ------------
+for chs in ("stable", "stable-wifi16", "beta", "beta-wifi16", "stable-wifi16 beta", "beta-wifi16 stable",
+            "stable stable", "stable-wifi16 stable beta", "stable-wifi8 stable", ""):
+    code, out, reqs = publish({"CHANNELS": chs}, {W16: 1_400_000})
+    check(f"CHANNELS {chs!r} is REFUSED, nothing uploaded", code != 0 and not reqs and "refusing channels" in out)
+code, out, reqs = publish({"CHANNEL": "stable-wifi16"}, {W16: 1_400_000})
+check("the old single CHANNEL alone is refused (it would publish one half of the tier)",
+      code != 0 and not reqs and "CHANNELS" in out)
+code, out, reqs = publish({"CHANNELS": "stable-wifi16 stable"}, {OLD_4MB: 1_400_000})
 check("with only a stale 4 MB bin on disk it is refused (never publishes the wrong bin)", code != 0 and not reqs)
 
 print(f"\n{'FAILED' if fails else 'all ok'} ({len(fails)} failures)")

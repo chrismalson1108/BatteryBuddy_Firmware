@@ -22,8 +22,8 @@ procedure. `crank list` does not print `lost_samples`; use `crank csv` or
 
 ```
 platformio.ini        one env (batterybuddy_wifi16); extra_scripts run the pre-build guards
-partitions_ota.csv    the table in use (0.45.0): two 1.5 MiB app slots + 896 KB LittleFS + NVS, 4 MB
-partitions_wifi16.csv 16 MB, two 3 MiB slots; unused while WiFi is off
+partitions_wifi16.csv the table in use (0.46.0): 16 MB, two 3 MiB app slots + 896 KB LittleFS + NVS
+partitions_ota.csv    0.45.0's 4 MB table (two 1.5 MiB slots); boards flashed with it take 0.46.0 by OTA
 lib/
   Ble/                the GATT server and the byte-exact wire codec (the contract)
   Fault/              one shared "is anything wrong" flag (drives the red LED)
@@ -64,7 +64,10 @@ multiple serial devices attached, pass `--upload-port COMx` / `-p COMx` or set
 The first flash after any change of partition table must be over USB: a
 partition table cannot arrive through the OTA mechanism it defines. A
 USB-flashed image is also **not** covered by the three-boot OTA rollback (see
-`docs/STORAGE_POLICY.md`).
+`docs/STORAGE_POLICY.md`). `scripts/check_flash_size.py` refuses an upload to
+a chip smaller than the build's 16 MB header (it would boot-loop). Moving
+tables empties the crank store; from 0.46.0 crank numbering continues anyway
+(the NVS floor, `crank floor` on the console).
 
 ## Tests - run these before you push
 
@@ -109,9 +112,12 @@ Neither replaces compiling.
 ## What a merge does
 
 ⚠️ **Merging to `main` publishes a STABLE release that every phone running the
-app is offered.** `firmware-release.yml` builds the firmware and uploads it to
-the `stable` channel when a push to `main` touches firmware code, as long as
-`src/Version.h` was bumped (the version gate refuses an unchanged version).
+app is offered.** `firmware-release.yml` builds the firmware and uploads the
+one image to BOTH `stable-wifi16` and `stable` (the app asks the first of a
+board with WiFi firmware, the second of one without) when a push to `main`
+touches firmware code, as long as `src/Version.h` was bumped on both (the
+version gate refuses an unchanged version). A manual run publishes to both
+beta channels.
 
 So every change arrives as a **pull request**, never a push to `main`.
 `firmware-test.yml` builds the firmware and runs `scripts/run_host_tests.sh` on

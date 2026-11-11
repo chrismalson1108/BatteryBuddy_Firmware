@@ -131,6 +131,12 @@ std::multiset<std::string> g_open_paths;  // what esp_littlefs's fd table would 
 
 // ---- NVS --------------------------------------------------------------------
 std::map<std::string, std::map<std::string, uint32_t>> g_nvs;
+uint32_t g_nvs_writes = 0;
+
+// ---- the floor mutex --------------------------------------------------------
+int g_mutex_obj = 0;
+uint32_t g_mutex_takes = 0;
+int g_mutex_depth = 0;
 
 }  // namespace
 
@@ -196,7 +202,25 @@ uint32_t Preferences::getUInt(const char *k, uint32_t def) {
   auto it = m.find(k);
   return it == m.end() ? def : it->second;
 }
-size_t Preferences::putUInt(const char *k, uint32_t v) { g_nvs[ns_][k] = v; return 4; }
+size_t Preferences::putUInt(const char *k, uint32_t v) { g_nvs[ns_][k] = v; ++g_nvs_writes; return 4; }
+
+void shim::eraseNvs() { g_nvs.clear(); }
+uint32_t shim::nvsWrites() { return g_nvs_writes; }
+
+// ============================================================================
+//  FreeRTOS mutex
+// ============================================================================
+SemaphoreHandle_t xSemaphoreCreateMutex() { return &g_mutex_obj; }
+int xSemaphoreTake(SemaphoreHandle_t, uint32_t) {
+  // Not recursive on the board: a nested take would deadlock there, so it is a
+  // harness failure here.
+  if (g_mutex_depth++) { coreError("[E] floor mutex taken twice (deadlock on the board)"); }
+  ++g_mutex_takes;
+  return pdTRUE;
+}
+int xSemaphoreGive(SemaphoreHandle_t) { if (g_mutex_depth) --g_mutex_depth; return pdTRUE; }
+uint32_t shim::mutexTakes() { return g_mutex_takes; }
+bool shim::mutexHeld() { return g_mutex_depth != 0; }
 
 // ============================================================================
 //  LittleFS

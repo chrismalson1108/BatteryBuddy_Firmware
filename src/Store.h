@@ -160,12 +160,34 @@ class StoreClass {
   // ⚠️ AND NEVER BELOW THE CLEAR FLOOR. clearCranks() empties BOTH rings, so
   // without this the next boot would seed 0 and reuse #1 for a new crank the
   // phone then drops as a duplicate (see store::seqSeed in StorePolicy.h). The
-  // floor is the highest seq the last clear deleted, kept in NVS; this returns
+  // floor is kept in NVS - the highest seq a clear deleted and, from 0.46.0,
+  // the seq of every crank saved (seqFloor()); this returns
   // store::seqSeed(0, ring, floor), so Sampler::begin's max over the two rings
   // honours it without knowing it exists.
   uint32_t highestMetaSeq() const;
-  /** The seq floor the last clearCranks() persisted; 0 when never cleared. */
+  /**
+   * The crank-seq floor kept in NVS (key `seqfloor`); 0 when none was ever
+   * written. From 0.46.0 it follows EVERY saved crank (saveCrank raises it to
+   * the crank's seq before writing either file), as well as clearCranks(), the
+   * 0.30 migration and `crank floor <n>`. So it survives anything short of an
+   * NVS erase: a wiped or moved LittleFS seeds from it and numbering continues
+   * above the last crank this board ever recorded (store::nextSeq).
+   */
   uint32_t seqFloor() const { return seq_floor_; }
+  /**
+   * Raise the floor to `n` - NEVER lower it. True when the floor is at least n
+   * afterwards (already, or the NVS write landed); false when it is below n and
+   * the write failed or NVS is not open, which the caller must say.
+   *
+   * ⚠️ ONE WRITER AT A TIME. saveCrank calls it on the SAMPLER task and the
+   * console (`crank floor`) and clearCranks on loopTask; two unlocked
+   * read-compare-writes could land the lower value last and LOWER the floor.
+   * A FreeRTOS mutex (not g_mux: an NVS write cannot sit in a critical
+   * section) serialises the compare and the write.
+   */
+  bool raiseSeqFloor(uint32_t n);
+  /** The highest seq in either ring, the floor NOT folded in (`crank floor` prints both). */
+  uint32_t highestStoredSeq() const;
 
   /* ---- the crank HISTORY, separate from the waveforms ------------------- *
    * ⚠️ A CRANK IS TWO VERY DIFFERENT THINGS STUCK TOGETHER: a 96-byte summary
@@ -391,7 +413,12 @@ class StoreClass {
   bool scratch_busy_ = false;    // a BLE transfer is streaming out of scratch_
   uint32_t acked_seq_   = 0;     // diagnostics only - see ackedSeq()
   uint32_t durable_seq_ = 0;
-  uint32_t seq_floor_   = 0;     // highest seq a clearCranks() deleted - see highestMetaSeq()
+  // The NVS floor - see seqFloor(). Read by the sampler (finishCrank) while
+  // loopTask may raise it: one aligned 32-bit store, so a reader sees the old
+  // value or the new one. Written only under the floor mutex (raiseSeqFloor).
+  volatile uint32_t seq_floor_ = 0;
+  /** The summary ring's highest accepted seq, WITHOUT the floor; 0 when none. */
+  uint32_t highestMetaRingSeq() const;
   uint32_t log_row_fails_ = 0;   // writeRow short writes this boot; the first is LOGged (W2-100)
   uint32_t waveform_refusals_ = 0;   // waveforms refused for lack of space this boot
   volatile uint8_t last_save_ = kSaveNone;   // StoreSaveResult of the last saveCrank

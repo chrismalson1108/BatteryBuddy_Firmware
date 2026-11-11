@@ -25,6 +25,15 @@ void formatFlash();                     // eraseFlash + lfs_format, as LittleFS.
 // object is the harness's job.
 void reboot();
 
+// NVS: a whole-flash erase (esptool erase_flash) - the one thing the crank-seq
+// floor does not survive. formatFlash() leaves NVS alone, as a USB flash that
+// moves LittleFS does.
+void eraseNvs();
+uint32_t nvsWrites();                   // putUInt calls since start, all namespaces
+// The floor mutex: takes and gives so far, and whether one is held right now.
+uint32_t mutexTakes();
+bool mutexHeld();
+
 void advanceMs(uint32_t ms);
 void setEpoch(uint32_t e);
 void setSynced(bool s);

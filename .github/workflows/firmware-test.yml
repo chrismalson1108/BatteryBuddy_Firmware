@@ -66,10 +66,18 @@ jobs:
       - name: Install PlatformIO
         run: pip install platformio==6.2.0
 
-      # The one env: the 4 MB table and BB_WIFI=0 since 0.45.0. The radio half is
-      # not compiled now, so a change that breaks only it passes here.
+      # The one env: the 16 MB table with BB_WIFI=0 (stage A, 0.45.1). The radio
+      # half is not compiled, so a change that breaks only it passes here.
       - name: Build
         run: pio run -e batterybuddy_wifi16
+
+      # The link checks the 3 MiB wifi16 slot, but the release goes to boards on the 4 MB table too, whose slot is
+      # 1.5 MiB (release_publish.py APP_PARTITION_BYTES). Fail the PR here rather than leave main unpublishable.
+      - name: Image fits the smaller (1.5 MiB) slot
+        run: |
+          size=$(stat -c %s .pio/build/batterybuddy_wifi16/firmware.bin)
+          echo "firmware.bin: $size B of 1572864"
+          test "$size" -le 1572864
 
       - name: Record the resolved toolchain
         if: always()

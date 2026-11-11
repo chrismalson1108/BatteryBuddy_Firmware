@@ -249,6 +249,44 @@ int main() {
           windowVerdict(5u, 9u, 10u, 3u) == RV::AllOut, true);
   }
 
+  std::puts("\n-- 0.46.0: the crank-seq floor follows every crank (nextSeq, parseSeqFloor)");
+  {
+    // nextSeq(last, floor): one above the higher. The repair case first: a
+    // wiped store (counter 0) under `crank floor 11` takes #12.
+    eq("nextSeq(0, 0): a board with nothing anywhere starts at #1", nextSeq(0, 0), 1);
+    eq("nextSeq(0, 11): wiped store, floor 11 -> #12 (the phone keeps it)", nextSeq(0, 11), 12);
+    eq("nextSeq(11, 11): the floor follows the counter -> #12", nextSeq(11, 11), 12);
+    eq("nextSeq(40, 11): a counter above the floor wins -> #41", nextSeq(40, 11), 41);
+    eq("nextSeq(11, 50): a floor raised at run time wins -> #51", nextSeq(11, 50), 51);
+    eq("nextSeq(31, 32): a cut after the floor, before the files -> #33 (a gap at 32, no reuse)",
+       nextSeq(31, 32), 33);
+    // seqSeed + nextSeq over every small case: never at or below any source.
+    bool above = true;
+    for (uint32_t w = 0; w < 20; ++w)
+      for (uint32_t m = 0; m < 20; ++m)
+        for (uint32_t f = 0; f < 20; ++f) {
+          const uint32_t n = nextSeq(seqSeed(w, m, f), f);
+          above &= n > w && n > m && n > f;
+        }
+    boolv("nextSeq(seqSeed(w, m, f), f) is above every ring and the floor (8000 cases)", above, true);
+
+    eq("kMaxSeqFloor is 65,535: crankCount is a u16 on the wire", kMaxSeqFloor, 65535);
+    uint32_t v = 7;
+    boolv("parse '11' -> 11", parseSeqFloor("11", &v) && v == 11, true);
+    boolv("parse '11  ' (trailing spaces) -> 11", parseSeqFloor("11  ", &v) && v == 11, true);
+    boolv("parse '1' -> 1", parseSeqFloor("1", &v) && v == 1, true);
+    boolv("parse '65535' (the ceiling) -> accepted", parseSeqFloor("65535", &v) && v == 65535, true);
+    boolv("parse '65536' (would wrap the u16 crankCount) -> refused", parseSeqFloor("65536", &v), false);
+    v = 7;
+    const char *bad[] = {"", " 11", "0", "-1", "+11", "11x", "1 1", "0x0b", "1e3", "1000001",
+                         "4294967295", "4294967307", "99999999999999999999", "eleven", "11.0"};
+    bool refused = true;
+    for (const char *b : bad) refused &= !parseSeqFloor(b, &v);
+    boolv("parse refuses empty, 0, signs, hex, junk, decimals, over the ceiling and 2^32 wraps", refused, true);
+    boolv("...and leaves *out alone when it refuses", v == 7, true);
+    boolv("parse refuses a null string / null out", !parseSeqFloor(nullptr, &v) && !parseSeqFloor("11", nullptr), true);
+  }
+
   std::puts("\n-- Store.cpp is Arduino-bound; pin what poll() must do -------------");
   {
     const std::string poll = functionBody("src/Store.cpp", "void StoreClass::poll()");
@@ -376,11 +414,49 @@ int main() {
     boolv("...and REFUSES the clear when the floor cannot be written (no silent reseed)",
           clr.find("floor") != std::string::npos && clr.find("NOT cleared") != std::string::npos
           && clr.rfind("return;") > floorWrite, true);
+    // 0.46.0: clearCranks folds the floor in UNDER the floor mutex, so a crank
+    // the sampler reserved between the ring reads and the write is not undone.
+    boolv("clearCranks writes the floor under FloorLock", clr.find("FloorLock lock;") != std::string::npos
+          && clr.find("FloorLock lock;") < floorWrite, true);
     const std::string hms = functionBody("src/Store.cpp", "uint32_t StoreClass::highestMetaSeq(");
     boolv("highestMetaSeq honours the persisted floor (seq_floor_), so Sampler::begin needs no change",
           hms.find("seq_floor_") != std::string::npos && hms.find("store::seqSeed(") != std::string::npos, true);
     boolv("begin() restores the floor from NVS (getUInt(kSeqFloorKey ...))",
           begin.find("getUInt(kSeqFloorKey") != std::string::npos, true);
+    // ⚠️ 0.46.0: THE FLOOR FOLLOWS EVERY CRANK. A wiped or moved LittleFS
+    // (board 1c8f5733cfae, 2026-11-05) restarted the numbering at #1 because
+    // the floor was only ever written by a clear. Pinned: the reservation, its
+    // place before every file write, its lock and its never-lower rule.
+    boolv("begin() reads the floor BEFORE the mount (a fresh or unmountable partition must not reseed 0)",
+          begin.find("getUInt(kSeqFloorKey") < begin.find("LittleFS.begin(true)"), true);
+    boolv("...and creates the floor mutex before either",
+          begin.find("xSemaphoreCreateMutex()") < begin.find("getUInt(kSeqFloorKey"), true);
+    boolv("saveCrank reserves the seq first: raiseSeqFloor(c.seq) before appendMeta and saveWaveform",
+          save.find("raiseSeqFloor(c.seq)") != std::string::npos
+          && save.find("raiseSeqFloor(c.seq)") < save.find("appendMeta(c)")
+          && save.find("raiseSeqFloor(c.seq)") < save.find("saveWaveform(c"), true);
+    boolv("...even when LittleFS is not mounted (before `if (!mounted_) return false;`)",
+          save.find("raiseSeqFloor(c.seq)") < save.find("if (!mounted_) return false;"), true);
+    boolv("...and a failed reservation is LOGged, not a refused save",
+          save.find("could not be raised") != std::string::npos, true);
+    const std::string rsf = functionBody("src/Store.cpp", "bool StoreClass::raiseSeqFloor(");
+    boolv("raiseSeqFloor exists", !rsf.empty(), true);
+    boolv("raiseSeqFloor takes the floor mutex before it compares",
+          rsf.find("FloorLock lock;") != std::string::npos
+          && rsf.find("FloorLock lock;") < rsf.find("n <= seq_floor_"), true);
+    boolv("...returns before any write when n is not above the floor (never lowers)",
+          rsf.find("if (n <= seq_floor_) return true;") != std::string::npos
+          && rsf.find("if (n <= seq_floor_) return true;") < rsf.find("putUInt(kSeqFloorKey, n)"), true);
+    boolv("...and sets the RAM floor only after the NVS write succeeded",
+          rsf.find("putUInt(kSeqFloorKey, n)") < rsf.find("seq_floor_ = n;"), true);
+    const std::string fin = functionBody("src/Sampler.cpp", "void finishCrank() {");
+    boolv("finishCrank numbers above the floor too: store::nextSeq(g_seq, Store.seqFloor())",
+          fin.find("g_seq               = store::nextSeq(g_seq, Store.seqFloor());") != std::string::npos
+          && fin.find("++g_seq") == std::string::npos, true);
+    boolv("...before Store.saveCrank(g_live)",
+          fin.find("store::nextSeq(g_seq") < fin.find("Store.saveCrank(g_live);"), true);
+    boolv("...and after the gate (a rejected start consumes no number)",
+          fin.find("crank::gate(") < fin.find("store::nextSeq(g_seq"), true);
     // The seq seed and the header repair read every slot, through the pure
     // helpers the crankslots vectors pin.
     const std::string hs = functionBody("src/Store.cpp", "uint32_t StoreClass::highestCrankSeq(");

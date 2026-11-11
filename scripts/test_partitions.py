@@ -1,17 +1,19 @@
-"""The partition tables, and the platformio.ini env that uses one (0.45.0).
+"""The partition tables, and the platformio.ini env that uses one (0.46.0).
 
 Run from the repository root (scripts/run_host_tests.sh does):
     python3 scripts/test_partitions.py
 
 !! WHAT THIS PROTECTS. A partition table cannot be fixed over the air - it
 arrives only by USB - so a wrong offset or size ships to a board and stays
-there. partitions_ota.csv is the table in use since 0.45.0 (4 MB, WiFi off);
-partitions_wifi16.csv stays because boards flashed with 0.35-0.44 still run on
-it and take OTA. Both must keep LittleFS at exactly the size FlashLayout.h and
-the storage harness prove the worst case against, and the env must tell the
-uploader a size no module is smaller than: a 16 MB header crash-loops a 4 MB
-module before setup() ("Detected size(4096k) smaller than the size in the
-binary image header(16384k). Probe failed.").
+there. partitions_wifi16.csv is the env's table again from 0.45.1/0.46.0 (16 MB
+header, WiFi compiled out); partitions_ota.csv stays because boards USB-flashed
+with 0.45.0 run on it and take OTA. Both must keep LittleFS at exactly the size
+FlashLayout.h and the storage harness prove the worst case against.
+
+RE-PINNED for 0.46.0 (Chris, 2026-11-05): one image is published to BOTH
+`stable-wifi16` and plain `stable` (beta likewise), so the image must fit the
+SMALLER slot - partitions_ota.csv's 1.5 MiB - which release_publish.py
+enforces, and the workflow must hand it both channels.
 """
 
 import re
@@ -61,7 +63,7 @@ def main():
     m = re.search(r"kPartitionBlocks\s*=\s*(0x[0-9A-Fa-f]+)u?\s*/\s*kBlockBytes", flash_layout)
     check("FlashLayout.h sizes its rings against a literal partition size", m is not None)
 
-    # ---- the 4 MB table: the one the env builds since 0.45.0 ----
+    # ---- the 4 MB table: 0.45.0's, and every board USB-flashed with it (they take 0.46.0 by OTA) ----
     check("4 MB: nvs at 0x9000, 0x5000", (four["nvs"]["off"], four["nvs"]["size"]) == (0x9000, 0x5000))
     check("4 MB: otadata at 0xe000, 0x2000", (four["otadata"]["off"], four["otadata"]["size"]) == (0xE000, 0x2000))
     check("4 MB: two OTA slots, ota_0 and ota_1",
@@ -77,7 +79,7 @@ def main():
           four["coredump"]["off"] == 0x3F0000 and four["coredump"]["size"] == 0x10000)
     contiguous_and_bounded(four, 4 * 1024 * 1024, "4 MB")
 
-    # ---- the wifi16 table: unused by the env, still on every board flashed with 0.35-0.44 ----
+    # ---- the wifi16 table: the env's from 0.45.1/0.46.0, and on every board flashed with 0.35-0.44 ----
     for n in ("nvs", "otadata"):
         check(f"wifi16: {n} identical to the 4 MB table", w16[n] == four[n])
     check("wifi16: two OTA slots, ota_0 and ota_1",
@@ -99,10 +101,13 @@ def main():
     env = env_block(ini, "batterybuddy_wifi16")
     check("exactly one env, batterybuddy_wifi16", re.findall(r"^\[env:([^\]]+)\]", ini, re.M) == ["batterybuddy_wifi16"])
     check("default env is batterybuddy_wifi16", re.search(r"^default_envs\s*=\s*batterybuddy_wifi16\s*$", ini, re.M) is not None)
-    check("the env uses partitions_ota.csv", "board_build.partitions = partitions_ota.csv" in env)
-    check("the env tells the uploader 4MB, which no module is smaller than", "board_upload.flash_size = 4MB" in env)
+    # 0.46.0 (stage A's): the 16 MB table, with the upload guard that refuses a smaller chip.
+    check("the env uses partitions_wifi16.csv", "board_build.partitions = partitions_wifi16.csv" in env)
+    check("the env tells the uploader 16MB", "board_upload.flash_size = 16MB" in env)
+    check("the env runs check_flash_size.py before an upload (a 16 MB header crash-loops a 4 MB chip)",
+          "post:scripts/check_flash_size.py" in ini)
     mm = re.search(r"board_upload\.maximum_size\s*=\s*(\d+)", env)
-    check("the env's size check is the 4 MB table's app slot", mm is not None and int(mm.group(1)) == four["app0"]["size"])
+    check("the env's size check is the wifi16 table's app slot", mm is not None and int(mm.group(1)) == w16["app0"]["size"])
     check("the env builds with BB_WIFI=0", "build_flags = -Wall -Wextra -DBB_WIFI=0" in env)
 
     # ---- the publisher ----
@@ -110,6 +115,16 @@ def main():
     check("release_publish.py's slot is partitions_ota.csv's app slot, the smaller of the two",
           f'APP_PARTITION_BYTES = {hex(four["app0"]["size"])}' in pub)
     check("release_publish.py reads this env's bin", '.pio/build/batterybuddy_wifi16/firmware.bin' in pub)
+    check("release_publish.py publishes a tier to both channels (TIERS: -wifi16 and plain)",
+          '"stable": ("stable-wifi16", "stable")' in pub and '"beta": ("beta-wifi16", "beta")' in pub)
+    rel = (ROOT / ".github/workflows/firmware-release.yml").read_text(encoding="utf-8")
+    both = "CHANNELS: ${{ format('{0}-wifi16 {0}', inputs.channel || 'stable') }}"
+    check("firmware-release.yml gates AND publishes both channels of the tier (CHANNELS twice)",
+          rel.count(both) == 2)
+    check("...and no step still sets a single CHANNEL", not re.search(r"^\s+CHANNEL:", rel, re.M))
+    check("...the version gate runs before the build",
+          rel.find("scripts/release_check.py") < rel.find("pio run -e batterybuddy_wifi16")
+          < rel.find("scripts/release_publish.py"))
     for wf in ("firmware-test.yml", "firmware-release.yml"):
         y = (ROOT / ".github/workflows" / wf).read_text(encoding="utf-8")
         check(f"{wf} never names the retired 4 MB env",

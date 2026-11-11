@@ -233,6 +233,59 @@ inline uint32_t seqSeed(uint32_t waveformRingSeq, uint32_t summaryRingSeq, uint3
   return best;
 }
 
+/* ---- 0.46.0: the floor follows EVERY crank, not only a clear ------------- *
+ * ⚠️ A WIPED OR MOVED LittleFS RESTARTED THE NUMBERING AT #1. The floor used to
+ * be written only by clearCranks() and the 0.30 migration, so a store emptied
+ * any other way - a USB flash that moves `spiffs` to another table's offset
+ * (0x610000 <-> 0x310000), where LittleFS formats empty - seeded 0. Board
+ * 1c8f5733cfae, 2026-11-05: the phone held #1-#11, the board numbered its next
+ * two starts #1 and #2, and INSERT OR IGNORE on (device, seq) dropped both.
+ *
+ * So Store::saveCrank raises the NVS floor to the crank's seq BEFORE either
+ * file is written (reserveSeq): the number is spent before the record exists,
+ * the same order clearCranks uses. A cut between the two leaves a GAP (the
+ * number is never handed out again), never a reuse. Only an NVS erase - the
+ * whole flash - can restart the count, and `crank floor <n>` is the repair.
+ * ------------------------------------------------------------------------- */
+
+/** The seq the next crank takes: one above the counter or the floor, whichever is higher. */
+inline uint32_t nextSeq(uint32_t lastSeq, uint32_t floor) {
+  return (floor > lastSeq ? floor : lastSeq) + 1u;
+}
+
+/**
+ * The highest floor `crank floor <n>` may set. The floor only ever rises, so a
+ * typo cannot be taken back, and a value near 2^32 would wrap the counter to
+ * seq 0, which every loader refuses (crankMetaSane). 65,535 starts is
+ * decades of driving; nothing real is near it.
+ */
+// ⚠️ 65,535, NOT A ROUND MILLION: crankCount goes to the app as a u16 (BleWire.h, bytes 24-25). A floor above it
+// wraps the count the app compares against what it holds, and the app would refetch from 0 on every sync for ever
+// - set by one typo, or by any BLE central through the unauthenticated remote console, undone only by an NVS erase.
+constexpr uint32_t kMaxSeqFloor = 65535u;
+
+/**
+ * `crank floor <n>`'s argument: decimal digits only, trailing spaces allowed,
+ * 1..kMaxSeqFloor. No sign, no hex, no trailing junk - strtoul would read
+ * "-1" as 4294967295 and "11x" as 11. Returns false and leaves *out alone
+ * on anything else.
+ */
+inline bool parseSeqFloor(const char *txt, uint32_t *out) {
+  if (!txt || !out) return false;
+  uint32_t v = 0;
+  const char *p = txt;
+  if (*p < '0' || *p > '9') return false;
+  while (*p >= '0' && *p <= '9') {
+    v = v * 10u + (uint32_t)(*p - '0');
+    if (v > kMaxSeqFloor) return false;   // checked every digit, so it cannot overflow
+    ++p;
+  }
+  while (*p == ' ' || *p == '\t') ++p;
+  if (*p != '\0' || v == 0) return false;
+  *out = v;
+  return true;
+}
+
 // LittleFS's block size on this partition (partitions_wifi16.csv / the ESP32's
 // 4 KB sectors). Only the estimate below reads it.
 constexpr uint32_t kFlashBlockBytes = 4096;
