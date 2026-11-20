@@ -1305,7 +1305,7 @@ void StoreClass::poll() {
     if (buildRow(&s)) {
       first_row_written_ = true;
       last_log_ms_ = now;
-      if (placeRow(s)) return;             // written now: nothing else this pass
+      if (placeRow(s, true)) return;       // written now: nothing else this pass
     }
   }
 
@@ -1362,9 +1362,10 @@ void StoreClass::poll() {
   placeRow(s);
 }
 
-bool StoreClass::placeRow(const LogSample &s) {
-  // Held for the first SetTime: its stamp is the stale clock's (PreSync.h).
-  if (presync_.holding) { presync_.push(millis(), s); return false; }
+bool StoreClass::placeRow(const LogSample &s, bool requested) {
+  // Held for the first SetTime: its stamp is the stale clock's (PreSync.h). A
+  // requested (load-transition) row is never thinned there.
+  if (presync_.holding) { presync_.push(millis(), s, requested); return false; }
   // Behind the flash hold, or behind restamped rows still to be written.
   if (flash_hold_ || held_.count || presync_.pending()) { held_.push(s); return false; }
   writeRow(s);
@@ -1437,6 +1438,11 @@ void StoreClass::writeRow(const LogSample &s) {
 
 uint32_t StoreClass::epochNow() const { return clk::epochNow(); }
 
+void StoreClass::noteSetTimeArrival(uint32_t ms) {
+  settime_ms_ = ms;
+  settime_ms_valid_ = true;
+}
+
 void StoreClass::syncClock(uint32_t nowEpoch) {
   // ⚠️ UNCHANGED, STRAIGHT THROUGH. The phone's SetTime payload is its time
   // now; the clock wants now. No uptime is added or subtracted on the way, and
@@ -1451,11 +1457,16 @@ void StoreClass::syncClock(uint32_t nowEpoch) {
   // time: a refused SetTime leaves them held for the next one. millis() is
   // read now, on loopTask, a pass after the phone's write arrived.
   if (adopted && presync_.holding) {
-    const uint8_t n = presync_.restamp(nowEpoch, millis());
+    // The uptime the SetTime WRITE arrived at (Ble's callback stamps it), not
+    // this pass's: the phone's epoch is its time at the write. Falls back to
+    // now when no arrival was noted.
+    const uint32_t atMs = settime_ms_valid_ ? settime_ms_ : millis();
+    const uint8_t n = presync_.restamp(nowEpoch, atMs);
     LOG("Store: first SetTime of the boot -", (uint32_t)n, "held log rows restamped from uptime;",
         presync_.dropped, "thinned/dropped");
     if (!n) releasePreSync();   // nothing to write: the buffer is not needed again this boot
   }
+  settime_ms_valid_ = false;
 }
 
 // How fast to log while the OCV windows are open, and for how long. 10 s over

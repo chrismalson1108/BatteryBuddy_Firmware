@@ -100,9 +100,9 @@ static const char* kStatus =
 // THIS PACKER and copied verbatim into the app's firmware_vectors.json
 // (statusExt047, statusExt047Holding), whose decodeStatus must read them.
 static const char* kStatusExt047 =
-  "0200000087b90000f42700000c1700000300000000000000000000000100005c2605003a000035f2";
+  "02000000b7b90200f42700000c1700000300000000000000000000000100005c2605003a000032b5";
 static const char* kStatusExt047Holding =
-  "020000008f000000f4af000020cb00000000ffff0000000000000000010028a0000024d90000faa2";
+  "02000000af00ffff0000000020cb00000000ffff0000000000000000010028a0000024d9000008bd";
 static const char* kTelemetry =
   "02f287d612000000008000000080008045038b0242f5ffff03009bb5";
 static const char* kOtaStatus  = "0100a0bb0d00f52a14000000";
@@ -722,16 +722,20 @@ int main() {
     in.resetReason = 1; in.uptimeMs = 86400000u; in.freeHeap = 14848;
     in.extReported = true;
     in.tempTrimReported = true; in.tempTrimC = -7.1f;
-    in.heapReported = true; in.largestFreeBlock = 10228; in.minFreeHeap = 5900;
+    in.unsyncedBootsReported = true; in.unsyncedBoots = 2;   // two power-loss boots, the first lost its rows
+    in.largestBlockReported = true; in.largestFreeBlock = 10228;
+    in.heapMinReported = true; in.minFreeHeap = 5900;
     in.preSyncReported = true; in.preSyncHolding = false; in.preSyncRestamped = 3; in.preSyncDropped = 0;
     uint8_t b[SIZE_STATUS];
     packStatus(in, b);
     hexeq("statusExt047", hex(b, sizeof b), kStatusExt047);
     emit("statusExt047", hex(b, sizeof b));
     eq("byte 3 ssidLen stays 0 (what keeps an older app off bytes 4-23)", b[3], 0);
-    eq("byte 4 flags = EXT_PRESENT | TEMP_TRIM | HEAP | PRESYNC", b[4], 0x87);
+    eq("byte 4 flags = EXT_PRESENT | TEMP_TRIM | HEAP_MIN | PRESYNC | LARGEST_BLOCK | UNSYNCED_BOOTS", b[4], 0xB7);
     eq("byte 5 trim -7.1 C -> -71", (int8_t)b[5], -71);
-    uint32_t lb, mf; uint16_t rs, dr;
+    uint32_t lb, mf; uint16_t rs, dr, ub;
+    std::memcpy(&ub, b + 6, 2);
+    eq("bytes 6-7 unsynced boots", ub, 2);
     std::memcpy(&lb, b + 8, 4); std::memcpy(&mf, b + 12, 4); std::memcpy(&rs, b + 16, 2); std::memcpy(&dr, b + 18, 2);
     eq("bytes 8-11 largest free block", lb, 10228);
     eq("bytes 12-15 min free heap", mf, 5900);
@@ -741,13 +745,19 @@ int main() {
     uint32_t ip; std::memcpy(&ip, b + 24, 4);
     eq("bytes 24-27 (ip) stay 0", ip, 0);
 
+    // Early in a holding boot: no parked sample of the largest block yet (bit 4 clear, bytes 8-11 zero).
     StatusInputs h = in;
-    h.uptimeMs = 41000; h.freeHeap = 55588; h.tempTrimC = 0.0f; h.largestFreeBlock = 45044; h.minFreeHeap = 52000;
+    h.uptimeMs = 41000; h.freeHeap = 55588; h.tempTrimC = 0.0f; h.largestBlockReported = false; h.largestFreeBlock = 45044;
+    h.minFreeHeap = 52000; h.unsyncedBoots = 70000;                                // saturates at 0xFFFF
     h.preSyncHolding = true; h.preSyncRestamped = 0; h.preSyncDropped = 70000;   // saturates at 0xFFFF
     packStatus(h, b);
     hexeq("statusExt047Holding", hex(b, sizeof b), kStatusExt047Holding);
     emit("statusExt047Holding", hex(b, sizeof b));
-    eq("holding: byte 4 adds PRESYNC_HOLDING", b[4], 0x8F);
+    eq("holding: byte 4 = EXT_PRESENT | TEMP_TRIM | HEAP_MIN | PRESYNC | PRESYNC_HOLDING | UNSYNCED_BOOTS", b[4], 0xAF);
+    std::memcpy(&lb, b + 8, 4);
+    eq("no parked sample yet: bytes 8-11 stay 0 under a clear bit", lb, 0);
+    std::memcpy(&ub, b + 6, 2);
+    eq("unsynced boots saturate at 0xFFFF", ub, 0xFFFF);
     eq("a reported zero trim is 0 with the bit set", b[5], 0);
     std::memcpy(&dr, b + 18, 2);
     eq("dropped saturates at 0xFFFF, never wraps", dr, 0xFFFF);
@@ -1053,19 +1063,22 @@ int main() {
           && adv.find("if (!s_uuid_added)") < adv.find("addServiceUUID(")
           && countOf(codeOnly(full), "addServiceUUID(") == 1);
     }
-    const std::string sread = classBody(full, "StatusCallbacks");
-    yes("StatusCallbacks::onRead opens with BleScope(BP_StatusRead) and repacks (0.47.0)",
-        sread.find("override {\n    crash::BleScope scope(crash::BP_StatusRead);") != std::string::npos
-        && sread.find("publishStatus();") != std::string::npos);
     {
-      const std::string ps = functionBody(full, "static void publishStatus()");
-      yes("publishStatus claims the one-writer flag before setValue and releases it after",
-          ps.find("g_status_busy = true") != std::string::npos && ps.find("g_status_busy = true") < ps.find("setValue(")
-          && ps.find("g_status_busy = false") > ps.find("setValue("));
+      // 0.47.0 review (R-F2): ONE writer - loopTask - and no repack on read.
+      yes("no StatusCallbacks: Status is not repacked on the host task (BP_StatusRead stays reserved)",
+          classBody(full, "StatusCallbacks").empty() && codeOnly(full).find("BP_StatusRead") == std::string::npos);
       const std::string si = functionBody(full, "static StatusInputs statusInputs()");
-      yes("statusInputs reports the trim, the heap and the pre-sync rows",
-          si.find("Calib.tempOffsetC()") != std::string::npos && si.find("largestFreeBlock()") != std::string::npos
-          && si.find("esp_get_minimum_free_heap_size()") != std::string::npos && si.find("Store.preSyncDropped()") != std::string::npos);
+      yes("statusInputs reports the trim, the heap, the pre-sync rows and the unsynced boots",
+          si.find("Calib.tempOffsetC()") != std::string::npos && si.find("sampleLargestBlockIfParked()") != std::string::npos
+          && si.find("esp_get_minimum_free_heap_size()") != std::string::npos && si.find("Store.preSyncDropped()") != std::string::npos
+          && si.find("clk::unsyncedBoots()") != std::string::npos);
+      const std::string lb = functionBody(full, "static void sampleLargestBlockIfParked()");
+      const size_t walk = lb.find("heap_caps_get_largest_free_block(");
+      yes("the largest-block walk runs only parked (Resting/ParkedActive), flash not held, <= 1/min",
+          walk != std::string::npos && lb.find("car::State::Resting") < walk && lb.find("car::State::ParkedActive") < walk
+          && lb.find("Store.flashHeld()") < walk && lb.find("60000u") < walk);
+      yes("heap_caps_get_largest_free_block is called in exactly one place in Ble.cpp",
+          countOf(codeOnly(full), "heap_caps_get_largest_free_block(") == 1);
     }
     yes("all seven callback classes found", !cmd.empty() && !cfg.empty() && !bulk.empty() && !srv.empty()
         && !raw.empty() && !otad.empty() && !stat.empty());

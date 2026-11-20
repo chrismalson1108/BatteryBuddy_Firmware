@@ -127,6 +127,7 @@ static void notifyOtaStatus();   // defined with the OTA block, below
  * -------------------------------------------------------------------------- */
 static volatile bool     g_time_request         = false;
 static volatile uint32_t g_time_epoch           = 0;
+static volatile uint32_t g_time_ms              = 0;   // millis() at the SetTime write (PreSync restamp)
 static volatile bool     g_clear_cranks_request = false;
 static volatile bool     g_acked_request        = false;
 static volatile uint32_t g_acked_val            = 0;
@@ -659,6 +660,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         if (arglen >= 4) {
           uint32_t epoch; memcpy(&epoch, arg, 4);
           g_time_epoch = epoch;         // value first...
+          g_time_ms    = millis();      // ...and when it arrived (Store::noteSetTimeArrival)
           g_time_request = true;        // ...then the flag
           LOG("BLE: time sync requested, epoch", epoch);
         }
@@ -1039,33 +1041,44 @@ class RawStateCallbacks : public BLECharacteristicCallbacks {
  * and thrown away to a serial console nobody is sitting in front of, in a car.
  */
 /**
- * The largest free heap block, sampled at most once a second.
- * heap_caps_get_largest_free_block walks every block of every heap under the
- * heap lock (WifiLink.cpp says the same); Status is packed at the stream rate
- * and on every read, so the walk is rate-limited here. Two tasks may race to
- * resample - both write a correct recent value, so the race is harmless.
+ * The largest free heap block, SAMPLED ONLY WHILE PARKED, AT MOST ONCE A
+ * MINUTE, and the cached value otherwise (0.47.0 review, R-F2).
+ *
+ * ⚠️ heap_caps_get_largest_free_block WALKS EVERY BLOCK UNDER THE multi_heap
+ * LOCK - a portENTER_CRITICAL, interrupts masked on this core. publishStatus
+ * runs on loopTask (core 1) at every stream push, during a crank too, beside
+ * the DRDY ISR and the sampler's 256 us conversions; 0.44.0's FD2 showed what
+ * core-1 stalls cost a crank's trough. So the walk happens only in a parked
+ * state (Resting / ParkedActive) with the flash not held, and at most once a
+ * minute; KeyOn, Cranking and Running never pay for it. `have` is false until
+ * the first parked sample of the boot, and Status says so (no SF_HEAP_BLOCK).
  */
-static uint32_t largestFreeBlock() {
-  static volatile uint32_t s_val = 0;
-  static volatile uint32_t s_ms  = 0;
-  static volatile bool     s_have = false;
+static uint32_t g_block_val  = 0;
+static uint32_t g_block_ms   = 0;
+static bool     g_block_have = false;
+
+static void sampleLargestBlockIfParked() {
+  const uint8_t st = live::get().carState;
+  const bool parked = st == (uint8_t)car::State::Resting || st == (uint8_t)car::State::ParkedActive;
+  if (!parked || Store.flashHeld()) return;
   const uint32_t now = millis();
-  if (!s_have || now - s_ms >= 1000u) {
-    s_val  = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-    s_ms   = now;
-    s_have = true;
-  }
-  return s_val;
+  if (g_block_have && now - g_block_ms < 60000u) return;
+  g_block_val  = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  g_block_ms   = now;
+  g_block_have = true;
 }
 
 /**
  * Everything Status carries (0.47.0 adds bytes 4-23, BleWire.h packStatus):
  * the `cal temp` trim, which no Config byte was free to report, the heap's
- * largest block and low-water mark beside the free figure, so fragmentation
- * and the in-boot decline (app OPEN_WORK E44) are observable from the data,
- * and the pre-sync log rows (Store, PreSync.h).
+ * low-water mark and (parked samples only) largest block beside the free
+ * figure, so fragmentation and the in-boot decline (app OPEN_WORK E44) are
+ * observable from the data, and the pre-sync log rows (Store, PreSync.h).
+ * Called on loopTask only: at boot, at each stream push while connected, and
+ * by the uplink.
  */
 static StatusInputs statusInputs() {
+  sampleLargestBlockIfParked();
   StatusInputs in = {};
   in.resetReason = (uint16_t)esp_reset_reason();
   in.uptimeMs    = millis();
@@ -1073,54 +1086,33 @@ static StatusInputs statusInputs() {
   in.extReported      = true;
   in.tempTrimReported = true;
   in.tempTrimC        = Calib.tempOffsetC();
-  in.heapReported     = true;
-  in.largestFreeBlock = largestFreeBlock();
-  in.minFreeHeap      = (uint32_t)esp_get_minimum_free_heap_size();
+  in.heapMinReported  = true;
+  in.minFreeHeap      = (uint32_t)esp_get_minimum_free_heap_size();   // a stored counter: no walk
+  in.largestBlockReported = g_block_have;
+  in.largestFreeBlock     = g_block_val;
   in.preSyncReported  = true;
   in.preSyncHolding   = Store.preSyncHolding();
   in.preSyncRestamped = Store.preSyncRestamped();
   in.preSyncDropped   = Store.preSyncDropped();
+  in.unsyncedBootsReported = true;
+  in.unsyncedBoots    = clk::unsyncedBoots();
   return in;
 }
 
-// ⚠️ ONE WRITER AT A TIME (0.47.0). Since Status repacks on read, two tasks
-// write its value: the host task (onRead) and loopTask (the stream push).
-// setValue move-assigns a fresh std::string and frees the old buffer, so two
-// writers at once could free one buffer twice - heap corruption. The claim is
-// a test-and-set under a spinlock with NOTHING inside it but the flag (no
-// allocation, no wait); a writer that finds the other mid-pack skips, and the
-// value just packed stands, at most a second old.
-static portMUX_TYPE g_status_mux  = portMUX_INITIALIZER_UNLOCKED;
-static bool         g_status_busy = false;
-
+/**
+ * Packed at boot and at every stream push while connected (500 ms), by
+ * loopTask alone. 0.47.0 briefly repacked it on read as well; the review
+ * (R-F2) showed the premise wrong - while connected loopTask repacks every
+ * push, and the boot time the 'up' rows imply varies <= 3.7 s over 88 ce4a
+ * connects - so there is one writer again. BP_StatusRead (18) stays reserved.
+ */
 static void publishStatus() {
   if (!g_status) return;
-  portENTER_CRITICAL(&g_status_mux);
-  const bool mine = !g_status_busy;
-  if (mine) g_status_busy = true;
-  portEXIT_CRITICAL(&g_status_mux);
-  if (!mine) return;
   const StatusInputs in = statusInputs();
   uint8_t b[SIZE_STATUS];
   packStatus(in, b);
   g_status->setValue(b, SIZE_STATUS);
-  portENTER_CRITICAL(&g_status_mux);
-  g_status_busy = false;
-  portEXIT_CRITICAL(&g_status_mux);
 }
-
-/**
- * ⚠️ REPACK ON EVERY READ (0.47.0), as RawState does. Status was packed at
- * boot and at each stream push while connected, so the read the app makes
- * right after connecting returned the PREVIOUS connection's last push - the
- * "free heap at connect" in link_events was the heap minutes or hours earlier.
- */
-class StatusCallbacks : public BLECharacteristicCallbacks {
-  void onRead(BLECharacteristic *) override {
-    crash::BleScope scope(crash::BP_StatusRead);
-    publishStatus();
-  }
-};
 
 bool Ble::bulkActive() const { return g_xfer.phase != BulkXfer::Phase::Idle; }
 
@@ -1201,6 +1193,10 @@ uint32_t Ble::installedAt() const { return g_comm.installed_at; }
 uint8_t  Ble::chemistry() const { return g_comm.chemistry; }
 bool     Ble::commissioned() const { return g_comm.rated_cca > 0; }
 
+// Advertising (re)starts this boot - begin() and every disconnect (0.47.0, for
+// the bench check of the addServiceUUID fix: before it, each one added 19 B).
+static uint32_t g_adv_starts = 0;
+
 void Ble::startAdvertising() {
   BLEAdvertising *adv = BLEDevice::getAdvertising();
   // ⚠️ THE SERVICE UUID MUST BE IN THE ADVERTISEMENT. bleTransport.ts calls
@@ -1223,6 +1219,7 @@ void Ble::startAdvertising() {
     adv->addServiceUUID(SVC_UUID);
     s_uuid_added = true;
   }
+  ++g_adv_starts;   // `ble` prints it: the re-advertises a pre-0.47 build would have grown the vector by
   adv->setScanResponse(true);
   adv->setMinPreferred(0x06);
   adv->setMaxPreferred(0x12);
@@ -1360,7 +1357,6 @@ void Ble::begin() {
   g_status = svc->createCharacteristic(
       CHR_STATUS, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   g_status->addDescriptor(new BLE2902());
-  g_status->setCallbacks(new StatusCallbacks());
 
   // ⚠️ WRITE, NOT WRITE_NR, FOR THE IMAGE. Write-without-response is faster
   // and silently lossy: a dropped chunk leaves a gap, ota::write refuses
@@ -2134,6 +2130,7 @@ static void servicePending() {
   if (g_time_request) {
     g_time_request = false;
     const uint32_t epoch = g_time_epoch;
+    Store.noteSetTimeArrival(g_time_ms);
     Store.syncClock(epoch);          // the phone's NOW, unchanged - see CMD_SET_TIME
     LOG("BLE: time synced, epoch", epoch);
   }
@@ -2268,6 +2265,9 @@ void Ble::printStatus() const {
   LOG("  service   b0a70001-9e1f-4b3a-8c2d-1f4e5a6b7c8d");
   LOG("  telemetry b0a70003-... notify, 28 bytes, every", stream_ms_, "ms");
   LOG("  notifies refused by the stack this connection:", (uint32_t)g_notify_fail_count);
-  LOG("  free heap", (uint32_t)esp_get_free_heap_size());
+  LOG("  free heap", (uint32_t)esp_get_free_heap_size(), " low-water", (uint32_t)esp_get_minimum_free_heap_size(),
+      " largest block (last parked sample)", g_block_have ? g_block_val : 0u);
+  LOG("  advertising (re)starts this boot:", g_adv_starts,
+      "- the service UUID is added once (0.47.0); before, each start added 19 B of heap");
   LOG("----------------------------------------");
 }

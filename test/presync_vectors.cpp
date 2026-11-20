@@ -34,14 +34,16 @@ int main() {
   yes("an RTC a phone set (soft reset of a synced board): rows written at once", !mustHold(true));
   yes("anything else (floor restore, never set, soft reset of an unsynced boot): held", mustHold(false));
 
-  std::puts("\n-- restampEpoch: true = SetTime - (uptime at SetTime - uptime at row) ----");
-  // ce6a 2026-11-17: SetTime 1794942048 (19:00:48Z) at uptime 28,443 ms.
-  eq("ce6a row at uptime 1,400 ms -> 19:00:21Z", restampEpoch(1794942048u, 28443u, 1400u), 1794942021);
-  eq("ce6a row at uptime 11,400 ms -> 19:00:31Z", restampEpoch(1794942048u, 28443u, 11400u), 1794942031);
-  eq("ce6a row at uptime 21,400 ms -> 19:00:41Z", restampEpoch(1794942048u, 28443u, 21400u), 1794942041);
-  eq("rounds to nearest: 1,499 ms ago is 1 s", restampEpoch(1800000000u, 10000u, 8501u), 1799999999);
-  eq("rounds to nearest: 1,500 ms ago is 2 s", restampEpoch(1800000000u, 10000u, 8500u), 1799999998);
-  eq("a row at the SetTime instant keeps the SetTime epoch", restampEpoch(1800000000u, 5000u, 5000u), 1800000000);
+  std::puts("\n-- restampEpoch: floor(SetTime - (uptime at SetTime - uptime at row)) ----");
+  // ce6a 2026-11-17: SetTime 1794942048 (19:00:48Z) at uptime 28,443 ms. FLOOR, as
+  // epochNow() rounds after the sync (review R-F2): 27.043 s before is second ...020.
+  eq("ce6a row at uptime 1,400 ms -> 19:00:20Z", restampEpoch(1794942048u, 28443u, 1400u), 1794942020);
+  eq("ce6a row at uptime 11,400 ms -> 19:00:30Z", restampEpoch(1794942048u, 28443u, 11400u), 1794942030);
+  eq("ce6a row at uptime 21,400 ms -> 19:00:40Z", restampEpoch(1794942048u, 28443u, 21400u), 1794942040);
+  eq("floor: 1,499 ms before is the second before", restampEpoch(1800000000u, 10000u, 8501u), 1799999998);
+  eq("floor: exactly 2,000 ms before is 2 s before", restampEpoch(1800000000u, 10000u, 8000u), 1799999998);
+  eq("a row 0.4 s before the SetTime is never in the SetTime second", restampEpoch(1800000000u, 10000u, 9600u), 1799999999);
+  eq("...nor one at the SetTime instant", restampEpoch(1800000000u, 5000u, 5000u), 1799999999);
   eq("millis() wrapped between row and SetTime: still 10 s", restampEpoch(1800000000u, 4000u, 0xFFFFFFFFu - 5999u), 1799999990);
   eq("an uptime older than 2020 would be: 0, never a pre-2020 time", restampEpoch(kEpochMin + 5u, 10000u, 0u), 0);
   eq("exactly 2020-01-01 is a time", restampEpoch(kEpochMin + 10u, 10000u, 0u), (long long)kEpochMin);
@@ -64,7 +66,7 @@ int main() {
     eq("a push after the restamp is not held (Store writes it normally)", b.count, 3);
     uint32_t e[3] = {};
     for (int i = 0; i < 3; ++i) { b.pop(&out); e[i] = out.epoch_s; }
-    yes("oldest first, true times 19:00:21/31/41Z", e[0] == 1794942021u && e[1] == 1794942031u && e[2] == 1794942041u);
+    yes("oldest first, times 19:00:20/30/40Z", e[0] == 1794942020u && e[1] == 1794942030u && e[2] == 1794942040u);
     yes("the readings themselves are untouched", out.v_mv == 12004 && out.i_da == -94 && out.t_cc == 731);
     eq("restamped counter", b.restamped, 3);
     eq("nothing dropped", b.dropped, 0);
@@ -115,19 +117,51 @@ int main() {
         b.stride == 4 && b.rows[1].s.v_mv == 4 && b.rows[b.count - 1].s.v_mv == 128);
   }
 
-  std::puts("\n-- restamp(): strictly increasing, pre-2020 rows dropped ----------------");
+  std::puts("\n-- requested (load-transition) rows are never thinned ----------------");
+  {
+    Row store[kRows];
+    Buffer b{};
+    b.init(store, kRows, true);
+    // 60 cadence rows, 4 requested ones among them, then 40 more cadence rows.
+    uint32_t t = 0;
+    for (uint32_t k = 0; k < 100; ++k) {
+      b.push(t, row(k, (uint16_t)k), false);
+      if (k == 5 || k == 20 || k == 40 || k == 70) b.push(t + 1500, row(k, (uint16_t)(1000 + k)), true);
+      t += 10000;
+    }
+    int req = 0;
+    for (uint8_t i = 0; i < b.count; ++i) if (b.rows[i].requested) ++req;
+    eq("all four requested rows kept through the thinning", req, 4);
+    bool cadenceEven = true;
+    for (uint8_t i = 0; i < b.count; ++i) if (!b.rows[i].requested && b.rows[i].s.v_mv % 2) cadenceEven = false;
+    yes("cadence rows kept are the even ones (uniform 20 s spacing)", cadenceEven);
+    eq("every row offered is kept or counted", b.count + (long long)b.dropped, 104);
+  }
+  {
+    Row store[4];
+    Buffer b{};
+    b.init(store, 4, true);
+    for (uint32_t k = 0; k < 4; ++k) b.push(1000 * k, row(k, (uint16_t)k), true);
+    b.push(5000, row(9, 9), false);
+    yes("a buffer of nothing but requested rows drops the new cadence row", b.count == 4 && b.dropped == 1);
+    b.push(6000, row(10, 10), true);
+    yes("...and a new requested row pushes out the OLDEST (the one case one is lost), counted",
+        b.count == 4 && b.rows[0].s.v_mv == 1 && b.rows[3].s.v_mv == 10 && b.dropped == 2);
+  }
+
+  std::puts("\n-- restamp(): strictly increasing, all before the SetTime second -------");
   {
     Row store[kRows];
     Buffer b{};
     b.init(store, kRows, true);
     b.push(10000, row(0, 1));
-    b.push(10600, row(0, 2));   // a requested row 0.6 s later: rounds to the same second
-    b.push(20000, row(0, 3));
+    b.push(29400, row(0, 2), true);   // a requested row 0.6 s before the SetTime
+    b.push(29800, row(0, 3), true);   // and another 0.2 s before
     b.restamp(1800000000u, 30000u);
     LogSample a{}, c{}, d{};
     b.pop(&a); b.pop(&c); b.pop(&d);
-    yes("two rows 0.6 s apart become one second apart, never one epoch second",
-        a.epoch_s == 1799999980u && c.epoch_s == 1799999981u && d.epoch_s == 1799999990u);
+    yes("the two last rows share no second with each other or with the SetTime second",
+        a.epoch_s == 1799999980u && c.epoch_s == 1799999998u && d.epoch_s == 1799999999u);
   }
   {
     Row store[kRows];
@@ -135,7 +169,7 @@ int main() {
     b.init(store, kRows, true);
     b.push(0, row(0, 1));
     b.push(9000, row(0, 2));
-    eq("a row whose true time would precede 2020 is dropped", b.restamp(kEpochMin + 5u, 10000u), 1);
+    eq("a row whose time would precede 2020 is dropped", b.restamp(kEpochMin + 5u, 10000u), 1);
     eq("...and counted", b.dropped, 1);
   }
 

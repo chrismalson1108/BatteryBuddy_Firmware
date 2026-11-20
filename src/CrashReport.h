@@ -122,9 +122,11 @@ enum BlePhase : uint8_t {
   BP_WifiRead        = 16,   // CHR_WIFI / CHR_WIFI_SCAN onRead (repack)   (blePhase)
   // 0.36.0, both builds: the remote console's reply.
   BP_NotifyConsole   = 17,   // loopTask in g_console_out->notify()        (bleNotifyPhase)
-  // 0.47.0: Status repacks on read, like RawState (the heap at connect is the
-  // heap NOW, not at the last stream push of the previous connection).
-  BP_StatusRead      = 18,   // CHR_STATUS onRead (repack)                 (blePhase)
+  // RESERVED, never set (0.47.0). A draft repacked Status on read; the review
+  // (R-F2) removed it - while connected loopTask repacks every 500 ms push, and
+  // the connect-time reads were not stale. The value stays so the app (which
+  // names it) and any build that briefly set it agree.
+  BP_StatusRead      = 18,
 };
 constexpr int kBlePhaseCount = 19;
 

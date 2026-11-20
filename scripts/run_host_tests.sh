@@ -154,6 +154,21 @@ else
   echo "  skipped: test/socstore/build.sh does not exist"
 fi
 
+echo "== RTC layout of the built ELF (scripts/check_rtc_layout.py), when one is built"
+# The OTA reboot carries RTC_NOINIT memory from the old image to the new one,
+# so no .rtc_noinit symbol may move (0.47.0, review R-F2). CI runs this after
+# `pio run`; here it runs only when an ELF and the xtensa nm are present.
+ELF=.pio/build/batterybuddy_wifi16/firmware.elf
+if [ -e "$ELF" ] && python3 -c 'import sys; sys.path.insert(0, "scripts"); import check_rtc_layout as c; sys.exit(0 if c.find_nm() else 1)' 2>/dev/null; then
+  if python3 scripts/check_rtc_layout.py "$ELF" >"$OUT/rtc.out" 2>&1; then
+    echo "  PASS $(tail -1 "$OUT/rtc.out")"
+  else
+    fail "rtc layout"; sed 's/^/    /' "$OUT/rtc.out"
+  fi
+else
+  echo "  skipped: no built ELF ($ELF) or no xtensa nm - CI checks it after pio run"
+fi
+
 echo
 if [ "$failed" -eq 0 ]; then
   echo "HOST TESTS: PASS"

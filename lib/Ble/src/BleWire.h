@@ -498,29 +498,28 @@ struct StatusInputs {
   bool     extReported;
   bool     tempTrimReported;      // Calib's `cal temp` offset is in byte 5
   float    tempTrimC;             // Calib.tempOffsetC(), degC ADDED to the sensor
-  bool     heapReported;          // bytes 8-15
-  uint32_t largestFreeBlock;      // heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)
+  bool     unsyncedBootsReported; // bytes 6-7
+  uint32_t unsyncedBoots;         // boots since the last SetTime whose held rows were lost (clk::unsyncedBoots)
+  bool     largestBlockReported;  // bytes 8-11: only once a parked sample exists this boot
+  uint32_t largestFreeBlock;      // heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), parked samples only
+  bool     heapMinReported;       // bytes 12-15
   uint32_t minFreeHeap;           // esp_get_minimum_free_heap_size(), since boot
   bool     preSyncReported;       // bytes 16-19 and bit 3
   bool     preSyncHolding;        // rows are waiting for this boot's first SetTime
   uint32_t preSyncRestamped;      // rows restamped from uptime this boot
-  uint32_t preSyncDropped;        // rows thinned or unstampable this boot (NOT kept)
+  uint32_t preSyncDropped;        // cadence rows thinned (or unstampable) this boot - NOT kept
 };
 
 // Status byte 4 (0.47.0): which of bytes 5-23 mean something. Bit 7 says the
 // byte itself is a flag byte - every earlier firmware sends 0x00 there.
 constexpr uint8_t SF_EXT_PRESENT     = 1 << 7;
 constexpr uint8_t SF_TEMP_TRIM       = 1 << 0;   // byte 5
-constexpr uint8_t SF_HEAP            = 1 << 1;   // bytes 8-11, 12-15
+constexpr uint8_t SF_HEAP_MIN        = 1 << 1;   // bytes 12-15
 constexpr uint8_t SF_PRESYNC         = 1 << 2;   // bytes 16-17, 18-19
 constexpr uint8_t SF_PRESYNC_HOLDING = 1 << 3;   // rows held for the first SetTime right now
+constexpr uint8_t SF_LARGEST_BLOCK   = 1 << 4;   // bytes 8-11 (a parked sample exists this boot)
+constexpr uint8_t SF_UNSYNCED_BOOTS  = 1 << 5;   // bytes 6-7
 
-/**
- * Status byte 5: the `cal temp` trim as int8 in 0.1 degC. Calib bounds the
- * trim to +/-10 degC (Calib.cpp kMaxTempOffsetC), inside +/-12.7; a value past
- * that saturates rather than wrapping, and NaN - which Calib never stores -
- * packs 0 with the presence bit still set only by the caller's choice.
- */
 inline int8_t statusTempTrimByte(float c) {
   if (!isfinite(c)) return 0;
   const long d = lroundf(c * 10.0f);
@@ -548,33 +547,36 @@ inline void packStatus(const StatusInputs &in, uint8_t *b) {
   put_u32(b, 30, in.uptimeMs);
   put_u32(b, 34, in.freeHeap);
   // ---- bytes 4-23 (0.47.0, app OPEN_WORK E45 F2) ----------------------------
-  // ⚠️ THE SSID FIELD IS THE SPARE ROOM, AND ssidLen (BYTE 3) IS WHAT MAKES IT
-  // SAFE. Bytes 4-23 were ssid[20]; every firmware has sent ssidLen 0 and zeros
-  // there (this packer never had WiFi state to report - the uplink's is on
-  // CHR_WIFI), and the app reads the SSID only for ssidLen > 0 (codec.ts
-  // decodeStatus). So an app before 0.47 ignores these bytes entirely, and a
-  // 0.47 app reads them only when byte 4 carries SF_EXT_PRESENT and ssidLen is
-  // 0. Config, RawState, Telemetry and DeviceInfo have no spare byte left.
-  // Bytes 2 (rssi) and 24-27 (ip) are decoded by every app and stay zero.
-  //   4      flags: SF_EXT_PRESENT | SF_TEMP_TRIM | SF_HEAP | SF_PRESYNC | SF_PRESYNC_HOLDING
+  // ⚠️ BYTES 1-27 ARE RETIRED WiFi FIELDS - NEVER FILL THEM WITH WiFi STATE.
+  // WiFi lives on GATT.WIFI (CHR_WIFI, packWifiLink); this packer has always
+  // sent wifi 0, rssi 0, ssidLen 0, ssid zeros and ip 0, and the app reads the
+  // SSID only for ssidLen > 0. Bytes 1-3 and 24-27 stay zero (every app still
+  // decodes them); bytes 4-23 - the old ssid[20] - carry the extension below,
+  // read by a 0.47 app only when byte 4 has SF_EXT_PRESENT and ssidLen is 0.
+  // Config, RawState, Telemetry and DeviceInfo have no spare byte left.
+  //   4      flags: SF_EXT_PRESENT | TEMP_TRIM | HEAP_MIN | PRESYNC | PRESYNC_HOLDING
+  //          | LARGEST_BLOCK | UNSYNCED_BOOTS
   //   5      int8, the `cal temp` trim in 0.1 degC (Calib.tempOffsetC: ADDED to the
   //          P3T1755 reading for every consumer, so every reported temperature
   //          carries it). The only report of it: no Config byte was free.
-  //   6-7    reserved, 0
-  //   8-11   u32, the largest free heap block (fragmentation: free minus this)
+  //   6-7    u16, boots since the last accepted SetTime whose held log rows were lost
+  //          (they reset or lost power before a phone set the clock; clk::unsyncedBoots)
+  //   8-11   u32, the largest free heap block, sampled only while parked, <= 1/min
+  //          (fragmentation: free minus this)
   //   12-15  u32, the free-heap low-water mark since boot (RawState 100-103 holds the
   //          same, read at a different moment)
   //   16-17  u16, log rows restamped from uptime at this boot's first SetTime
-  //   18-19  u16, log rows thinned or unstampable before it - NOT kept (PreSync.h)
+  //   18-19  u16, cadence rows thinned or unstampable before it - NOT kept (PreSync.h)
   //   20-23  reserved, 0
   if (in.extReported) {
     uint8_t f = SF_EXT_PRESENT;
     if (in.tempTrimReported) { f |= SF_TEMP_TRIM; put_u8(b, 5, (uint8_t)statusTempTrimByte(in.tempTrimC)); }
-    if (in.heapReported) {
-      f |= SF_HEAP;
-      put_u32(b, 8,  in.largestFreeBlock);
-      put_u32(b, 12, in.minFreeHeap);
+    if (in.unsyncedBootsReported) {
+      f |= SF_UNSYNCED_BOOTS;
+      put_u16(b, 6, (uint16_t)(in.unsyncedBoots > 0xFFFFu ? 0xFFFFu : in.unsyncedBoots));
     }
+    if (in.largestBlockReported) { f |= SF_LARGEST_BLOCK; put_u32(b, 8, in.largestFreeBlock); }
+    if (in.heapMinReported)      { f |= SF_HEAP_MIN;      put_u32(b, 12, in.minFreeHeap); }
     if (in.preSyncReported) {
       f |= SF_PRESYNC;
       if (in.preSyncHolding) f |= SF_PRESYNC_HOLDING;

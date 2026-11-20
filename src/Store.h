@@ -386,6 +386,13 @@ class StoreClass {
   // arithmetic no longer reads as correct against a parameter named nowEpoch.
   void syncClock(uint32_t nowEpoch);
   uint32_t epochNow() const;
+  /**
+   * millis() when the SetTime write arrived (0.47.0, review R-F2): Ble's write
+   * callback stamps it and servicePending passes it in just before syncClock,
+   * so the held rows are restamped against the moment the phone's epoch was
+   * true, not a loop pass later.
+   */
+  void noteSetTimeArrival(uint32_t ms);
 
   /**
    * Pre-sync rows (0.47.0, PreSync.h): rows sampled before the first SetTime of
@@ -422,7 +429,9 @@ class StoreClass {
   /** Frees the pre-sync storage once nothing is pending (counters kept). */
   void releasePreSync();
   /** Where a freshly built row goes: held for SetTime, queued behind held rows, or written (true). */
-  bool placeRow(const LogSample &s);
+  bool placeRow(const LogSample &s, bool requested = false);
+  uint32_t        settime_ms_ = 0;          // noteSetTimeArrival
+  bool            settime_ms_valid_ = false;
   /** Sample one row now. False when there is nothing worth writing. */
   bool buildRow(LogSample *out) const;
   /** The LittleFS write of one row - the part the hold keeps off the flash. */

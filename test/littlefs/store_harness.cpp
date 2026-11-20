@@ -937,7 +937,8 @@ void scenarioRequest() {
 // restored its clock floor and logged three rows stamped 18:32:09, 18:32:19 and
 // 18:32:29Z - interleaved, in the cloud, with the genuine 18:32:13/23/33 rows
 // of the run before. Its next row after the sync is in the cloud at 19:00:51Z,
-// which puts the three held rows at 19:00:21, :31 and :41.
+// which puts the three held rows at about 19:00:21, :31 and :41 - within the
+// one second the phone's whole-second SetTime and the floor leave open.
 void scenarioPresync() {
   std::printf("== presync: rows before the first SetTime are held and restamped from uptime (0.47.0)\n");
   shim::formatFlash();
@@ -983,15 +984,17 @@ void scenarioPresync() {
   check(!Store.preSyncHolding() && Store.preSyncRestamped() == 3, "the first SetTime restamps the three held rows");
   for (int i = 0; i < 3; ++i) { shim::advanceMs(20); uptime += 20; shim::setEpoch(1794942048u); Store.poll(); }
   newestEpochs(3, &got);
-  check(Store.logRows() == before + 3 && got.size() == 3 && got[0] == 1794942021u && got[1] == 1794942031u &&
-        got[2] == 1794942041u, "...written one per pass at 19:00:21, 19:00:31, 19:00:41Z");
+  // FLOOR of the true time (review R-F2), as epochNow() rounds after the sync.
+  check(Store.logRows() == before + 3 && got.size() == 3 && got[0] == 1794942020u && got[1] == 1794942030u &&
+        got[2] == 1794942040u, "...written one per pass at 19:00:20, 19:00:30, 19:00:40Z");
   check(got[0] > 1794940353u, "...after the run before, not interleaved with its 18:32 rows");
   // The next cadence row, on the synced clock: the cloud has it at 19:00:51Z.
   shim::advanceMs(31400 - uptime); uptime = 31400;
   shim::setEpoch(1794942048u + 3u);
   Store.poll();
   newestEpochs(1, &got);
-  check(got.size() == 1 && got[0] == 1794942051u, "the next row lands at 19:00:51Z, 10 s after the last restamped one");
+  check(got.size() == 1 && got[0] == 1794942051u && got[0] > 1794942040u,
+        "the next row (19:00:51Z here, as in the cloud) lands after the last restamped one");
   check(Store.preSyncDropped() == 0, "nothing thinned or dropped");
 
   // A long wait: 100 rows at 10 s before the SetTime. The buffer thins to keep
