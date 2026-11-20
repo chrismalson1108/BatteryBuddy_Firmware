@@ -66,6 +66,12 @@ Luke's installed board remains unverified. Use the safe physical isolation
 and verification procedure in [the field checklist](DATA_REVIEW_2026-10-07.md);
 engine-off is not zero current, and zero does not verify the shunt gain.
 
+**Measured 2026-11-17** (`docs/CALIBRATION_2026-11-17.md`): at 0-9 A both a V1 and a V2 board
+read about 1.2 % low against the workbook's reference, with a +100 ppm/C gain drift, and each
+board's zero drifts with temperature in its own sign and size. Not applied: the reference is
+about as uncertain as the error, and no crank-range check exists yet. The procedure is
+`docs/CALIBRATION_PROCEDURE.md`.
+
 ## 3. The analog front end is sound
 
 The ADC measures `AIN0P − AIN0N` = `OUT − REF`, and the MAX40056 outputs
@@ -102,6 +108,13 @@ CH0 is current, CH1 is voltage.
 - ADS131M02 CAP pin 220 nF ✓, AVDD/DVDD 1 µF each ✓
 
 ## 5. Why the temperature reading looks wrong
+
+⚠️ **MEASURED 2026-11-17, SUPERSEDING THE 2026-09-27 CORRECTION BELOW:** in a chamber at
+-40, 0 and +85 C a V2 board read +7.1, +6.2 and +6.8 C above the air, the same sign at both
+ends, so it is the board's own heat, not sensor error (P3T1755 is +-0.5 C). The Camry board
+read about +8 C above outdoor air at starts until it was trimmed with `cal temp` (about -7 C,
+2026-11-08). Boards now carry different trims; one policy for every board is in
+`docs/CALIBRATION_PROCEDURE.md` section 5, and the data in `docs/CALIBRATION_2026-11-17.md` section 4.
 
 ⚠️ **CORRECTED 2026-09-27 BY CHRIS, WHO BUILT THE BOARD: the sensor is placed
 as far from the regulators and the ESP32 as the layout allows**, so the
