@@ -44,6 +44,10 @@ constexpr const char *kRinAt   = "rinat";
 constexpr const char *kRinCca  = "rincca";
 constexpr const char *kRinJump = "rinjump";   // float pct; NaN = not jumped
 constexpr const char *kRinInst = "rininst";   // u32, 0.31.1: install date it was built under
+// E45 F1 (review R-F1): rintrend::Baseline::clearedDate, the date in force when a RATING change cleared
+// the baseline. RAM-only before, so a reboot between the app's rating write and its date write lost it,
+// and the swap's date change was then not seen as one (only the anchor's epoch could still catch it).
+constexpr const char *kRinClr  = "rinclr";    // u32, absent = 0
 // 0.40.0: absent on an older board = temperature unknown, warmed up (the
 // 0.25/0.75 filter it was built with has long forgotten its seed), not
 // learning, no rNew.
@@ -117,6 +121,15 @@ uint8_t  ocv_q_[ocvsnap::kBytes];
 bool     ocv_dirty_ = false;
 uint32_t ocv_try_ms_ = 0;
 bool     ocv_noted_ = false;   // a reading was queued this boot (ocv_q_ holds it), for printStatus
+uint32_t ocv_q_epoch_ = 0;     // the queued reading's own epoch (E45 F1: forgetOcvBefore)
+// What the ocvsnap KEY holds now (E45 F1): a decodable reading and its epoch. Set at boot and by every write.
+bool     nvs_ocv_have_ = false;
+uint32_t nvs_ocv_epoch_ = 0;
+
+// E45 F1, a battery swap: anch = 0 and/or the ocvsnap removal, written FIRST in poll() (see forgetAnchor).
+bool     anchor_drop_pending_ = false;
+bool     ocv_remove_pending_ = false;
+uint32_t drop_try_ms_ = 0;
 
 bool saveRin() {
   // r25 last: it is what restore keys on, so a brownout part-way leaves the
@@ -156,6 +169,7 @@ bool saveRin() {
   ok &= prefs.putUInt(kRinSeq, rin_.seq) > 0;
   ok &= prefs.putUInt(kRinAt, rin_.epoch) > 0;
   ok &= prefs.putUInt(kRinInst, rin_.installedAt) > 0;
+  ok &= prefs.putUInt(kRinClr, rin_.clearedDate) > 0;   // after the date: see kRinClr
   ok &= prefs.putFloat(kRinCca, rin_.cca) > 0;
   ok &= prefs.putFloat(kRinJump, rin_.jumped ? rin_.jumpPct : NAN) > 0;
   ok &= prefs.putFloat(kRinT, rin_.tempC) > 0;
@@ -188,6 +202,8 @@ void begin() {
     uint8_t b[ocvsnap::kBytes + 1];
     const size_t n = prefs.getBytes(kOcvSnap, b, sizeof(b));
     ocv_boot_dc_ = n ? ocvsnap::decode(b, n, &ocv_boot_) : ocvsnap::Decode::BadLength;
+    nvs_ocv_have_ = ocv_boot_dc_ == ocvsnap::Decode::Ok;
+    nvs_ocv_epoch_ = nvs_ocv_have_ ? ocv_boot_.epoch : 0u;
   }
 
   // The Rin baseline is independent of the SOC snapshot's magic - see kRinR.
@@ -200,6 +216,7 @@ void begin() {
     rin_.seq         = prefs.getUInt(kRinSeq, 0);
     rin_.epoch       = prefs.getUInt(kRinAt, 0);
     rin_.installedAt = prefs.getUInt(kRinInst, 0);
+    rin_.clearedDate = prefs.getUInt(kRinClr, 0);   // E45 F1
     // Learning state comes back without an r25 too: a swap cleared the
     // baseline and armed it before the new battery's first crank. A count
     // out of range reads as warmed up; rinnew counts only once learning is
@@ -437,6 +454,8 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
   // Only a save that landed moves the stamp: a failed write must not advertise
   // itself as a fresh snapshot to the app.
   if (ok) {
+    // E45 F1: an unanchored snapshot that landed has written anch = 0 - the swap's drop.
+    if (!t.anchored()) anchor_drop_pending_ = false;
     last_save_epoch_ = nowEpoch;
     last_saved_anchor_gen_ = t.anchorGeneration();
     last_saved_refused_s_ = t.refusedSeconds();
@@ -473,7 +492,11 @@ static void pollOcv(uint32_t now) {
   if (!ocv_dirty_ || Store.flashHeld()) return;
   if (ocv_try_ms_ && (now - ocv_try_ms_) < 60000u) return;
   ocv_try_ms_ = now;
-  if (prefs.putBytes(kOcvSnap, ocv_q_, sizeof(ocv_q_)) == sizeof(ocv_q_)) { ocv_dirty_ = false; ocv_try_ms_ = 0; }
+  if (prefs.putBytes(kOcvSnap, ocv_q_, sizeof(ocv_q_)) == sizeof(ocv_q_)) {
+    ocv_dirty_ = false; ocv_try_ms_ = 0;
+    nvs_ocv_have_ = true; nvs_ocv_epoch_ = ocv_q_epoch_;
+    ocv_remove_pending_ = false;   // E45 F1: the key now holds this (newer) reading, not the stale one
+  }
   else LOG("SocStore: OCV snapshot save FAILED - the last reading will not survive a reboot; retrying");
 }
 
@@ -482,7 +505,60 @@ ocvsnap::Decode ocvSnapshot(ocvsnap::Snapshot *out) {
   return ocv_boot_dc_;
 }
 void noteOcvReading(const ocvsnap::Snapshot &s) {
-  ocvsnap::encode(s, ocv_q_); ocv_dirty_ = true; ocv_try_ms_ = 0; ocv_noted_ = true;
+  ocvsnap::encode(s, ocv_q_); ocv_dirty_ = true; ocv_try_ms_ = 0; ocv_noted_ = true; ocv_q_epoch_ = s.epoch;
+}
+
+void forgetAnchor() {
+  snap_.anchored = false;          // poll()'s never-unanchored-over-anchored guard: the anchor it protected is void
+  anchor_drop_pending_ = true;
+  drop_try_ms_ = 0;
+}
+
+bool forgetOcvBefore(uint32_t installedAt) {
+  if (installedAt == 0u) return false;
+  bool any = false;
+  if (ocv_boot_dc_ == ocvsnap::Decode::Ok && ocvsnap::predatesInstall(ocv_boot_.epoch, installedAt)) {
+    ocv_boot_dc_ = ocvsnap::Decode::Absent;   // pollOcvRestore drops a pending restore on this
+    any = true;
+  }
+  if (ocv_dirty_ && ocvsnap::predatesInstall(ocv_q_epoch_, installedAt)) {
+    ocv_dirty_ = false; ocv_noted_ = false; ocv_try_ms_ = 0;
+    any = true;
+  }
+  if (nvs_ocv_have_ && ocvsnap::predatesInstall(nvs_ocv_epoch_, installedAt) && !ocv_remove_pending_) {
+    ocv_remove_pending_ = true; drop_try_ms_ = 0;
+    any = true;
+  }
+  return any;
+}
+
+/**
+ * The swap's NVS writes (forgetAnchor). True when nothing is left pending - the Rin
+ * baseline may then record the new date; false while the flash is held, inside the
+ * retry minute, or after a failed write. Only pollRin waits on it (review R-F1).
+ */
+static bool pollSwapDrops(uint32_t now) {
+  if (!anchor_drop_pending_ && !ocv_remove_pending_) return true;
+  if (Store.flashHeld()) return false;
+  if (drop_try_ms_ && (now - drop_try_ms_) < 60000u) return false;
+  drop_try_ms_ = now;
+  if (anchor_drop_pending_) {
+    // Only anch and anc_ep: the magic stays, so the snapshot still restores its gains and
+    // reboot count - unanchored. saveNow() writes the same two values from an unanchored tracker.
+    if (prefs.putUChar(kAnch, 0) > 0 && prefs.putUInt(kAncEp, 0u) > 0) anchor_drop_pending_ = false;
+    else LOG("SocStore: battery swap - clearing the saved anchor FAILED; the Rin baseline waits, retrying");
+  }
+  if (ocv_remove_pending_) {
+    if (!prefs.isKey(kOcvSnap) || prefs.remove(kOcvSnap)) {
+      ocv_remove_pending_ = false;
+      nvs_ocv_have_ = false; nvs_ocv_epoch_ = 0;
+    } else {
+      LOG("SocStore: battery swap - removing the old OCV reading FAILED; the Rin baseline waits, retrying");
+    }
+  }
+  if (anchor_drop_pending_ || ocv_remove_pending_) return false;
+  drop_try_ms_ = 0;
+  return true;
 }
 
 void noteEngineEpoch(uint32_t epoch) { eng_ep_ = epoch; eng_dirty_ = true; eng_try_ms_ = 0; }
@@ -492,8 +568,16 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   if (!open_) return;
   const uint32_t now = millis();
 
+  // E45 F1: a swap's anchor drop and stale-reading removal land BEFORE the Rin baseline
+  // that records the new date (see forgetAnchor). ⚠️ ONLY THE Rin BASELINE WAITS (review
+  // R-F1): blocking every write froze eng_ep, ocvsnap and the SOC snapshot behind one
+  // stuck key until a reboot, which re-detects the swap and blocks again. The SOC
+  // snapshot save writes anch = 0 from the unanchored tracker too (saveNow clears the
+  // pending drop when it lands), and a newer ocvsnap write replaces the stale one.
+  const bool dropsDone = pollSwapDrops(now);
+
   // Ahead of the SOC guards below: the Rin baseline does not depend on the anchor.
-  pollRin(now);
+  if (dropsDone) pollRin(now);
   pollEngine(now);
   pollOcv(now);   // B5.2: the last OCV reading, whatever the counter's state
 
@@ -585,7 +669,7 @@ bool clear() {
   // A magic that will not go refuses the clear with nothing removed.
   static const char *const kClearKeys[] = {
     kMagic, kSoc, kAnch, kChg, kDsg, kTripC, kTripD, kAt, kAncK, kAncEp, kGver, kBoots,
-    kRinR, kRinSeq, kRinAt, kRinCca, kRinJump, kRinInst,
+    kRinR, kRinSeq, kRinAt, kRinCca, kRinJump, kRinInst, kRinClr,
     kRinT, kRinN, kRinNew,   // 0.40.0
     kRefs, kEngEp,   // 0.34.0 (B4.7)
     kOcvSnap,        // 0.34.0 (B5.2)
@@ -609,6 +693,8 @@ bool clear() {
   rin_try_ms_ = 0;
   eng_ep_ = 0; eng_dirty_ = false; eng_try_ms_ = 0;
   ocv_boot_dc_ = ocvsnap::Decode::Absent; ocv_dirty_ = false; ocv_try_ms_ = 0; ocv_noted_ = false;
+  nvs_ocv_have_ = false; nvs_ocv_epoch_ = 0; ocv_q_epoch_ = 0;
+  anchor_drop_pending_ = false; ocv_remove_pending_ = false; drop_try_ms_ = 0;
   last_saved_soc_ = NAN;
   last_save_epoch_ = 0;
   last_saved_anchor_gen_ = 0;
@@ -661,6 +747,9 @@ void printStatus(uint32_t nowEpoch) {
   }
   LOG("  engine last ran (eng_ep, NVS)", eng_ep_, eng_dirty_ ? "(newer value queued)" : "",
       "- 0 = none, 4294967295 = unknown; either way REST_8H clear until the engine runs on a synced clock");
+  if (anchor_drop_pending_ || ocv_remove_pending_)
+    LOG("  battery swap (E45): queued for NVS -", anchor_drop_pending_ ? "anchor cleared" : "",
+        ocv_remove_pending_ ? "old OCV reading removed" : "", "(written when the flash hold lifts)");
   // C28: the learned v1 gains this firmware set aside, kept for ever.
   float b[8];
   const size_t n = prefs.isKey(kGainsV1) ? prefs.getBytes(kGainsV1, b, sizeof(b)) : 0;

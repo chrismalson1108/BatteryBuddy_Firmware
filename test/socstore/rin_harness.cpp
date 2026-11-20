@@ -1124,6 +1124,145 @@ int main(int argc, char **argv) {
     check("Absent", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent);
   }));
 
+  // ---- E45 F1: a battery swap takes the old battery's anchor and reading with it --------------------
+  // Luke's Camry kept the old battery's anchor for 117 h after the 11-16 swap: applyTo restored it from
+  // every reboot (the last SAVE was minutes old), and nothing dropped it. main.cpp's applyInstallDate is
+  // mirrored by swapCommission() below: on a changed date (or an anchor older than the date) the tracker
+  // is unanchored and SocStore forgets the anchor and every saved reading, BEFORE the Rin baseline that
+  // records the new date is written - so a power cut can lose the swap (the next boot sees it again), but
+  // never keep the old anchor beside a baseline that says the swap was handled.
+  {
+    static const uint32_t kNowE = kT0 + 10 * kDay;         // pollStore's clock
+    static const uint32_t kOldAnchor = kNew - 3600u;       // the old battery's last 12-hour rest
+    static const auto swapCommission = [](uint32_t inst) {
+      rintrend::Baseline b = socstore::rinBaseline();
+      const uint32_t acted = b.installedAt ? b.installedAt : b.clearedDate;
+      const bool changed = inst != 0u && acted != 0u && inst != acted;
+      const rintrend::Recommission c = rintrend::recommission(b, kCca, inst, kNewestOld);
+      const ocvsnap::InstallCheck ic =
+          ocvsnap::installCheck(inst, changed, g_tracker.anchored(), g_tracker.anchorEpoch(), false, 0u);
+      if (ic.unanchor) { g_tracker.unanchor(); socstore::forgetAnchor(); }
+      socstore::forgetOcvBefore(changed ? UINT32_MAX : inst);
+      if (c != rintrend::Recommission::Same) socstore::noteRinBaseline(b);
+    };
+    static const auto seedOld = [] {
+      g_nvs.clear(); saveNvs();
+      expectOk(boot("E45: the old battery - anchored on its 12-hour rest, reading saved, baseline under its date", [] {
+        g_tracker.setCapacity(kCca, 50.0f);
+        g_tracker.setSoc(83.4f, soc::AnchorKind::Rested12h, g_ms, kOldAnchor);
+        check("saved anchored", socstore::saveNow(g_tracker, kNowE));
+        socstore::noteOcvReading(reading(kOldAnchor));
+        rintrend::Baseline b; b.r25 = 0.0052f; b.seq = 2; b.epoch = kOldAnchor - kDay; b.cca = kCca; b.installedAt = kOld;
+        socstore::noteRinBaseline(b);
+        pollStore();
+        check("NVS: anch 1, ocvsnap and the baseline under the old date",
+              nvsKey("anch") == std::vector<uint8_t>{1} && !nvsKey("ocvsnap").empty() && socstore::rinBaseline().installedAt == kOld);
+      }));
+    };
+    static const auto applied = [] {
+      g_tracker = soc::Tracker{};
+      g_tracker.setCapacity(kCca, 50.0f);
+      return socstore::applyTo(g_tracker, kNowE + 60);
+    };
+    static const auto expectSwapped = [](const char *tag) {
+      char t[128];
+      snprintf(t, sizeof t, "%s: a recovery boot (BLE restores the NEW date from its own NVS)", tag);
+      expectOk(boot(t, [] {
+        applied();
+        swapCommission(kNew); pollStore();
+        swapCommission(kNew); pollStore();   // the next pass adopts the date
+      }));
+      snprintf(t, sizeof t, "%s: the reboot after it", tag);
+      expectOk(boot(t, [] {
+        check("the old battery's anchor does not come back", !applied() && !g_tracker.anchored());
+        ocvsnap::Snapshot out;
+        check("nor its reading", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent && nvsKey("ocvsnap").empty());
+        check("the baseline is under the new date, cleared", socstore::rinBaseline().installedAt == kNew
+              && std::isnan(socstore::rinBaseline().r25));
+      }));
+    };
+
+    seedOld();
+    expectOk(boot("E45: the swap reaches the board (new install date)", [] {
+      check("before: the old anchor restored from NVS (its save is a minute old)", applied() && g_tracker.anchored());
+      ocvsnap::Snapshot out;
+      check("before: the old reading is on offer for the restore", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Ok);
+      swapCommission(kNew);
+      check("the tracker is unanchored at once", !g_tracker.anchored());
+      check("the boot snapshot is gone, so pollOcvRestore drops the pending restore",
+            socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent);
+      pollStore();
+      check("NVS: anch 0 and ocvsnap removed", nvsKey("anch") == std::vector<uint8_t>{0} && nvsKey("ocvsnap").empty());
+    }));
+    expectSwapped("E45 uncut");
+
+    // A power cut after every single write of the swap boot: the invariant holds at each, and every one
+    // converges on the swapped state.
+    for (uint32_t k = 1; k < 40; ++k) {
+      seedOld();
+      const int st = boot("E45: the swap boot, power cut after write k", [] {
+        applied();
+        swapCommission(kNew);
+        pollStore();
+        swapCommission(kNew);
+        pollStore();
+      }, k);
+      if (st == 0) break;   // no k-th write: every cut point has been tried
+      if (st != 77) { failures++; printf("    ^ expected a cut (77), got %d\n", st); break; }
+      ++cuts;
+      loadNvs();
+      float rinr = NAN; uint32_t rininst = 0;
+      { auto v = nvsKey("rinr"); if (v.size() == 4) memcpy(&rinr, v.data(), 4); }
+      { auto v = nvsKey("rininst"); if (v.size() == 4) memcpy(&rininst, v.data(), 4); }
+      const bool anch = nvsKey("anch") == std::vector<uint8_t>{1};
+      const bool swapRecorded = std::isnan(rinr) || rininst != kOld;
+      char t[96]; snprintf(t, sizeof t, "    cut after write %u: never the old anchor beside a recorded swap", k);
+      if (anch && swapRecorded) { failures++; printf("%s FAIL\n", t); }
+      else printf("%-78s ok\n", t);
+      expectSwapped("E45 cut");
+    }
+
+    // Review R-F1: a STUCK anch key. Only the Rin baseline waits for the drop; eng_ep, the ocvsnap removal
+    // and everything else go on, and once the key writes again the swap completes.
+    seedOld();
+    g_refuse_key = "anch";
+    expectOk(boot("E45: the swap with NVS refusing every anch write", [] {
+      applied();
+      swapCommission(kNew);
+      socstore::noteEngineEpoch(kNowE - 100u);
+      for (int i = 0; i < 4; ++i) { pollStore(); g_ms += 61000u; }
+      float rinr = NAN; uint32_t rininst = 0, engep = 0;
+      { auto v = nvsKey("rinr"); if (v.size() == 4) memcpy(&rinr, v.data(), 4); }
+      { auto v = nvsKey("rininst"); if (v.size() == 4) memcpy(&rininst, v.data(), 4); }
+      { auto v = nvsKey("eng_ep"); if (v.size() == 4) memcpy(&engep, v.data(), 4); }
+      check("anch is still 1 (refused), so the Rin baseline still holds the OLD battery and date",
+            nvsKey("anch") == std::vector<uint8_t>{1} && std::isfinite(rinr) && rininst == kOld);
+      check("...but the stale ocvsnap is removed and eng_ep is written: nothing else waits",
+            nvsKey("ocvsnap").empty() && engep == kNowE - 100u);
+    }));
+    g_refuse_key.clear();
+    expectSwapped("E45 after the stuck key cleared");
+
+    // The date reached the board BEFORE this firmware (cfae's case if the 11-16 write landed under 0.46.0):
+    // no change is left to see, but the anchor's epoch predates the date, so it goes on the first pass.
+    seedOld();
+    expectOk(boot("E45: the new date already recorded under 0.46.0, the old anchor still saved", [] {
+      rintrend::Baseline b; b.seq = kNewestOld; b.installedAt = kNew;   // cleared and adopted by 0.46.0
+      socstore::noteRinBaseline(b);
+      pollStore();
+      applied();
+      check("0.46.0 restored the old anchor", g_tracker.anchored());
+      swapCommission(kNew);
+      check("this firmware drops it on its first settled pass (anchor epoch before the date)", !g_tracker.anchored());
+      pollStore();
+    }));
+    expectOk(boot("...and the reboot after it", [] {
+      check("not restored", !applied());
+      ocvsnap::Snapshot out;
+      check("the old reading (before the date) is gone too", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent);
+    }));
+  }
+
   printf("\n%s (%d failing boots, %d power cuts exercised)\n",
          failures ? "SOCSTORE RIN HARNESS: FAIL" : "SOCSTORE RIN HARNESS: PASS", failures, cuts);
   return failures ? 1 : 0;

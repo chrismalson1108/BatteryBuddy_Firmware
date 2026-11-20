@@ -259,7 +259,9 @@ inline float sohRatioPct(float r25, float rNew) {
  * checks and their order also differ in detail (the app has no r_int or CCA
  * check there and tests chemistry first). Which cold-crank rule is right is a
  * product decision recorded in the app repo's OPEN_WORK.md; do not align
- * either side without it.
+ * either side without it. Since E45 F1 the board may also judge charge from its
+ * own counter (sohCounterSocPct below), which the app's sohSocGate does not see:
+ * a second difference by presence, listed for the app in the E45 F1 PR.
  *
  * Normalise with the RECORD's temp_c afterwards, never the live one.
  * -------------------------------------------------------------------------- */
@@ -305,16 +307,139 @@ constexpr uint16_t kSohRejectCflags = (1u << 0) | (1u << 3) | (1u << 4);
 constexpr float kSohMinRestV   = 11.0f;
 constexpr float kSohMinSocPct  = 70.0f;
 
+/* ---- the charge the gate judges: the counter, when it can be trusted (E45 F1) -- *
+ * ⚠️ A CRANK'S v_rest IS NOT A RESTED VOLTAGE WHEN THE KEY IS ALREADY ON. It is the
+ * terminal just before the starter, under whatever the car draws with the key in.
+ * On Luke's Camry that load sits under the 5 A REST_UNCERTAIN line, so the record is
+ * clean, but v_rest reads ~0.15 V under the battery's rested voltage: the gate took
+ * the charge from it and refused 18 of the car's 36 cold-soak starts as LowSoc, where
+ * the app's anchored gate refuses about 1 (OPEN_WORK E44).
+ *
+ * So the gate may take the charge from the board's own coulomb counter instead, but
+ * only when every one of these holds - each is a way the counter can be wrong:
+ *   - it is anchored by a 12-HOUR reading (AnchorKind Rested12h). A 65-minute anchor
+ *     read 17-186 mV high on 733a (2-23 points), more than the error being fixed;
+ *   - the anchor has a wall-clock epoch, at or after the commissioned install date -
+ *     a reading of THIS battery, not the one in the bin (E45 item 1);
+ *   - its age is known and at most kSohCounterMaxAgeS (24 h);
+ *   - nothing has charged the battery since the anchor (no Charging or
+ *     RunningNotCharging pass, no pass charging at 0.5 A or more): the count is
+ *     discharge alone, where the uncertain charge-efficiency gains (0.70-0.90 seeds,
+ *     the Corolla's count ran 3-4 points above each following rest) never enter;
+ *   - the current guard refused nothing since the anchor (the count has no holes);
+ *   - a capacity is commissioned.
+ * And then not the count itself but its LOWER BOUND: the count less kSohCounterDriftA
+ * (0.2 A, the MAX40056's worst-case offset through the 100 uOhm shunt before any zero -
+ * CLAUDE.md) integrated over the anchor's age. At 24 h on a 50 Ah battery that is 9.6
+ * points; on the Camry's nights (anchor ~3.5-6.5 h before the morning start) 1.4-2.6.
+ * The bound is generous on purpose: both car boards' zeros are forced and one was
+ * taken in a park, so the offset is not known to be small.
+ *
+ * ⚠️ FLOODED ONLY (review R-F1, lead's decision on Chris's delegation, 2026-11-20): the
+ * Flooded table is the validated domain. The 0.2 A x age deduction covers the current
+ * offset, not the 12-hour anchor's OWN settling, which on the Corolla's AGM went on
+ * 12.519 V at 12.31 h -> 12.497 V at 19.0 h (ce4a 11-17): 2.1 points, more than the
+ * 1.8-point margin of the one AGM start it would have admitted (#9). AGM, EFB and Gel
+ * judge v_rest exactly as 0.46.0.
+ *
+ * Anything else: NaN, and the gate judges v_rest exactly as before. Which starts this
+ * admits changed (a v_rest under 70 % with a fresh counter over it), so it is a
+ * loosening of the SOC test: the evidence is in the PR and at the vectors.
+ * -------------------------------------------------------------------------- */
+constexpr double kSohCounterMaxAgeS = 24.0 * 3600.0;
+constexpr float  kSohCounterDriftA  = 0.2f;
+
+struct SohCounter {
+  bool     anchored = false;
+  bool     anchor12h = false;         // the anchor is a 12-hour (TrueRested) reading
+  uint32_t anchorEpoch = 0;           // 0 = no trustworthy wall clock when it was taken
+  uint32_t installedAt = 0;           // the commissioned install date, 0 = none
+  double   ageS = -1.0;               // negative = unknown
+  bool     chargedSinceAnchor = true; // unknown counts as charged
+  bool     currentRefused = true;
+  float    socPct = NAN;
+  float    capacityAh = 0.0f;
+  uint8_t  chem = 0xFF;               // the commissioned chemistry byte; only 0 (Flooded) qualifies
+};
+
+enum class SohCounterWhy : uint8_t {
+  Used = 0, NotAnchored, Not12h, NoEpoch, OtherBattery, AgeUnknown, TooOld, Charged, Refused, NoCapacity,
+  NotFlooded,   // AGM / EFB / Gel / unknown: v_rest as 0.46.0
+  NoLatch,      // no parked or key-on pass (engine off) latched in the 2 min before this crank's trigger
+};
+
+inline const char* sohCounterWhyName(SohCounterWhy w) {
+  switch (w) {
+    case SohCounterWhy::Used:         return "counter";
+    case SohCounterWhy::NotAnchored:  return "v_rest (counter not anchored)";
+    case SohCounterWhy::Not12h:       return "v_rest (anchor is not a 12-hour reading)";
+    case SohCounterWhy::NoEpoch:      return "v_rest (anchor has no clock)";
+    case SohCounterWhy::OtherBattery: return "v_rest (anchor predates the install date)";
+    case SohCounterWhy::AgeUnknown:   return "v_rest (anchor age unknown)";
+    case SohCounterWhy::TooOld:       return "v_rest (anchor over 24 h old)";
+    case SohCounterWhy::Charged:      return "v_rest (charged since the anchor)";
+    case SohCounterWhy::Refused:      return "v_rest (current refused since the anchor)";
+    case SohCounterWhy::NoCapacity:   return "v_rest (no capacity)";
+    case SohCounterWhy::NotFlooded:   return "v_rest (not a Flooded battery)";
+    case SohCounterWhy::NoLatch:      return "v_rest (no engine-off pass latched in the 2 min before this crank)";
+  }
+  return "?";
+}
+
+/** The counter's lower-bound charge for the gate, percent; NaN (and *why) when it may not be used. */
+inline float sohCounterSocPct(const SohCounter& c, SohCounterWhy* why = nullptr) {
+  SohCounterWhy w = SohCounterWhy::Used;
+  if (c.chem != 0u)                                             w = SohCounterWhy::NotFlooded;
+  else if (!c.anchored || !isfinite(c.socPct))                  w = SohCounterWhy::NotAnchored;
+  else if (!c.anchor12h)                                        w = SohCounterWhy::Not12h;
+  else if (c.anchorEpoch == 0u)                                 w = SohCounterWhy::NoEpoch;
+  else if (c.installedAt == 0u || c.anchorEpoch < c.installedAt) w = SohCounterWhy::OtherBattery;
+  else if (!(c.ageS >= 0.0) || !isfinite(c.ageS))               w = SohCounterWhy::AgeUnknown;
+  else if (c.ageS > kSohCounterMaxAgeS)                         w = SohCounterWhy::TooOld;
+  else if (c.chargedSinceAnchor)                                w = SohCounterWhy::Charged;
+  else if (c.currentRefused)                                    w = SohCounterWhy::Refused;
+  else if (!(c.capacityAh > 0.0f))                              w = SohCounterWhy::NoCapacity;
+  if (why) *why = w;
+  if (w != SohCounterWhy::Used) return NAN;
+  const double driftPct = (double)kSohCounterDriftA * (c.ageS / 3600.0) / (double)c.capacityAh * 100.0;
+  return (float)((double)c.socPct - driftPct);
+}
+
+/**
+ * May a figure latched at `latchMs` stand for a crank triggered at `triggerMs` (both
+ * millis())? Only one taken at most kSohLatchBeforeMs before the trigger, or within
+ * kSohLatchAfterMs after it (the classifier can trail the sampler's trigger by a pass).
+ * main.cpp latches only on engine-off passes (car::preCrankPass), so nothing taken
+ * after the starter engaged can qualify; this bounds how STALE the figure may be.
+ */
+constexpr uint32_t kSohLatchBeforeMs = 120000u;
+constexpr uint32_t kSohLatchAfterMs  = 1000u;
+inline bool sohLatchInWindow(uint32_t triggerMs, uint32_t latchMs) {
+  const int32_t before = (int32_t)(triggerMs - latchMs);   // + = latched before the trigger
+  return before >= -(int32_t)kSohLatchAfterMs && before <= (int32_t)kSohLatchBeforeMs;
+}
+
+/**
+ * `counterSocPct` is sohCounterSocPct()'s result: finite = judge the charge on it,
+ * NaN = on v_rest as before. Every other test, and the order, is unchanged.
+ */
 inline SohGate sohGate(float rInt, uint16_t flags, bool tempValid, float tempC,
-                       float vRest, uint8_t chem, float cca) {
+                       float vRest, uint8_t chem, float cca, float counterSocPct) {
   if (!isfinite(rInt) || rInt <= 0.0f)         return SohGate::NoRint;
   if (flags & kSohRejectCflags)                return SohGate::BadFlags;
   if (!tempValid || !isfinite(tempC))          return SohGate::NoTemp;
   if (tempC <= 0.0f)                           return SohGate::Cold;
   if (!isfinite(vRest) || vRest < kSohMinRestV) return SohGate::LowRest;
-  if (!(socFromOcv(vRest, chem, tempC) > kSohMinSocPct)) return SohGate::LowSoc;
+  const float soc = isfinite(counterSocPct) ? counterSocPct : socFromOcv(vRest, chem, tempC);
+  if (!(soc > kSohMinSocPct))                  return SohGate::LowSoc;
   if (!(cca > 0.0f))                           return SohGate::NoCca;
   return SohGate::Ok;
+}
+
+/** The v_rest-only gate (every caller before E45, and the boot-time evaluation). */
+inline SohGate sohGate(float rInt, uint16_t flags, bool tempValid, float tempC,
+                       float vRest, uint8_t chem, float cca) {
+  return sohGate(rInt, flags, tempValid, tempC, vRest, chem, cca, NAN);
 }
 
 inline const char* sohGateName(SohGate g) {

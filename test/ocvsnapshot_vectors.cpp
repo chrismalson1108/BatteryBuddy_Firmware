@@ -233,6 +233,69 @@ int main() {
     ok("a reading after the install date: kept", !ocvsnap::predatesInstall(inst + 3600u, inst));
   }
 
+  std::puts("\n-- E45 F1: what a settled install date takes away, asked on every pass (installCheck) --");
+  {
+    // Luke's Camry, 1c8f5733cfae: the old battery's 12.509 V reading and the counter's anchor are from
+    // 2026-11-15 17:12Z; the new battery was recorded installed at 2026-11-16 18:55:27Z (batteries table).
+    const uint32_t oldReading = 1794762720u, inst = 1794855327u;
+    ocvsnap::InstallCheck c = ocvsnap::installCheck(inst, true, true, oldReading, true, oldReading);
+    ok("cfae 11-16: the date changes -> the 11-15 anchor goes and the 11-15 reading is withdrawn",
+       c.unanchor && c.dropShown);
+    c = ocvsnap::installCheck(inst, false, true, oldReading, true, oldReading);
+    ok("...and on any later pass or boot with the date already in NVS (it reached the board before this firmware)",
+       c.unanchor && c.dropShown);
+    // The app's pickers are month-granular (configWriteBack.ts commissionInstalledAt): November -> 11-01 12:00 local.
+    const uint32_t monthPick = 1793556000u;   // 2026-11-01 18:00Z = 12:00 CST
+    c = ocvsnap::installCheck(monthPick, true, true, oldReading, true, oldReading);
+    ok("a month-granular new date (11-01) AFTER which the old battery still rested: the CHANGE drops the anchor",
+       c.unanchor);
+    ok("...and the reading is withdrawn too: on a change every reading the board holds predates the news of the swap",
+       c.dropShown);
+    c = ocvsnap::installCheck(monthPick, false, true, oldReading, true, oldReading);
+    ok("no change, an anchor taken after the date: kept", !c.unanchor && !c.dropShown);
+    c = ocvsnap::installCheck(inst, false, true, 0u, false, 0u);
+    ok("no change, an anchor with no clock: kept (its battery cannot be told)", !c.unanchor);
+    c = ocvsnap::installCheck(inst, true, true, 0u, false, 0u);
+    ok("a change, an anchor with no clock: dropped", c.unanchor);
+    c = ocvsnap::installCheck(inst, false, false, 0u, true, inst + 7200u);
+    ok("no change: a reading taken after the install date is kept; an unanchored counter is not touched",
+       !c.unanchor && !c.dropShown);
+    c = ocvsnap::installCheck(0u, true, true, oldReading, true, oldReading);
+    ok("uncommissioned (date 0): nothing", !c.unanchor && !c.dropShown);
+
+    live::RawState r;
+    r.lastOcvVolts = 12.509f; r.lastOcvTempC = 14.0f; r.lastOcvEpoch = oldReading; r.lastOcvRestedS = 43200u;
+    r.ocvMethod = 2; r.ocvV0 = 12.6f; r.ocvV1 = 12.58f; r.ocvV2 = 12.57f; r.ocvExtrapolated = 12.55f;
+    r.flags |= live::kRawOcvUnanchored | live::kRawEstimatorsRan;
+    r.parkRestAs = -321.0f;
+    ocvsnap::clearReading(r);
+    const live::RawState blank = live::RawState();
+    ok("clearReading: every lastOcv* field back to 'never', bit 5 clear, other flags and fields kept",
+       std::isnan(r.lastOcvVolts) && std::isnan(r.lastOcvTempC) && r.lastOcvEpoch == 0u && r.lastOcvRestedS == 0u
+       && r.ocvMethod == 0 && std::isnan(r.ocvV0) && std::isnan(r.ocvV2) && std::isnan(r.ocvExtrapolated)
+       && !(r.flags & live::kRawOcvUnanchored) && (r.flags & live::kRawEstimatorsRan) && r.parkRestAs == -321.0f
+       && blank.lastOcvEpoch == 0u);
+    uint8_t w[SIZE_RAW_STATE];
+    packRawState(r, w);
+    ok("...and the frame carries no reading (bytes 52-55 epoch 0, byte 72 method 0)", u32At(w, 52) == 0u && w[72] == 0);
+  }
+
+  std::puts("\n-- E45 F1: Tracker::unanchor (a battery swap) --");
+  {
+    soc::Tracker t;
+    t.setCapacity(640.0f, 50.0f);
+    t.restoreSoc(83.4f, soc::AnchorKind::Rested12h, 1794762720u);
+    t.restoreRefused(12.0, 3.0);
+    const uint32_t gen = t.anchorGeneration();
+    t.unanchor();
+    ok("unanchor: not anchored, kind None, no epoch, not restored, refusals since the anchor cleared",
+       !t.anchored() && t.anchorKind() == soc::AnchorKind::None && t.anchorEpoch() == 0u && !t.anchorRestored()
+       && t.refusedSeconds() == 0.0 && !t.currentRefused());
+    ok("...the wire says so: kind bit 0, age code 0 (byte 1 = 0x00), age unknown",
+       t.wireKindBit() == 0 && t.wireAgeCode(1000u, 1794900000u, true) == 0 && t.anchorAgeS(1000u, 1794900000u, true) < 0.0);
+    ok("...and the generation moves, so SocStore's next save is due", t.anchorGeneration() != gen);
+  }
+
   std::puts("\n-- why the restore does NOT set g_last_ocv_method (deviation from C9's text) --");
   {
     car::Classifier c;
