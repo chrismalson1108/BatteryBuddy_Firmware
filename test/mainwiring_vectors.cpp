@@ -911,8 +911,15 @@ int main() {
           before(spoll, "if (!mounted_ || log_interval_s_ == 0) return;", "logtrigger::requestedRowDue(row_requested_")
           && before(spoll, "logtrigger::requestedRowDue(row_requested_", "if (!flash_hold_ && held_.count) {")
           && before(spoll, "logtrigger::requestedRowDue(row_requested_", "} else if (now - last_log_ms_ < (uint32_t)log_interval_s_ * 1000u) {"));
+    // RE-PINNED 0.47.0 (app OPEN_WORK E45 F2): the routing moved into
+    // StoreClass::placeRow, shared by the requested and the cadence row, and
+    // gained one case - pre-sync rows held for the first SetTime (PreSync.h),
+    // and restamped rows still to be written count as a queue to go behind.
+    const std::string place = functionBody(storeCpp, "bool StoreClass::placeRow(const LogSample &s, bool requested) {");
     boolv("...written directly only with no hold and an empty queue, otherwise pushed behind the queue",
-          has(spoll, "if (!flash_hold_ && !held_.count) { writeRow(s); return; }\n      held_.push(s);"));
+          has(spoll, "if (placeRow(s, true)) return;")
+          && has(place, "if (flash_hold_ || held_.count || presync_.pending()) { held_.push(s); return false; }\n  writeRow(s);")
+          && before(place, "if (presync_.holding) { presync_.push(millis(), s, requested); return false; }", "held_.push(s)"));
     boolv("...and it restarts the cadence (last_log_ms_ = now)",
           has(between(spoll, "logtrigger::requestedRowDue(row_requested_", "if (!flash_hold_ && held_.count) {"), "last_log_ms_ = now;"));
     boolv("the rest-capture cadence IS the trigger's rate limit (one constant, LogTrigger.h)",

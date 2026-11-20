@@ -499,6 +499,10 @@ bool StoreClass::begin() {
   scanSlots();
   held_.reset();
   row_requested_ = false;
+  // The pre-sync decision is taken on the first poll (clk::begin() has run by
+  // then; main.cpp calls it before Store.begin(), but the decision does not
+  // need to depend on that order).
+  presync_decided_ = false;
 
   migrateLegacy();
 
@@ -1282,6 +1286,10 @@ void StoreClass::poll() {
   if (!mounted_ || log_interval_s_ == 0) return;
   const uint32_t now = millis();
 
+  // Whether this boot's rows wait for the phone's first SetTime (PreSync.h).
+  // Once per boot, before the first row is built.
+  if (!presync_decided_) decidePreSync();
+
   // ⚠️ A REQUESTED ROW (0.34.0, B5.2): main.cpp asks for one at every parked
   // load transition (src/LogTrigger.h), so a wake shorter than the cadence is
   // never lost between two rows. Written REGARDLESS OF log_interval_s_ but
@@ -1297,9 +1305,22 @@ void StoreClass::poll() {
     if (buildRow(&s)) {
       first_row_written_ = true;
       last_log_ms_ = now;
-      if (!flash_hold_ && !held_.count) { writeRow(s); return; }
-      held_.push(s);
+      if (placeRow(s, true)) return;       // written now: nothing else this pass
     }
+  }
+
+  // ⚠️ PRE-SYNC ROWS FIRST, THEN THE FLASH-HOLD QUEUE (0.47.0). Rows held for
+  // the first SetTime are older than anything in held_, and the log stays in
+  // time order only if they reach the flash first. One per pass, like held_.
+  if (!flash_hold_ && presync_.pending()) {
+    LogSample r{};
+    if (presync_.pop(&r)) writeRow(r);
+    if (!presync_.pending()) {
+      LOG("Store: pre-sync rows restamped and written:", presync_.restamped,
+          "- thinned or unstampable, NOT kept:", presync_.dropped);
+      releasePreSync();
+    }
+    return;
   }
 
   // WARNING: ONE ROW AT THE FIRST POLL OF EVERY BOOT, UNCONDITIONALLY.
@@ -1338,8 +1359,45 @@ void StoreClass::poll() {
 
   LogSample s{};
   if (!buildRow(&s)) return;               // nothing worth writing yet
-  if (flash_hold_) { held_.push(s); return; }
+  placeRow(s);
+}
+
+bool StoreClass::placeRow(const LogSample &s, bool requested) {
+  // Held for the first SetTime: its stamp is the stale clock's (PreSync.h). A
+  // requested (load-transition) row is never thinned there.
+  if (presync_.holding) { presync_.push(millis(), s, requested); return false; }
+  // Behind the flash hold, or behind restamped rows still to be written.
+  if (flash_hold_ || held_.count || presync_.pending()) { held_.push(s); return false; }
   writeRow(s);
+  return true;
+}
+
+void StoreClass::releasePreSync() {
+  // The 1 KB goes back as soon as nothing is pending; the counters stay for
+  // `store` and Status bytes 16-19.
+  free(presync_rows_);
+  presync_rows_ = nullptr;
+  presync_.rows = nullptr;
+  presync_.cap = 0;
+  presync_.count = 0;
+  presync_.next = 0;
+}
+
+void StoreClass::decidePreSync() {
+  presync_decided_ = true;
+  presync_.init(nullptr, 0, false);
+  if (!presync::mustHold(clk::rtcSetByPhone())) return;
+  presync_rows_ = (presync::Row *)malloc(sizeof(presync::Row) * presync::kRows);
+  if (!presync_rows_) {
+    // ⚠️ SAID, NOT SILENT: without the 1 KB the rows go out with the stale
+    // clock exactly as before 0.47.0, and the console says so.
+    LOG("Store: !! no RAM for the pre-sync row buffer - rows before the app's SetTime"
+        " carry the restored clock's time, as before 0.47.0");
+    return;
+  }
+  presync_.init(presync_rows_, presync::kRows, true);
+  LOG("Store: clock not set by a phone this boot - log rows held in RAM (up to",
+      (uint32_t)presync::kRows, ", then thinned) and restamped at the first SetTime");
 }
 
 void StoreClass::setFlashHold(bool held) {
@@ -1380,6 +1438,11 @@ void StoreClass::writeRow(const LogSample &s) {
 
 uint32_t StoreClass::epochNow() const { return clk::epochNow(); }
 
+void StoreClass::noteSetTimeArrival(uint32_t ms) {
+  settime_ms_ = ms;
+  settime_ms_valid_ = true;
+}
+
 void StoreClass::syncClock(uint32_t nowEpoch) {
   // ⚠️ UNCHANGED, STRAIGHT THROUGH. The phone's SetTime payload is its time
   // now; the clock wants now. No uptime is added or subtracted on the way, and
@@ -1387,8 +1450,23 @@ void StoreClass::syncClock(uint32_t nowEpoch) {
   // reads as the error it was (W2-020). The clock module measures drift against
   // its own estimate before adopting the value, refuses an implausible one, and
   // persists the floor through its monotonic guard - so nothing is saved here.
-  clk::syncFromPhone(nowEpoch);
+  const bool adopted = clk::syncFromPhone(nowEpoch);
   last_clock_save_ms_ = millis();   // the sync just advanced the floor; restart the 10 min cadence
+  // ⚠️ THE ROWS HELD SINCE BOOT GET THEIR TRUE TIME HERE, from uptime, not
+  // from the stale clock they were sampled under (PreSync.h). Only an ADOPTED
+  // time: a refused SetTime leaves them held for the next one. millis() is
+  // read now, on loopTask, a pass after the phone's write arrived.
+  if (adopted && presync_.holding) {
+    // The uptime the SetTime WRITE arrived at (Ble's callback stamps it), not
+    // this pass's: the phone's epoch is its time at the write. Falls back to
+    // now when no arrival was noted.
+    const uint32_t atMs = settime_ms_valid_ ? settime_ms_ : millis();
+    const uint8_t n = presync_.restamp(nowEpoch, atMs);
+    LOG("Store: first SetTime of the boot -", (uint32_t)n, "held log rows restamped from uptime;",
+        presync_.dropped, "thinned/dropped");
+    if (!n) releasePreSync();   // nothing to write: the buffer is not needed again this boot
+  }
+  settime_ms_valid_ = false;
 }
 
 // How fast to log while the OCV windows are open, and for how long. 10 s over
@@ -1571,6 +1649,12 @@ void StoreClass::printStatus() const {
   if (seq_floor_) LOG("  crank numbering floor #", (uint32_t)seq_floor_, "(kept in NVS)");
   LOG("  log rows", logRows(), "of", store::kMaxLogRows, " every", log_interval_s_, "s");
   if (log_row_fails_) LOG("  !! log row writes FAILED this boot:", log_row_fails_, "(those rows were not kept)");
+  if (presync_.holding)
+    LOG("  pre-sync: HOLDING", (uint32_t)presync_.count, "rows for the first SetTime (1 kept in",
+        (uint32_t)presync_.stride, "),", presync_.dropped, "thinned so far");
+  else if (presync_.restamped || presync_.dropped)
+    LOG("  pre-sync: restamped", presync_.restamped, "rows,", presync_.dropped, "thinned/dropped,",
+        (uint32_t)presync_.pending(), "still to write");
   if (waveform_refusals_)
     LOG("  !! waveforms REFUSED for lack of space this boot:", waveform_refusals_);
   if (flash_hold_ || held_.count)

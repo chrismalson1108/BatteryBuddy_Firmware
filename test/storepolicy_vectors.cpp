@@ -291,7 +291,11 @@ int main() {
   {
     const std::string poll = functionBody("src/Store.cpp", "void StoreClass::poll()");
     boolv("src/Store.cpp poll() readable (run from the repo root)", !poll.empty(), true);
-    boolv("poll() routes a row through the hold (held_.push)", poll.find("held_.push(") != std::string::npos, true);
+    // RE-PINNED 0.47.0 (app OPEN_WORK E45 F2): poll() routes every new row
+    // through placeRow, which pushes it behind the hold.
+    const std::string place = functionBody("src/Store.cpp", "bool StoreClass::placeRow(const LogSample &s, bool requested)");
+    boolv("poll() routes a row through the hold (placeRow -> held_.push)",
+          poll.find("placeRow(s") != std::string::npos && place.find("held_.push(") != std::string::npos, true);
     boolv("poll() flushes ONE held row per pass (held_.pop)", poll.find("held_.pop(") != std::string::npos, true);
     const std::string hold = functionBody("src/Store.cpp", "void StoreClass::setFlashHold(");
     boolv("setFlashHold exists", !hold.empty(), true);

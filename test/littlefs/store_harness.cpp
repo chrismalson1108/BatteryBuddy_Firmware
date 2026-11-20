@@ -928,6 +928,111 @@ void scenarioRequest() {
   Store.setLogInterval(60);
 }
 
+
+// ---- 0.47.0: rows before the first SetTime of a power-loss boot -------------
+// The REAL sequence from the chamber board 1c8f5733ce6a, 2026-11-17 (app
+// OPEN_WORK E44): genuine -32.8 C rows every 10 s up to 18:32:33Z, power lost,
+// a POWERON boot at 19:00:19.6Z (link_events: "up" at 1794942048 = 19:00:48Z
+// with uptime 28.4 s, so SetTime arrived at uptime ~28,443 ms). The board
+// restored its clock floor and logged three rows stamped 18:32:09, 18:32:19 and
+// 18:32:29Z - interleaved, in the cloud, with the genuine 18:32:13/23/33 rows
+// of the run before. Its next row after the sync is in the cloud at 19:00:51Z,
+// which puts the three held rows at about 19:00:21, :31 and :41 - within the
+// one second the phone's whole-second SetTime and the floor leave open.
+void scenarioPresync() {
+  std::printf("== presync: rows before the first SetTime are held and restamped from uptime (0.47.0)\n");
+  shim::formatFlash();
+  shim::setRtcSetByPhone(true);
+  check(bootStore(), "Store.begin() on a blank partition");
+  shim::setSampler(11.992f, -0.1f);
+  Store.setLogInterval(10);
+  auto newestEpochs = [](uint32_t n, std::vector<uint32_t> *out) {
+    out->clear();
+    const uint32_t rows = Store.logRows();
+    for (uint32_t i = rows > n ? rows - n : 0; i < rows; ++i) {
+      LogSample r{};
+      if (Store.readLog(i, &r, 1) == 1) out->push_back(r.epoch_s);
+    }
+  };
+  // The run before: genuine rows 18:31:53 .. 18:32:33Z, every 10 s.
+  uint32_t e = 1794940313u;                   // 18:31:53Z
+  shim::setEpoch(e);
+  for (int i = 0; i < 5; ++i) { shim::advanceMs(i ? 10000 : 1000); if (i) e += 10; shim::setEpoch(e); Store.poll(); }
+  std::vector<uint32_t> got;
+  newestEpochs(5, &got);
+  check(got.size() == 5 && got.front() == 1794940313u && got.back() == 1794940353u,
+        "the run before: five genuine rows 18:31:53 .. 18:32:33Z on flash");
+  const uint32_t before = Store.logRows();
+
+  // Power lost at ~18:38; back at 19:00:19.6Z on the restored floor clock.
+  shim::setRtcSetByPhone(false);
+  check(bootStore(), "the POWERON boot mounts");
+  shim::setSampler(12.004f, -9.4f);
+  Store.setLogInterval(10);
+  const uint32_t stale0 = 1794940328u;        // the floor clock at boot, so uptime 1.4 s reads 18:32:09
+  uint32_t uptime = 0;
+  auto at = [&](uint32_t ms) { shim::advanceMs(ms - uptime); uptime = ms; shim::setEpoch(stale0 + ms / 1000); Store.poll(); };
+  at(1400);
+  check(Store.preSyncHolding(), "a clock no phone set: the boot holds its rows");
+  check(Store.logRows() == before, "...the boot's first row is NOT written with 18:32:09");
+  at(11400);
+  at(21400);
+  check(Store.logRows() == before, "...nor the next two (18:32:19, 18:32:29 on the stale clock)");
+  // SetTime: 19:00:48Z at uptime 28,443 ms.
+  shim::advanceMs(28443 - uptime); uptime = 28443;
+  Store.syncClock(1794942048u);
+  check(!Store.preSyncHolding() && Store.preSyncRestamped() == 3, "the first SetTime restamps the three held rows");
+  for (int i = 0; i < 3; ++i) { shim::advanceMs(20); uptime += 20; shim::setEpoch(1794942048u); Store.poll(); }
+  newestEpochs(3, &got);
+  // FLOOR of the true time (review R-F2), as epochNow() rounds after the sync.
+  check(Store.logRows() == before + 3 && got.size() == 3 && got[0] == 1794942020u && got[1] == 1794942030u &&
+        got[2] == 1794942040u, "...written one per pass at 19:00:20, 19:00:30, 19:00:40Z");
+  check(got[0] > 1794940353u, "...after the run before, not interleaved with its 18:32 rows");
+  // The next cadence row, on the synced clock: the cloud has it at 19:00:51Z.
+  shim::advanceMs(31400 - uptime); uptime = 31400;
+  shim::setEpoch(1794942048u + 3u);
+  Store.poll();
+  newestEpochs(1, &got);
+  check(got.size() == 1 && got[0] == 1794942051u && got[0] > 1794942040u,
+        "the next row (19:00:51Z here, as in the cloud) lands after the last restamped one");
+  check(Store.preSyncDropped() == 0, "nothing thinned or dropped");
+
+  // A long wait: 100 rows at 10 s before the SetTime. The buffer thins to keep
+  // the span; the count of what was not kept is reported.
+  shim::setRtcSetByPhone(false);
+  check(bootStore(), "a second power-loss boot");
+  Store.setLogInterval(10);
+  const uint32_t n0 = Store.logRows();
+  uptime = 0;
+  const uint32_t stale1 = 1794900000u;
+  for (uint32_t k = 0; k < 100; ++k) { shim::advanceMs(k ? 10000 : 1000); uptime += k ? 10000 : 1000; shim::setEpoch(stale1 + uptime / 1000); Store.poll(); }
+  check(Store.logRows() == n0 && Store.preSyncHolding(), "100 rows held, none written on the stale clock");
+  const uint32_t setE = 1794950000u;
+  shim::advanceMs(5000); uptime += 5000;
+  Store.syncClock(setE);
+  const uint32_t kept = Store.preSyncRestamped();
+  for (uint32_t i = 0; i < kept + 2; ++i) { shim::advanceMs(20); uptime += 20; shim::setEpoch(setE); Store.poll(); }
+  newestEpochs(kept, &got);
+  bool spaced = got.size() == kept && kept >= 32 && kept <= 64;
+  for (size_t i = 1; spaced && i < got.size(); ++i) spaced = got[i] - got[i - 1] == 20u;
+  check(spaced, "thinned once: every second row kept, 20 s apart, in order");
+  check(kept + Store.preSyncDropped() == 100u, "...and every row is either restamped or counted as dropped");
+  check(got.size() && got.front() == setE - 5 - 990 && got.back() == setE - 5 - (990 - (kept - 1) * 20),
+        "...the first kept row is the boot's first, at its true time");
+
+  // Reset before the SetTime: the held rows are RAM, and are gone (stated in PreSync.h).
+  shim::setRtcSetByPhone(false);
+  check(bootStore(), "a third power-loss boot");
+  Store.setLogInterval(10);
+  const uint32_t n1 = Store.logRows();
+  for (int k = 0; k < 3; ++k) { shim::advanceMs(10000); shim::setEpoch(stale1); Store.poll(); }
+  check(Store.preSyncHolding() && Store.logRows() == n1, "three rows held");
+  shim::setRtcSetByPhone(false);
+  check(bootStore(), "...a reset before any SetTime (still no phone clock)");
+  check(Store.logRows() == n1, "...the held rows are lost, never written with the stale time");
+  shim::setRtcSetByPhone(true);
+}
+
 int main(int argc, char **argv) {
   std::signal(SIGFPE, onDivideByZero);
 #ifdef _WIN32
@@ -938,11 +1043,11 @@ int main(int argc, char **argv) {
       {"board", scenarioBoard},   {"migrate", scenarioMigrate},   {"steady", scenarioSteady},
       {"powercut", scenarioPowercut}, {"full", scenarioFull},     {"rollback", scenarioRollback},
       {"torn", scenarioTorn},     {"probe", scenarioProbe},   {"request", scenarioRequest},
-      {"floor", scenarioFloor},
+      {"floor", scenarioFloor},   {"presync", scenarioPresync},
   };
   std::vector<std::string> run;
   for (int i = 1; i < argc; ++i) run.push_back(argv[i]);
-  if (run.empty()) run = {"board", "migrate", "steady", "full", "torn", "rollback", "probe", "request", "powercut", "floor"};
+  if (run.empty()) run = {"board", "migrate", "steady", "full", "torn", "rollback", "probe", "request", "powercut", "floor", "presync"};
   for (const auto &name : run) {
     auto it = all.find(name);
     if (it == all.end()) { std::printf("unknown scenario %s\n", name.c_str()); return 2; }

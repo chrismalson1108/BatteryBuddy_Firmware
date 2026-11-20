@@ -122,8 +122,13 @@ enum BlePhase : uint8_t {
   BP_WifiRead        = 16,   // CHR_WIFI / CHR_WIFI_SCAN onRead (repack)   (blePhase)
   // 0.36.0, both builds: the remote console's reply.
   BP_NotifyConsole   = 17,   // loopTask in g_console_out->notify()        (bleNotifyPhase)
+  // RESERVED, never set (0.47.0). A draft repacked Status on read; the review
+  // (R-F2) removed it - while connected loopTask repacks every 500 ms push, and
+  // the connect-time reads were not stale. The value stays so the app (which
+  // names it) and any build that briefly set it agree.
+  BP_StatusRead      = 18,
 };
-constexpr int kBlePhaseCount = 18;
+constexpr int kBlePhaseCount = 19;
 
 /** The sampler task's step. Top = the feed at the head of a pass. */
 enum SamplerPhase : uint8_t {
@@ -403,6 +408,7 @@ inline const char *blePhaseName(uint8_t p) {
     case BP_NotifyWifi:      return "NotifyWifi";
     case BP_WifiRead:        return "WifiRead";
     case BP_NotifyConsole:   return "NotifyConsole";
+    case BP_StatusRead:      return "StatusRead";
     default:                 return "?";
   }
 }
