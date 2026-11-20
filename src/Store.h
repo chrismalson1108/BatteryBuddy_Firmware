@@ -31,6 +31,7 @@
 #include "Sampler.h"
 #include "LogSample.h"    // the 12-byte row, pure so the host suites can build one
 #include "StorePolicy.h"  // when the log may write flash, and what it holds meanwhile
+#include "PreSync.h"      // rows sampled before this boot's first SetTime, restamped from uptime (0.47.0)
 #include "FlashLayout.h"  // kMaxCranksOnDisk, kMaxCrankMetas, and what fits the partition
 
 
@@ -386,6 +387,15 @@ class StoreClass {
   void syncClock(uint32_t nowEpoch);
   uint32_t epochNow() const;
 
+  /**
+   * Pre-sync rows (0.47.0, PreSync.h): rows sampled before the first SetTime of
+   * a boot whose RTC no phone set, held in RAM and restamped from uptime.
+   * Reported on the console (`store`) and in Status bytes 16-19 (BleWire.h).
+   */
+  bool     preSyncHolding()   const { return presync_.holding; }
+  uint32_t preSyncRestamped() const { return presync_.restamped; }
+  uint32_t preSyncDropped()   const { return presync_.dropped; }
+
  private:
   bool     mounted_        = false;
   uint16_t log_interval_s_ = 60;
@@ -402,6 +412,17 @@ class StoreClass {
   bool     flash_hold_ = false;          // see setFlashHold
   bool     row_requested_ = false;       // see requestRow (B5.2)
   store::HeldRows held_{};               // rows sampled while held; reset in begin()
+  // Pre-sync rows (PreSync.h). Decided on the first poll of the boot, storage
+  // malloc'd only on a holding boot and freed when the last row is on flash.
+  presync::Buffer presync_{};
+  presync::Row   *presync_rows_ = nullptr;
+  bool            presync_decided_ = false;
+  /** Decides, once per boot, whether rows wait for the first SetTime. */
+  void decidePreSync();
+  /** Frees the pre-sync storage once nothing is pending (counters kept). */
+  void releasePreSync();
+  /** Where a freshly built row goes: held for SetTime, queued behind held rows, or written (true). */
+  bool placeRow(const LogSample &s);
   /** Sample one row now. False when there is nothing worth writing. */
   bool buildRow(LogSample *out) const;
   /** The LittleFS write of one row - the part the hold keeps off the flash. */

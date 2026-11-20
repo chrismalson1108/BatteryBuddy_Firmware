@@ -2,6 +2,7 @@
 #include "ClockMath.h"
 
 #include <Arduino.h>
+#include <esp_attr.h>     // RTC_NOINIT_ATTR
 #include <Preferences.h>
 #include <math.h>
 #include <sys/time.h>
@@ -33,6 +34,15 @@ int64_t  last_sync_us    = 0;   // our RTC at that moment
 float    drift_ppm       = NAN;
 float    correction_ppm  = 0.0f;
 uint32_t last_floor_save = 0;   // saveFloor's monotonic guard; seeded by begin()
+
+// rtcSetByPhone() (0.47.0, app OPEN_WORK E45 F2). RTC_NOINIT survives a soft
+// reset and holds garbage after a power-on, so the marker is a 32-bit magic,
+// not a bool: a power-on's random word matching it is 1 in 4e9, and every
+// power-on also takes begin()'s floor-restore or never-set branch, which
+// clears it. Written only by an accepted syncFromPhone().
+constexpr uint32_t kRtcPhoneMagic = 0x50484E31u;   // "PHN1"
+RTC_NOINIT_ATTR uint32_t g_rtc_phone_magic;
+bool g_rtc_set_by_phone = false;                   // this boot's verdict, loopTask only
 
 int64_t nowUs() {
   timeval tv{};
@@ -82,12 +92,19 @@ void begin() {
   last_floor_save = floorS;
   if (floorS && (uint32_t)(nowUs() / 1000000LL) < floorS) {
     setNowUs((int64_t)floorS * 1000000LL);
-    LOG.field("clock", "restored to", Utc(floorS), "- not synced, stamps are approximate");
+    g_rtc_phone_magic = 0;
+    LOG.field("clock", "restored to", Utc(floorS), "- not synced; log rows held until the app syncs");
   } else if (!floorS) {
-    LOG.field("clock", "never set - stamps start when the app first syncs it");
-  } else {
+    g_rtc_phone_magic = 0;
+    LOG.field("clock", "never set - log rows held until the app first syncs it");
+  } else if (g_rtc_phone_magic == kRtcPhoneMagic) {
     LOG.field("clock", "carried through the reset -", Utc(epochNow()), "- unconfirmed until the app syncs");
+  } else {
+    // A soft reset inside a boot no phone had synced: the RTC carried the
+    // stale floor clock through. Held like a power loss (PreSync.h).
+    LOG.field("clock", "carried a clock no phone set -", Utc(epochNow()), "- log rows held until the app syncs");
   }
+  g_rtc_set_by_phone = (g_rtc_phone_magic == kRtcPhoneMagic);
 }
 
 uint32_t epochNow() {
@@ -102,7 +119,9 @@ uint32_t epochNow() {
   return clockmath::correctedEpoch(us, base, ppm);
 }
 
-void syncFromPhone(uint32_t phoneEpoch) {
+bool rtcSetByPhone() { return g_rtc_set_by_phone; }
+
+bool syncFromPhone(uint32_t phoneEpoch) {
   // ⚠️ phoneEpoch IS NOW. Not the epoch at boot, not now minus uptime: the
   // phone's current time, passed through unchanged from the SetTime payload.
   // W2-020 was one subtraction upstream of this line; nothing here or in
@@ -116,7 +135,7 @@ void syncFromPhone(uint32_t phoneEpoch) {
   const clockmath::SyncDecision d = clockmath::decideSync(phoneEpoch, ours, lastEpoch, ppmBefore);
   if (!d.accept) {
     LOG("Clock: refusing implausible time", phoneEpoch, "- outside 2020..2100");
-    return;
+    return false;
   }
   if (d.learnDrift) {
     portENTER_CRITICAL(&g_mux);
@@ -148,7 +167,10 @@ void syncFromPhone(uint32_t phoneEpoch) {
   // is the stated invariant, and the alternative was rows stamped into a window
   // already taken.
   saveFloor(phoneEpoch);
+  g_rtc_phone_magic = kRtcPhoneMagic;
+  g_rtc_set_by_phone = true;
   LOG("Clock: synced to", phoneEpoch);
+  return true;
 }
 
 void saveFloor(uint32_t epoch) {

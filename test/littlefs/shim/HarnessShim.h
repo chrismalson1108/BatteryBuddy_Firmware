@@ -37,6 +37,9 @@ bool mutexHeld();
 void advanceMs(uint32_t ms);
 void setEpoch(uint32_t e);
 void setSynced(bool s);
+// 0.47.0: what clk::rtcSetByPhone() answers on the next boot's first poll
+// (false = a power-loss boot: Store holds rows for the first SetTime).
+void setRtcSetByPhone(bool p);
 void setSampler(float volts, float amps);
 void setInCrank(bool c);
 

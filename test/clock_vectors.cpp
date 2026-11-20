@@ -185,7 +185,16 @@ int main() {
   {
     const std::string clock = wholeFile("src/Clock.cpp");
     boolv("src/Clock.cpp readable (run from the repo root)", !clock.empty(), true);
-    const std::string sync = functionBody("src/Clock.cpp", "void syncFromPhone(uint32_t phoneEpoch)");
+    // RE-PINNED 0.47.0 (app OPEN_WORK E45 F2): syncFromPhone returns whether it
+    // adopted the time, so Store restamps held rows only after a real sync.
+    const std::string sync = functionBody("src/Clock.cpp", "bool syncFromPhone(uint32_t phoneEpoch)");
+    boolv("syncFromPhone found under its 0.47.0 signature (bool)", !sync.empty(), true);
+    {
+      const size_t refuse = sync.find("return false;");
+      const size_t marker = sync.find("g_rtc_phone_magic = kRtcPhoneMagic");
+      boolv("syncFromPhone refuses (return false) BEFORE it can mark the RTC phone-set",
+            refuse != std::string::npos && marker != std::string::npos && refuse < marker, true);
+    }
     boolv("syncFromPhone decides through clockmath::decideSync", sync.find("decideSync(") != std::string::npos, true);
     boolv("syncFromPhone's 'step of N s' line is gated on d.step, not on 'not learned'",
           sync.find("d.step") != std::string::npos, true);
@@ -202,6 +211,10 @@ int main() {
     const std::string begin = functionBody("src/Clock.cpp", "void begin()");
     boolv("begin() seeds last_floor_save so the guard spans a reboot",
           begin.find("last_floor_save = ") != std::string::npos, true);
+    // 0.47.0: a floor restore or a never-set clock clears the RTC marker, so a
+    // soft reset inside such a boot still holds its log rows (PreSync.h).
+    boolv("begin() clears the RTC phone marker on a floor restore and on a never-set clock",
+          [&] { size_t n = 0, p = 0; while ((p = begin.find("g_rtc_phone_magic = 0;", p)) != std::string::npos) { ++n; ++p; } return n == 2; }(), true);
     // The critical section must not wrap settimeofday or NVS: both appear in
     // syncFromPhone, so pin that each lock is released before them by checking
     // the text order: the LAST portEXIT precedes the setNowUs call? Too

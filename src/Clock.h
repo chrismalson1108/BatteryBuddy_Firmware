@@ -81,7 +81,20 @@ inline bool synced() { return epochNow() != 0; }
  * outside 2020..2100 is refused. The persisted floor moves through saveFloor()
  * so it can only advance.
  */
-void syncFromPhone(uint32_t phoneEpoch);
+bool syncFromPhone(uint32_t phoneEpoch);   // true when adopted (false: refused, outside 2020..2100)
+
+/**
+ * Was the RTC this boot is running on last set by a phone's SetTime - this
+ * boot, or an earlier one whose RTC a soft reset carried through?
+ *
+ * ⚠️ NOT THE SAME AS synced(). After a power loss begin() restores the NVS
+ * floor and epochNow() reads a plausible, non-zero time that is minutes to
+ * hours behind; a soft reset inside such a boot carries that same stale clock
+ * through. Only an accepted syncFromPhone() writes the RTC_NOINIT marker this
+ * reads, and begin() clears it whenever it restores the floor or finds no
+ * clock at all. Store holds slow-log rows while this is false (PreSync.h).
+ */
+bool rtcSetByPhone();
 
 /** Seconds since the last phone sync, or UINT32_MAX if never. */
 uint32_t secondsSinceSync();

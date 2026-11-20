@@ -189,7 +189,9 @@ void clk::begin() {}
 uint32_t clk::epochNow() { return g_epoch; }
 bool clk::synced() { return g_synced; }
 void clk::saveFloor(uint32_t) {}
-void clk::syncFromPhone(uint32_t e) { g_epoch = e; g_synced = true; }
+static bool g_rtc_phone = true;
+bool clk::syncFromPhone(uint32_t e) { g_epoch = e; g_synced = true; g_rtc_phone = true; return true; }
+bool clk::rtcSetByPhone() { return g_rtc_phone; }
 
 // ============================================================================
 //  Preferences
@@ -450,6 +452,7 @@ void reboot() {
 void advanceMs(uint32_t ms) { g_ms += ms; }
 void setEpoch(uint32_t e) { g_epoch = e; }
 void setSynced(bool s) { g_synced = s; }
+void setRtcSetByPhone(bool p) { g_rtc_phone = p; }
 void setSampler(float v, float a) { g_volts = v; g_amps = a; }
 void setInCrank(bool c) { g_in_crank = c; }
 const std::string &serialText() { return g_serial; }
