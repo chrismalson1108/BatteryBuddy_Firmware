@@ -110,7 +110,7 @@ Record image and static RAM in the table for every version.
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
-| 0.47.0 (E45: swap un-anchors the charge counter; SOH gate takes charge from a fresh 12 h anchor on Flooded; RestClock pauses the 12 h rest for short parked wakes; Status extension bytes 4-19 (temp trim, heap, pre-sync, unsynced boots); pre-sync rows restamped; advertising UUID added once per boot; firmware.bin 1,439,168 B; static RAM 90,324 B; RTC_NOINIT layout unchanged from 0.46.0, pinned by scripts/check_rtc_layout.py) | 1,432,597 B | 91.1 % of 1.5 MiB |
+| 0.47.0 (E45: swap un-anchors the charge counter; SOH gate takes charge from a fresh 12 h anchor on Flooded; RestClock pauses the 12 h rest for short parked wakes; Status extension bytes 4-23 (temp trim, heap, pre-sync, unsynced boots); pre-sync rows restamped; advertising UUID added once per boot; firmware.bin 1,439,168 B; static RAM 90,324 B; RTC_NOINIT layout unchanged from 0.46.0, pinned by scripts/check_rtc_layout.py) | 1,432,597 B | 91.1 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -324,13 +324,17 @@ the counter (Flooded only; a 12 h anchor this boot, at/after the install date, <
 since; latched on engine-off passes only), else v_rest as 0.46.0. (3) `ocvw::RestClock`: a short parked wake
 (<= 15 min, <= 0.5 Ah, mean <= 2 A, no net charge, <= 1 Ah per rest) pauses the 12 h clock; the reading
 needs >= 2 h quiet after the last wake; its windows publish NaN when a wake was tolerated; a later 65-min
-result never replaces it within one park; `lastOcvRestedS` is quiet time (>= 43,200 s). (4) Status bytes 4-19
+result never replaces it within one park; `lastOcvRestedS` is quiet time (>= 43,200 s). (4) Status bytes 4-23
 (formerly the never-filled SSID): temp trim, largest free block (parked samples only), heap low-water,
 pre-sync counts, unsynced boots; golden vectors on both sides. (5) Rows logged before the first SetTime of a
 boot are held (1.25 KB heap) and restamped from uptime; lost if the board resets before a sync (W1-035
 loosened, counted instead). (6) The advertising service UUID is added once per boot (it grew a vector on every
 re-advertise - the heap decline). (7) `cal itc` help gives the correct sign. App JS build 81 must ship with or
-before it (12 h rows above 43,260 s). ⚠️ Do not let 1c8f5733cfae take this OTA before its 0x310000 dump.)
+before it (12 h rows above 43,260 s). NOT restamped (review R-FINAL): a rest reading (`lastOcvEpoch`) and crank
+epochs captured before a boot's first SetTime keep the floor epoch, so on 0.47.0 they can disagree with their
+restamped log rows by the offset; bounded (pre-sync cranks never class as rested, pre-sync anchors carry epoch 0).
+⚠️ Do not let 1c8f5733cfae take this OTA before its 0x310000 dump: nothing technical stops it once #59 merges -
+Luke must not tap Update on that board first.)
 
 0.46.0 (2026-11-05, on 0.45.0 and stage A's 0.45.1; NOT FLASHED. The one
 build every board runs. (1) The 16 MB table and header again, `BB_WIFI=0`, ADC OSR 1024,

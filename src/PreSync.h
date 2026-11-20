@@ -46,8 +46,11 @@
 //    NVS) and reported in Status bytes 6-7.
 //  - More than kRows rows before the SetTime: CADENCE rows thin rather than
 //    stop - every other held cadence row is dropped and from then on only
-//    every second (then fourth, ...) one is kept, so the held rows still span
-//    the whole wait at a coarser spacing. Each dropped row is counted; the
+//    every second (then fourth, ...) one is kept, so the held CADENCE rows
+//    still span the wait at a coarser spacing - but requested (load-edge) rows
+//    are never thinned and can crowd cadence rows out, so after a long
+//    unsynced wait with many wakes only the newest 64 rows remain and they do
+//    NOT span the whole wait (review R-FINAL). Each dropped row is counted; the
 //    count is on the console (`store`) and in Status bytes 18-19.
 //  - A load-transition row (Store::requestRow, a parked wake) is NEVER thinned.
 //    Only a buffer holding nothing but requested rows (64 of them, at least
