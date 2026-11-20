@@ -248,6 +248,26 @@ static logtrigger::EdgeLogger g_load_rows;
 // clockTrusted() below): evidence on the restored floor clock is undatable and
 // makes the reference unknown, never a stale stamp a later start is judged by.
 static crank::EngineClock g_engine;
+// E45 F1: the 12-hour rest clock, carried across short parked module wakes
+// (ocvw::RestClock). The 65-minute and projected windows above still restart at
+// every load; only the 12-hour reading is judged on this clock.
+static ocvw::RestClock g_rest_clock;
+// E45 F1: may the SOH gate judge charge from the counter (est::sohCounterSocPct)?
+// True ("charged, or not known") until an anchor is taken THIS boot; set again by
+// any Charging / RunningNotCharging pass or any pass charging at 0.5 A or more.
+// A restored anchor never qualifies: up to ten minutes of the count were lost with
+// the reset, and what ran between the anchor and the reset is not known.
+static bool            g_charged_since_anchor = true;
+static uint32_t        g_charge_anchor_gen = 0;   // g_soc.anchorGeneration() the flag was set for
+// E45 F1: the counter's gate figure on the last parked or key-on pass, i.e. just
+// before the starter - a crank is judged on the charge it started from.
+struct SohPreCrank {
+  bool     valid = false;
+  uint32_t ms = 0;                                  // millis() of that pass
+  float    socPct = NAN;                            // sohCounterSocPct(), NaN = not usable
+  est::SohCounterWhy why = est::SohCounterWhy::NotAnchored;
+};
+static SohPreCrank     g_soh_pre;
 
 /**
  * Is the wall clock good enough to count an anchor's age from (and, with the
@@ -345,6 +365,54 @@ static void refreshCapacity() {
 static uint32_t g_rin_inst_seen = 0;    // the date the last pass read
 static bool     g_rin_inst_valid = false;
 
+/**
+ * What a settled install date takes off the board (E45 F1; ocvsnap::installCheck).
+ * Called from refreshRinCommissioning() on every pass once the date reads alike
+ * twice, at boot included - not once per boot at the clock sync, which is how the
+ * old battery's 12.509 V reading and its anchor outlived Luke's 11-16 swap.
+ *
+ *   - the counter's anchor: dropped on a changed date, or when it predates the date
+ *     (Tracker::unanchor + socstore::forgetAnchor, so a reboot cannot restore it).
+ *     The next rest reading anchors - a 65-minute one may, as on any unanchored
+ *     counter (OcvAnchor.h).
+ *   - the published reading (RawState lastOcv*): on a changed date, and whenever it
+ *     predates the date;
+ *   - every saved copy of the reading on the same terms (socstore::forgetOcvBefore:
+ *     the boot snapshot a pending restore would publish, a queued one, the NVS key).
+ *
+ * The park integrals are not touched: they live in RAM only (a swap power-cycles
+ * the board, which runs from the battery it measures) and describe the car's
+ * draw, not the battery. Only tightenings: nothing here publishes or anchors.
+ */
+static void applyInstallDate(uint32_t installedAt, bool dateChanged) {
+  if (installedAt == 0u) return;
+  live::RawState& rs = live::raw();
+  const bool haveShown = isfinite(rs.lastOcvVolts) && rs.lastOcvEpoch != 0u;
+  const ocvsnap::InstallCheck c = ocvsnap::installCheck(installedAt, dateChanged, g_soc.anchored(),
+                                                        g_soc.anchorEpoch(), haveShown, rs.lastOcvEpoch);
+  if (c.unanchor) {
+    const uint32_t was = g_soc.anchorEpoch();
+    g_soc.unanchor();
+    socstore::forgetAnchor();
+    g_charged_since_anchor = true;
+    LOG("SOC: battery re-commissioned (install date", installedAt, ") - the counter's anchor (epoch", was,
+        ") described the previous battery: unanchored until the next rest reading");
+  }
+  if (c.dropShown) {
+    const uint32_t ep = rs.lastOcvEpoch;
+    live::beginRawWrite(rs);   // one frame: no reading, bit 5 clear
+    ocvsnap::clearReading(rs);
+    live::endRawWrite(rs);
+    g_ocv_unanchored = false;
+    LOG("OCV: the published reading (epoch", ep, ")", dateChanged ? "was taken before the re-commission" : "predates the install date",
+        "- withdrawn");
+  }
+  // On a change every saved copy goes (UINT32_MAX: all predate it), as dropShown does.
+  if (socstore::forgetOcvBefore(dateChanged ? UINT32_MAX : installedAt))
+    LOG("OCV: the saved reading", dateChanged ? "was taken before the re-commission" : "predates the install date",
+        "- dropped (not restored after a reboot)");
+}
+
 static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq = 0) {
   // ⚠️ ONLY A DATE TWO PASSES HAVE READ ALIKE. ConfigCallbacks writes it byte by
   // byte on the BLE host task (core 0) while this runs on loopTask, so one read
@@ -370,10 +438,18 @@ static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq =
   }
   const bool wasJumped = b.jumped;
   const bool hadBaseline = isfinite(b.r25);
+  // E45 F1: the date the board last acted on - the baseline's, or the one a
+  // rating-first clear set aside (clearedDate) - so a swap whose rating landed
+  // before its date is still seen as a date change on the pass the date lands.
+  const uint32_t actedDate = b.installedAt ? b.installedAt : b.clearedDate;
+  const bool dateChanged = installedAt != 0u && actedDate != 0u && installedAt != actedDate;
   // g_battery_cca, not BLE.ratedCca(): the rating refreshCapacity() latched for
   // this pass is the one fold() seeds with, so a write landing between the two
   // cannot seed under one rating and clear under the other.
   const rintrend::Recommission c = rintrend::recommission(b, g_battery_cca, installedAt, newestSeq);
+  // E45 F1: BEFORE the baseline is queued below, so SocStore writes the anchor drop
+  // first (socstore::forgetAnchor), and on every settled pass, not only on a change.
+  applyInstallDate(installedAt, dateChanged);
   if (c == rintrend::Recommission::Same) return;
   socstore::noteRinBaseline(b);
   if (c == rintrend::Recommission::Cleared) {
@@ -501,7 +577,7 @@ static float noteRinTrend(const CrankMeta& m, float r25) {
  * (5 % / 95 % EMA, rintrend::fold), against rintrend::rNewOf: a new battery's
  * own learned R_new, else 2.268/CCA. See Estimate.h and RinTrend.h.
  */
-static void evaluateCrankForSoh(const CrankMeta& m) {
+static void evaluateCrankForSoh(const CrankMeta& m, bool live) {
   // ⚠️ NOT A CRANK THE PREVIOUS BATTERY TOOK. After a re-commission the Rin
   // baseline names the newest crank of the old battery (rintrend::recommission)
   // until this battery's first gated crank seeds it. The boot-time evaluation
@@ -520,8 +596,31 @@ static void evaluateCrankForSoh(const CrankMeta& m) {
   const float   cca       = g_battery_cca;   // refreshCapacity() keeps it current
   const uint8_t chem      = commissionedChemistry();
   const bool    tempValid = (m.flags & kCflagTempValid) != 0;
+  // E45 F1: the charge the gate judges - the counter's lower bound as of the last
+  // parked/key-on pass before THIS crank's trigger (est::sohCounterSocPct), else
+  // v_rest as before. Only a crank this boot saw start (`live`): at boot the newest
+  // crank on flash is hours or days old and the counter has moved since. The pass
+  // must sit within 2 min before the trigger (1 s after, for the classifier's lag
+  // behind the sampler); one taken after a no-start belongs to the next crank.
+  float counterSoc = NAN;
+  est::SohCounterWhy why = est::SohCounterWhy::NotAnchored;
+  if (live && g_soh_pre.valid) {
+    const uint32_t triggerMs = m.uptime_ms - m.duration_ms;
+    const int32_t before = (int32_t)(triggerMs - g_soh_pre.ms);   // + = latched before the trigger
+    if (before >= -1000 && before <= 120000) { counterSoc = g_soh_pre.socPct; why = g_soh_pre.why; }
+  }
   const est::SohGate gate = est::sohGate(m.r_int, m.flags, tempValid, m.temp_c,
-                                         m.v_rest, chem, cca);
+                                         m.v_rest, chem, cca, counterSoc);
+  {
+    char v[120];
+    if (isfinite(counterSoc))
+      snprintf(v, sizeof(v), "crank #%lu charge: counter %.1f %% (lower bound, 12-hour anchor) - v_rest gave %.1f %%",
+               (unsigned long)m.seq, counterSoc, est::socFromOcv(m.v_rest, chem, m.temp_c));
+    else
+      snprintf(v, sizeof(v), "crank #%lu charge: %s", (unsigned long)m.seq,
+               live ? est::sohCounterWhyName(why) : "v_rest (evaluated at boot)");
+    LOG.field("SOH", v);
+  }
   if (gate != est::SohGate::Ok) {
     char v[136];
     snprintf(v, sizeof(v), "crank #%lu refused - %s (Rint %.2f mOhm, rest %.2f V, %.1f C, flags 0x%02X, CCA %.0f)",
@@ -721,7 +820,7 @@ void setup() {
     // still pending at boot (saved by BLE, not yet by SocStore) clears the old
     // baseline first and names this crank, the old battery's, as already taken.
     refreshRinCommissioning(true, haveCrank ? m.seq : 0);
-    if (haveCrank) evaluateCrankForSoh(m);
+    if (haveCrank) evaluateCrankForSoh(m, false);
     else LOG.field("SOH", "no crank on flash yet - measured at the next engine start");
     g_last_soh_seq = Store.highestCrankSeq();
   }
@@ -1022,6 +1121,49 @@ static void pollEstimators() {
       if (pc.integrate) g_soc.sample(pc.amps, g_temp_c, pc.dt);
     }
 
+    // E45 F1: the 12-hour rest clock, on this pass's state and its full-rate mean
+    // current (the accepted conversions; a.amps only when there were none). A short
+    // parked wake pauses it; anything else that is not quiet ends it (ocvw::RestClock).
+    const float passA = soc::intervalAmps(passAs, passSeconds, a.amps);
+    {
+      const ocvw::RestClock::Step rc = g_rest_clock.update(st, g_car.engineOn(), passA, now);
+      if (rc.wakeClosed)
+        LOG("Rest: parked wake", g_rest_clock.wakes(), "tolerated -", g_rest_clock.lastWakeMs() / 1000u, "s,",
+            g_rest_clock.lastWakeAh() * 1000.0f, "mAh; the 12-hour clock paused at",
+            g_rest_clock.quietMs(now) / 60000u, "min of quiet (this rest's wakes:", g_rest_clock.wakesAh() * 1000.0f, "mAh)");
+      if (rc.ended != ocvw::RestEnd::None && rc.ended != ocvw::RestEnd::NotParked)
+        LOG("Rest: the 12-hour clock restarted -", ocvw::restEndName(rc.ended));
+    }
+
+    // E45 F1: has anything charged the battery since the counter's anchor? A new
+    // anchor taken this boot starts the answer at "no"; unanchoring, a restore, a
+    // Charging or RunningNotCharging pass, or charge in at 0.5 A make it "yes".
+    if (g_soc.anchorGeneration() != g_charge_anchor_gen) {
+      g_charge_anchor_gen = g_soc.anchorGeneration();
+      g_charged_since_anchor = !g_soc.anchored() || g_soc.anchorRestored();
+    }
+    if (st == car::State::Charging || st == car::State::RunningNotCharging
+        || (isfinite(passA) && passA >= ocvw::kWakeMaxChargeA)) {
+      g_charged_since_anchor = true;
+    }
+    // ...and the gate's charge as of this pass, kept from the last parked or key-on
+    // pass so a crank is judged on what it started from (evaluateCrankForSoh).
+    if (st == car::State::Resting || st == car::State::ParkedActive || st == car::State::KeyOn) {
+      est::SohCounter sc;
+      sc.anchored = g_soc.anchored();
+      sc.anchor12h = g_soc.anchorKind() == soc::AnchorKind::Rested12h && !g_soc.anchorRestored();
+      sc.anchorEpoch = g_soc.anchorEpoch();
+      sc.installedAt = BLE.installedAt();
+      sc.ageS = g_soc.anchorAgeS(now, anchorAgeNow(), clockTrusted());
+      sc.chargedSinceAnchor = g_charged_since_anchor;
+      sc.currentRefused = g_soc.currentRefused();
+      sc.socPct = g_soc.soc();
+      sc.capacityAh = g_soc.capacityAh();
+      g_soh_pre.valid = true;
+      g_soh_pre.ms = now;
+      g_soh_pre.socPct = est::sohCounterSocPct(sc, &g_soh_pre.why);
+    }
+
     // REST_8H's engine clock (C16): ENGINE_RUNNING states or 5 A either way this
     // pass (refused current included - more evidence can only make REST_8H
     // rarer). Stamps move later by the clock residual; activity on an unsynced
@@ -1095,7 +1237,10 @@ static void pollEstimators() {
             "mV from", ocvw::kHorizonEndMs[pr.horizon] / 60000u, "min; dips removed", g_ocv.despikedBins());
       }
     }
-    const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts(), ocvw::kPublishProjection);
+    // E45 F1: the 12-hour tier on the rest clock that a short parked wake pauses,
+    // not on these windows' own clock, which every wake restarts.
+    const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts(), ocvw::kPublishProjection,
+                                            g_rest_clock.trueRestReady(now));
     if (ocv.method != ocvw::Method::None && isfinite(ocv.volts)) {
       // ⚠️ THE COMMISSIONED CHEMISTRY AND THE TEMPERATURE OF THIS READING
       // (cross:X-01, B08). The one-argument form was the Flooded BCI table
@@ -1173,7 +1318,9 @@ static void pollEstimators() {
         rs.lastOcvVolts   = ocv.volts;
         rs.lastOcvTempC   = g_temp_c;
         rs.lastOcvEpoch   = Store.epochNow();
-        rs.lastOcvRestedS = restedMs / 1000u;
+        // E45 F1: a 12-hour reading carries the rest clock's QUIET time (>= 12 h,
+        // tolerated wakes excluded); every other method its own windows' rest.
+        rs.lastOcvRestedS = (ocv.method == ocvw::Method::TrueRested ? g_rest_clock.quietMs(now) : restedMs) / 1000u;
         rs.ocvMethod      = (uint8_t)ocv.method;
         rs.ocvV0          = ocv.v0;
         rs.ocvV1          = ocv.v1;
@@ -1202,6 +1349,10 @@ static void pollEstimators() {
         LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
             ocvMethodName(ocv.method), "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ") -",
             est::anchorReasonName(d.reason));
+        if (ocv.method == ocvw::Method::TrueRested && g_rest_clock.wakes())
+          LOG("OCV: 12-hour reading across", g_rest_clock.wakes(), "parked wake(s),",
+              g_rest_clock.wakesAh() * 1000.0f, "mAh in all;", g_rest_clock.quietSinceWakeMs(now) / 60000u,
+              "min quiet since the last");
         // 0.41.0: which horizon, how sure, and how many 10 s bins the dip filter
         // replaced this rest (RestDespike.h).
         if (ocv.method == ocvw::Method::Projected12h)
@@ -1356,7 +1507,7 @@ static void pollEstimators() {
     CrankMeta m{};
     if (Sampler.takeFinishedCrank(&m) && m.seq > g_last_soh_seq) {
       g_last_soh_seq = m.seq;
-      evaluateCrankForSoh(m);
+      evaluateCrankForSoh(m, true);
       // C16: a crank's end is engine evidence (the sampler also keeps it for a
       // re-crank before this pass sees it). Unsynced: 0, so the reference goes unknown.
       const uint32_t ep = crank::engineEvidenceEpoch(clockTrusted(), Store.epochNow());
