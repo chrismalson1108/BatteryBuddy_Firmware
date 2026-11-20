@@ -1222,6 +1222,27 @@ int main(int argc, char **argv) {
       expectSwapped("E45 cut");
     }
 
+    // Review R-F1: a STUCK anch key. Only the Rin baseline waits for the drop; eng_ep, the ocvsnap removal
+    // and everything else go on, and once the key writes again the swap completes.
+    seedOld();
+    g_refuse_key = "anch";
+    expectOk(boot("E45: the swap with NVS refusing every anch write", [] {
+      applied();
+      swapCommission(kNew);
+      socstore::noteEngineEpoch(kNowE - 100u);
+      for (int i = 0; i < 4; ++i) { pollStore(); g_ms += 61000u; }
+      float rinr = NAN; uint32_t rininst = 0, engep = 0;
+      { auto v = nvsKey("rinr"); if (v.size() == 4) memcpy(&rinr, v.data(), 4); }
+      { auto v = nvsKey("rininst"); if (v.size() == 4) memcpy(&rininst, v.data(), 4); }
+      { auto v = nvsKey("eng_ep"); if (v.size() == 4) memcpy(&engep, v.data(), 4); }
+      check("anch is still 1 (refused), so the Rin baseline still holds the OLD battery and date",
+            nvsKey("anch") == std::vector<uint8_t>{1} && std::isfinite(rinr) && rininst == kOld);
+      check("...but the stale ocvsnap is removed and eng_ep is written: nothing else waits",
+            nvsKey("ocvsnap").empty() && engep == kNowE - 100u);
+    }));
+    g_refuse_key.clear();
+    expectSwapped("E45 after the stuck key cleared");
+
     // The date reached the board BEFORE this firmware (cfae's case if the 11-16 write landed under 0.46.0):
     // no change is left to see, but the anchor's epoch predates the date, so it goes on the first pass.
     seedOld();

@@ -236,11 +236,13 @@ void noteOcvReading(const ocvsnap::Snapshot &s);
  * anchored snapshot. This clears that guard's memory (the boot snapshot is no
  * longer anchored) and queues anch = 0 for NVS.
  *
- * ⚠️ WRITTEN FIRST. poll() writes anch = 0 (and removes a stale ocvsnap) BEFORE
- * the Rin baseline that records the new install date, and writes nothing else
- * that pass if it fails: a power cut can then lose the new date - and the next
- * boot sees the change again and repeats this - but never keep the old anchor
- * beside a baseline that says the swap was already handled.
+ * ⚠️ WRITTEN BEFORE THE NEW DATE. poll() writes anch = 0 (and removes a stale
+ * ocvsnap) BEFORE the Rin baseline that records the new install date, and the
+ * baseline waits while either fails (retried once a minute): a power cut can then
+ * lose the new date - and the next boot sees the change again and repeats this -
+ * but never keep the old anchor beside a baseline that says the swap was handled.
+ * Nothing else waits (review R-F1): eng_ep, ocvsnap and the SOC snapshot go on, and
+ * a snapshot save from the unanchored tracker writes anch = 0 itself.
  */
 void forgetAnchor();
 

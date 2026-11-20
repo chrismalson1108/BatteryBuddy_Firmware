@@ -108,9 +108,10 @@ struct Baseline {
                             //   0..kNewReadings; at kNewReadings the 5 % EMA
   bool     learnNew = false;// a swap armed it: freeze rNew at kNewReadings
   float    rNew = NAN;      // the measured new-battery R25 (learnNew false)
-  uint32_t clearedDate = 0; // RAM only: the install date in force when a
-                            //   rating change cleared the baseline, so the
-                            //   date that follows it can still arm learning
+  uint32_t clearedDate = 0; // the install date in force when a rating change
+                            //   cleared the baseline, so the date that follows
+                            //   it can still arm learning (and, E45 F1, still
+                            //   count as a date change). NVS rinclr since E45.
 };
 
 /** True while a swapped-in battery's first kNewReadings cranks are averaged. */
