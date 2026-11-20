@@ -36,6 +36,7 @@
 #pragma once
 #include <math.h>
 #include <stdint.h>
+#include "CarState.h"
 #include "Estimate.h"
 #include "RestDespike.h"
 
@@ -335,6 +336,16 @@ class Windows {
   }
 
   Result evaluate(float liveVolts, bool allowProjection = true) const {
+    return evaluate(liveVolts, allowProjection, rested_ms_ >= kTrueRestMs);
+  }
+
+  /**
+   * The same, with the 12-hour tier decided by the caller (E45 F1): main.cpp
+   * passes RestClock::trueRestReady(), which carries the 12 hours across short
+   * parked module wakes that restart THESE windows. The two-argument form above
+   * is the windows' own uninterrupted clock, exactly as before.
+   */
+  Result evaluate(float liveVolts, bool allowProjection, bool trueRest) const {
     Result r;
     bool settled = false;           // which branch filled r.extrapolated
     r.restedMs = rested_ms_;
@@ -402,7 +413,7 @@ class Windows {
       }
     }
 
-    if (rested_ms_ >= kTrueRestMs && isfinite(liveVolts) && liveVolts > 10.0f) {
+    if (trueRest && isfinite(liveVolts) && liveVolts > 10.0f) {
       r.method = Method::TrueRested;
       r.volts  = liveVolts;
       return r;                     // extrapolated stays set if it was computed
@@ -501,6 +512,249 @@ class Windows {
   uint32_t rested_ms_ = 0;
   float    last_ = NAN;
   bool     closed_ = false;        // the third window has ended; see add()
+};
+
+// ---------------------------------------------------------------------------
+// E45 F1: THE 12-HOUR REST ACROSS A SHORT PARKED MODULE WAKE.
+//
+// ⚠️ THE 12-HOUR READING HAD STOPPED HAPPENING ON THE CAMRY. Any pass at or above
+// car::Thresholds::restingAmps (0.5 A) is ParkedActive, and main.cpp restarted the
+// rest on every non-Resting pass, so the 12 hours had to be 12 hours with not one
+// pass over 0.5 A. Luke's Camry (1c8f5733cfae) wakes its modules on a timer after
+// key-off - about +0.5 h (0.5-0.7 A for ~30 s, ~6 mAh) and +5 h or +7 h (0.4-1.5 A,
+// mean ~0.56 A, for 8.5-9 min, ~90-104 mAh) - and parked 15.8-18.5 h each night of
+// 11-16..11-20: long enough for a 12-hour reading every night, and it got none
+// (test/fixtures/park_cfae_*.csv, test/restclock_vectors.cpp: under this rule all four
+// give it 12.20-12.21 h after key-off, across 2-3 wakes of 102-108 mAh). The Corolla
+// (1c8f5733ce4a) has the same kind of wakes (0.8-1.3 A for up to 9.7 min, a few
+// -2 A rows) and got its readings only on parks long enough to fit 12 quiet hours
+// after the last one.
+//
+// THE RULE. A parked wake pauses the rest clock instead of restarting it when ALL
+// of these hold, judged on the board's own passes:
+//   - the engine is off (car::Classifier::engineOn() false: no crank or charging
+//     voltage in the last 120 s of quiet), and every pass is Resting, ParkedActive
+//     or KeyOn. A Cranking, Charging, RunningNotCharging or Unknown pass ends the
+//     rest, so a start, a drive or a charger can never be inside a wake;
+//   - no pass puts charge INTO the battery at kWakeMaxChargeA or more (a charger,
+//     an alternator at a voltage too low to classify as Charging): the rest ends;
+//   - the wake lasts at most kWakeMaxMs (15 min), carries at most kWakeMaxAh
+//     (0.5 Ah) and averages at most kWakeMaxMeanA (2 A) over its active passes;
+//   - the wakes of one rest carry at most kRestMaxWakeAh (1 Ah) between them.
+// Anything else ends the rest exactly as before 0.47: a sustained load is a load.
+//
+// A tolerated wake does not count as rest time (quiet time is paused, not run on),
+// and the 12-hour reading needs kTrueRestMs of quiet in total AND kQuietAfterWakeMs
+// (2 h) of uninterrupted quiet since the last wake. The 65-minute and projected
+// windows are NOT carried across a wake - main.cpp restarts them as before, so the
+// fitted readings are exactly what they were; only the 12-hour reading, a measured
+// terminal voltage, uses this clock.
+//
+// WHY THESE NUMBERS (real rows, 1c8f5733cfae 11-17..11-20, 15-minute means around
+// each +5/+7 h wake): the terminal drops 42-49 mV during the wake, comes back to
+// 11-17 mV under its pre-wake level by +30 min, peaks at +30..+45 min and then
+// falls at about the pre-wake rate (~9 mV/h, the battery still giving up surface
+// charge 5-12 h after a drive). So the recovery transient is over in under 45 minutes on
+// all four nights; 2 h is more than 2.5 times that. What does not come back is the
+// discharge itself - surface charge the battery would otherwise have given up over
+// the following hours - so a wake can only move the 12-hour reading DOWN, towards
+// the equilibrium, never up: on charge it errs low. 0.5 Ah is 1 % of a 50 Ah battery
+// (~1.2 mV of OCV on the flooded table) and 5 times the largest real wake; 15 min is
+// 1.6 times the longest (547 s); 2 A is the classifier's own KeyOn line
+// (accessoryAmps), so a key left in ACC with its 10-19 A of accessories ends the rest.
+// The 1 Ah total keeps a car that wakes over and over from adding up to a load.
+// kWakeCloseMs: the Camry's +5 h wake dips below 0.5 A for single rows inside it, so
+// quiet must last a minute before the wake is over.
+// ---------------------------------------------------------------------------
+constexpr uint32_t kWakeMaxMs        = 15u * 60u * 1000u;
+constexpr float    kWakeMaxAh        = 0.5f;
+constexpr float    kWakeMaxMeanA     = 2.0f;
+constexpr float    kWakeMaxChargeA   = 0.5f;   // = car::Thresholds::restingAmps
+constexpr float    kRestMaxWakeAh    = 1.0f;
+constexpr uint32_t kWakeCloseMs      = 60u * 1000u;
+constexpr uint32_t kQuietAfterWakeMs = 2u * 3600u * 1000u;
+
+/** Why RestClock ended a rest (for the console). None = it did not. */
+enum class RestEnd : uint8_t {
+  None = 0,
+  NotParked,      // Cranking, Charging, RunningNotCharging or Unknown
+  EngineOn,       // a wake inside the classifier's 120 s engine-on hold
+  Charge,         // a pass charging the battery at kWakeMaxChargeA or more
+  WakeTooLong,    // over kWakeMaxMs
+  WakeTooMuch,    // over kWakeMaxAh
+  WakeMeanHigh,   // mean over kWakeMaxMeanA
+  WakesTotal,     // the rest's wakes over kRestMaxWakeAh
+};
+
+inline const char* restEndName(RestEnd e) {
+  switch (e) {
+    case RestEnd::None:         return "none";
+    case RestEnd::NotParked:    return "the car is not parked (start, charge or drive)";
+    case RestEnd::EngineOn:     return "a load inside the engine's 120 s hold";
+    case RestEnd::Charge:       return "charge into the battery";
+    case RestEnd::WakeTooLong:  return "a wake longer than 15 min";
+    case RestEnd::WakeTooMuch:  return "a wake over 0.5 Ah";
+    case RestEnd::WakeMeanHigh: return "a wake averaging over 2 A";
+    case RestEnd::WakesTotal:   return "this rest's wakes over 1 Ah";
+  }
+  return "?";
+}
+
+/**
+ * The 12-hour rest clock (E45 F1). Pure; main.cpp calls update() on every pass
+ * with a finite reading, with the classifier's state for that pass, its engine-on
+ * hold, the pass's mean current (+ = into the battery) and millis().
+ */
+class RestClock {
+ public:
+  enum class Phase : uint8_t { Off, Quiet, Wake };
+
+  /** What this pass did, for the caller's console lines. */
+  struct Step {
+    RestEnd ended = RestEnd::None;   // a rest ended on this pass
+    bool started = false;            // a rest (re)started on this pass
+    bool wakeOpened = false;         // a wake began on this pass
+    bool wakeClosed = false;         // a wake was tolerated and closed on this pass
+  };
+
+  Step update(car::State st, bool engineOn, float amps, uint32_t nowMs) {
+    Step s;
+    const uint32_t prevMs = have_ ? lastMs_ : nowMs;
+    const uint32_t dtMs = nowMs - prevMs;
+    have_ = true;
+    lastMs_ = nowMs;
+    const bool parkedLoad = st == car::State::ParkedActive || st == car::State::KeyOn;
+    if (st != car::State::Resting && !parkedLoad) {
+      s.ended = end(RestEnd::NotParked);
+      return s;
+    }
+    if (isfinite(amps) && amps >= kWakeMaxChargeA) {
+      // Charge going in is never part of a rest, whatever the state says; the next
+      // quiet pass starts a new one.
+      s.ended = end(RestEnd::Charge);
+      return s;
+    }
+    if (phase_ == Phase::Off) {
+      if (st == car::State::Resting) { start(nowMs); s.started = true; }
+      return s;
+    }
+    if (phase_ == Phase::Quiet) {
+      if (!parkedLoad) return s;
+      if (engineOn) { s.ended = end(RestEnd::EngineOn); return s; }
+      // The load began somewhere after the last quiet pass: the quiet stops THERE,
+      // and this pass's draw is the wake's (both the conservative side).
+      quietAtWakeMs_ = quietMs(prevMs);
+      phase_ = Phase::Wake;
+      wakeStartMs_ = prevMs;
+      wakeAs_ = 0.0;
+      wakeActiveMs_ = 0u;
+      closeStartMs_ = 0u;
+      closing_ = false;
+      s.wakeOpened = true;
+    } else if (!parkedLoad && !closing_) {
+      closing_ = true;
+      closeStartMs_ = nowMs;
+    }
+    // Phase::Wake from here.
+    if (parkedLoad) {
+      if (engineOn) { s.ended = end(RestEnd::EngineOn); return s; }
+      closing_ = false;
+      wakeActiveMs_ += dtMs;
+      if (isfinite(amps)) wakeAs_ += (double)fabsf(amps) * (double)dtMs / 1000.0;
+    }
+    const uint32_t closeAt = closeStartMs_;
+    const bool wasClosing = closing_;
+    const uint32_t activeEndMs = closing_ ? closeStartMs_ : nowMs;
+    RestEnd broke = RestEnd::None;
+    if (activeEndMs - wakeStartMs_ > kWakeMaxMs)                         broke = RestEnd::WakeTooLong;
+    else if (wakeAs_ > (double)kWakeMaxAh * 3600.0)                      broke = RestEnd::WakeTooMuch;
+    else if (wakesAs_ + wakeAs_ > (double)kRestMaxWakeAh * 3600.0)       broke = RestEnd::WakesTotal;
+    else if (closing_ && nowMs - closeStartMs_ >= kWakeCloseMs) {
+      // The mean over the passes that drew.
+      const double activeS = (double)wakeActiveMs_ / 1000.0;
+      if (activeS > 0.0 && wakeAs_ / activeS > (double)kWakeMaxMeanA) broke = RestEnd::WakeMeanHigh;
+    }
+    if (broke != RestEnd::None) {
+      s.ended = end(broke);
+      // A limit broken while the closing quiet ran: that quiet is a rest of its own,
+      // begun when it began.
+      if (wasClosing) { start(closeAt); s.started = true; }
+      return s;
+    }
+    if (closing_ && nowMs - closeStartMs_ >= kWakeCloseMs) {
+      pausedMs_ += closeStartMs_ - wakeStartMs_;
+      lastWakeEndMs_ = closeStartMs_;
+      lastWakeAs_ = wakeAs_;
+      lastWakeMs_ = closeStartMs_ - wakeStartMs_;
+      wakesAs_ += wakeAs_;
+      if (wakes_ < 255u) ++wakes_;
+      phase_ = Phase::Quiet;
+      s.wakeClosed = true;
+    }
+    return s;
+  }
+
+  Phase phase() const { return phase_; }
+  bool resting() const { return phase_ != Phase::Off; }
+  /** Quiet time in this rest so far: wall time since it began, less every tolerated wake. */
+  uint32_t quietMs(uint32_t nowMs) const {
+    if (phase_ == Phase::Off) return 0u;
+    if (phase_ == Phase::Wake) return quietAtWakeMs_;
+    return nowMs - startMs_ - pausedMs_;
+  }
+  /** Uninterrupted quiet since the last tolerated wake (since the start when there was none). */
+  uint32_t quietSinceWakeMs(uint32_t nowMs) const {
+    if (phase_ != Phase::Quiet) return 0u;
+    return nowMs - (wakes_ ? lastWakeEndMs_ : startMs_);
+  }
+  /** May the terminal voltage now be published as the 12-hour reading? */
+  bool trueRestReady(uint32_t nowMs) const {
+    return phase_ == Phase::Quiet && quietMs(nowMs) >= kTrueRestMs && quietSinceWakeMs(nowMs) >= kQuietAfterWakeMs;
+  }
+  uint8_t wakes() const { return wakes_; }
+  /** Charge the tolerated wakes of this rest took out, amp-hours (|I| integrated). */
+  float wakesAh() const { return (float)(wakesAs_ / 3600.0); }
+  float lastWakeAh() const { return (float)(lastWakeAs_ / 3600.0); }
+  uint32_t lastWakeMs() const { return lastWakeMs_; }
+  /** The wake being judged now (Phase::Wake): its active charge and elapsed time. */
+  float openWakeAh() const { return (float)(wakeAs_ / 3600.0); }
+
+ private:
+  void start(uint32_t nowMs) {
+    const uint32_t keepLast = lastMs_;
+    const bool keepHave = have_;
+    *this = RestClock{};
+    have_ = keepHave;
+    lastMs_ = keepLast;
+    phase_ = Phase::Quiet;
+    startMs_ = nowMs;
+  }
+  RestEnd end(RestEnd why) {
+    if (phase_ == Phase::Off) return RestEnd::None;   // nothing to end
+    const uint32_t keepLast = lastMs_;
+    const bool keepHave = have_;
+    *this = RestClock{};
+    have_ = keepHave;
+    lastMs_ = keepLast;
+    return why;
+  }
+  Phase    phase_ = Phase::Off;
+  bool     have_ = false;
+  uint32_t lastMs_ = 0;
+  uint32_t startMs_ = 0;
+  uint32_t pausedMs_ = 0;
+  uint32_t lastWakeEndMs_ = 0;
+  uint8_t  wakes_ = 0;
+  double   wakesAs_ = 0.0;
+  double   lastWakeAs_ = 0.0;
+  uint32_t lastWakeMs_ = 0;
+  // The open wake.
+  uint32_t wakeStartMs_ = 0;
+  uint32_t quietAtWakeMs_ = 0;
+  double   wakeAs_ = 0.0;
+  uint32_t wakeActiveMs_ = 0;
+  bool     closing_ = false;
+  uint32_t closeStartMs_ = 0;
 };
 
 }  // namespace ocvw
