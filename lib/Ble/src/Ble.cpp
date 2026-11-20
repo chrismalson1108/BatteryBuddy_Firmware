@@ -527,6 +527,14 @@ class ServerCallbacks : public BLEServerCallbacks {
     g_connected = false;
     crash::connected(false);
     g_need_adv  = true;
+    // ⚠️ HEAP, NOT FIXED HERE (0.47.0 trace, app OPEN_WORK E45 F2): Bluedroid
+    // keeps a ~350 B security record per new peer address and frees none for
+    // an unbonded peer until it holds BTM_SEC_MAX_DEVICE_RECORDS (15, from
+    // CONFIG_BT_SMP_MAX_BONDS) - about 5.3 KB, bounded, which matches the
+    // first-day fall of free heap at connect (22.5 -> ~16 KB) if iOS presents
+    // a new private address per connection. esp_ble_remove_bond_device() here
+    // would free it, but it can drop a link to the same address and may write
+    // NVS on every disconnect: a bench decision, not built.
     // The parked request dies with the session. ⚠️ NOT g_bulk_cancel = true:
     // it is consumed by pumpBulk, which does not run while disconnected, so it
     // would stay latched and abort the NEXT session's first transfer. pumpBulk
@@ -1198,7 +1206,23 @@ void Ble::startAdvertising() {
   // ⚠️ THE SERVICE UUID MUST BE IN THE ADVERTISEMENT. bleTransport.ts calls
   // startDeviceScan([GATT.SERVICE], ...) - a scan filtered on this exact UUID.
   // Without it the app never sees the board, however healthy it is.
-  adv->addServiceUUID(SVC_UUID);
+  //
+  // ⚠️ ONCE PER BOOT, NOT ONCE PER ADVERTISE (0.47.0, app OPEN_WORK E44/E45
+  // F2: the in-boot heap decline). This runs at begin() and again after EVERY
+  // disconnect (onDisconnect -> g_need_adv -> poll), and the framework's
+  // BLEAdvertising::addServiceUUID is a bare m_serviceUUIDs.push_back that
+  // nothing clears (BLEAdvertising.cpp:65-67 in core 2.0.17). So the vector
+  // held one more 19-byte BLEUUID per disconnect, its capacity doubling - a
+  // 1.2 KB step at the 65th re-advertise, 2.4 KB at the 129th, 4.9 KB at the
+  // 257th - and each start() built a 16 x N-byte array plus two Bluedroid
+  // copies of it. The radio only ever used the first UUID
+  // (btc_gap_ble.c: "only one 128-bit UUID is supported"), so the advert is
+  // byte-identical with one entry. test/wire_vectors.cpp pins the guard.
+  static bool s_uuid_added = false;
+  if (!s_uuid_added) {
+    adv->addServiceUUID(SVC_UUID);
+    s_uuid_added = true;
+  }
   adv->setScanResponse(true);
   adv->setMinPreferred(0x06);
   adv->setMaxPreferred(0x12);

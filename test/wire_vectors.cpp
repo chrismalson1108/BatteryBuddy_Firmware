@@ -1044,6 +1044,15 @@ int main() {
     const std::string raw  = classBody(full, "RawStateCallbacks");
     const std::string otad = classBody(full, "OtaDataCallbacks");
     const std::string stat = classBody(full, "NotifyStatusCallbacks");
+    {
+      // 0.47.0: the heap decline's proven unbounded part - addServiceUUID
+      // appended one BLEUUID per re-advertise (every disconnect).
+      const std::string adv = functionBody(full, "void Ble::startAdvertising()");
+      yes("startAdvertising adds the service UUID ONCE per boot, behind a guard (0.47.0 heap fix)",
+          countOf(adv, "addServiceUUID(") == 1 && adv.find("if (!s_uuid_added)") != std::string::npos
+          && adv.find("if (!s_uuid_added)") < adv.find("addServiceUUID(")
+          && countOf(codeOnly(full), "addServiceUUID(") == 1);
+    }
     const std::string sread = classBody(full, "StatusCallbacks");
     yes("StatusCallbacks::onRead opens with BleScope(BP_StatusRead) and repacks (0.47.0)",
         sread.find("override {\n    crash::BleScope scope(crash::BP_StatusRead);") != std::string::npos
