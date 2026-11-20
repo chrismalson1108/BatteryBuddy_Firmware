@@ -205,6 +205,67 @@ inline bool predatesInstall(uint32_t epoch, uint32_t installedAt) {
 }
 
 /**
+ * What a commissioned install date takes away (E45 F1). main.cpp asks on EVERY
+ * pass once the date has settled, not once per boot.
+ *
+ * ⚠️ predatesInstall RAN ONCE PER BOOT, AT THE CLOCK SYNC - BEFORE THE APP WROTE
+ * THE NEW DATE. The app's SetTime lands first and its Config write after, so on
+ * 11-16 the restore was decided against the OLD battery's date and the old
+ * battery's 12.509 V reading was republished under the new one; nothing looked
+ * again. Asked every pass, a Config write that moves the date is acted on within
+ * two passes (the date must read alike twice: main.cpp refreshRinCommissioning).
+ *
+ *   unanchor   - the counter's anchor: on a CHANGED date always (the app's pickers
+ *                are month-granular, so the old battery's last rest can carry an
+ *                epoch after the new date: only the change itself proves the swap),
+ *                and on any pass when it has an epoch before the date (the date
+ *                reached the board before this firmware did, or a reboot came
+ *                between the write and the act). An anchor with no epoch is kept
+ *                unless the date changed: its battery cannot be told.
+ *   dropShown  - the reading RawState publishes (lastOcv*): on a CHANGED date always
+ *                (every reading the board holds then was taken before it learned of
+ *                the swap, and a month-granular date cannot say which battery it
+ *                was; a reading costs one rest to retake), otherwise when it
+ *                predates the date.
+ * The saved copies (the NVS ocvsnap a reboot would republish, a queued one) follow
+ * the same rule in socstore::forgetOcvBefore (main.cpp passes UINT32_MAX on a change).
+ * Only tightenings: each withholds; nothing here can publish or anchor.
+ */
+struct InstallCheck {
+  bool unanchor = false;
+  bool dropShown = false;
+};
+
+inline InstallCheck installCheck(uint32_t installedAt, bool dateChanged,
+                                 bool anchored, uint32_t anchorEpoch,
+                                 bool haveShown, uint32_t shownEpoch) {
+  InstallCheck c;
+  if (installedAt == 0u) return c;   // uncommissioned: nothing to compare against
+  c.unanchor  = anchored && (dateChanged || (anchorEpoch != 0u && anchorEpoch < installedAt));
+  c.dropShown = haveShown && (dateChanged || predatesInstall(shownEpoch, installedAt));
+  return c;
+}
+
+/**
+ * Take the published reading off RawState: every lastOcv* field back to "never"
+ * (the struct's own initialisers, which the wire sends as no reading) and byte 2
+ * bit 5 clear - there is no reading for it to describe. The caller brackets it.
+ */
+inline void clearReading(live::RawState &r) {
+  const live::RawState blank = live::RawState();
+  r.lastOcvVolts    = blank.lastOcvVolts;
+  r.lastOcvTempC    = blank.lastOcvTempC;
+  r.lastOcvEpoch    = blank.lastOcvEpoch;
+  r.lastOcvRestedS  = blank.lastOcvRestedS;
+  r.ocvMethod       = blank.ocvMethod;
+  r.ocvV0           = blank.ocvV0;
+  r.ocvV1           = blank.ocvV1;
+  r.ocvV2           = blank.ocvV2;
+  r.ocvExtrapolated = blank.ocvExtrapolated;
+  r.flags &= (uint8_t)~live::kRawOcvUnanchored;
+}
+
+/**
  * Publish a restored reading into RawState: the reading fields only, and byte 2
  * bit 5 SET (C9). The caller brackets it with live::beginRawWrite/endRawWrite.
  * The anchor fields (byte 1), the rest clock (restedS, resting) and every

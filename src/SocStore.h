@@ -226,6 +226,33 @@ ocvsnap::Decode ocvSnapshot(ocvsnap::Snapshot *out);
 void noteOcvReading(const ocvsnap::Snapshot &s);
 
 /**
+ * A battery swap (E45 F1): the counter's anchor is gone. main.cpp calls this
+ * beside Tracker::unanchor() when ocvsnap::installCheck says so.
+ *
+ * ⚠️ THE ANCHOR CAME BACK FROM EVERY REBOOT. applyTo restores an anchored
+ * snapshot whenever its last SAVE is under 12 h old, and an anchored counter
+ * saves every ten minutes it moves - so the old battery's anchor outlived the
+ * swap indefinitely, and poll() refuses to write an unanchored state over an
+ * anchored snapshot. This clears that guard's memory (the boot snapshot is no
+ * longer anchored) and queues anch = 0 for NVS.
+ *
+ * ⚠️ WRITTEN FIRST. poll() writes anch = 0 (and removes a stale ocvsnap) BEFORE
+ * the Rin baseline that records the new install date, and writes nothing else
+ * that pass if it fails: a power cut can then lose the new date - and the next
+ * boot sees the change again and repeats this - but never keep the old anchor
+ * beside a baseline that says the swap was already handled.
+ */
+void forgetAnchor();
+
+/**
+ * Drop every copy of the last OCV reading that predates `installedAt`: the boot
+ * snapshot (so a pending restore is not published - pollOcvRestore sees it gone),
+ * a queued reading, and the NVS key (removed by poll(), first, as above). True
+ * when anything was dropped. 0 drops nothing.
+ */
+bool forgetOcvBefore(uint32_t installedAt);
+
+/**
  * Forget everything. `cal reset`-style, for the bench.
  *
  * Except NVS gains_v1 (C28), which is put back. While the v1 gains are not yet

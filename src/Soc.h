@@ -159,7 +159,7 @@ inline PassCharge passCharge(double as, double s, double refusedS, float fallbac
 enum class AnchorKind : uint8_t {
   None      = 0,
   Rested65  = 1,   // a 65-minute result: Extrapolated or SettledTerminal
-  Rested12h = 2,   // TrueRested: 12 h of uninterrupted quiet, measured directly
+  Rested12h = 2,   // TrueRested: 12 h of quiet (a short parked wake pauses it, E45 F1), measured directly
 };
 
 /**
@@ -364,6 +364,31 @@ class Tracker {
     anchorEpoch_ = epoch;
     restored_ = true;
   }
+  /**
+   * Drop the anchor (E45 F1): the battery it described has been replaced.
+   *
+   * ⚠️ A RECOMMISSION WITH A NEW INSTALL DATE LEFT THE OLD BATTERY'S ANCHOR IN
+   * CHARGE. Luke's Camry (1c8f5733cfae) went on counting from the old battery's
+   * 11-15 rest for 117 h after the 11-16 swap (anchor age byte 113 -> 149 -> 217)
+   * and published that count as the new battery's charge. Unanchored, the wire
+   * says TF_SOC_VALID clear (est.socPct NaN) until the next rest reading anchors
+   * - a 65-minute one may, since the counter has no anchor (OcvAnchor.h).
+   * The percentage is left where it was but means nothing until then; the gains
+   * are a property of the chemistry and are kept. Bumps the generation so
+   * SocStore's next save is due.
+   */
+  void unanchor() {
+    anchored_ = false;
+    anchorKind_ = AnchorKind::None;
+    anchorMs_ = 0;
+    anchorMsValid_ = false;
+    msAgedOut_ = false;
+    anchorEpoch_ = 0;
+    restored_ = false;
+    refusedAs_ = 0.0;
+    refusedSeconds_ = 0.0;
+    ++anchorGen_;
+  }
   bool anchored() const       { return anchored_; }
   /** The kind of reading behind the anchor (the restored one's, after a reboot). */
   AnchorKind anchorKind() const { return anchorKind_; }
@@ -371,7 +396,7 @@ class Tracker {
   bool anchorRestored() const { return restored_; }
   /** Wall clock at the anchor, 0 = not trustworthy when it was taken. */
   uint32_t anchorEpoch() const { return anchorEpoch_; }
-  /** Bumped by every setSoc(): SocStore saves the anchor keys when it moves. */
+  /** Bumped by every setSoc() and unanchor(): SocStore saves the anchor keys when it moves. */
   uint32_t anchorGeneration() const { return anchorGen_; }
 
   /**
