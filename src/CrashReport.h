@@ -122,8 +122,11 @@ enum BlePhase : uint8_t {
   BP_WifiRead        = 16,   // CHR_WIFI / CHR_WIFI_SCAN onRead (repack)   (blePhase)
   // 0.36.0, both builds: the remote console's reply.
   BP_NotifyConsole   = 17,   // loopTask in g_console_out->notify()        (bleNotifyPhase)
+  // 0.47.0: Status repacks on read, like RawState (the heap at connect is the
+  // heap NOW, not at the last stream push of the previous connection).
+  BP_StatusRead      = 18,   // CHR_STATUS onRead (repack)                 (blePhase)
 };
-constexpr int kBlePhaseCount = 18;
+constexpr int kBlePhaseCount = 19;
 
 /** The sampler task's step. Top = the feed at the head of a pass. */
 enum SamplerPhase : uint8_t {
@@ -403,6 +406,7 @@ inline const char *blePhaseName(uint8_t p) {
     case BP_NotifyWifi:      return "NotifyWifi";
     case BP_WifiRead:        return "WifiRead";
     case BP_NotifyConsole:   return "NotifyConsole";
+    case BP_StatusRead:      return "StatusRead";
     default:                 return "?";
   }
 }

@@ -96,6 +96,13 @@ static const char* kConfig034ItcNegForced =   // itc -65.7, ZERO_FORCED
   "0201ee0248008c000097f1626400000024fafffffc0800000097f1621780870205002afd6ffd3272";
 static const char* kStatus =
   "0200000000000000000000000000000000000000000000000000000006000c300000905f01009c2b";
+// 0.47.0 (app OPEN_WORK E45 F2): Status bytes 4-23 under ssidLen 0. EMITTED BY
+// THIS PACKER and copied verbatim into the app's firmware_vectors.json
+// (statusExt047, statusExt047Holding), whose decodeStatus must read them.
+static const char* kStatusExt047 =
+  "0200000087b90000f42700000c1700000300000000000000000000000100005c2605003a000035f2";
+static const char* kStatusExt047Holding =
+  "020000008f000000f4af000020cb00000000ffff0000000000000000010028a0000024d90000faa2";
 static const char* kTelemetry =
   "02f287d612000000008000000080008045038b0242f5ffff03009bb5";
 static const char* kOtaStatus  = "0100a0bb0d00f52a14000000";
@@ -128,7 +135,7 @@ static const char* kSocRestoreMaxAge = "c0a80000";   // uint32 43200 = 12 h: est
 static const char* kChargingVolts    = "33335341";   // float32 13.2: trips.ts / contract.ts CHARGING_VOLTS
 
 struct Emitted { const char* name; std::string hex; };
-static Emitted g_out[40];
+static Emitted g_out[48];
 static int g_nout = 0;
 static void emit(const char* name, const std::string& h) { g_out[g_nout++] = { name, h }; }
 
@@ -703,6 +710,54 @@ int main() {
     packStatus(in, b);
     hexeq("statusReset6", hex(b, sizeof b), kStatus);
     emit("statusReset6", hex(b, sizeof b));
+    bool zero4to23 = true;
+    for (int i = 4; i < 24; ++i) zero4to23 = zero4to23 && b[i] == 0;
+    yes("extReported false: bytes 4-23 stay zero (the 0.26-0.46 shape)", zero4to23);
+  }
+
+  std::printf("\n-- Status bytes 4-23 (0.47.0): trim, heap, pre-sync rows -----------\n");
+  {
+    // cfae's inferred trim (E44: ~-7 C), a heap like ce4a's late in a boot.
+    StatusInputs in = {};
+    in.resetReason = 1; in.uptimeMs = 86400000u; in.freeHeap = 14848;
+    in.extReported = true;
+    in.tempTrimReported = true; in.tempTrimC = -7.1f;
+    in.heapReported = true; in.largestFreeBlock = 10228; in.minFreeHeap = 5900;
+    in.preSyncReported = true; in.preSyncHolding = false; in.preSyncRestamped = 3; in.preSyncDropped = 0;
+    uint8_t b[SIZE_STATUS];
+    packStatus(in, b);
+    hexeq("statusExt047", hex(b, sizeof b), kStatusExt047);
+    emit("statusExt047", hex(b, sizeof b));
+    eq("byte 3 ssidLen stays 0 (what keeps an older app off bytes 4-23)", b[3], 0);
+    eq("byte 4 flags = EXT_PRESENT | TEMP_TRIM | HEAP | PRESYNC", b[4], 0x87);
+    eq("byte 5 trim -7.1 C -> -71", (int8_t)b[5], -71);
+    uint32_t lb, mf; uint16_t rs, dr;
+    std::memcpy(&lb, b + 8, 4); std::memcpy(&mf, b + 12, 4); std::memcpy(&rs, b + 16, 2); std::memcpy(&dr, b + 18, 2);
+    eq("bytes 8-11 largest free block", lb, 10228);
+    eq("bytes 12-15 min free heap", mf, 5900);
+    eq("bytes 16-17 rows restamped", rs, 3);
+    eq("bytes 18-19 rows dropped", dr, 0);
+    eq("byte 2 (rssi) stays 0", b[2], 0);
+    uint32_t ip; std::memcpy(&ip, b + 24, 4);
+    eq("bytes 24-27 (ip) stay 0", ip, 0);
+
+    StatusInputs h = in;
+    h.uptimeMs = 41000; h.freeHeap = 55588; h.tempTrimC = 0.0f; h.largestFreeBlock = 45044; h.minFreeHeap = 52000;
+    h.preSyncHolding = true; h.preSyncRestamped = 0; h.preSyncDropped = 70000;   // saturates at 0xFFFF
+    packStatus(h, b);
+    hexeq("statusExt047Holding", hex(b, sizeof b), kStatusExt047Holding);
+    emit("statusExt047Holding", hex(b, sizeof b));
+    eq("holding: byte 4 adds PRESYNC_HOLDING", b[4], 0x8F);
+    eq("a reported zero trim is 0 with the bit set", b[5], 0);
+    std::memcpy(&dr, b + 18, 2);
+    eq("dropped saturates at 0xFFFF, never wraps", dr, 0xFFFF);
+
+    eq("trim byte: +10.0 C (Calib's bound) -> 100", statusTempTrimByte(10.0f), 100);
+    eq("trim byte: -10.0 C -> -100", statusTempTrimByte(-10.0f), -100);
+    eq("trim byte: 12.8 C saturates at 127", statusTempTrimByte(12.8f), 127);
+    eq("trim byte: -12.8 C saturates at -127", statusTempTrimByte(-12.8f), -127);
+    eq("trim byte: NaN -> 0", statusTempTrimByte(NAN), 0);
+    eq("trim byte: 0.05 C rounds half away -> 1", statusTempTrimByte(0.05f), 1);
   }
 
   std::printf("\n-- Telemetry, 28 bytes, every sentinel -----------------------------\n");
@@ -989,6 +1044,20 @@ int main() {
     const std::string raw  = classBody(full, "RawStateCallbacks");
     const std::string otad = classBody(full, "OtaDataCallbacks");
     const std::string stat = classBody(full, "NotifyStatusCallbacks");
+    const std::string sread = classBody(full, "StatusCallbacks");
+    yes("StatusCallbacks::onRead opens with BleScope(BP_StatusRead) and repacks (0.47.0)",
+        sread.find("override {\n    crash::BleScope scope(crash::BP_StatusRead);") != std::string::npos
+        && sread.find("publishStatus();") != std::string::npos);
+    {
+      const std::string ps = functionBody(full, "static void publishStatus()");
+      yes("publishStatus claims the one-writer flag before setValue and releases it after",
+          ps.find("g_status_busy = true") != std::string::npos && ps.find("g_status_busy = true") < ps.find("setValue(")
+          && ps.find("g_status_busy = false") > ps.find("setValue("));
+      const std::string si = functionBody(full, "static StatusInputs statusInputs()");
+      yes("statusInputs reports the trim, the heap and the pre-sync rows",
+          si.find("Calib.tempOffsetC()") != std::string::npos && si.find("largestFreeBlock()") != std::string::npos
+          && si.find("esp_get_minimum_free_heap_size()") != std::string::npos && si.find("Store.preSyncDropped()") != std::string::npos);
+    }
     yes("all seven callback classes found", !cmd.empty() && !cfg.empty() && !bulk.empty() && !srv.empty()
         && !raw.empty() && !otad.empty() && !stat.empty());
     yes("CommandCallbacks::onWrite opens with BleScope(BP_CommandWrite)",

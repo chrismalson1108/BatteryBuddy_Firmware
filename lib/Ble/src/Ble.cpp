@@ -17,6 +17,7 @@
 #include <BLE2902.h>
 #include <esp_bt_device.h>
 #include <esp_system.h>
+#include <esp_heap_caps.h>           // heap_caps_get_largest_free_block: Status bytes 8-11 (0.47.0)
 #include <Preferences.h>
 #include <math.h>
 #include <string.h>
@@ -1029,16 +1030,89 @@ class RawStateCallbacks : public BLECharacteristicCallbacks {
  * always written as 0 (BleWire.h packStatus). It was captured at boot (main.cpp)
  * and thrown away to a serial console nobody is sitting in front of, in a car.
  */
-static void publishStatus() {
-  if (!g_status) return;
+/**
+ * The largest free heap block, sampled at most once a second.
+ * heap_caps_get_largest_free_block walks every block of every heap under the
+ * heap lock (WifiLink.cpp says the same); Status is packed at the stream rate
+ * and on every read, so the walk is rate-limited here. Two tasks may race to
+ * resample - both write a correct recent value, so the race is harmless.
+ */
+static uint32_t largestFreeBlock() {
+  static volatile uint32_t s_val = 0;
+  static volatile uint32_t s_ms  = 0;
+  static volatile bool     s_have = false;
+  const uint32_t now = millis();
+  if (!s_have || now - s_ms >= 1000u) {
+    s_val  = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    s_ms   = now;
+    s_have = true;
+  }
+  return s_val;
+}
+
+/**
+ * Everything Status carries (0.47.0 adds bytes 4-23, BleWire.h packStatus):
+ * the `cal temp` trim, which no Config byte was free to report, the heap's
+ * largest block and low-water mark beside the free figure, so fragmentation
+ * and the in-boot decline (app OPEN_WORK E44) are observable from the data,
+ * and the pre-sync log rows (Store, PreSync.h).
+ */
+static StatusInputs statusInputs() {
   StatusInputs in = {};
   in.resetReason = (uint16_t)esp_reset_reason();
   in.uptimeMs    = millis();
   in.freeHeap    = (uint32_t)esp_get_free_heap_size();
+  in.extReported      = true;
+  in.tempTrimReported = true;
+  in.tempTrimC        = Calib.tempOffsetC();
+  in.heapReported     = true;
+  in.largestFreeBlock = largestFreeBlock();
+  in.minFreeHeap      = (uint32_t)esp_get_minimum_free_heap_size();
+  in.preSyncReported  = true;
+  in.preSyncHolding   = Store.preSyncHolding();
+  in.preSyncRestamped = Store.preSyncRestamped();
+  in.preSyncDropped   = Store.preSyncDropped();
+  return in;
+}
+
+// ⚠️ ONE WRITER AT A TIME (0.47.0). Since Status repacks on read, two tasks
+// write its value: the host task (onRead) and loopTask (the stream push).
+// setValue move-assigns a fresh std::string and frees the old buffer, so two
+// writers at once could free one buffer twice - heap corruption. The claim is
+// a test-and-set under a spinlock with NOTHING inside it but the flag (no
+// allocation, no wait); a writer that finds the other mid-pack skips, and the
+// value just packed stands, at most a second old.
+static portMUX_TYPE g_status_mux  = portMUX_INITIALIZER_UNLOCKED;
+static bool         g_status_busy = false;
+
+static void publishStatus() {
+  if (!g_status) return;
+  portENTER_CRITICAL(&g_status_mux);
+  const bool mine = !g_status_busy;
+  if (mine) g_status_busy = true;
+  portEXIT_CRITICAL(&g_status_mux);
+  if (!mine) return;
+  const StatusInputs in = statusInputs();
   uint8_t b[SIZE_STATUS];
   packStatus(in, b);
   g_status->setValue(b, SIZE_STATUS);
+  portENTER_CRITICAL(&g_status_mux);
+  g_status_busy = false;
+  portEXIT_CRITICAL(&g_status_mux);
 }
+
+/**
+ * ⚠️ REPACK ON EVERY READ (0.47.0), as RawState does. Status was packed at
+ * boot and at each stream push while connected, so the read the app makes
+ * right after connecting returned the PREVIOUS connection's last push - the
+ * "free heap at connect" in link_events was the heap minutes or hours earlier.
+ */
+class StatusCallbacks : public BLECharacteristicCallbacks {
+  void onRead(BLECharacteristic *) override {
+    crash::BleScope scope(crash::BP_StatusRead);
+    publishStatus();
+  }
+};
 
 bool Ble::bulkActive() const { return g_xfer.phase != BulkXfer::Phase::Idle; }
 
@@ -1107,10 +1181,7 @@ bool Ble::uplinkFrames(UplinkFrames *out, float idleVolts, float idleAmps) const
     packTelemetry(in, out->tel);
   }
 
-  StatusInputs st = {};
-  st.resetReason = (uint16_t)esp_reset_reason();
-  st.uptimeMs    = millis();
-  st.freeHeap    = (uint32_t)esp_get_free_heap_size();
+  const StatusInputs st = statusInputs();
   packStatus(st, out->st);
   return true;
 }
@@ -1265,6 +1336,7 @@ void Ble::begin() {
   g_status = svc->createCharacteristic(
       CHR_STATUS, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   g_status->addDescriptor(new BLE2902());
+  g_status->setCallbacks(new StatusCallbacks());
 
   // ⚠️ WRITE, NOT WRITE_NR, FOR THE IMAGE. Write-without-response is faster
   // and silently lossy: a dropped chunk leaves a gap, ota::write refuses
