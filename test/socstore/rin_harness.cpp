@@ -1243,6 +1243,27 @@ int main(int argc, char **argv) {
     g_refuse_key.clear();
     expectSwapped("E45 after the stuck key cleared");
 
+    // Review R-RC: the drop failed once, then the NEW battery anchored before it was retried. The retry
+    // must not write anch = 0 over the new anchor.
+    seedOld();
+    expectOk(boot("E45: the drop fails, the new battery anchors, the drop is retried", [] {
+      applied();
+      swapCommission(kNew);
+      g_refuse_key = "anch";
+      pollStore();                                   // the drop (and any save) refused
+      g_refuse_key.clear();
+      g_tracker.setSoc(71.0f, soc::AnchorKind::Rested65, g_ms, kNew + 7200u);   // the new battery's first rest
+      for (int i = 0; i < 4; ++i) { pollStore(); g_ms += 61000u; }
+      uint32_t ep = 0; { auto v = nvsKey("anc_ep"); if (v.size() == 4) memcpy(&ep, v.data(), 4); }
+      check("NVS holds the NEW anchor (anch 1, its epoch), not a zeroed one",
+            nvsKey("anch") == std::vector<uint8_t>{1} && ep == kNew + 7200u);
+      check("...and the Rin baseline went on to record the swap", std::isnan(socstore::rinBaseline().r25));
+    }));
+    expectOk(boot("...and the reboot after it restores the new battery's anchor", [] {
+      check("restored, with the new anchor's epoch", applied() && g_tracker.anchorEpoch() == kNew + 7200u);
+    }));
+    g_refuse_key.clear();
+
     // The date reached the board BEFORE this firmware (cfae's case if the 11-16 write landed under 0.46.0):
     // no change is left to see, but the anchor's epoch predates the date, so it goes on the first pass.
     seedOld();

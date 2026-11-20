@@ -187,7 +187,9 @@ static void synthetic() {
     {"running on the battery (RunningNotCharging) ends the rest",    car::State::RunningNotCharging, -15.0f, 1000u, true, ocvw::RestEnd::NotParked},
     {"Unknown ends the rest",                                        car::State::Unknown, 0.0f, 1000u, false, ocvw::RestEnd::NotParked},
     {"a charger at +0.6 A (under 13.2 V, so not Charging) ends it",  car::State::ParkedActive, 0.6f, 1000u, false, ocvw::RestEnd::Charge},
-    {"a wake pass with a net-charging mean (+0.1 A) ends it",        car::State::ParkedActive, 0.1f, 1000u, false, ocvw::RestEnd::Charge},
+    // KeyOn by the dip rule (>= 0.2 V under the rest reference) with a small current: a pass that can occur
+    // with a net-charging mean, which ParkedActive (|I| >= 0.5 A on one conversion) at +0.1 A cannot.
+    {"a KeyOn-by-dip wake pass with a net-charging mean (+0.1 A) ends it", car::State::KeyOn, 0.1f, 1000u, false, ocvw::RestEnd::Charge},
     {"a load inside the engine's 120 s hold ends it",                car::State::ParkedActive, -0.8f, 1000u, true, ocvw::RestEnd::EngineOn},
     {"a 16-minute wake at 0.6 A ends it",                            car::State::ParkedActive, -0.6f, 16 * kMin, false, ocvw::RestEnd::WakeTooLong},
     {"a key left in ACC (10 A for 4 min, 0.67 Ah) ends it",          car::State::KeyOn, -10.0f, 4 * kMin, false, ocvw::RestEnd::WakeTooMuch},
@@ -243,6 +245,25 @@ int main() {
   realNight("test/fixtures/park_ce4a_1116.csv", "ce4a 11-16", false);
   realNight("test/fixtures/park_ce4a_1117.csv", "ce4a 11-17 (45 h)", true);
   synthetic();
+
+  std::puts("\n-- ParkHold: within one park a 12-hour reading is not replaced by a lesser one --------------");
+  {
+    ocvw::ParkHold h;
+    check("a new park: every result may publish", h.mayPublish(ocvw::Method::Extrapolated) && h.mayPublish(ocvw::Method::TrueRested));
+    h.published(ocvw::Method::Extrapolated);
+    check("a 65-minute result does not hold the park", h.mayPublish(ocvw::Method::SettledTerminal));
+    h.published(ocvw::Method::TrueRested);
+    check("after a 12-hour reading: a 65-minute, settled or projected result of the same park is held (cfae 11-19)",
+          !h.mayPublish(ocvw::Method::Extrapolated) && !h.mayPublish(ocvw::Method::SettledTerminal)
+          && !h.mayPublish(ocvw::Method::Projected12h));
+    check("...a later 12-hour reading still publishes", h.mayPublish(ocvw::Method::TrueRested));
+    h.engineRan();
+    check("an engine run ends the park", h.mayPublish(ocvw::Method::Extrapolated));
+    h.published(ocvw::Method::TrueRested);
+    h.swapped();
+    check("a battery swap ends it too: the new battery's 65-minute result publishes and may anchor (review R-RC)",
+          h.mayPublish(ocvw::Method::Extrapolated));
+  }
 
   std::puts("\n-- the constants (each is ratchet-pinned in guardratchet_vectors.cpp) -------------------");
   check("kWakeMaxMs 15 min, kWakeMaxAh 0.5, kWakeMaxMeanA 2.0, kRestMaxWakeAh 1.0",

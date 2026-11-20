@@ -257,11 +257,9 @@ static ocvw::RestClock g_rest_clock;
 // crank. A restored anchor never qualifies (its count lost up to ten minutes at the
 // reset, and what ran before it is not known).
 static est::SohChargeLatch g_soh_latch;
-// E45 F1 (review R-F1): this park already published a 12-hour reading. A later
-// 65-minute or settled result of the SAME park (a key-on load or a long wake ended
-// the rest, no engine run) is logged, not published: it would replace the better
-// reading in lastOcv* and ocvsnap before any phone saw it. Cleared by an engine run.
-static bool            g_park_has_12h = false;
+// E45 F1 (reviews R-F1, R-RC): within one park a 12-hour reading is not replaced by a
+// lesser one (ocvw::ParkHold). Ended by an engine run or a battery swap.
+static ocvw::ParkHold  g_park_hold;
 
 /**
  * Is the wall clock good enough to count an anchor's age from (and, with the
@@ -389,6 +387,9 @@ static void applyInstallDate(uint32_t installedAt, bool dateChanged) {
     g_soc.unanchor();
     socstore::forgetAnchor();
     g_soh_latch.markCharged();
+    // The 12-hour reading this park had was the previous battery's: the new one's
+    // readings for the rest of the park must publish and may anchor (review R-RC).
+    g_park_hold.swapped();
     LOG("SOC: battery re-commissioned (install date", installedAt, ") - the counter's anchor (epoch", was,
         ") described the previous battery: unanchored until the next rest reading");
   }
@@ -398,6 +399,7 @@ static void applyInstallDate(uint32_t installedAt, bool dateChanged) {
     ocvsnap::clearReading(rs);
     live::endRawWrite(rs);
     g_ocv_unanchored = false;
+    g_park_hold.swapped();   // the reading that held the park is gone (review R-RC)
     LOG("OCV: the published reading (epoch", ep, ")", dateChanged ? "was taken before the re-commission" : "predates the install date",
         "- withdrawn");
   }
@@ -591,11 +593,13 @@ static void evaluateCrankForSoh(const CrankMeta& m, bool live) {
   const uint8_t chem      = commissionedChemistry();
   const bool    tempValid = (m.flags & kCflagTempValid) != 0;
   // E45 F1: the charge the gate judges - the counter's lower bound as of the last
-  // parked/key-on pass before THIS crank's trigger (est::sohCounterSocPct), else
-  // v_rest as before. Only a crank this boot saw start (`live`): at boot the newest
-  // crank on flash is hours or days old and the counter has moved since. The pass
-  // must sit within 2 min before the trigger (1 s after, for the classifier's lag
-  // behind the sampler); one taken after a no-start belongs to the next crank.
+  // engine-off parked/key-on pass before THIS crank's trigger (est::SohChargeLatch),
+  // else v_rest as before. Only a crank this boot saw start (`live`): at boot the
+  // newest crank on flash is hours or days old and the counter has moved since. The
+  // pass must sit within 2 min before the trigger (1 s after, for the classifier's
+  // lag behind the sampler), with no other crank between it and this trigger: a
+  // recrank after a stall or a no-start gets no latch (NoLatch) and judges v_rest,
+  // as 0.46.0 did (review R-RC).
   float counterSoc = NAN;
   est::SohCounterWhy why = est::SohCounterWhy::NoLatch;
   if (live) counterSoc = g_soh_latch.forCrank(m.uptime_ms - m.duration_ms, &why);
@@ -1143,7 +1147,7 @@ static void pollEstimators() {
                        g_soc.anchored() && !g_soc.anchorRestored(), now, sc);
     }
     // An engine run ends the park: its 12-hour reading may be replaced again.
-    if (g_car.engineOn()) g_park_has_12h = false;
+    if (g_car.engineOn()) g_park_hold.engineRan();
 
     // REST_8H's engine clock (C16): ENGINE_RUNNING states or 5 A either way this
     // pass (refused current included - more evidence can only make REST_8H
@@ -1269,7 +1273,7 @@ static void pollEstimators() {
       // decision, so a refused reading is not retried every pass on the same
       // number.
       const bool newResult = ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon;
-      if (newResult && g_park_has_12h && ocv.method != ocvw::Method::TrueRested) {
+      if (newResult && !g_park_hold.mayPublish(ocv.method)) {
         // E45 F1 (review R-F1): this park already published a 12-hour reading. A
         // key-on load or a long wake ended that rest, and this is the next rest's
         // 65-minute or settled result: a lesser reading of the same park, logged and
@@ -1307,7 +1311,7 @@ static void pollEstimators() {
         // the stretch AFTER the last wake, not this rest's first 65 minutes: an app
         // placing them at epoch - rested_s would draw a misplaced prediction. NaN.
         const bool spansWake = trueRest && g_rest_clock.wakes() > 0;
-        if (trueRest) g_park_has_12h = true;
+        g_park_hold.published(ocv.method);
         live::RawState& rs = live::raw();
         // ⚠️ BRACKETED, NOT BARE (W2-073). The BLE task copies this struct from
         // another core; V0/V1/V2 and the method describe ONE reading and a copy

@@ -454,8 +454,10 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
   // Only a save that landed moves the stamp: a failed write must not advertise
   // itself as a fresh snapshot to the app.
   if (ok) {
-    // E45 F1: an unanchored snapshot that landed has written anch = 0 - the swap's drop.
-    if (!t.anchored()) anchor_drop_pending_ = false;
+    // E45 F1: any snapshot that lands after forgetAnchor() carries the post-swap tracker -
+    // unanchored (anch = 0, the drop itself) or anchored by a NEW rest reading, which
+    // overwrites the old anchor just as well. Either way the drop is done (review R-RC).
+    anchor_drop_pending_ = false;
     last_save_epoch_ = nowEpoch;
     last_saved_anchor_gen_ = t.anchorGeneration();
     last_saved_refused_s_ = t.refusedSeconds();
@@ -537,12 +539,17 @@ bool forgetOcvBefore(uint32_t installedAt) {
  * baseline may then record the new date; false while the flash is held, inside the
  * retry minute, or after a failed write. Only pollRin waits on it (review R-F1).
  */
-static bool pollSwapDrops(uint32_t now) {
+static bool pollSwapDrops(uint32_t now, const soc::Tracker &t, uint32_t nowEpoch) {
   if (!anchor_drop_pending_ && !ocv_remove_pending_) return true;
   if (Store.flashHeld()) return false;
   if (drop_try_ms_ && (now - drop_try_ms_) < 60000u) return false;
   drop_try_ms_ = now;
-  if (anchor_drop_pending_) {
+  if (anchor_drop_pending_ && t.anchored()) {
+    // ⚠️ A NEW ANCHOR SINCE THE SWAP (review R-RC): writing anch = 0 now would zero the
+    // new battery's anchor in NVS. Save the snapshot instead - it overwrites the old
+    // anchor with the new one, and saveNow() clears the pending drop when it lands.
+    if (!saveNow(t, nowEpoch)) LOG("SocStore: battery swap - saving the new anchor over the old FAILED; retrying");
+  } else if (anchor_drop_pending_) {
     // Only anch and anc_ep: the magic stays, so the snapshot still restores its gains and
     // reboot count - unanchored. saveNow() writes the same two values from an unanchored tracker.
     if (prefs.putUChar(kAnch, 0) > 0 && prefs.putUInt(kAncEp, 0u) > 0) anchor_drop_pending_ = false;
@@ -574,7 +581,7 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   // stuck key until a reboot, which re-detects the swap and blocks again. The SOC
   // snapshot save writes anch = 0 from the unanchored tracker too (saveNow clears the
   // pending drop when it lands), and a newer ocvsnap write replaces the stale one.
-  const bool dropsDone = pollSwapDrops(now);
+  const bool dropsDone = pollSwapDrops(now, t, nowEpoch);
 
   // Ahead of the SOC guards below: the Rin baseline does not depend on the anchor.
   if (dropsDone) pollRin(now);
