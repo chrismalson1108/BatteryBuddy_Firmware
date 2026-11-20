@@ -335,6 +335,13 @@ constexpr float kSohMinSocPct  = 70.0f;
  * The bound is generous on purpose: both car boards' zeros are forced and one was
  * taken in a park, so the offset is not known to be small.
  *
+ * ⚠️ FLOODED ONLY (review R-F1, lead's decision on Chris's delegation, 2026-11-20): the
+ * Flooded table is the validated domain. The 0.2 A x age deduction covers the current
+ * offset, not the 12-hour anchor's OWN settling, which on the Corolla's AGM went on
+ * 12.519 V at 12.31 h -> 12.497 V at 19.0 h (ce4a 11-17): 2.1 points, more than the
+ * 1.8-point margin of the one AGM start it would have admitted (#9). AGM, EFB and Gel
+ * judge v_rest exactly as 0.46.0.
+ *
  * Anything else: NaN, and the gate judges v_rest exactly as before. Which starts this
  * admits changed (a v_rest under 70 % with a fresh counter over it), so it is a
  * loosening of the SOC test: the evidence is in the PR and at the vectors.
@@ -352,10 +359,13 @@ struct SohCounter {
   bool     currentRefused = true;
   float    socPct = NAN;
   float    capacityAh = 0.0f;
+  uint8_t  chem = 0xFF;               // the commissioned chemistry byte; only 0 (Flooded) qualifies
 };
 
 enum class SohCounterWhy : uint8_t {
   Used = 0, NotAnchored, Not12h, NoEpoch, OtherBattery, AgeUnknown, TooOld, Charged, Refused, NoCapacity,
+  NotFlooded,   // AGM / EFB / Gel / unknown: v_rest as 0.46.0
+  NoLatch,      // no parked or key-on pass (engine off) latched in the 2 min before this crank's trigger
 };
 
 inline const char* sohCounterWhyName(SohCounterWhy w) {
@@ -370,6 +380,8 @@ inline const char* sohCounterWhyName(SohCounterWhy w) {
     case SohCounterWhy::Charged:      return "v_rest (charged since the anchor)";
     case SohCounterWhy::Refused:      return "v_rest (current refused since the anchor)";
     case SohCounterWhy::NoCapacity:   return "v_rest (no capacity)";
+    case SohCounterWhy::NotFlooded:   return "v_rest (not a Flooded battery)";
+    case SohCounterWhy::NoLatch:      return "v_rest (no engine-off pass latched in the 2 min before this crank)";
   }
   return "?";
 }
@@ -377,7 +389,8 @@ inline const char* sohCounterWhyName(SohCounterWhy w) {
 /** The counter's lower-bound charge for the gate, percent; NaN (and *why) when it may not be used. */
 inline float sohCounterSocPct(const SohCounter& c, SohCounterWhy* why = nullptr) {
   SohCounterWhy w = SohCounterWhy::Used;
-  if (!c.anchored || !isfinite(c.socPct))                       w = SohCounterWhy::NotAnchored;
+  if (c.chem != 0u)                                             w = SohCounterWhy::NotFlooded;
+  else if (!c.anchored || !isfinite(c.socPct))                  w = SohCounterWhy::NotAnchored;
   else if (!c.anchor12h)                                        w = SohCounterWhy::Not12h;
   else if (c.anchorEpoch == 0u)                                 w = SohCounterWhy::NoEpoch;
   else if (c.installedAt == 0u || c.anchorEpoch < c.installedAt) w = SohCounterWhy::OtherBattery;
@@ -390,6 +403,20 @@ inline float sohCounterSocPct(const SohCounter& c, SohCounterWhy* why = nullptr)
   if (w != SohCounterWhy::Used) return NAN;
   const double driftPct = (double)kSohCounterDriftA * (c.ageS / 3600.0) / (double)c.capacityAh * 100.0;
   return (float)((double)c.socPct - driftPct);
+}
+
+/**
+ * May a figure latched at `latchMs` stand for a crank triggered at `triggerMs` (both
+ * millis())? Only one taken at most kSohLatchBeforeMs before the trigger, or within
+ * kSohLatchAfterMs after it (the classifier can trail the sampler's trigger by a pass).
+ * main.cpp latches only on engine-off passes (car::preCrankPass), so nothing taken
+ * after the starter engaged can qualify; this bounds how STALE the figure may be.
+ */
+constexpr uint32_t kSohLatchBeforeMs = 120000u;
+constexpr uint32_t kSohLatchAfterMs  = 1000u;
+inline bool sohLatchInWindow(uint32_t triggerMs, uint32_t latchMs) {
+  const int32_t before = (int32_t)(triggerMs - latchMs);   // + = latched before the trigger
+  return before >= -(int32_t)kSohLatchAfterMs && before <= (int32_t)kSohLatchBeforeMs;
 }
 
 /**

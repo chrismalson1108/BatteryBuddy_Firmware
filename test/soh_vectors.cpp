@@ -162,7 +162,7 @@ int main() {
     const uint32_t inst = 1794855327u;   // cfae new battery, 2026-11-16 18:55:27Z
     auto good = [&]() { SohCounter c; c.anchored = true; c.anchor12h = true; c.anchorEpoch = inst + 3u * 86400u;
                         c.installedAt = inst; c.ageS = 6.3 * 3600.0; c.chargedSinceAnchor = false;
-                        c.currentRefused = false; c.socPct = 96.6f; c.capacityAh = 50.0f; return c; };
+                        c.currentRefused = false; c.socPct = 96.6f; c.capacityAh = 50.0f; c.chem = 0; return c; };
     SohCounterWhy why;
     const float lb = sohCounterSocPct(good(), &why);
     // 0.2 A x 6.3 h / 50 Ah = 2.52 points off the count.
@@ -180,6 +180,11 @@ int main() {
       {"charged since the anchor",          SohCounterWhy::Charged,      [](SohCounter& c) { c.chargedSinceAnchor = true; }},
       {"current refused since the anchor",  SohCounterWhy::Refused,      [](SohCounter& c) { c.currentRefused = true; }},
       {"no capacity",                       SohCounterWhy::NoCapacity,   [](SohCounter& c) { c.capacityAh = 0.0f; }},
+      // Review R-F1, lead's decision: the counter path is Flooded only (the validated domain).
+      {"an AGM battery (chemistry 1)",      SohCounterWhy::NotFlooded,   [](SohCounter& c) { c.chem = 1; }},
+      {"an EFB battery (chemistry 2)",      SohCounterWhy::NotFlooded,   [](SohCounter& c) { c.chem = 2; }},
+      {"a Gel battery (chemistry 3)",       SohCounterWhy::NotFlooded,   [](SohCounter& c) { c.chem = 3; }},
+      {"an unknown chemistry byte",         SohCounterWhy::NotFlooded,   [](SohCounter& c) { c.chem = 7; }},
     };
     for (const Bad& b : bad) {
       SohCounter c = good(); b.spoil(c);
@@ -204,6 +209,13 @@ int main() {
     gate("counter 95 %: Cold (0 C) still", sohGate(R, clean, true, 0.0f, V, 0, CCA, 95.0f), SohGate::Cold);
     gate("counter 95 %: LowRest (v_rest 10.9 V) still", sohGate(R, clean, true, T, 10.9f, 0, CCA, 95.0f), SohGate::LowRest);
     gate("counter 95 %: NoCca still", sohGate(R, clean, true, T, V, 0, 0.0f, 95.0f), SohGate::NoCca);
+    // The Corolla AGM (ce4a) #9, flags 0x44C6 (no REST_UNCERTAIN): v_rest 12.2456 V at 29.13 C is 41.9 % on AGM.
+    // Its counter would have read 71.8 % - but an AGM never gets the counter, so it stays LowSoc as in 0.46.0.
+    { SohCounter c = good(); c.chem = 1; c.socPct = 74.5f;
+      gate("ce4a #9 (AGM): no counter figure, LowSoc on v_rest as 0.46.0",
+           sohGate(0.0052f, 0x44C6u, true, 29.13f, 12.2456f, 1, 680.0f, sohCounterSocPct(c)), SohGate::LowSoc); }
+    // ce4a #15 (0x44CE) carries REST_UNCERTAIN: refused before any charge test, whatever the counter says.
+    gate("ce4a #15, flags 0x44CE: BadFlags before the charge test", sohGate(0.0052f, 0x44CEu, true, 27.31f, 12.3196f, 1, 680.0f, 95.0f), SohGate::BadFlags);
   }
 
   std::puts("\n-- the names a console line prints --");

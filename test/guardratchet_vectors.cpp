@@ -135,6 +135,8 @@ int main() {
     {"ocvw.kQuietAfterWakeMs",     7200000,   "lower",      ocvw::kQuietAfterWakeMs,    ""},
     {"est.kSohCounterMaxAgeS",     86400.0,   "higher",     est::kSohCounterMaxAgeS,    ""},
     {"est.kSohCounterDriftA",      0.2,       "lower",      est::kSohCounterDriftA,     ""},
+    {"est.kSohLatchBeforeMs",      120000,    "higher",     est::kSohLatchBeforeMs,     ""},
+    {"est.kSohLatchAfterMs",       1000,      "higher",     est::kSohLatchAfterMs,      ""},
   };
   // B3.6 (CalibPolicy.h): `zero measure` implies an itc only across >= 10 degC (a narrower span divides the
   // offset noise by less); `cal self` accepts at most 200 mA; calibratedAt is stamped only from 2020 on.
@@ -155,8 +157,9 @@ int main() {
   // E45 F1: a longer, heavier, higher-mean or charging wake, a larger total, or a shorter close (a flapping load
   // split into many short wakes) lets more load sit inside a "12-hour" rest; less quiet after the last wake reads
   // the terminal sooner after it. An older anchor or a smaller drift allowance lets the counter's charge admit more
-  // starts at est::sohGate. Each is argued at the constant.
-  const int kPinRows = 55;   // 38 + 8 in 0.41.0, + 9 in E45 F1; check_shared_vectors.py counts the rows it parsed against this too
+  // starts at est::sohGate, and so does a wider latch window (a staler figure before the trigger, or one taken
+  // later after it). Each is argued at the constant.
+  const int kPinRows = 57;   // 38 + 8 in 0.41.0, + 11 in E45 F1; check_shared_vectors.py counts the rows it parsed against this too
   if ((int)(sizeof pins / sizeof pins[0]) != kPinRows) { fails++; std::printf("FAIL: pins[] has %d rows, kPinRows says %d\n", (int)(sizeof pins / sizeof pins[0]), kPinRows); }
   for (const Pin& p : pins) {
     if (std::strcmp(p.id, "crank.kMinCrankAmps") == 0) std::puts("\n-- CrankGate.h: is this a crank at all --------------------------------------------");

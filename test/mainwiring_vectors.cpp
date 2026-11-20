@@ -774,12 +774,16 @@ int main() {
             has(ocvBlock, "g_ocv_unanchored = !d.anchor;\n        g_last_ocv_method = ocv.method;"));
       boolv("...and the `if (d.anchor)` branch found and free of g_last_ocv_method",
             !anchorBranch.empty() && has(anchorBranch, "g_soc.setSoc(") && !has(anchorBranch, "g_last_ocv_method"));
-      boolv("exactly one `g_last_ocv_method = ocv.method;` in main.cpp",
-            count(mainCpp, "g_last_ocv_method = ocv.method;") == 1);
+      // E45 F1 (review R-F1): two now - the publish path, and the path that HOLDS a lesser result
+      // when this park already has a 12-hour reading. Each latches the method beside the horizon.
+      boolv("exactly two `g_last_ocv_method = ocv.method;` in main.cpp (publish, and the E45 hold), each beside the horizon",
+            count(mainCpp, "g_last_ocv_method = ocv.method;") == 2
+            && count(mainCpp, "g_last_ocv_method = ocv.method;\n        g_last_ocv_horizon = ocv.horizon;") == 2);
       // 0.41.0: the 12-hour projection is one method at five horizons, so a new
       // horizon must count as a new reading - and be latched beside the method.
       boolv("0.41.0: a new horizon is a new reading (the method-change test also compares ocv.horizon)",
-            has(mainCpp, "if (ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon) {"));
+            has(mainCpp, "const bool newResult = ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon;")
+            && has(mainCpp, "} else if (newResult) {"));
       boolv("...latched right after the method, whatever the decision",
             has(ocvBlock, "g_last_ocv_method = ocv.method;\n        g_last_ocv_horizon = ocv.horizon;"));
       boolv("...and cleared with the method when the rest ends",
@@ -989,7 +993,7 @@ int main() {
           has(inst, "ocvsnap::installCheck(installedAt, dateChanged, g_soc.anchored(),")
           && has(inst, "g_soc.anchorEpoch(), haveShown, rs.lastOcvEpoch);"));
     boolv("...unanchors the tracker AND SocStore (so no reboot restores it), and the gate's charge goes back to v_rest",
-          has(inst, "g_soc.unanchor();") && has(inst, "socstore::forgetAnchor();") && has(inst, "g_charged_since_anchor = true;"));
+          has(inst, "g_soc.unanchor();") && has(inst, "socstore::forgetAnchor();") && has(inst, "g_soh_latch.markCharged();"));
     boolv("...withdraws the reading in one seqlocked frame and clears bit 5's source",
           before(inst, "live::beginRawWrite(rs);", "ocvsnap::clearReading(rs);")
           && before(inst, "ocvsnap::clearReading(rs);", "live::endRawWrite(rs);") && has(inst, "g_ocv_unanchored = false;"));
@@ -1002,23 +1006,34 @@ int main() {
     boolv("...the 12-hour tier is the rest clock's (evaluate's third argument), the windows still restart at each load",
           has(pollB, "g_ocv.evaluate(Sampler.restVolts(), ocvw::kPublishProjection,\n                                            g_rest_clock.trueRestReady(now));")
           && has(pollB, "if (g_resting_since_ms != 0) g_ocv.reset();"));
-    boolv("...a 12-hour reading carries the rest clock's quiet seconds",
-          has(pollB, "rs.lastOcvRestedS = (ocv.method == ocvw::Method::TrueRested ? g_rest_clock.quietMs(now) : restedMs) / 1000u;"));
-    boolv("...charged-since-anchor: reset only by a new anchor taken THIS boot; set by Charging, RunningNotCharging, >= 0.5 A in",
-          has(pollB, "g_charged_since_anchor = !g_soc.anchored() || g_soc.anchorRestored();")
-          && has(pollB, "(isfinite(passA) && passA >= ocvw::kWakeMaxChargeA)"));
-    boolv("...the gate's counter figure is latched only on Resting / ParkedActive / KeyOn passes",
-          has(pollB, "if (st == car::State::Resting || st == car::State::ParkedActive || st == car::State::KeyOn) {")
-          && has(pollB, "g_soh_pre.socPct = est::sohCounterSocPct(sc, &g_soh_pre.why);"));
-    boolv("evaluateCrankForSoh: the counter only for a crank this boot saw, latched within 2 min before its trigger",
-          has(sohB, "if (live && g_soh_pre.valid) {") && has(sohB, "const uint32_t triggerMs = m.uptime_ms - m.duration_ms;")
-          && has(sohB, "if (before >= -1000 && before <= 120000)"));
+    boolv("...a 12-hour reading carries the rest clock's quiet seconds, and the console line prints them",
+          has(pollB, "const uint32_t readingRestMs = trueRest ? g_rest_clock.quietMs(now) : restedMs;")
+          && has(pollB, "rs.lastOcvRestedS = readingRestMs / 1000u;") && has(pollB, "\"% after\", readingRestMs / 60000u,"));
+    boolv("...a 12-hour reading spanning a tolerated wake publishes V0-V2 and the fit as NaN (review R-F1)",
+          has(pollB, "const bool spansWake = trueRest && g_rest_clock.wakes() > 0;")
+          && has(pollB, "rs.ocvV0          = spansWake ? NAN : ocv.v0;") && has(pollB, "rs.ocvV2          = spansWake ? NAN : ocv.v2;")
+          && has(pollB, "rs.ocvExtrapolated = spansWake ? NAN : ocv.extrapolated;"));
+    boolv("...within one park a later lesser result never replaces the 12-hour reading; an engine run ends the park",
+          before(pollB, "if (newResult && g_park_has_12h && ocv.method != ocvw::Method::TrueRested) {", "} else if (newResult) {")
+          && has(pollB, "if (trueRest) g_park_has_12h = true;") && has(pollB, "if (g_car.engineOn()) g_park_has_12h = false;"));
+    boolv("...the gate's latch (est::SohChargeLatch) is fed every pass with the engine-on hold, the anchor's generation"
+          " and whether it was taken THIS boot, and the commissioned chemistry",
+          has(pollB, "g_soh_latch.pass(st, g_car.engineOn(), passA, g_soc.anchorGeneration(),")
+          && has(pollB, "g_soc.anchored() && !g_soc.anchorRestored(), now, sc);") && has(pollB, "sc.chem = commissionedChemistry();"));
+    boolv("evaluateCrankForSoh: the counter only for a crank this boot saw, from the latch at its trigger",
+          has(sohB, "if (live) counterSoc = g_soh_latch.forCrank(m.uptime_ms - m.duration_ms, &why);"));
     boolv("...and est::sohGate gets it as its eighth argument; every other test is the gate's own",
           has(sohB, "m.v_rest, chem, cca, counterSoc);"));
     boolv("setup() evaluates the boot-time crank on v_rest (live = false); the mailbox crank live",
           has(setupB, "if (haveCrank) evaluateCrankForSoh(m, false);") && has(pollB, "evaluateCrankForSoh(m, true);"));
-    boolv("SocStore::poll writes the swap's drops BEFORE the Rin baseline, and nothing else while they fail",
-          before(functionBody(socCpp, "void poll(const soc::Tracker &t, uint32_t nowEpoch) {"), "if (!pollSwapDrops(now)) return;", "pollRin(now);"));
+    boolv("SocStore::poll writes the swap's drops BEFORE the Rin baseline, and ONLY the baseline waits on them",
+          before(functionBody(socCpp, "void poll(const soc::Tracker &t, uint32_t nowEpoch) {"), "const bool dropsDone = pollSwapDrops(now);", "if (dropsDone) pollRin(now);")
+          && !has(functionBody(socCpp, "void poll(const soc::Tracker &t, uint32_t nowEpoch) {"), "if (!pollSwapDrops(now)) return;"));
+    boolv("SocStore: an unanchored snapshot save, and a newer ocvsnap write, each complete the pending drop",
+          has(socCpp, "if (!t.anchored()) anchor_drop_pending_ = false;") && has(socCpp, "ocv_remove_pending_ = false;   // E45 F1: the key now holds"));
+    boolv("SocStore: clearedDate persists (rinclr), written after the date and cleared by clear()",
+          before(functionBody(socCpp, "bool saveRin() {"), "prefs.putUInt(kRinInst, rin_.installedAt)", "prefs.putUInt(kRinClr, rin_.clearedDate)")
+          && has(socCpp, "rin_.clearedDate = prefs.getUInt(kRinClr, 0);") && has(socCpp, "kRinInst, kRinClr,"));
     boolv("SocStore::forgetAnchor clears the boot snapshot's anchored flag (poll's never-unanchored-over-anchored guard)",
           has(functionBody(socCpp, "void forgetAnchor() {"), "snap_.anchored = false;"));
   }

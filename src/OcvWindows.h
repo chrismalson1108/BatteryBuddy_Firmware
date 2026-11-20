@@ -537,7 +537,8 @@ class Windows {
 //     or KeyOn. A Cranking, Charging, RunningNotCharging or Unknown pass ends the
 //     rest, so a start, a drive or a charger can never be inside a wake;
 //   - no pass puts charge INTO the battery at kWakeMaxChargeA or more (a charger,
-//     an alternator at a voltage too low to classify as Charging): the rest ends;
+//     an alternator at a voltage too low to classify as Charging), and no WAKE pass
+//     has a net-charging mean at all: the rest ends;
 //   - the wake lasts at most kWakeMaxMs (15 min), carries at most kWakeMaxAh
 //     (0.5 Ah) and averages at most kWakeMaxMeanA (2 A) over its active passes;
 //   - the wakes of one rest carry at most kRestMaxWakeAh (1 Ah) between them.
@@ -559,8 +560,9 @@ class Windows {
 // discharge itself - surface charge the battery would otherwise have given up over
 // the following hours - so a wake can only move the 12-hour reading DOWN, towards
 // the equilibrium, never up: on charge it errs low. 0.5 Ah is 1 % of a 50 Ah battery
-// (~1.2 mV of OCV on the flooded table) and 5 times the largest real wake; 15 min is
-// 1.6 times the longest (547 s); 2 A is the classifier's own KeyOn line
+// (~1.2 mV of OCV on the flooded table) and 2.7 times the largest real wake; 15 min is
+// 1.45 times the longest (both the Corolla's, ce4a 11-17 at +5.18 h: 622 s, 187 mAh as
+// RestClock counts it on the logged rows); 2 A is the classifier's own KeyOn line
 // (accessoryAmps), so a key left in ACC with its 10-19 A of accessories ends the rest.
 // The 1 Ah total keeps a car that wakes over and over from adding up to a load.
 // kWakeCloseMs: the Camry's +5 h wake dips below 0.5 A for single rows inside it, so
@@ -628,9 +630,11 @@ class RestClock {
       s.ended = end(RestEnd::NotParked);
       return s;
     }
-    if (isfinite(amps) && amps >= kWakeMaxChargeA) {
+    if (isfinite(amps) && (amps >= kWakeMaxChargeA || (parkedLoad && amps > 0.0f))) {
       // Charge going in is never part of a rest, whatever the state says; the next
-      // quiet pass starts a new one.
+      // quiet pass starts a new one. And a wake pass whose MEAN is net charging, at
+      // any size, ends it too (review R-F1): a tolerated wake is discharge only, so
+      // it can only move the 12-hour reading down.
       s.ended = end(RestEnd::Charge);
       return s;
     }

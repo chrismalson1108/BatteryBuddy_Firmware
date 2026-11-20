@@ -187,6 +187,7 @@ static void synthetic() {
     {"running on the battery (RunningNotCharging) ends the rest",    car::State::RunningNotCharging, -15.0f, 1000u, true, ocvw::RestEnd::NotParked},
     {"Unknown ends the rest",                                        car::State::Unknown, 0.0f, 1000u, false, ocvw::RestEnd::NotParked},
     {"a charger at +0.6 A (under 13.2 V, so not Charging) ends it",  car::State::ParkedActive, 0.6f, 1000u, false, ocvw::RestEnd::Charge},
+    {"a wake pass with a net-charging mean (+0.1 A) ends it",        car::State::ParkedActive, 0.1f, 1000u, false, ocvw::RestEnd::Charge},
     {"a load inside the engine's 120 s hold ends it",                car::State::ParkedActive, -0.8f, 1000u, true, ocvw::RestEnd::EngineOn},
     {"a 16-minute wake at 0.6 A ends it",                            car::State::ParkedActive, -0.6f, 16 * kMin, false, ocvw::RestEnd::WakeTooLong},
     {"a key left in ACC (10 A for 4 min, 0.67 Ah) ends it",          car::State::KeyOn, -10.0f, 4 * kMin, false, ocvw::RestEnd::WakeTooMuch},

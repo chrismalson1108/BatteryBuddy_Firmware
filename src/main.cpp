@@ -252,22 +252,16 @@ static crank::EngineClock g_engine;
 // (ocvw::RestClock). The 65-minute and projected windows above still restart at
 // every load; only the 12-hour reading is judged on this clock.
 static ocvw::RestClock g_rest_clock;
-// E45 F1: may the SOH gate judge charge from the counter (est::sohCounterSocPct)?
-// True ("charged, or not known") until an anchor is taken THIS boot; set again by
-// any Charging / RunningNotCharging pass or any pass charging at 0.5 A or more.
-// A restored anchor never qualifies: up to ten minutes of the count were lost with
-// the reset, and what ran between the anchor and the reset is not known.
-static bool            g_charged_since_anchor = true;
-static uint32_t        g_charge_anchor_gen = 0;   // g_soc.anchorGeneration() the flag was set for
-// E45 F1: the counter's gate figure on the last parked or key-on pass, i.e. just
-// before the starter - a crank is judged on the charge it started from.
-struct SohPreCrank {
-  bool     valid = false;
-  uint32_t ms = 0;                                  // millis() of that pass
-  float    socPct = NAN;                            // sohCounterSocPct(), NaN = not usable
-  est::SohCounterWhy why = est::SohCounterWhy::NotAnchored;
-};
-static SohPreCrank     g_soh_pre;
+// E45 F1: the SOH gate's charge from the counter (est::SohChargeLatch, OcvAnchor.h):
+// charged-since-anchor and the figure latched on the last engine-off pass before a
+// crank. A restored anchor never qualifies (its count lost up to ten minutes at the
+// reset, and what ran before it is not known).
+static est::SohChargeLatch g_soh_latch;
+// E45 F1 (review R-F1): this park already published a 12-hour reading. A later
+// 65-minute or settled result of the SAME park (a key-on load or a long wake ended
+// the rest, no engine run) is logged, not published: it would replace the better
+// reading in lastOcv* and ocvsnap before any phone saw it. Cleared by an engine run.
+static bool            g_park_has_12h = false;
 
 /**
  * Is the wall clock good enough to count an anchor's age from (and, with the
@@ -394,7 +388,7 @@ static void applyInstallDate(uint32_t installedAt, bool dateChanged) {
     const uint32_t was = g_soc.anchorEpoch();
     g_soc.unanchor();
     socstore::forgetAnchor();
-    g_charged_since_anchor = true;
+    g_soh_latch.markCharged();
     LOG("SOC: battery re-commissioned (install date", installedAt, ") - the counter's anchor (epoch", was,
         ") described the previous battery: unanchored until the next rest reading");
   }
@@ -603,12 +597,8 @@ static void evaluateCrankForSoh(const CrankMeta& m, bool live) {
   // must sit within 2 min before the trigger (1 s after, for the classifier's lag
   // behind the sampler); one taken after a no-start belongs to the next crank.
   float counterSoc = NAN;
-  est::SohCounterWhy why = est::SohCounterWhy::NotAnchored;
-  if (live && g_soh_pre.valid) {
-    const uint32_t triggerMs = m.uptime_ms - m.duration_ms;
-    const int32_t before = (int32_t)(triggerMs - g_soh_pre.ms);   // + = latched before the trigger
-    if (before >= -1000 && before <= 120000) { counterSoc = g_soh_pre.socPct; why = g_soh_pre.why; }
-  }
+  est::SohCounterWhy why = est::SohCounterWhy::NoLatch;
+  if (live) counterSoc = g_soh_latch.forCrank(m.uptime_ms - m.duration_ms, &why);
   const est::SohGate gate = est::sohGate(m.r_int, m.flags, tempValid, m.temp_c,
                                          m.v_rest, chem, cca, counterSoc);
   {
@@ -1135,34 +1125,25 @@ static void pollEstimators() {
         LOG("Rest: the 12-hour clock restarted -", ocvw::restEndName(rc.ended));
     }
 
-    // E45 F1: has anything charged the battery since the counter's anchor? A new
-    // anchor taken this boot starts the answer at "no"; unanchoring, a restore, a
-    // Charging or RunningNotCharging pass, or charge in at 0.5 A make it "yes".
-    if (g_soc.anchorGeneration() != g_charge_anchor_gen) {
-      g_charge_anchor_gen = g_soc.anchorGeneration();
-      g_charged_since_anchor = !g_soc.anchored() || g_soc.anchorRestored();
-    }
-    if (st == car::State::Charging || st == car::State::RunningNotCharging
-        || (isfinite(passA) && passA >= ocvw::kWakeMaxChargeA)) {
-      g_charged_since_anchor = true;
-    }
-    // ...and the gate's charge as of this pass, kept from the last parked or key-on
-    // pass so a crank is judged on what it started from (evaluateCrankForSoh).
-    if (st == car::State::Resting || st == car::State::ParkedActive || st == car::State::KeyOn) {
+    // E45 F1: the SOH gate's charge - charged-since-anchor, and the counter's figure
+    // latched on engine-off passes only (est::SohChargeLatch, car::preCrankPass), so a
+    // crank is judged on what it started from and never on a pass from the ramp after.
+    {
       est::SohCounter sc;
       sc.anchored = g_soc.anchored();
       sc.anchor12h = g_soc.anchorKind() == soc::AnchorKind::Rested12h && !g_soc.anchorRestored();
       sc.anchorEpoch = g_soc.anchorEpoch();
       sc.installedAt = BLE.installedAt();
       sc.ageS = g_soc.anchorAgeS(now, anchorAgeNow(), clockTrusted());
-      sc.chargedSinceAnchor = g_charged_since_anchor;
       sc.currentRefused = g_soc.currentRefused();
       sc.socPct = g_soc.soc();
       sc.capacityAh = g_soc.capacityAh();
-      g_soh_pre.valid = true;
-      g_soh_pre.ms = now;
-      g_soh_pre.socPct = est::sohCounterSocPct(sc, &g_soh_pre.why);
+      sc.chem = commissionedChemistry();
+      g_soh_latch.pass(st, g_car.engineOn(), passA, g_soc.anchorGeneration(),
+                       g_soc.anchored() && !g_soc.anchorRestored(), now, sc);
     }
+    // An engine run ends the park: its 12-hour reading may be replaced again.
+    if (g_car.engineOn()) g_park_has_12h = false;
 
     // REST_8H's engine clock (C16): ENGINE_RUNNING states or 5 A either way this
     // pass (refused current included - more evidence can only make REST_8H
@@ -1287,7 +1268,18 @@ static void pollEstimators() {
       // is considered once, and g_last_ocv_method is set whatever the
       // decision, so a refused reading is not retried every pass on the same
       // number.
-      if (ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon) {
+      const bool newResult = ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon;
+      if (newResult && g_park_has_12h && ocv.method != ocvw::Method::TrueRested) {
+        // E45 F1 (review R-F1): this park already published a 12-hour reading. A
+        // key-on load or a long wake ended that rest, and this is the next rest's
+        // 65-minute or settled result: a lesser reading of the same park, logged and
+        // never published (on cfae 11-19 a 20 s, 5.3 A load at 16.5 h let one replace
+        // the 12-hour reading in lastOcv* and ocvsnap before any phone had read it).
+        g_last_ocv_method = ocv.method;
+        g_last_ocv_horizon = ocv.horizon;
+        LOG("OCV:", ocv.volts, "V by", ocvMethodName(ocv.method), "after", restedMs / 60000u,
+            "min - not published: this park already has a 12-hour reading");
+      } else if (newResult) {
         // ⚠️ WHICH READINGS MAY MOVE THE COUNT (0.34.0, B2.6; src/OcvAnchor.h).
         // Every reading is published below. It anchors only with a measured
         // temperature, and a 65-minute result anchors only a counter that has no
@@ -1306,6 +1298,16 @@ static void pollEstimators() {
         g_last_ocv_horizon = ocv.horizon;
         g_last_rest_temp = g_temp_c;
 
+        // E45 F1: a 12-hour reading's rest is the rest clock's QUIET time (>= 12 h,
+        // tolerated wakes excluded; above 50,400 s when a second 12-hour reading
+        // follows a later wake); every other method's is its own windows' rest.
+        const bool trueRest = ocv.method == ocvw::Method::TrueRested;
+        const uint32_t readingRestMs = trueRest ? g_rest_clock.quietMs(now) : restedMs;
+        // ...and when it spans a tolerated wake, the windows (V0-V2 and the fit) are
+        // the stretch AFTER the last wake, not this rest's first 65 minutes: an app
+        // placing them at epoch - rested_s would draw a misplaced prediction. NaN.
+        const bool spansWake = trueRest && g_rest_clock.wakes() > 0;
+        if (trueRest) g_park_has_12h = true;
         live::RawState& rs = live::raw();
         // ⚠️ BRACKETED, NOT BARE (W2-073). The BLE task copies this struct from
         // another core; V0/V1/V2 and the method describe ONE reading and a copy
@@ -1318,18 +1320,16 @@ static void pollEstimators() {
         rs.lastOcvVolts   = ocv.volts;
         rs.lastOcvTempC   = g_temp_c;
         rs.lastOcvEpoch   = Store.epochNow();
-        // E45 F1: a 12-hour reading carries the rest clock's QUIET time (>= 12 h,
-        // tolerated wakes excluded); every other method its own windows' rest.
-        rs.lastOcvRestedS = (ocv.method == ocvw::Method::TrueRested ? g_rest_clock.quietMs(now) : restedMs) / 1000u;
+        rs.lastOcvRestedS = readingRestMs / 1000u;
         rs.ocvMethod      = (uint8_t)ocv.method;
-        rs.ocvV0          = ocv.v0;
-        rs.ocvV1          = ocv.v1;
-        rs.ocvV2          = ocv.v2;
+        rs.ocvV0          = spansWake ? NAN : ocv.v0;
+        rs.ocvV1          = spansWake ? NAN : ocv.v1;
+        rs.ocvV2          = spansWake ? NAN : ocv.v2;
         // ⚠️ KEPT EVEN ONCE THE TRUE READING SUPERSEDES IT. Having the
         // prediction and the 12-hour truth for the SAME rest is what turns the
         // CDR's 0.3% into something measurable on this battery rather than
         // cited from a slide.
-        rs.ocvExtrapolated = ocv.extrapolated;
+        rs.ocvExtrapolated = spansWake ? NAN : ocv.extrapolated;
         // ⚠️ THE ANCHOR FIELDS GO IN THE SAME SECTION AS THE READING (B2.6
         // review). The per-pass block below writes them too, but the LOG below
         // can block on serial; a BLE copy taken in that gap would pair THIS
@@ -1346,13 +1346,13 @@ static void pollEstimators() {
         g_ocv_snap_pending = false;
         socstore::noteOcvReading(ocvsnap::fromRaw(rs, !d.anchor, clockTrusted()));
 
-        LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", restedMs / 60000u, "min by",
+        LOG("OCV:", ocv.volts, "V ->", socTrue, "% after", readingRestMs / 60000u, "min by",
             ocvMethodName(ocv.method), "( V0", ocv.v0, "V1", ocv.v1, "V2", ocv.v2, ") -",
             est::anchorReasonName(d.reason));
         if (ocv.method == ocvw::Method::TrueRested && g_rest_clock.wakes())
           LOG("OCV: 12-hour reading across", g_rest_clock.wakes(), "parked wake(s),",
               g_rest_clock.wakesAh() * 1000.0f, "mAh in all;", g_rest_clock.quietSinceWakeMs(now) / 60000u,
-              "min quiet since the last");
+              "min quiet since the last; V0-V2 and the fit withheld (they are the stretch after it)");
         // 0.41.0: which horizon, how sure, and how many 10 s bins the dip filter
         // replaced this rest (RestDespike.h).
         if (ocv.method == ocvw::Method::Projected12h)
