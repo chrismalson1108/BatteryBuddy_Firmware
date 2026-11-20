@@ -26,6 +26,10 @@ static void isnanv(const char* what, float got) {
   if (!ok) fails++;
   std::printf("%-62s got %9.4f  want       nan  %s\n", what, got, ok ? "ok" : "FAIL");
 }
+static void okv(const char* what, bool ok) {
+  if (!ok) fails++;
+  std::printf("%-62s %s\n", what, ok ? "ok" : "FAIL");
+}
 static void gate(const char* what, est::SohGate got, est::SohGate want) {
   const bool ok = got == want;
   if (!ok) fails++;
@@ -150,6 +154,69 @@ int main() {
   gate("Cold before LowRest", sohGate(R, clean, true, -5.0f, 10.0f, 0, 0.0f), SohGate::Cold);
   gate("LowRest before LowSoc", sohGate(R, clean, true, T, 10.0f, 0, 0.0f), SohGate::LowRest);
   gate("LowSoc before NoCca", sohGate(R, clean, true, T, 12.0f, 0, 0.0f), SohGate::LowSoc);
+
+  std::puts("\n-- E45 F1: the charge from the counter, when it can be trusted --");
+  {
+    // A counter anchored this boot by a 12-hour reading of THIS battery, 6.3 h before the start,
+    // nothing charged since, nothing refused: cfae #49's night (11-20, replayed in the PR's study).
+    const uint32_t inst = 1794855327u;   // cfae new battery, 2026-11-16 18:55:27Z
+    auto good = [&]() { SohCounter c; c.anchored = true; c.anchor12h = true; c.anchorEpoch = inst + 3u * 86400u;
+                        c.installedAt = inst; c.ageS = 6.3 * 3600.0; c.chargedSinceAnchor = false;
+                        c.currentRefused = false; c.socPct = 96.6f; c.capacityAh = 50.0f; c.chem = 0; return c; };
+    SohCounterWhy why;
+    const float lb = sohCounterSocPct(good(), &why);
+    // 0.2 A x 6.3 h / 50 Ah = 2.52 points off the count.
+    near("lower bound = count - 0.2 A x age / capacity (96.6 - 2.52)", lb, 94.08f, 0.01f);
+    okv("...used", why == SohCounterWhy::Used);
+    struct Bad { const char* what; SohCounterWhy want; void (*spoil)(SohCounter&); };
+    const Bad bad[] = {
+      {"not anchored",                      SohCounterWhy::NotAnchored,  [](SohCounter& c) { c.anchored = false; }},
+      {"a 65-minute (or restored) anchor",  SohCounterWhy::Not12h,       [](SohCounter& c) { c.anchor12h = false; }},
+      {"an anchor with no wall clock",      SohCounterWhy::NoEpoch,      [](SohCounter& c) { c.anchorEpoch = 0u; }},
+      {"an anchor before the install date", SohCounterWhy::OtherBattery, [](SohCounter& c) { c.anchorEpoch = c.installedAt - 1u; }},
+      {"no install date commissioned",      SohCounterWhy::OtherBattery, [](SohCounter& c) { c.installedAt = 0u; }},
+      {"an unknown age",                    SohCounterWhy::AgeUnknown,   [](SohCounter& c) { c.ageS = -1.0; }},
+      {"an anchor 24 h + 1 s old",          SohCounterWhy::TooOld,       [](SohCounter& c) { c.ageS = 24.0 * 3600.0 + 1.0; }},
+      {"charged since the anchor",          SohCounterWhy::Charged,      [](SohCounter& c) { c.chargedSinceAnchor = true; }},
+      {"current refused since the anchor",  SohCounterWhy::Refused,      [](SohCounter& c) { c.currentRefused = true; }},
+      {"no capacity",                       SohCounterWhy::NoCapacity,   [](SohCounter& c) { c.capacityAh = 0.0f; }},
+      // Review R-F1, lead's decision: the counter path is Flooded only (the validated domain).
+      {"an AGM battery (chemistry 1)",      SohCounterWhy::NotFlooded,   [](SohCounter& c) { c.chem = 1; }},
+      {"an EFB battery (chemistry 2)",      SohCounterWhy::NotFlooded,   [](SohCounter& c) { c.chem = 2; }},
+      {"a Gel battery (chemistry 3)",       SohCounterWhy::NotFlooded,   [](SohCounter& c) { c.chem = 3; }},
+      {"an unknown chemistry byte",         SohCounterWhy::NotFlooded,   [](SohCounter& c) { c.chem = 7; }},
+    };
+    for (const Bad& b : bad) {
+      SohCounter c = good(); b.spoil(c);
+      const float v = sohCounterSocPct(c, &why);
+      char w[96]; std::snprintf(w, sizeof w, "%s -> NaN, v_rest", b.what);
+      okv(w, std::isnan(v) && why == b.want);
+    }
+    SohCounter edge = good(); edge.ageS = 24.0 * 3600.0;
+    near("exactly 24 h: used, less 9.6 points (0.2 A x 24 h / 50 Ah)", sohCounterSocPct(edge), 96.6f - 9.6f, 0.01f);
+
+    // The gate with the counter: only the charge test changes.
+    // cfae #49 (11-20 14:39Z): v_rest 12.387 V at 14.69 C under key-on is 69.0 % - LowSoc in 0.46.0.
+    gate("cfae #49 on v_rest: LowSoc (as 0.46.0)", sohGate(0.0047f, 17478u, true, 14.69f, 12.3866f, 0, 640.0f), SohGate::LowSoc);
+    gate("cfae #49 with the counter's 94.1 % lower bound: admitted",
+         sohGate(0.0047f, 17478u, true, 14.69f, 12.3866f, 0, 640.0f, lb), SohGate::Ok);
+    gate("NaN counter = the v_rest gate exactly", sohGate(R, clean, true, 25.0f, 12.40f, 0, CCA, NAN), SohGate::LowSoc);
+    gate("a counter at 70.0 % refuses (<= 70 refuses)", sohGate(R, clean, true, T, V, 0, CCA, 70.0f), SohGate::LowSoc);
+    gate("a counter under 70 refuses a v_rest that passes (replaces)", sohGate(R, clean, true, T, V, 0, CCA, 65.0f), SohGate::LowSoc);
+    gate("counter 95 %: NoRint still", sohGate(NAN, clean, true, T, V, 0, CCA, 95.0f), SohGate::NoRint);
+    gate("counter 95 %: BadFlags (REST_UNCERTAIN) still", sohGate(R, clean | kRestUncertain, true, T, V, 0, CCA, 95.0f), SohGate::BadFlags);
+    gate("counter 95 %: NoTemp still", sohGate(R, clean, false, T, V, 0, CCA, 95.0f), SohGate::NoTemp);
+    gate("counter 95 %: Cold (0 C) still", sohGate(R, clean, true, 0.0f, V, 0, CCA, 95.0f), SohGate::Cold);
+    gate("counter 95 %: LowRest (v_rest 10.9 V) still", sohGate(R, clean, true, T, 10.9f, 0, CCA, 95.0f), SohGate::LowRest);
+    gate("counter 95 %: NoCca still", sohGate(R, clean, true, T, V, 0, 0.0f, 95.0f), SohGate::NoCca);
+    // The Corolla AGM (ce4a) #9, flags 0x44C6 (no REST_UNCERTAIN): v_rest 12.2456 V at 29.13 C is 41.9 % on AGM.
+    // Its counter would have read 71.8 % - but an AGM never gets the counter, so it stays LowSoc as in 0.46.0.
+    { SohCounter c = good(); c.chem = 1; c.socPct = 74.5f;
+      gate("ce4a #9 (AGM): no counter figure, LowSoc on v_rest as 0.46.0",
+           sohGate(0.0052f, 0x44C6u, true, 29.13f, 12.2456f, 1, 680.0f, sohCounterSocPct(c)), SohGate::LowSoc); }
+    // ce4a #15 (0x44CE) carries REST_UNCERTAIN: refused before any charge test, whatever the counter says.
+    gate("ce4a #15, flags 0x44CE: BadFlags before the charge test", sohGate(0.0052f, 0x44CEu, true, 27.31f, 12.3196f, 1, 680.0f, 95.0f), SohGate::BadFlags);
+  }
 
   std::puts("\n-- the names a console line prints --");
   const char* names[] = { "ok", "no-rint", "bad-flags", "no-temp", "cold", "low-rest", "low-soc", "no-cca" };

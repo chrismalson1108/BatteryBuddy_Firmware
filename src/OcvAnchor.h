@@ -80,4 +80,64 @@ inline const char* anchorReasonName(AnchorReason r) {
   return "?";
 }
 
+/**
+ * The SOH gate's charge as of the last engine-off pass before a crank (E45 F1).
+ * Pure, so test/sohlatch_vectors.cpp runs it on real crank waveforms; main.cpp
+ * pollEstimators feeds it every pass with a reading, evaluateCrankForSoh reads it.
+ *
+ *   - `charged`: has anything charged the battery since the counter's anchor? A
+ *     new anchor taken THIS boot starts it at "no"; anything else (unanchored, a
+ *     restored anchor - its count lost up to ten minutes at the reset and what ran
+ *     before it is not known) at "yes". Any Charging or RunningNotCharging pass, or
+ *     a pass charging at ocvw::kWakeMaxChargeA (0.5 A) or more, sets it.
+ *   - the latch: sohCounterSocPct() on every car::preCrankPass (engine off), so a
+ *     crank is judged on the charge it started from, never on a pass from the ramp
+ *     after the start (review R-F1).
+ *   - ⚠️ AND ONLY FOR THE FIRST CRANK AFTER IT (review R-RC). After a start that
+ *     stalls, or a no-start, the engine-on hold keeps every key-on pass from
+ *     latching, so the recrank found the latch taken before the PREVIOUS crank -
+ *     a figure that never saw that crank's ~0.25 Ah or the Charging between - and
+ *     took the counter path where 0.46.0 refused on its depressed v_rest (cfae #36
+ *     caught and stalled, #37 10.85 s later, 11-16 18:56Z, the new battery's first
+ *     two starts). The first Cranking pass after a latch is recorded; a trigger
+ *     more than kSohLatchAfterMs after it is a later crank and gets NoLatch.
+ */
+struct SohChargeLatch {
+  bool     charged = true;
+  uint32_t gen = 0;
+  bool     valid = false;
+  uint32_t ms = 0;
+  float    socPct = NAN;
+  SohCounterWhy why = SohCounterWhy::NotAnchored;
+  bool     cranked = false;   // a Cranking pass came after the latch
+  uint32_t crankMs = 0;       // ...the first one
+
+  /** One pass. `c` is the counter now; its chargedSinceAnchor is ignored (the flag here is used). */
+  void pass(car::State st, bool engineOn, float passA, uint32_t anchorGen, bool anchoredThisBoot,
+            uint32_t nowMs, SohCounter c) {
+    if (anchorGen != gen) { gen = anchorGen; charged = !anchoredThisBoot; }
+    if (st == car::State::Charging || st == car::State::RunningNotCharging
+        || (isfinite(passA) && passA >= ocvw::kWakeMaxChargeA)) charged = true;
+    if (car::preCrankPass(st, engineOn)) {
+      c.chargedSinceAnchor = charged;
+      valid = true;
+      ms = nowMs;
+      socPct = sohCounterSocPct(c, &why);
+      cranked = false;
+    } else if (st == car::State::Cranking && valid && !cranked) {
+      cranked = true;
+      crankMs = nowMs;
+    }
+  }
+  /** The anchor no longer describes the battery (a swap): the count is not discharge-only from it. */
+  void markCharged() { charged = true; }
+  /** The figure for a crank triggered at `triggerMs`; NaN with why NoLatch when none qualifies. */
+  float forCrank(uint32_t triggerMs, SohCounterWhy* w) const {
+    const bool laterCrank = cranked && (int32_t)(triggerMs - crankMs) > (int32_t)kSohLatchAfterMs;
+    if (!valid || laterCrank || !sohLatchInWindow(triggerMs, ms)) { if (w) *w = SohCounterWhy::NoLatch; return NAN; }
+    if (w) *w = why;
+    return socPct;
+  }
+};
+
 }  // namespace est

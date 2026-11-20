@@ -211,16 +211,20 @@ constexpr float kCsaGainVperV = 10.0f;
 //    500 nV/degC. At 100 uOhm that is
 //
 //      offset before zeroing   +/-50 mA typ, +/-200 mA worst case
-//      drift after zeroing     5 mA per degC (datasheet typical; MEASURED
-//                              9.4-11.0 mA/degC on the two boards, about
-//                              twice that - BleWire.h, plan B1.5/B3.6)
+//      drift after zeroing     5 mA per degC (datasheet typical). MEASURED,
+//                              per part: V1 boards 9.4-11.0 mA/degC (plan
+//                              B1.5/B3.6); V2 bench board 1c8f5733ce6a +2.97
+//                              mA/degC idle over -33..92 C (chamber, 11-17,
+//                              non-linear: ~+1.7 cold, ~+4.2 hot); in car
+//                              1c8f5733cfae about -1.1, 1c8f5733ce4a about 0
+//                              (OPEN_WORK E44)
 //      gain error              0.05% typ, under 0.5% over -40..+125 degC
 //
 //    Cranking and charging are therefore easy - 0.05% of 400 A is 0.2 A. What
 //    is hard is parasitic draw, because a 10 degC change since the last zero
-//    is about 50 mA by the datasheet's typical figure but MEASURED about
-//    94-110 mA on the two boards (9.4-11.0 mA/degC) - more than the whole
-//    signal. ⚠️ THE FIX IS ON THIS BOARD ALREADY: record
+//    is about 50 mA by the datasheet's typical figure, and MEASURED from about
+//    0 to 110 mA depending on the part (V1 9.4-11.0 mA/degC; V2 +3.0 on the
+//    bench, -1.1 and ~0 in the two cars) - up to more than the whole signal. ⚠️ THE FIX IS ON THIS BOARD ALREADY: record
 //    TempSense.cachedCelsius() when zeroCurrent() runs and correct by the
 //    per-board tempco ('cal itc', counts/degC, measured - its sign and size
 //    are per-part, so no fixed figure is applied) as the board drifts away
@@ -780,10 +784,12 @@ int32_t AdcSenseClass::currentZeroCounts() const { return Calib.currentZeroCount
 
 // The amplifier's offset drifts at 500 nV/degC referred to its input by the
 // datasheet's typical figure, which is 35 ADC counts per degree C whatever
-// shunt is fitted (about 50 mA per ten degrees at 100 uOhm). The two boards
-// MEASURED 9.4-11.0 mA/degC - about 66-77 counts/degC, 94-110 mA per ten
-// degrees. So a zero taken at one temperature is wrong at another by more
-// than the entire signal when hunting a parasitic drain.
+// shunt is fitted (about 50 mA per ten degrees at 100 uOhm). MEASURED, the
+// size AND the sign are per part: the two V1 boards 9.4-11.0 mA/degC (about
+// 66-77 counts/degC); V2 bench board 1c8f5733ce6a +2.97 mA/degC idle over
+// -33..92 C; in car 1c8f5733cfae about -1.1 and 1c8f5733ce4a about 0 (OPEN_WORK
+// E44). So a zero taken at one temperature can be wrong at another by more than
+// a parasitic drain, and an itc copied from another board can make it worse.
 //
 // Called from poll() and refreshZeroForTemperature(), NOT from amps(): amps()
 // is a const accessor that callers use freely. Since 0.34.0 the temperature
