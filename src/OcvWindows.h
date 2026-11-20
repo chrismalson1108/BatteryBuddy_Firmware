@@ -761,4 +761,23 @@ class RestClock {
   uint32_t closeStartMs_ = 0;
 };
 
+/**
+ * E45 F1 (reviews R-F1, R-RC): within one park, a 12-hour reading is not replaced by
+ * a lesser one. Once a park publishes a TrueRested reading, a later 65-minute,
+ * settled or projected result of the SAME park (a key-on load or a long wake ended
+ * that rest, no engine run) is logged and not published: on cfae 11-19 a 20 s, 5.3 A
+ * load at 16.5 h let one replace the 12-hour reading in lastOcv* and ocvsnap before
+ * any phone had read it. A later 12-hour reading always publishes. An engine run
+ * ends the park; so does a battery swap (the reading that held it described the
+ * previous battery, and the new one's results must publish and may anchor).
+ * Boot-local: a reboot starts a new hold.
+ */
+struct ParkHold {
+  bool has12h = false;
+  bool mayPublish(Method m) const { return !has12h || m == Method::TrueRested; }
+  void published(Method m) { if (m == Method::TrueRested) has12h = true; }
+  void engineRan() { has12h = false; }
+  void swapped() { has12h = false; }
+};
+
 }  // namespace ocvw

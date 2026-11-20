@@ -106,6 +106,61 @@ int main() {
   std::snprintf(w, sizeof w, "REGRESSION PIN: the first cut's state-only latch loses it on most phases (%d of %d kept)", usedOld, runs);
   check(w, usedOld < runs);
 
+  std::puts("\n-- a recrank is not judged on the latch taken before the previous crank (review R-RC) --");
+  {
+    // cfae #36 and #37, 2026-11-16 18:56Z, the new battery's first two starts: #36 caught (13.76 V) and
+    // stalled; #37 triggered 10,852 ms later (uptime 149,504 - 1,032 -> 160,300 - 976).
+    const std::vector<Pt> w36 = load("test/fixtures/crankwave_cfae_36.csv"), w37 = load("test/fixtures/crankwave_cfae_37.csv");
+    struct Case { const char* what; bool caught; uint32_t gapMs; };
+    const Case cases[] = {
+      {"#36 caught and stalled, #37 10.85 s later (as recorded)", true, 10852u},
+      {"#36 a no-start, #37 10.85 s later", false, 10852u},
+      {"#36 caught and stalled, key left on 90 s, then #37", true, 90000u},
+    };
+    for (const Case& k : cases) {
+      if (w36.empty() || w37.empty()) break;
+      car::Classifier cls;
+      est::SohChargeLatch latch;
+      const est::SohCounter c = goodCounter();
+      uint32_t ms = 100000u;
+      auto pass = [&](float v, float a, float passA) { latch.pass(cls.update(v, a, 0.05f), cls.engineOn(), passA, 1u, true, ms, c); };
+      for (; ms < 160000u; ms += 50u) pass(12.45f, -0.05f, -0.05f);   // parked
+      for (; ms < 162000u; ms += 50u) pass(12.39f, -1.0f, -1.0f);     // key on
+      auto record = [&](const std::vector<Pt>& w, uint32_t trig, bool noStart) {
+        size_t j = 0;
+        for (double tp = w.front().tMs; tp <= w.back().tMs; tp += 50.0) {
+          while (j + 1 < w.size() && w[j + 1].tMs <= tp) ++j;
+          float v = w[j].v, a = w[j].a;
+          if (noStart && tp > 500.0) { v = 12.2f; a = -5.0f; }   // never caught: back to key-on
+          ms = (uint32_t)((double)trig + tp);
+          pass(v, a, a);
+        }
+      };
+      const uint32_t t36 = 162250u;
+      record(w36, t36, !k.caught);
+      est::SohCounterWhy why36, why37;
+      const bool used36 = std::isfinite(latch.forCrank(t36, &why36));
+      if (k.caught) for (ms += 50u; ms < t36 + 2500u; ms += 50u) pass(13.70f, 30.0f, 30.0f);   // ran, then stalled
+      for (ms += 50u; ms < t36 + k.gapMs - 250u; ms += 50u) pass(12.18f, -5.5f, -5.5f);       // key on after it
+      const uint32_t t37 = t36 + k.gapMs;
+      record(w37, t37, false);
+      const bool used37 = std::isfinite(latch.forCrank(t37, &why37));
+      char w[160];
+      std::snprintf(w, sizeof w, "%s: #36 uses the counter, #37 NoLatch (v_rest, as 0.46.0)", k.what);
+      check(w, used36 && !used37 && why37 == est::SohCounterWhy::NoLatch);
+    }
+    // A real new start after the engine-on hold has cleared (key off, 2+ min quiet) latches afresh.
+    car::Classifier cls;
+    est::SohChargeLatch latch;
+    uint32_t ms = 100000u;
+    for (; ms < 160000u; ms += 50u) latch.pass(cls.update(12.45f, -0.05f, 0.05f), cls.engineOn(), -0.05f, 1u, true, ms, goodCounter());
+    latch.pass(cls.update(8.5f, -700.0f, 0.05f), cls.engineOn(), -700.0f, 1u, true, ms, goodCounter());   // a crank at 160 s
+    for (ms += 50u; ms < 300000u; ms += 50u) latch.pass(cls.update(12.40f, -0.05f, 0.05f), cls.engineOn(), -0.05f, 1u, true, ms, goodCounter());
+    est::SohCounterWhy why;
+    check("a start after the engine-on hold cleared (2+ min of quiet) latches afresh and uses the counter",
+          std::isfinite(latch.forCrank(ms, &why)) && !latch.cranked);
+  }
+
   std::puts("\n-- the window and the reasons --");
   {
     est::SohChargeLatch l;

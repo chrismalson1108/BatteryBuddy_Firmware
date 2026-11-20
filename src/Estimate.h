@@ -381,7 +381,7 @@ inline const char* sohCounterWhyName(SohCounterWhy w) {
     case SohCounterWhy::Refused:      return "v_rest (current refused since the anchor)";
     case SohCounterWhy::NoCapacity:   return "v_rest (no capacity)";
     case SohCounterWhy::NotFlooded:   return "v_rest (not a Flooded battery)";
-    case SohCounterWhy::NoLatch:      return "v_rest (no engine-off pass latched in the 2 min before this crank)";
+    case SohCounterWhy::NoLatch:      return "v_rest (no engine-off pass latched before this crank, or another crank since)";
   }
   return "?";
 }

@@ -1021,8 +1021,10 @@ int main() {
           && has(pollB, "rs.ocvV0          = spansWake ? NAN : ocv.v0;") && has(pollB, "rs.ocvV2          = spansWake ? NAN : ocv.v2;")
           && has(pollB, "rs.ocvExtrapolated = spansWake ? NAN : ocv.extrapolated;"));
     boolv("...within one park a later lesser result never replaces the 12-hour reading; an engine run ends the park",
-          before(pollB, "if (newResult && g_park_has_12h && ocv.method != ocvw::Method::TrueRested) {", "} else if (newResult) {")
-          && has(pollB, "if (trueRest) g_park_has_12h = true;") && has(pollB, "if (g_car.engineOn()) g_park_has_12h = false;"));
+          before(pollB, "if (newResult && !g_park_hold.mayPublish(ocv.method)) {", "} else if (newResult) {")
+          && has(pollB, "g_park_hold.published(ocv.method);") && has(pollB, "if (g_car.engineOn()) g_park_hold.engineRan();"));
+    boolv("...and a battery swap ends the park's hold too: both applyInstallDate branches (review R-RC)",
+          count(functionBody(mainCpp, "static void applyInstallDate(uint32_t installedAt, bool dateChanged) {"), "g_park_hold.swapped();") == 2);
     boolv("...the gate's latch (est::SohChargeLatch) is fed every pass with the engine-on hold, the anchor's generation"
           " and whether it was taken THIS boot, and the commissioned chemistry",
           has(pollB, "g_soh_latch.pass(st, g_car.engineOn(), passA, g_soc.anchorGeneration(),")
@@ -1034,10 +1036,13 @@ int main() {
     boolv("setup() evaluates the boot-time crank on v_rest (live = false); the mailbox crank live",
           has(setupB, "if (haveCrank) evaluateCrankForSoh(m, false);") && has(pollB, "evaluateCrankForSoh(m, true);"));
     boolv("SocStore::poll writes the swap's drops BEFORE the Rin baseline, and ONLY the baseline waits on them",
-          before(functionBody(socCpp, "void poll(const soc::Tracker &t, uint32_t nowEpoch) {"), "const bool dropsDone = pollSwapDrops(now);", "if (dropsDone) pollRin(now);")
+          before(functionBody(socCpp, "void poll(const soc::Tracker &t, uint32_t nowEpoch) {"), "const bool dropsDone = pollSwapDrops(now, t, nowEpoch);", "if (dropsDone) pollRin(now);")
           && !has(functionBody(socCpp, "void poll(const soc::Tracker &t, uint32_t nowEpoch) {"), "if (!pollSwapDrops(now)) return;"));
-    boolv("SocStore: an unanchored snapshot save, and a newer ocvsnap write, each complete the pending drop",
-          has(socCpp, "if (!t.anchored()) anchor_drop_pending_ = false;") && has(socCpp, "ocv_remove_pending_ = false;   // E45 F1: the key now holds"));
+    boolv("SocStore: any snapshot save that lands, and a newer ocvsnap write, each complete the pending drop",
+          has(functionBody(socCpp, "bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {"), "anchor_drop_pending_ = false;")
+          && has(socCpp, "ocv_remove_pending_ = false;   // E45 F1: the key now holds"));
+    boolv("SocStore: with a NEW anchor since the swap the drop saves it instead of writing anch = 0 (review R-RC)",
+          before(socCpp, "if (anchor_drop_pending_ && t.anchored()) {", "} else if (anchor_drop_pending_) {"));
     boolv("SocStore: clearedDate persists (rinclr), written after the date and cleared by clear()",
           before(functionBody(socCpp, "bool saveRin() {"), "prefs.putUInt(kRinInst, rin_.installedAt)", "prefs.putUInt(kRinClr, rin_.clearedDate)")
           && has(socCpp, "rin_.clearedDate = prefs.getUInt(kRinClr, 0);") && has(socCpp, "kRinInst, kRinClr,"));

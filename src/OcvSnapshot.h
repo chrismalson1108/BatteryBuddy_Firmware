@@ -230,6 +230,13 @@ inline bool predatesInstall(uint32_t epoch, uint32_t installedAt) {
  * The saved copies (the NVS ocvsnap a reboot would republish, a queued one) follow
  * the same rule in socstore::forgetOcvBefore (main.cpp passes UINT32_MAX on a change).
  * Only tightenings: each withholds; nothing here can publish or anchor.
+ *
+ * NOT A SWAP: a chemistry (or rating) correction that keeps the date. The anchor
+ * stays, with the percentage it was taken at - read off the OLD chemistry's table
+ * (review R-RC). That errs on the safe side for the usual correction, Flooded to
+ * AGM/EFB/Gel: every other table reads LOWER than Flooded at the same voltage. The
+ * next rest reading re-anchors on the new table; the SOH gate's counter path is
+ * Flooded-only (est::sohCounterSocPct) whatever the anchor was taken under.
  */
 struct InstallCheck {
   bool unanchor = false;
