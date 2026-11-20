@@ -110,7 +110,7 @@ Record image and static RAM in the table for every version.
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
-| 0.47.0 (E45: swap un-anchors the charge counter; SOH gate takes charge from a fresh 12 h anchor on Flooded; RestClock pauses the 12 h rest for short parked wakes; Status extension bytes 4-19 (temp trim, heap, pre-sync, unsynced boots); pre-sync rows restamped; advertising UUID added once per boot; firmware.bin 1,438,976 B; static RAM 90,308 B; RTC_NOINIT layout unchanged from 0.46.0, pinned by scripts/check_rtc_layout.py) | 1,432,401 B | 91.1 % of 1.5 MiB |
+| 0.47.0 (E45: swap un-anchors the charge counter; SOH gate takes charge from a fresh 12 h anchor on Flooded; RestClock pauses the 12 h rest for short parked wakes; Status extension bytes 4-19 (temp trim, heap, pre-sync, unsynced boots); pre-sync rows restamped; advertising UUID added once per boot; firmware.bin 1,439,168 B; static RAM 90,324 B; RTC_NOINIT layout unchanged from 0.46.0, pinned by scripts/check_rtc_layout.py) | 1,432,597 B | 91.1 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
