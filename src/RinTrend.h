@@ -66,11 +66,19 @@ constexpr float kJumpPct = 20.0f;
  * Why 10 C: R25 is already normalised (est::tempFactor), so this guards the
  * normalisation's own error, not the temperature. Gated cranks are above 0 C
  * (est::sohGate), where the curve's steepest slope is 0.8 %/C - 10 C of
- * separation is at most an 8 % correction. Even if the published curve were
- * half wrong for this battery, that leaves 4 % plus the ~3 % crank-to-crank
- * scatter, well inside kJumpPct; at 25 C apart it is 20 % of correction, and
- * the error alone could fake the alarm. A daily driver's cranks are mostly
- * within 10 C of each other within a season, so the alarm still has its data.
+ * separation is at most an 8 % correction. ⚠️ THE CURVE IS MORE THAN "HALF WRONG"
+ * BELOW 25 C, AND THIS USED TO ASSUME IT WAS NOT (E44, 2026-11-20). Fitted against
+ * board temperature, the three batteries' R rises only 0.14-0.18 %/C below 25 C
+ * where the CDR curve corrects 0.74 %/C at 15 C, so it over-corrects: about 6-8 %
+ * over 10 C there (the app's 4.26 % allowance at 10 C against 7-8 % observed on
+ * crank #40; new-battery restarts read R25 +1.8..+8.4 % above that morning's cold
+ * start). Confounded - every cold point is a soak, every warm one a restart, and
+ * board temperature is not battery temperature - so the curve is not refitted.
+ * At 10 C apart that is up to ~8 % of curve error plus the ~3 % crank-to-crank
+ * scatter, ~11 %: still inside kJumpPct (20 %), so the limit stands, with half the
+ * margin it was thought to have. At 25 C apart the correction alone is 20 % and
+ * its error could fake the alarm. A daily driver's cranks are mostly within 10 C
+ * of each other within a season, so the alarm still has its data.
  */
 constexpr float kJumpMaxTempDeltaC = 10.0f;
 

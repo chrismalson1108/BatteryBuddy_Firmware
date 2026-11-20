@@ -344,15 +344,16 @@ void ConsoleClass::dispatch(char *line) {
     }
     if (is(arg, "itc")) {
       if (!val) {
-        LOG("usage: cal itc <counts/degC>    (current-offset drift; measure it)");
-        LOG("  The datasheet's 500 nV/degC typical is ~35 counts/degC here; the two");
-        LOG("  boards MEASURED about 66-77 (9.4-11.0 mA/degC). The SIGN is per-part");
-        LOG("  and the datasheet does not give it, so this defaults to 0 - no");
-        LOG("  correction - and guessing the");
-        LOG("  sign wrong doubles the error. To measure it: 'zero' cold, warm the");
-        LOG("  board, 'read', and divide the apparent current drift by the");
-        LOG("  temperature change. 0.143 mA of apparent current per degC is one");
-        LOG("  count per degC.");
+        LOG("usage: cal itc <counts/degC>    (current-offset drift; measure it ON THIS BOARD)");
+        LOG("  Sign and size are per part: V2 boards measured +2.97 mA/degC (bench,");
+        LOG("  1c8f5733ce6a, -33..92 C), about -1.1 (1c8f5733cfae in its car) and about");
+        LOG("  0 (1c8f5733ce4a). NEVER copy a value from another board. Default 0 = off.");
+        LOG("  Easiest: 'zero measure' at a temperature >= 10 degC from the zero's; it");
+        LOG("  prints the implied itc with the right sign. By hand: with NO current,");
+        LOG("  'zero' at one temperature, then read the apparent current at another;");
+        LOG("  itc = -(apparent mA per degC) / 0.143. MINUS: the firmware reports");
+        LOG("  (raw - zero) x -0.143 mA, so a reading that drifts UP with temperature");
+        LOG("  needs a NEGATIVE itc. A wrong sign doubles the error.");
         return;
       }
       if (!parseNumber(val, &num)) {
