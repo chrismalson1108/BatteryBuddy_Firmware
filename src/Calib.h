@@ -96,14 +96,18 @@ class CalibClass {
   // purpose: the MAX40056's 500 nV/degC is referred to its input, so it scales
   // through the gain exactly as signal does and the counts figure is the same
   // whatever shunt is fitted (datasheet typical: 500 nV * 10 / 143.05 nV = 35
-  // counts/degC; MEASURED 9.4-11.0 mA/degC = about 66-77 counts/degC on the
-  // two boards).
+  // counts/degC). MEASURED, per part: V1 boards 9.4-11.0 mA/degC (about 66-77
+  // counts/degC); V2 bench board 1c8f5733ce6a +2.97 mA/degC idle over -33..92 C;
+  // in car 1c8f5733cfae about -1.1, 1c8f5733ce4a about 0 (OPEN_WORK E44). The
+  // V1 figure is not the product's - never copy an itc between boards.
   //
   // ⚠️ DEFAULT IS ZERO - no correction - and that is deliberate. The datasheet
   // gives the MAGNITUDE of the drift and not its SIGN, which is per-part. A
   // correction applied with the wrong sign doubles the error it was meant to
-  // remove. Measure it on the bench (zero cold, warm the board, read the
-  // apparent current, divide) and set it with `cal itc`.
+  // remove. ⚠️ AND THE SIGN IS INVERTED FROM THE APPARENT CURRENT: amps =
+  // (raw - zeroNow) * k * kCurrentSign(-1) with zeroNow = z + (T - T0) * itc, so
+  // itc = -(apparent mA per degC) / 0.143. `zero measure` (CalibPolicy.h
+  // measureReport, impliedItc) prints it with the right sign; set it with `cal itc`.
   float currentTcCountsPerC() const { return i_tc_; }
   bool  setCurrentTcCountsPerC(float c);
 

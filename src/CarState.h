@@ -240,4 +240,21 @@ class Classifier {
   bool  engine_on_ = false;
 };
 
+/**
+ * May this pass stand for "the battery as the starter found it" (E45 F1, the SOH
+ * gate's counter latch in main.cpp)? Parked or key-on, AND the engine-on hold clear.
+ *
+ * ⚠️ THE STATE ALONE IS NOT ENOUGH (review R-F1). As the engine catches, a pass at
+ * 13.0-13.2 V with more than 2 A of charge classifies KeyOn (under chargingVolts, not
+ * RunningNotCharging's sub-13.0 V), 0.65-0.8 s after the trigger on real Camry starts -
+ * and by then RunningNotCharging passes had marked the count charged, so that late
+ * latch spoiled the figure and the gate fell back to v_rest on 15 of 20 replayed
+ * pass phases. engineOn() turns true on the first Cranking pass and stays true through
+ * the ramp, so no pass after the starter engaged can latch
+ * (test/sohlatch_vectors.cpp replays four real crank waveforms).
+ */
+inline bool preCrankPass(State s, bool engineOn) {
+  return !engineOn && (s == State::Resting || s == State::ParkedActive || s == State::KeyOn);
+}
+
 }  // namespace car

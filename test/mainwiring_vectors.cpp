@@ -565,7 +565,7 @@ int main() {
           && before(setupB, "Sampler.begin();", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);"));
     boolv("...ACTING, immediately before the boot-time evaluation of the newest crank",
           before(setupB, "const bool haveCrank = Store.loadCrankMeta(0, &m);", "refreshRinCommissioning(true, haveCrank ? m.seq : 0);")
-          && before(setupB, "refreshRinCommissioning(true, haveCrank ? m.seq : 0);", "if (haveCrank) evaluateCrankForSoh(m);"));
+          && before(setupB, "refreshRinCommissioning(true, haveCrank ? m.seq : 0);", "if (haveCrank) evaluateCrankForSoh(m, false);"));
     boolv("refreshCapacity() latches g_battery_cca before it in pollEstimators",
           before(pollB, "refreshCapacity();", "refreshRinCommissioning();"));
     boolv("0.31.2: a clear also drops the published SOH (the old battery's)",
@@ -774,12 +774,16 @@ int main() {
             has(ocvBlock, "g_ocv_unanchored = !d.anchor;\n        g_last_ocv_method = ocv.method;"));
       boolv("...and the `if (d.anchor)` branch found and free of g_last_ocv_method",
             !anchorBranch.empty() && has(anchorBranch, "g_soc.setSoc(") && !has(anchorBranch, "g_last_ocv_method"));
-      boolv("exactly one `g_last_ocv_method = ocv.method;` in main.cpp",
-            count(mainCpp, "g_last_ocv_method = ocv.method;") == 1);
+      // E45 F1 (review R-F1): two now - the publish path, and the path that HOLDS a lesser result
+      // when this park already has a 12-hour reading. Each latches the method beside the horizon.
+      boolv("exactly two `g_last_ocv_method = ocv.method;` in main.cpp (publish, and the E45 hold), each beside the horizon",
+            count(mainCpp, "g_last_ocv_method = ocv.method;") == 2
+            && count(mainCpp, "g_last_ocv_method = ocv.method;\n        g_last_ocv_horizon = ocv.horizon;") == 2);
       // 0.41.0: the 12-hour projection is one method at five horizons, so a new
       // horizon must count as a new reading - and be latched beside the method.
       boolv("0.41.0: a new horizon is a new reading (the method-change test also compares ocv.horizon)",
-            has(mainCpp, "if (ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon) {"));
+            has(mainCpp, "const bool newResult = ocv.method != g_last_ocv_method || ocv.horizon != g_last_ocv_horizon;")
+            && has(mainCpp, "} else if (newResult) {"));
       boolv("...latched right after the method, whatever the decision",
             has(ocvBlock, "g_last_ocv_method = ocv.method;\n        g_last_ocv_horizon = ocv.horizon;"));
       boolv("...and cleared with the method when the rest ends",
@@ -907,8 +911,15 @@ int main() {
           before(spoll, "if (!mounted_ || log_interval_s_ == 0) return;", "logtrigger::requestedRowDue(row_requested_")
           && before(spoll, "logtrigger::requestedRowDue(row_requested_", "if (!flash_hold_ && held_.count) {")
           && before(spoll, "logtrigger::requestedRowDue(row_requested_", "} else if (now - last_log_ms_ < (uint32_t)log_interval_s_ * 1000u) {"));
+    // RE-PINNED 0.47.0 (app OPEN_WORK E45 F2): the routing moved into
+    // StoreClass::placeRow, shared by the requested and the cadence row, and
+    // gained one case - pre-sync rows held for the first SetTime (PreSync.h),
+    // and restamped rows still to be written count as a queue to go behind.
+    const std::string place = functionBody(storeCpp, "bool StoreClass::placeRow(const LogSample &s, bool requested) {");
     boolv("...written directly only with no hold and an empty queue, otherwise pushed behind the queue",
-          has(spoll, "if (!flash_hold_ && !held_.count) { writeRow(s); return; }\n      held_.push(s);"));
+          has(spoll, "if (placeRow(s, true)) return;")
+          && has(place, "if (flash_hold_ || held_.count || presync_.pending()) { held_.push(s); return false; }\n  writeRow(s);")
+          && before(place, "if (presync_.holding) { presync_.push(millis(), s, requested); return false; }", "held_.push(s)"));
     boolv("...and it restarts the cadence (last_log_ms_ = now)",
           has(between(spoll, "logtrigger::requestedRowDue(row_requested_", "if (!flash_hold_ && held_.count) {"), "last_log_ms_ = now;"));
     boolv("the rest-capture cadence IS the trigger's rate limit (one constant, LogTrigger.h)",
@@ -972,6 +983,71 @@ int main() {
     boolv("setup()'s 'last OCV' line does not promise to publish a snapshot stamped on an unsynced clock",
           has(setupB, "g_ocv_snap.stampSynced ? \"published once the app syncs the clock\"")
           && has(setupB, "\"will be refused: stamped on an unsynced clock\""));
+  }
+
+  std::puts("\n-- E45 F1: battery swap, the 12-hour rest across a wake, the SOH gate's charge --");
+  {
+    const std::string rc = functionBody(mainCpp, "static void refreshRinCommissioning(bool atBoot = false, uint32_t bootCrankSeq = 0) {");
+    const std::string inst = functionBody(mainCpp, "static void applyInstallDate(uint32_t installedAt, bool dateChanged) {");
+    const std::string sohB = functionBody(mainCpp, "static void evaluateCrankForSoh(");
+    boolv("refreshRinCommissioning: the date change is read from the baseline (or a rating-first clear) BEFORE recommission",
+          before(rc, "const uint32_t actedDate = b.installedAt ? b.installedAt : b.clearedDate;", "rintrend::recommission(")
+          && has(rc, "const bool dateChanged = installedAt != 0u && actedDate != 0u && installedAt != actedDate;"));
+    boolv("...applyInstallDate runs on EVERY settled pass (before the Same return) and before the baseline is queued",
+          before(rc, "applyInstallDate(installedAt, dateChanged);", "if (c == rintrend::Recommission::Same) return;")
+          && before(rc, "applyInstallDate(installedAt, dateChanged);", "socstore::noteRinBaseline(b);\n  if (c == rintrend::Recommission::Cleared)"));
+    boolv("applyInstallDate: ocvsnap::installCheck on the tracker's anchor and RawState's reading",
+          has(inst, "ocvsnap::installCheck(installedAt, dateChanged, g_soc.anchored(),")
+          && has(inst, "g_soc.anchorEpoch(), haveShown, rs.lastOcvEpoch);"));
+    boolv("...unanchors the tracker AND SocStore (so no reboot restores it), and the gate's charge goes back to v_rest",
+          has(inst, "g_soc.unanchor();") && has(inst, "socstore::forgetAnchor();") && has(inst, "g_soh_latch.markCharged();"));
+    boolv("...withdraws the reading in one seqlocked frame and clears bit 5's source",
+          before(inst, "live::beginRawWrite(rs);", "ocvsnap::clearReading(rs);")
+          && before(inst, "ocvsnap::clearReading(rs);", "live::endRawWrite(rs);") && has(inst, "g_ocv_unanchored = false;"));
+    boolv("...and every saved copy: all of them on a change, those before the date otherwise",
+          has(inst, "socstore::forgetOcvBefore(dateChanged ? UINT32_MAX : installedAt)"));
+    boolv("still exactly one g_soc.setSoc( (applyInstallDate never anchors)", count(mainCpp, "g_soc.setSoc(") == 1);
+    boolv("pollEstimators: the rest clock is fed every pass with a reading, after the classifier, on the pass's mean current",
+          before(pollB, "st = g_car.update(a.volts, a.amps, dt);", "g_rest_clock.update(st, g_car.engineOn(), passA, now);")
+          && has(pollB, "const float passA = soc::intervalAmps(passAs, passSeconds, a.amps);"));
+    boolv("...the 12-hour tier is the rest clock's (evaluate's third argument), the windows still restart at each load",
+          has(pollB, "g_ocv.evaluate(Sampler.restVolts(), ocvw::kPublishProjection,\n                                            g_rest_clock.trueRestReady(now));")
+          && has(pollB, "if (g_resting_since_ms != 0) g_ocv.reset();"));
+    boolv("...a 12-hour reading carries the rest clock's quiet seconds, and the console line prints them",
+          has(pollB, "const uint32_t readingRestMs = trueRest ? g_rest_clock.quietMs(now) : restedMs;")
+          && has(pollB, "rs.lastOcvRestedS = readingRestMs / 1000u;") && has(pollB, "\"% after\", readingRestMs / 60000u,"));
+    boolv("...a 12-hour reading spanning a tolerated wake publishes V0-V2 and the fit as NaN (review R-F1)",
+          has(pollB, "const bool spansWake = trueRest && g_rest_clock.wakes() > 0;")
+          && has(pollB, "rs.ocvV0          = spansWake ? NAN : ocv.v0;") && has(pollB, "rs.ocvV2          = spansWake ? NAN : ocv.v2;")
+          && has(pollB, "rs.ocvExtrapolated = spansWake ? NAN : ocv.extrapolated;"));
+    boolv("...within one park a later lesser result never replaces the 12-hour reading; an engine run ends the park",
+          before(pollB, "if (newResult && !g_park_hold.mayPublish(ocv.method)) {", "} else if (newResult) {")
+          && has(pollB, "g_park_hold.published(ocv.method);") && has(pollB, "if (g_car.engineOn()) g_park_hold.engineRan();"));
+    boolv("...and a battery swap ends the park's hold too: both applyInstallDate branches (review R-RC)",
+          count(functionBody(mainCpp, "static void applyInstallDate(uint32_t installedAt, bool dateChanged) {"), "g_park_hold.swapped();") == 2);
+    boolv("...the gate's latch (est::SohChargeLatch) is fed every pass with the engine-on hold, the anchor's generation"
+          " and whether it was taken THIS boot, and the commissioned chemistry",
+          has(pollB, "g_soh_latch.pass(st, g_car.engineOn(), passA, g_soc.anchorGeneration(),")
+          && has(pollB, "g_soc.anchored() && !g_soc.anchorRestored(), now, sc);") && has(pollB, "sc.chem = commissionedChemistry();"));
+    boolv("evaluateCrankForSoh: the counter only for a crank this boot saw, from the latch at its trigger",
+          has(sohB, "if (live) counterSoc = g_soh_latch.forCrank(m.uptime_ms - m.duration_ms, &why);"));
+    boolv("...and est::sohGate gets it as its eighth argument; every other test is the gate's own",
+          has(sohB, "m.v_rest, chem, cca, counterSoc);"));
+    boolv("setup() evaluates the boot-time crank on v_rest (live = false); the mailbox crank live",
+          has(setupB, "if (haveCrank) evaluateCrankForSoh(m, false);") && has(pollB, "evaluateCrankForSoh(m, true);"));
+    boolv("SocStore::poll writes the swap's drops BEFORE the Rin baseline, and ONLY the baseline waits on them",
+          before(functionBody(socCpp, "void poll(const soc::Tracker &t, uint32_t nowEpoch) {"), "const bool dropsDone = pollSwapDrops(now, t, nowEpoch);", "if (dropsDone) pollRin(now);")
+          && !has(functionBody(socCpp, "void poll(const soc::Tracker &t, uint32_t nowEpoch) {"), "if (!pollSwapDrops(now)) return;"));
+    boolv("SocStore: any snapshot save that lands, and a newer ocvsnap write, each complete the pending drop",
+          has(functionBody(socCpp, "bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {"), "anchor_drop_pending_ = false;")
+          && has(socCpp, "ocv_remove_pending_ = false;   // E45 F1: the key now holds"));
+    boolv("SocStore: with a NEW anchor since the swap the drop saves it instead of writing anch = 0 (review R-RC)",
+          before(socCpp, "if (anchor_drop_pending_ && t.anchored()) {", "} else if (anchor_drop_pending_) {"));
+    boolv("SocStore: clearedDate persists (rinclr), written after the date and cleared by clear()",
+          before(functionBody(socCpp, "bool saveRin() {"), "prefs.putUInt(kRinInst, rin_.installedAt)", "prefs.putUInt(kRinClr, rin_.clearedDate)")
+          && has(socCpp, "rin_.clearedDate = prefs.getUInt(kRinClr, 0);") && has(socCpp, "kRinInst, kRinClr,"));
+    boolv("SocStore::forgetAnchor clears the boot snapshot's anchored flag (poll's never-unanchored-over-anchored guard)",
+          has(functionBody(socCpp, "void forgetAnchor() {"), "snap_.anchored = false;"));
   }
 
   std::printf("\n%s (%d failures)\n", fails ? "SOME CHECKS FAIL" : "all vectors pass", fails);

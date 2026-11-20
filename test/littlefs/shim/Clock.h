@@ -7,5 +7,6 @@ void begin();
 uint32_t epochNow();
 bool synced();
 void saveFloor(uint32_t epoch);
-void syncFromPhone(uint32_t phoneEpoch);
+bool syncFromPhone(uint32_t phoneEpoch);
+bool rtcSetByPhone();   // shim::setRtcSetByPhone; true by default so older scenarios write at once
 }  // namespace clk
