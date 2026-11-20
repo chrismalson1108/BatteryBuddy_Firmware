@@ -79,6 +79,12 @@ jobs:
           echo "firmware.bin: $size B of 1572864"
           test "$size" -le 1572864
 
+      # An OTA reboots into the new image with the old image's RTC memory: no
+      # .rtc_noinit symbol (crash crumbs, TempStuck, the IDF clock words) may
+      # move (0.47.0, review R-F2).
+      - name: RTC_NOINIT layout unchanged
+        run: python3 scripts/check_rtc_layout.py .pio/build/batterybuddy_wifi16/firmware.elf
+
       - name: Record the resolved toolchain
         if: always()
         run: |

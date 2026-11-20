@@ -185,7 +185,16 @@ int main() {
   {
     const std::string clock = wholeFile("src/Clock.cpp");
     boolv("src/Clock.cpp readable (run from the repo root)", !clock.empty(), true);
-    const std::string sync = functionBody("src/Clock.cpp", "void syncFromPhone(uint32_t phoneEpoch)");
+    // RE-PINNED 0.47.0 (app OPEN_WORK E45 F2): syncFromPhone returns whether it
+    // adopted the time, so Store restamps held rows only after a real sync.
+    const std::string sync = functionBody("src/Clock.cpp", "bool syncFromPhone(uint32_t phoneEpoch)");
+    boolv("syncFromPhone found under its 0.47.0 signature (bool)", !sync.empty(), true);
+    {
+      const size_t refuse = sync.find("return false;");
+      const size_t marker = sync.find("nvs.putUInt(\"syncgen\", g_rtc_gen)");
+      boolv("syncFromPhone refuses (return false) BEFORE it can record the generation as phone-set",
+            refuse != std::string::npos && marker != std::string::npos && refuse < marker, true);
+    }
     boolv("syncFromPhone decides through clockmath::decideSync", sync.find("decideSync(") != std::string::npos, true);
     boolv("syncFromPhone's 'step of N s' line is gated on d.step, not on 'not learned'",
           sync.find("d.step") != std::string::npos, true);
@@ -202,6 +211,16 @@ int main() {
     const std::string begin = functionBody("src/Clock.cpp", "void begin()");
     boolv("begin() seeds last_floor_save so the guard spans a reboot",
           begin.find("last_floor_save = ") != std::string::npos, true);
+    // 0.47.0 (review R-F2): "was this RTC set by a phone" is an NVS generation,
+    // never RTC memory (scripts/check_rtc_layout.py pins .rtc_noinit). A floor
+    // restore starts a new generation, so a soft reset inside such a boot
+    // still holds its log rows (PreSync.h).
+    boolv("begin() starts a new RTC generation on a floor restore",
+          begin.find("g_rtc_gen += 1;") != std::string::npos && begin.find("nvs.putUInt(\"rtcgen\", g_rtc_gen)") != std::string::npos, true);
+    boolv("begin() calls the RTC phone-set only when syncgen exists and equals rtcgen",
+          begin.find("haveSyncGen && syncGen == g_rtc_gen") != std::string::npos, true);
+    boolv("Clock.cpp declares no RTC_NOINIT / RTC_DATA state (it would move g_crumbs, g_saved and the IDF clock)",
+          clock.find("RTC_NOINIT_ATTR") == std::string::npos && clock.find("RTC_DATA_ATTR") == std::string::npos, true);
     // The critical section must not wrap settimeofday or NVS: both appear in
     // syncFromPhone, so pin that each lock is released before them by checking
     // the text order: the LAST portEXIT precedes the setNowUs call? Too

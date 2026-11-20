@@ -31,6 +31,7 @@
 #include "Sampler.h"
 #include "LogSample.h"    // the 12-byte row, pure so the host suites can build one
 #include "StorePolicy.h"  // when the log may write flash, and what it holds meanwhile
+#include "PreSync.h"      // rows sampled before this boot's first SetTime, restamped from uptime (0.47.0)
 #include "FlashLayout.h"  // kMaxCranksOnDisk, kMaxCrankMetas, and what fits the partition
 
 
@@ -385,6 +386,22 @@ class StoreClass {
   // arithmetic no longer reads as correct against a parameter named nowEpoch.
   void syncClock(uint32_t nowEpoch);
   uint32_t epochNow() const;
+  /**
+   * millis() when the SetTime write arrived (0.47.0, review R-F2): Ble's write
+   * callback stamps it and servicePending passes it in just before syncClock,
+   * so the held rows are restamped against the moment the phone's epoch was
+   * true, not a loop pass later.
+   */
+  void noteSetTimeArrival(uint32_t ms);
+
+  /**
+   * Pre-sync rows (0.47.0, PreSync.h): rows sampled before the first SetTime of
+   * a boot whose RTC no phone set, held in RAM and restamped from uptime.
+   * Reported on the console (`store`) and in Status bytes 16-19 (BleWire.h).
+   */
+  bool     preSyncHolding()   const { return presync_.holding; }
+  uint32_t preSyncRestamped() const { return presync_.restamped; }
+  uint32_t preSyncDropped()   const { return presync_.dropped; }
 
  private:
   bool     mounted_        = false;
@@ -402,6 +419,19 @@ class StoreClass {
   bool     flash_hold_ = false;          // see setFlashHold
   bool     row_requested_ = false;       // see requestRow (B5.2)
   store::HeldRows held_{};               // rows sampled while held; reset in begin()
+  // Pre-sync rows (PreSync.h). Decided on the first poll of the boot, storage
+  // malloc'd only on a holding boot and freed when the last row is on flash.
+  presync::Buffer presync_{};
+  presync::Row   *presync_rows_ = nullptr;
+  bool            presync_decided_ = false;
+  /** Decides, once per boot, whether rows wait for the first SetTime. */
+  void decidePreSync();
+  /** Frees the pre-sync storage once nothing is pending (counters kept). */
+  void releasePreSync();
+  /** Where a freshly built row goes: held for SetTime, queued behind held rows, or written (true). */
+  bool placeRow(const LogSample &s, bool requested = false);
+  uint32_t        settime_ms_ = 0;          // noteSetTimeArrival
+  bool            settime_ms_valid_ = false;
   /** Sample one row now. False when there is nothing worth writing. */
   bool buildRow(LogSample *out) const;
   /** The LittleFS write of one row - the part the hold keeps off the flash. */

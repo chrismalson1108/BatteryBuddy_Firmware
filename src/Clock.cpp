@@ -34,6 +34,32 @@ float    drift_ppm       = NAN;
 float    correction_ppm  = 0.0f;
 uint32_t last_floor_save = 0;   // saveFloor's monotonic guard; seeded by begin()
 
+// rtcSetByPhone() and unsyncedBoots() (0.47.0, app OPEN_WORK E45 F2).
+//
+// ⚠️ NVS, NOT RTC MEMORY, AND THAT IS DELIBERATE (review R-F2). An
+// RTC_NOINIT marker here was linked FIRST in .rtc_noinit and moved g_crumbs
+// (CrashReport) and g_saved (TempStuck) by 4 bytes; the IDF's own clock words
+// s_rtc_last_ticks / s_esp_rtc_time_us - what carries the time through a soft
+// reset, an OTA reboot included - survived only because 4 bytes of alignment
+// padding absorbed it. Our objects always link before the IDF archives, so
+// ANY growth of our RTC state moves those words, and an OTA from a build with
+// the old layout would boot on a garbage clock. scripts/check_rtc_layout.py
+// pins every .rtc_noinit address against the built ELF.
+//
+// So the question "did a phone set the clock this RTC is carrying?" is a
+// generation count in NVS ("bbclock"): begin() bumps "rtcgen" whenever it
+// finds the RTC reset (the floor-restore branch), an accepted SetTime records
+// "syncgen" = rtcgen, and a soft reset whose RTC carried through is phone-set
+// exactly when the two match. Writes: one per power loss, one per first sync
+// after one - and "unsyncb" (below) one per unsynced boot, one per sync after.
+//
+// ONE-TIME COST: the first boot of 0.47.0 has no "syncgen" yet, so even a
+// phone-synced board OTA'd from 0.46 holds its rows until the next SetTime
+// (minutes, normally). Said in the PR.
+bool     g_rtc_set_by_phone = false;   // this boot's verdict; loopTask only
+uint32_t g_rtc_gen          = 0;       // NVS "rtcgen", as begin() left it
+uint32_t g_unsynced_boots   = 0;       // unsyncedBoots(): latched for the boot
+
 int64_t nowUs() {
   timeval tv{};
   gettimeofday(&tv, nullptr);
@@ -80,13 +106,36 @@ void begin() {
   // boot could write ANY non-zero value - including one below the floor just
   // restored - and the header's "never moves backwards" was a RAM-only promise.
   last_floor_save = floorS;
+  g_rtc_gen = nvs.getUInt("rtcgen", 0);
+  const bool haveSyncGen = nvs.isKey("syncgen");
+  const uint32_t syncGen = haveSyncGen ? nvs.getUInt("syncgen", 0) : 0;
   if (floorS && (uint32_t)(nowUs() / 1000000LL) < floorS) {
     setNowUs((int64_t)floorS * 1000000LL);
-    LOG.field("clock", "restored to", Utc(floorS), "- not synced, stamps are approximate");
+    // The RTC was reset (power loss, brownout): a new generation no phone has set.
+    g_rtc_gen += 1;
+    nvs.putUInt("rtcgen", g_rtc_gen);
+    g_rtc_set_by_phone = false;
+    LOG.field("clock", "restored to", Utc(floorS), "- not synced; log rows held until the app syncs");
   } else if (!floorS) {
-    LOG.field("clock", "never set - stamps start when the app first syncs it");
-  } else {
+    g_rtc_set_by_phone = false;
+    LOG.field("clock", "never set - log rows held until the app first syncs it");
+  } else if (haveSyncGen && syncGen == g_rtc_gen) {
+    g_rtc_set_by_phone = true;
     LOG.field("clock", "carried through the reset -", Utc(epochNow()), "- unconfirmed until the app syncs");
+  } else {
+    // A soft reset inside a boot no phone had synced: the RTC carried the
+    // stale floor clock through. Held like a power loss (PreSync.h).
+    g_rtc_set_by_phone = false;
+    LOG.field("clock", "carried a clock no phone set -", Utc(epochNow()), "- log rows held until the app syncs");
+  }
+  // Unsynced boots since the last accepted SetTime, this one included: the
+  // held rows of every one but the last were lost to a reset or power loss.
+  const uint32_t prior = nvs.getUInt("unsyncb", 0);
+  if (!g_rtc_set_by_phone) {
+    g_unsynced_boots = prior + 1;
+    nvs.putUInt("unsyncb", g_unsynced_boots);
+  } else {
+    g_unsynced_boots = prior;
   }
 }
 
@@ -102,7 +151,10 @@ uint32_t epochNow() {
   return clockmath::correctedEpoch(us, base, ppm);
 }
 
-void syncFromPhone(uint32_t phoneEpoch) {
+bool rtcSetByPhone() { return g_rtc_set_by_phone; }
+uint32_t unsyncedBoots() { return g_unsynced_boots; }
+
+bool syncFromPhone(uint32_t phoneEpoch) {
   // ⚠️ phoneEpoch IS NOW. Not the epoch at boot, not now minus uptime: the
   // phone's current time, passed through unchanged from the SetTime payload.
   // W2-020 was one subtraction upstream of this line; nothing here or in
@@ -116,7 +168,7 @@ void syncFromPhone(uint32_t phoneEpoch) {
   const clockmath::SyncDecision d = clockmath::decideSync(phoneEpoch, ours, lastEpoch, ppmBefore);
   if (!d.accept) {
     LOG("Clock: refusing implausible time", phoneEpoch, "- outside 2020..2100");
-    return;
+    return false;
   }
   if (d.learnDrift) {
     portENTER_CRITICAL(&g_mux);
@@ -148,7 +200,17 @@ void syncFromPhone(uint32_t phoneEpoch) {
   // is the stated invariant, and the alternative was rows stamped into a window
   // already taken.
   saveFloor(phoneEpoch);
+  // This RTC generation is now phone-set: a soft reset from here on writes its
+  // rows at once. The unsynced-boot count restarts (the value already latched
+  // for this boot stays on Status until the next boot). Both writes only when
+  // they change something.
+  if (nvs_open) {
+    if (!nvs.isKey("syncgen") || nvs.getUInt("syncgen", 0) != g_rtc_gen) nvs.putUInt("syncgen", g_rtc_gen);
+    if (nvs.getUInt("unsyncb", 0) != 0) nvs.putUInt("unsyncb", 0);
+  }
+  g_rtc_set_by_phone = true;
   LOG("Clock: synced to", phoneEpoch);
+  return true;
 }
 
 void saveFloor(uint32_t epoch) {

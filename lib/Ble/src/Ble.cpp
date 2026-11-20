@@ -17,6 +17,7 @@
 #include <BLE2902.h>
 #include <esp_bt_device.h>
 #include <esp_system.h>
+#include <esp_heap_caps.h>           // heap_caps_get_largest_free_block: Status bytes 8-11 (0.47.0)
 #include <Preferences.h>
 #include <math.h>
 #include <string.h>
@@ -126,6 +127,7 @@ static void notifyOtaStatus();   // defined with the OTA block, below
  * -------------------------------------------------------------------------- */
 static volatile bool     g_time_request         = false;
 static volatile uint32_t g_time_epoch           = 0;
+static volatile uint32_t g_time_ms              = 0;   // millis() at the SetTime write (PreSync restamp)
 static volatile bool     g_clear_cranks_request = false;
 static volatile bool     g_acked_request        = false;
 static volatile uint32_t g_acked_val            = 0;
@@ -526,6 +528,14 @@ class ServerCallbacks : public BLEServerCallbacks {
     g_connected = false;
     crash::connected(false);
     g_need_adv  = true;
+    // ⚠️ HEAP, NOT FIXED HERE (0.47.0 trace, app OPEN_WORK E45 F2): Bluedroid
+    // keeps a ~350 B security record per new peer address and frees none for
+    // an unbonded peer until it holds BTM_SEC_MAX_DEVICE_RECORDS (15, from
+    // CONFIG_BT_SMP_MAX_BONDS) - about 5.3 KB, bounded, which matches the
+    // first-day fall of free heap at connect (22.5 -> ~16 KB) if iOS presents
+    // a new private address per connection. esp_ble_remove_bond_device() here
+    // would free it, but it can drop a link to the same address and may write
+    // NVS on every disconnect: a bench decision, not built.
     // The parked request dies with the session. ⚠️ NOT g_bulk_cancel = true:
     // it is consumed by pumpBulk, which does not run while disconnected, so it
     // would stay latched and abort the NEXT session's first transfer. pumpBulk
@@ -650,6 +660,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         if (arglen >= 4) {
           uint32_t epoch; memcpy(&epoch, arg, 4);
           g_time_epoch = epoch;         // value first...
+          g_time_ms    = millis();      // ...and when it arrived (Store::noteSetTimeArrival)
           g_time_request = true;        // ...then the flag
           LOG("BLE: time sync requested, epoch", epoch);
         }
@@ -1029,12 +1040,75 @@ class RawStateCallbacks : public BLECharacteristicCallbacks {
  * always written as 0 (BleWire.h packStatus). It was captured at boot (main.cpp)
  * and thrown away to a serial console nobody is sitting in front of, in a car.
  */
-static void publishStatus() {
-  if (!g_status) return;
+/**
+ * The largest free heap block, SAMPLED ONLY WHILE PARKED, AT MOST ONCE A
+ * MINUTE, and the cached value otherwise (0.47.0 review, R-F2).
+ *
+ * ⚠️ heap_caps_get_largest_free_block WALKS EVERY BLOCK UNDER THE multi_heap
+ * LOCK - a portENTER_CRITICAL, interrupts masked on this core. publishStatus
+ * runs on loopTask (core 1) at every stream push, during a crank too, beside
+ * the DRDY ISR and the sampler's 256 us conversions; 0.44.0's FD2 showed what
+ * core-1 stalls cost a crank's trough. So the walk happens only in a parked
+ * state (Resting / ParkedActive) with the flash not held, and at most once a
+ * minute; KeyOn, Cranking and Running never pay for it. `have` is false until
+ * the first parked sample of the boot, and Status says so (no SF_HEAP_BLOCK).
+ */
+static uint32_t g_block_val  = 0;
+static uint32_t g_block_ms   = 0;
+static bool     g_block_have = false;
+
+static void sampleLargestBlockIfParked() {
+  const uint8_t st = live::get().carState;
+  const bool parked = st == (uint8_t)car::State::Resting || st == (uint8_t)car::State::ParkedActive;
+  if (!parked || Store.flashHeld()) return;
+  const uint32_t now = millis();
+  if (g_block_have && now - g_block_ms < 60000u) return;
+  g_block_val  = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  g_block_ms   = now;
+  g_block_have = true;
+}
+
+/**
+ * Everything Status carries (0.47.0 adds bytes 4-23, BleWire.h packStatus):
+ * the `cal temp` trim, which no Config byte was free to report, the heap's
+ * low-water mark and (parked samples only) largest block beside the free
+ * figure, so fragmentation and the in-boot decline (app OPEN_WORK E44) are
+ * observable from the data, and the pre-sync log rows (Store, PreSync.h).
+ * Called on loopTask only: at boot, at each stream push while connected, and
+ * by the uplink.
+ */
+static StatusInputs statusInputs() {
+  sampleLargestBlockIfParked();
   StatusInputs in = {};
   in.resetReason = (uint16_t)esp_reset_reason();
   in.uptimeMs    = millis();
   in.freeHeap    = (uint32_t)esp_get_free_heap_size();
+  in.extReported      = true;
+  in.tempTrimReported = true;
+  in.tempTrimC        = Calib.tempOffsetC();
+  in.heapMinReported  = true;
+  in.minFreeHeap      = (uint32_t)esp_get_minimum_free_heap_size();   // a stored counter: no walk
+  in.largestBlockReported = g_block_have;
+  in.largestFreeBlock     = g_block_val;
+  in.preSyncReported  = true;
+  in.preSyncHolding   = Store.preSyncHolding();
+  in.preSyncRestamped = Store.preSyncRestamped();
+  in.preSyncDropped   = Store.preSyncDropped();
+  in.unsyncedBootsReported = true;
+  in.unsyncedBoots    = clk::unsyncedBoots();
+  return in;
+}
+
+/**
+ * Packed at boot and at every stream push while connected (500 ms), by
+ * loopTask alone. 0.47.0 briefly repacked it on read as well; the review
+ * (R-F2) showed the premise wrong - while connected loopTask repacks every
+ * push, and the boot time the 'up' rows imply varies <= 3.7 s over 88 ce4a
+ * connects - so there is one writer again. BP_StatusRead (18) stays reserved.
+ */
+static void publishStatus() {
+  if (!g_status) return;
+  const StatusInputs in = statusInputs();
   uint8_t b[SIZE_STATUS];
   packStatus(in, b);
   g_status->setValue(b, SIZE_STATUS);
@@ -1107,10 +1181,7 @@ bool Ble::uplinkFrames(UplinkFrames *out, float idleVolts, float idleAmps) const
     packTelemetry(in, out->tel);
   }
 
-  StatusInputs st = {};
-  st.resetReason = (uint16_t)esp_reset_reason();
-  st.uptimeMs    = millis();
-  st.freeHeap    = (uint32_t)esp_get_free_heap_size();
+  const StatusInputs st = statusInputs();
   packStatus(st, out->st);
   return true;
 }
@@ -1122,12 +1193,33 @@ uint32_t Ble::installedAt() const { return g_comm.installed_at; }
 uint8_t  Ble::chemistry() const { return g_comm.chemistry; }
 bool     Ble::commissioned() const { return g_comm.rated_cca > 0; }
 
+// Advertising (re)starts this boot - begin() and every disconnect (0.47.0, for
+// the bench check of the addServiceUUID fix: before it, each one added 19 B).
+static uint32_t g_adv_starts = 0;
+
 void Ble::startAdvertising() {
   BLEAdvertising *adv = BLEDevice::getAdvertising();
   // ⚠️ THE SERVICE UUID MUST BE IN THE ADVERTISEMENT. bleTransport.ts calls
   // startDeviceScan([GATT.SERVICE], ...) - a scan filtered on this exact UUID.
   // Without it the app never sees the board, however healthy it is.
-  adv->addServiceUUID(SVC_UUID);
+  //
+  // ⚠️ ONCE PER BOOT, NOT ONCE PER ADVERTISE (0.47.0, app OPEN_WORK E44/E45
+  // F2: the in-boot heap decline). This runs at begin() and again after EVERY
+  // disconnect (onDisconnect -> g_need_adv -> poll), and the framework's
+  // BLEAdvertising::addServiceUUID is a bare m_serviceUUIDs.push_back that
+  // nothing clears (BLEAdvertising.cpp:65-67 in core 2.0.17). So the vector
+  // held one more 19-byte BLEUUID per disconnect, its capacity doubling - a
+  // 1.2 KB step at the 65th re-advertise, 2.4 KB at the 129th, 4.9 KB at the
+  // 257th - and each start() built a 16 x N-byte array plus two Bluedroid
+  // copies of it. The radio only ever used the first UUID
+  // (btc_gap_ble.c: "only one 128-bit UUID is supported"), so the advert is
+  // byte-identical with one entry. test/wire_vectors.cpp pins the guard.
+  static bool s_uuid_added = false;
+  if (!s_uuid_added) {
+    adv->addServiceUUID(SVC_UUID);
+    s_uuid_added = true;
+  }
+  ++g_adv_starts;   // `ble` prints it: the re-advertises a pre-0.47 build would have grown the vector by
   adv->setScanResponse(true);
   adv->setMinPreferred(0x06);
   adv->setMaxPreferred(0x12);
@@ -2038,6 +2130,7 @@ static void servicePending() {
   if (g_time_request) {
     g_time_request = false;
     const uint32_t epoch = g_time_epoch;
+    Store.noteSetTimeArrival(g_time_ms);
     Store.syncClock(epoch);          // the phone's NOW, unchanged - see CMD_SET_TIME
     LOG("BLE: time synced, epoch", epoch);
   }
@@ -2172,6 +2265,9 @@ void Ble::printStatus() const {
   LOG("  service   b0a70001-9e1f-4b3a-8c2d-1f4e5a6b7c8d");
   LOG("  telemetry b0a70003-... notify, 28 bytes, every", stream_ms_, "ms");
   LOG("  notifies refused by the stack this connection:", (uint32_t)g_notify_fail_count);
-  LOG("  free heap", (uint32_t)esp_get_free_heap_size());
+  LOG("  free heap", (uint32_t)esp_get_free_heap_size(), " low-water", (uint32_t)esp_get_minimum_free_heap_size(),
+      " largest block (last parked sample)", g_block_have ? g_block_val : 0u);
+  LOG("  advertising (re)starts this boot:", g_adv_starts,
+      "- the service UUID is added once (0.47.0); before, each start added 19 B of heap");
   LOG("----------------------------------------");
 }
