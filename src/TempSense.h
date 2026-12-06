@@ -48,8 +48,15 @@ class TempSenseClass {
   // (Conf SD=1) is restarted here - the only register write setup makes, and
   // only when it is needed. Call once from setup(). Returns true when a
   // temperature read succeeds at i2c_addr (0x48..0x4F, datasheet Table 4).
+  //
+  // afterSleepTest (0.47.0): this boot is the wake from SleepMode's deep sleep,
+  // which shut the part down itself (SD = 1) before cutting the rail. If the
+  // I2C pull-ups held it up through the sleep it is still shut down, and that
+  // SD = 1 is ours, not the 2026-10-18 freeze: it is restarted as usual but
+  // does NOT trip the stuck latch - unless the restart write fails, which
+  // trips it exactly as at any boot.
   bool configure(uint8_t sda_pin, uint8_t scl_pin, uint8_t i2c_addr,
-                 uint32_t i2c_hz = 400000UL);
+                 uint32_t i2c_hz = 400000UL, bool afterSleepTest = false);
 
   bool isPresent();          // ping the bus right now (address ACK only)
   bool isOnline() const;     // did the most recent poll()'s temperature read succeed
@@ -128,10 +135,6 @@ class TempSenseClass {
   bool setConversionTime(uint16_t ms);   // 28, 55, 110 or 220 (default 55)
   bool shutdown();                       // SD = 1: stop converting, bus stays up
   bool startContinuous();                // SD = 0 (POR default)
-  // After SleepMode's light sleep (0.47.0), in place of configure(): the bus
-  // back, SD = 0, and the expected Conf re-synced to the part, so the next
-  // Conf check does not latch it STUCK. true when a temperature read succeeds.
-  bool resume(uint8_t sda_pin, uint8_t scl_pin, uint32_t i2c_hz);
   float readOneShot();                   // one conversion while shut down; NAN on any failure
 
   // ---- raw register escape hatch -------------------------------------

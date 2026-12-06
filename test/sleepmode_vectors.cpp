@@ -1,4 +1,4 @@
-// sleepmode_vectors - the light-sleep backbone's pure decisions (src/SleepPolicy.h).
+// sleepmode_vectors - the deep-sleep backbone's pure decisions (src/SleepPolicy.h).
 //
 //   g++ -std=gnu++17 -O1 -Wall -Wextra -I src -I lib test/sleepmode_vectors.cpp -o sm && ./sm
 //
@@ -86,48 +86,57 @@ int main() {
 
   // ---- the guard, not forced --------------------------------------------------
   check("Resting, nothing else: sleep allowed",
-        decide(car::State::Resting, false, false, false, false, false) == Verdict::Ok);
+        decide(car::State::Resting, false, false, false, false, false, false) == Verdict::Ok);
   check("ParkedActive (a load on, parked): sleep allowed",
-        decide(car::State::ParkedActive, false, false, false, false, false) == Verdict::Ok);
+        decide(car::State::ParkedActive, false, false, false, false, false, false) == Verdict::Ok);
   check("KeyOn refused (a crank may be imminent)",
-        decide(car::State::KeyOn, false, false, false, false, false) == Verdict::CarNotParked);
+        decide(car::State::KeyOn, false, false, false, false, false, false) == Verdict::CarNotParked);
   check("Charging refused (engine running)",
-        decide(car::State::Charging, false, false, false, false, false) == Verdict::CarNotParked);
+        decide(car::State::Charging, false, false, false, false, false, false) == Verdict::CarNotParked);
   check("RunningNotCharging refused (engine running)",
-        decide(car::State::RunningNotCharging, false, false, false, false, false) == Verdict::CarNotParked);
+        decide(car::State::RunningNotCharging, false, false, false, false, false, false) == Verdict::CarNotParked);
   check("Unknown refused (the classifier has not decided yet)",
-        decide(car::State::Unknown, false, false, false, false, false) == Verdict::CarNotParked);
+        decide(car::State::Unknown, false, false, false, false, false, false) == Verdict::CarNotParked);
   check("Cranking state refused as a crank",
-        decide(car::State::Cranking, false, false, false, false, false) == Verdict::Cranking);
+        decide(car::State::Cranking, false, false, false, false, false, false) == Verdict::Cranking);
   check("sampler reports a crank: refused even when parked",
-        decide(car::State::Resting, true, false, false, false, false) == Verdict::Cranking);
+        decide(car::State::Resting, true, false, false, false, false, false) == Verdict::Cranking);
   check("OTA in progress refused",
-        decide(car::State::Resting, false, true, false, false, false) == Verdict::Busy);
+        decide(car::State::Resting, false, true, false, false, false, false) == Verdict::Busy);
   check("BLE bulk transfer in progress refused",
-        decide(car::State::Resting, false, false, true, false, false) == Verdict::Busy);
+        decide(car::State::Resting, false, false, true, false, false, false) == Verdict::Busy);
   check("flash hold refused",
-        decide(car::State::Resting, false, false, false, true, false) == Verdict::FlashHeld);
+        decide(car::State::Resting, false, false, false, true, false, false) == Verdict::FlashHeld);
+  check("unconfirmed OTA image refused (the wake is a boot the rollback counter counts)",
+        decide(car::State::Resting, false, false, false, false, false, true) == Verdict::OtaUnconfirmed);
   check("reason order: OTA outranks a crank",
-        decide(car::State::Cranking, true, true, false, false, false) == Verdict::Busy);
+        decide(car::State::Cranking, true, true, false, false, false, false) == Verdict::Busy);
   check("reason order: a crank capture outranks the flash hold",
-        decide(car::State::Resting, true, false, false, true, false) == Verdict::Cranking);
+        decide(car::State::Resting, true, false, false, true, false, false) == Verdict::Cranking);
+  check("reason order: a transfer outranks the unconfirmed image",
+        decide(car::State::Resting, false, true, false, false, false, true) == Verdict::Busy);
+  check("reason order: the unconfirmed image outranks a crank and the car state",
+        decide(car::State::KeyOn, true, false, false, true, false, true) == Verdict::OtaUnconfirmed);
 
   // ---- the guard, forced: the car state and flash hold waived, nothing else -----
   {
-    bool allOk = true, crankRefused = true, otaRefused = true, bulkRefused = true;
+    bool allOk = true, crankRefused = true, otaRefused = true, bulkRefused = true, unconfRefused = true;
     for (car::State st : kAll) {
       // Every car state, with or without a flash hold, sleeps when forced.
-      allOk = allOk && decide(st, false, false, false, false, true) == Verdict::Ok
-                    && decide(st, false, false, false, true,  true) == Verdict::Ok;
-      // ...but never through a crank capture, an OTA or a transfer.
-      crankRefused = crankRefused && decide(st, true,  false, false, false, true) == Verdict::Cranking;
-      otaRefused   = otaRefused   && decide(st, false, true,  false, false, true) == Verdict::Busy;
-      bulkRefused  = bulkRefused  && decide(st, false, false, true,  false, true) == Verdict::Busy;
+      allOk = allOk && decide(st, false, false, false, false, true, false) == Verdict::Ok
+                    && decide(st, false, false, false, true,  true, false) == Verdict::Ok;
+      // ...but never through a crank capture, an OTA, a transfer or an unconfirmed image.
+      crankRefused  = crankRefused  && decide(st, true,  false, false, false, true, false) == Verdict::Cranking;
+      otaRefused    = otaRefused    && decide(st, false, true,  false, false, true, false) == Verdict::Busy;
+      bulkRefused   = bulkRefused   && decide(st, false, false, true,  false, true, false) == Verdict::Busy;
+      unconfRefused = unconfRefused && decide(st, false, false, false, false, true, true) == Verdict::OtaUnconfirmed
+                                    && decide(st, false, false, false, true,  true, true) == Verdict::OtaUnconfirmed;
     }
     check("force: every car state sleeps, flash hold or not (bench board)",       allOk);
     check("force: a crank capture in progress is still refused, in every state",  crankRefused);
     check("force: an OTA is still refused, in every state",                       otaRefused);
     check("force: a BLE transfer is still refused, in every state",               bulkRefused);
+    check("force: an unconfirmed OTA image is still refused, in every state",     unconfRefused);
   }
 
   // Every refusal has a sentence for the console.
@@ -136,7 +145,8 @@ int main() {
         std::strlen(verdictText(Verdict::CarNotParked)) > 0 &&
         std::strlen(verdictText(Verdict::Cranking)) > 0 &&
         std::strlen(verdictText(Verdict::Busy)) > 0 &&
-        std::strlen(verdictText(Verdict::FlashHeld)) > 0);
+        std::strlen(verdictText(Verdict::FlashHeld)) > 0 &&
+        std::strlen(verdictText(Verdict::OtaUnconfirmed)) > 0);
 
   // The flush delay is a real delay: long enough for a reply, short enough to feel prompt.
   check("flush delay is between 0.5 s and 5 s", kFlushMs >= 500 && kFlushMs <= 5000);
@@ -163,7 +173,7 @@ int main() {
     check("failedSteps of nothing is 0", failedSteps(s, 0) == 0u);
   }
 
-  // ---- the safety net after the wake, and the report that survives a restart -------
+  // ---- the probe window, the boot's split, the report and the readings in RTC SRAM ----
   {
     check("window: the live view's default 500 ms is used as is", probeWindowMs(500u) == 500u);
     check("window: 0 (streaming stopped) is the 500 ms default",  probeWindowMs(0u) == 500u);
@@ -172,17 +182,45 @@ int main() {
     check("window: 65535 ms is cut to 2000 ms - it is the on-time", probeWindowMs(65535u) == 2000u);
     check("window: the bounds themselves pass", probeWindowMs(100u) == 100u && probeWindowMs(2000u) == 2000u);
 
-    check("heal: an app connected cancels it",            healStep(true, 1000u, 500u) == Heal::Cancel);
-    check("heal: an app connected cancels it even when due", healStep(true, 999999u, 500u) == Heal::Cancel);
-    check("heal: not yet due waits",                       healStep(false, 499u, 500u) == Heal::Wait);
-    check("heal: due exactly restarts",                    healStep(false, 500u, 500u) == Heal::Restart);
-    check("heal: past due restarts",                       healStep(false, 700u, 500u) == Heal::Restart);
-    check("heal: wrap-safe - due just past the wrap, now just before it, waits",
-          healStep(false, 0xFFFFFF00u, 0x00000100u) == Heal::Wait);
-    check("heal: wrap-safe - due just before the wrap, now just past it, restarts",
-          healStep(false, 0x00000100u, 0xFFFFFF00u) == Heal::Restart);
-    check("heal: 90 s - long enough for an app that is trying, short when BLE needs the restart",
-          kHealAfterS == 90u);
+    // The boot before the app's clock: (since the wake, by the RTC) - (esp_timer).
+    check("boot split: 412 ms since the wake, app clock at 300 ms -> 112 ms before the app",
+          beforeAppUs(412000u, 300000u) == 112000u);
+    check("boot split: the clocks agreeing exactly -> 0",        beforeAppUs(300000u, 300000u) == 0u);
+    check("boot split: app clock ahead of the RTC -> 0, never a wrapped huge number",
+          beforeAppUs(299000u, 300000u) == 0u);
+    check("boot split: saturates at 32 bits", beforeAppUs(0x1FFFFFFFFull, 0u) == 0xFFFFFFFFu);
+
+    // The probe readings ring: the RTC SRAM log a future loop fills one wake at a time.
+    {
+      ProbeRing r = ProbeRing();
+      check("ring: a fresh ring is sane and empty", ringSane(r) && r.count == 0 && r.total == 0);
+      for (uint16_t i = 1; i <= 3; ++i) {
+        ProbeEntry e = ProbeEntry();
+        e.number = i;
+        e.volts  = 12.0f + i / 10.0f;
+        ringPush(r, e);
+      }
+      check("ring: 3 pushed, 3 held", r.count == 3u && ringSane(r));
+      check("ring: oldest first", ringAt(r, 0).number == 1u && ringAt(r, 2).number == 3u);
+      for (uint16_t i = 4; i <= 20; ++i) {
+        ProbeEntry e = ProbeEntry();
+        e.number = i;
+        ringPush(r, e);
+      }
+      check("ring: 20 pushed, the last 16 held", r.count == kProbeRing && ringSane(r));
+      check("ring: the oldest held is #5, the newest #20",
+            ringAt(r, 0).number == 5u && ringAt(r, static_cast<uint8_t>(kProbeRing - 1)).number == 20u);
+      bool inOrder = true;
+      for (uint8_t i = 1; i < r.count; ++i) inOrder = inOrder && ringAt(r, i).number == ringAt(r, i - 1).number + 1u;
+      check("ring: held in push order across the wrap", inOrder);
+      ProbeRing bad = r;
+      bad.head = kProbeRing;
+      check("ring: a head out of range is not sane (random RTC SRAM)", !ringSane(bad));
+      bad = r;
+      bad.count = static_cast<uint8_t>(kProbeRing + 1);
+      check("ring: a count past the ring is not sane", !ringSane(bad));
+    }
+    check("restore: the deep-sleep layout has its own magic", kSavedMagic == 0x534C5032u);
 
     check("restore: all four match",           restorable(kSavedMagic, 0xAB, 0xAB, 0x1234, 0x1234, 14));
     check("restore: wrong magic refused",      !restorable(kSavedMagic ^ 1u, 0xAB, 0xAB, 0x1234, 0x1234, 14));

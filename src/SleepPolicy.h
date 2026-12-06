@@ -1,27 +1,32 @@
-// SleepPolicy - the pure half of the light-sleep backbone (SleepMode.h).
+// SleepPolicy - the pure half of the deep-sleep backbone (SleepMode.h).
 //
-// Two decisions, and nothing else: may the board sleep right now, and what did
-// the operator type. No Arduino, no ESP-IDF, so the host suite
-// (test/sleepmode_vectors.cpp) can pin both, and the header compiles as gnu++11
-// like every pure header (scripts/run_host_tests.sh, step 4).
+// May the board sleep right now, what did the operator type, and the
+// arithmetic of the report. No Arduino, no ESP-IDF, so the host suite
+// (test/sleepmode_vectors.cpp) can pin all of it, and the header compiles as
+// gnu++11 like every pure header (scripts/run_host_tests.sh, step 4).
 //
 // ⚠️ THIS IS A BENCH TOOL, NOT THE PARKED-CAR SLEEP. It exists so the hardware
 // can be measured in its lowest-power state (docs/SLEEP_BACKBONE.md). Nothing
 // here decides WHEN a parked car should sleep - that is the two-day FSM, and
 // it is not built. A sleep blinds the board for its whole length: no crank is
 // captured and no log row written, and the SOC counter does not see the sleep's
-// current - it spans the gap with the current measured just after the wake
-// (main.cpp's estimator dt). So by default the guard refuses every state where
-// any of those could matter.
+// current. So by default the guard refuses every state where any of those
+// could matter.
+//
+// ⚠️ A DEEP SLEEP IS A REBOOT. The wake is a boot: RAM is gone, setup() runs,
+// and only RTC slow memory (RTC SRAM) carries anything across - the report and
+// the probe readings (SleepMode.cpp). What the firmware holds only in RAM is
+// lost exactly as the app's Reboot command loses it: log rows held around a
+// key-on, the coulomb count since its last NVS save, the OCV rest windows.
 //
 // `force` WAIVES THE CAR-STATE CHECK AND THE FLASH HOLD, NOTHING ELSE. A bench
 // board is not in a car: with no shunt its current channel can read hundreds of
 // amps (CLAUDE.md, 0.38.0), which the classifier calls KeyOn, and with the ADC
 // offline the classifier never leaves Unknown. Either would refuse the very
 // measurement this exists for. The flash hold is derived from the same car
-// state and only keeps log rows in RAM, which light sleep retains. An OTA, a
-// BLE transfer and a crank capture in progress are still refused: those are
-// using the link or about to write the flash, whatever the car is doing.
+// state; it keeps a few seconds of log rows in RAM, which the reboot loses (on
+// a bench, nothing). An OTA, a BLE transfer, a crank capture in progress and an
+// OTA image not yet confirmed are still refused, whatever the car is doing.
 
 #pragma once
 #include <math.h>
@@ -48,28 +53,37 @@ enum class Verdict : uint8_t {
   Cranking,       // a crank capture is in progress
   Busy,           // an OTA or a BLE bulk transfer is using the link
   FlashHeld,      // the log is being held in RAM around a key-on or crank
+  OtaUnconfirmed, // this image came by OTA and has not confirmed itself; the wake is a boot
 };
 
 inline const char* verdictText(Verdict v) {
   switch (v) {
-    case Verdict::Ok:           return "ok";
-    case Verdict::CarNotParked: return "the car is not parked (key-on, cranking, charging, running or unknown)";
-    case Verdict::Cranking:     return "a crank is being captured";
-    case Verdict::Busy:         return "an OTA or a BLE transfer is in progress";
-    case Verdict::FlashHeld:    return "the log is held around a key-on or crank";
+    case Verdict::Ok:             return "ok";
+    case Verdict::CarNotParked:   return "the car is not parked (key-on, cranking, charging, running or unknown)";
+    case Verdict::Cranking:       return "a crank is being captured";
+    case Verdict::Busy:           return "an OTA or a BLE transfer is in progress";
+    case Verdict::FlashHeld:      return "the log is held around a key-on or crank";
+    case Verdict::OtaUnconfirmed: return "this OTA image has not confirmed itself yet (90 s of healthy running); "
+                                         "a deep-sleep wake is a boot, and its third unconfirmed boot rolls back";
   }
   return "unknown";
 }
 
 /**
  * May the board sleep? Pure: the caller reads the car state, the sampler's
- * crank flag, the OTA and bulk-transfer flags and the flash hold, and passes
- * them in. Order matters only for which reason is printed. `force` waives the
- * car state and the flash hold (see the header comment), never the rest.
+ * crank flag, the OTA and bulk-transfer flags, the flash hold and whether the
+ * running image is still unconfirmed (ota::confirmPending), and passes them
+ * in. Order matters only for which reason is printed. `force` waives the car
+ * state and the flash hold (see the header comment), never the rest.
  */
 inline Verdict decide(car::State st, bool cranking, bool otaBusy, bool bulkActive, bool flashHeld,
-                      bool force) {
+                      bool force, bool otaUnconfirmed) {
   if (otaBusy || bulkActive) return Verdict::Busy;
+  // ⚠️ BEFORE `force`. Ota.cpp counts every boot of an OTA image until it has
+  // run 90 s healthy, and reverts on the third (OtaPolicy.h). Each deep-sleep
+  // wake is one of those boots: two quick tests after an OTA would roll the
+  // board back to the old image. A USB flash never arms the counter.
+  if (otaUnconfirmed)        return Verdict::OtaUnconfirmed;
   if (cranking)              return Verdict::Cranking;   // the sampler is building a record
   if (force)                 return Verdict::Ok;
   if (flashHeld)             return Verdict::FlashHeld;
@@ -145,12 +159,12 @@ inline bool parseArgs(const char* arg, Request* out) {
 
 // ---- the step record: what `sleep last` replays ------------------------------
 //
-// Every step of a sleep is timed and kept in RAM, because the phone's link is
-// down for most of them: the app's dev-mode monitor sees them only when it
-// asks afterwards. `probe` marks the steps a real wake-probe-sleep cycle would
-// also do (park the parts, rail off; rail on, ADC up, one settled voltage) -
-// their sum is the on-time per probe. The BLE drop, the sampler stop/start and
-// the temperature sensor's re-configure are this test's, not the probe's.
+// Every step of a sleep is timed and kept in RTC SRAM, because the phone's link
+// is down for most of them and the wake is a reboot: the app's dev-mode monitor
+// sees them only when it asks afterwards. `probe` marks the steps a real
+// wake-probe-sleep cycle would also do (park the parts, rail off; the boot,
+// rail on, sensors up, one settled voltage) - their sum is the on-time per
+// probe. The BLE drop and the sampler stop are this test's, not the probe's.
 //
 // ⚠️ THE FIRMWARE TIMES, IT DOES NOT MEASURE CURRENT. The currents come from
 // the operator's meter, typed into `sleep calc`.
@@ -173,50 +187,73 @@ inline uint32_t probeMicros(const Step* s, size_t n) {
   return sum > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(sum);
 }
 
-// ---- after the wake: the safety net ---------------------------------------------
+// ---- the wake is a boot ----------------------------------------------------------
 //
-// ⚠️ NO BLE LINK SURVIVES LIGHT SLEEP. The radio is powered down in it, which is
-// why the link is dropped first. Espressif's sleep-mode guide says to disable
-// Bluetooth (esp_bluedroid_disable, esp_bt_controller_disable) before light
-// sleep; this test does not, because the Arduino BLE library does not rebuild
-// its GATT server cleanly after a disable. So the controller stays initialised
-// through the sleep - an UNSUPPORTED combination - and whether it restarts
-// advertising after the wake without a reboot is untested on this board. Its
-// low-power clock is the main crystal (CONFIG_BTDM_CTRL_LPCLK_SEL_MAIN_XTAL in
-// this core's sdkconfig), which stops in light sleep; sources in
-// docs/SLEEP_BACKBONE.md. If advertising does not restart, the phone can never ask for
-// `sleep last`. So once a test completes, a board that no app connects to
-// within kHealAfterS restarts itself: BLE comes up as at any boot, and the
-// report, kept in RTC memory (SleepMode.cpp), survives the restart. Forum
-// reports with this exact setup (Arduino BLE, manual light sleep) say BLE often
-// does not reconnect after the wake, so the restart is the EXPECTED path, and
-// 90 s keeps the wait short: an app that is trying reconnects within seconds.
-constexpr uint32_t kHealAfterS = 90;
-
-enum class Heal : uint8_t { Wait, Cancel, Restart };
-
-/** One poll of the armed safety net. Wrap-safe on millis(). */
-inline Heal healStep(bool appConnected, uint32_t nowMs, uint32_t dueMs) {
-  if (appConnected) return Heal::Cancel;
-  if (static_cast<int32_t>(nowMs - dueMs) >= 0) return Heal::Restart;
-  return Heal::Wait;
+// No BLE link survives any sleep (Espressif's sleep-mode guide), and a deep
+// sleep powers the radio, the CPUs and the RAM down: the wake runs the ROM,
+// the bootloader and setup() like a power-on, so BLE advertises again exactly
+// as after any reboot and the app reconnects to it as it does after one.
+//
+// The boot is part of the on-time, and the firmware measures all of it. The
+// RTC slow clock keeps counting through deep sleep and is not reset by the
+// wake: the tick the timer fired at is known from the tick the sleep started at
+// and the programmed length (SleepMode.cpp), so the ticks since the wake - in
+// any of setup() - cover the ROM and the bootloader as well, which no clock
+// inside the app can see. esp_timer starts at 0 as the app starts, so the
+// split is:
+//   ROM + bootloader + image load = (since the wake) - (esp_timer now)
+inline uint32_t beforeAppUs(uint64_t sinceWakeUs, uint64_t appUs) {
+  if (sinceWakeUs <= appUs) return 0;   // the two clocks disagree; never a negative phase
+  const uint64_t d = sinceWakeUs - appUs;
+  return d > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(d);
 }
 
-// What happened after the wake, kept in the report.
-enum class After : uint8_t {
-  Pending     = 0,   // no app has connected yet
-  AppBack     = 1,   // an app connected with no reboot: BLE restarted after the wake on its own
-  HealRestart = 2,   // none did within kHealAfterS; the board restarted itself
-};
-
-// The report in RTC memory: random after a power-on, so it is shown after a
-// restart only if the magic, this image's id (the step names are pointers into
+// The report in RTC SRAM: random after a power-on, so it is believed after a
+// reboot only if the magic, this image's id (the step names are pointers into
 // its flash) and the CRC all match, and the step count is possible.
-constexpr uint32_t kSavedMagic = 0x534C5031u;   // "SLP1"
+constexpr uint32_t kSavedMagic = 0x534C5032u;   // "SLP2": the deep-sleep layout (SLP1 was light sleep's)
 
 inline bool restorable(uint32_t magic, uint32_t image, uint32_t wantImage, uint32_t crc, uint32_t wantCrc,
                        uint8_t nSteps) {
   return magic == kSavedMagic && image == wantImage && crc == wantCrc && nSteps > 0 && nSteps <= kMaxSteps;
+}
+
+// ---- the probe readings, in RTC SRAM ---------------------------------------------
+//
+// Each wake's probe reading goes into RTC SRAM, the one memory a deep sleep
+// keeps: no flash write per wake (the flash has a write budget and a write
+// costs on-time), and a reading is still there after the next sleep. It is lost
+// at power-off. A ring of the last kProbeRing, oldest overwritten; `total`
+// numbers the tests since power-on, so a test that never woke still used its
+// number. Plain old data, copied to RTC memory as bytes with a CRC.
+constexpr uint8_t kProbeRing = 16;
+
+struct ProbeEntry {
+  uint16_t number;   // the sleep test it came from
+  uint16_t frames;   // conversions in the mean
+  uint32_t rtcS;     // when, by the RTC: seconds since power-on (internal RC, +/-5 %)
+  float    volts;
+  float    amps;
+};
+
+struct ProbeRing {
+  uint16_t   total;   // tests numbered since power-on
+  uint8_t    head;    // the next slot written
+  uint8_t    count;   // entries held, at most kProbeRing
+  ProbeEntry e[kProbeRing];
+};
+
+inline bool ringSane(const ProbeRing& r) { return r.head < kProbeRing && r.count <= kProbeRing; }
+
+inline void ringPush(ProbeRing& r, const ProbeEntry& x) {
+  r.e[r.head] = x;
+  r.head = static_cast<uint8_t>((r.head + 1u) % kProbeRing);
+  if (r.count < kProbeRing) ++r.count;
+}
+
+/** Entry i of those held, 0 the oldest. i must be < count. */
+inline const ProbeEntry& ringAt(const ProbeRing& r, uint8_t i) {
+  return r.e[(r.head + kProbeRing - r.count + i) % kProbeRing];
 }
 
 // The probe averages over the app's live-view window, as Telemetry does

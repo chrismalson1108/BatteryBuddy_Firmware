@@ -118,7 +118,7 @@ bool TempSenseClass::configOk(uint8_t conf) const {
 // ---------------------------------------------------------------------------
 
 bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
-                               uint8_t i2c_addr, uint32_t i2c_hz) {
+                               uint8_t i2c_addr, uint32_t i2c_hz, bool afterSleepTest) {
   // Built once on the first call; the address is fixed for the sensor's life.
   static P3T1755 device(Wire, i2c_addr);
   dev_  = &device;
@@ -137,10 +137,18 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
   bool bootRestarted = false;
   if (bootSawShutdown) {
     bootRestarted = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
-    LOG.field("temperature", "P3T1755 was SHUT DOWN at boot - Conf", hexByte(conf),
+    // After a sleep test, one retry: the first transfers on a bus whose rail
+    // has just come back are the likeliest to glitch, and a failed write here
+    // trips the latch below.
+    if (!bootRestarted && afterSleepTest) bootRestarted = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
+    LOG.field("temperature", afterSleepTest ? "P3T1755 still shut down by the sleep test - Conf"
+                                            : "P3T1755 was SHUT DOWN at boot - Conf", hexByte(conf),
               bootRestarted ? "- conversions restarted" : "- restart write FAILED");
     if (bootRestarted) delay(convDelayMs());   // so the read below is a new conversion, not the frozen one
   }
+  // SleepMode wrote that SD = 1 itself, and the part has just been restarted:
+  // not the 2026-10-18 freeze, so no latch (TempSense.h, afterSleepTest).
+  const bool ownShutdown = bootSawShutdown && afterSleepTest && bootRestarted;
 
   // Pick up where the last boot left off: a freeze that outlives an ESP32
   // reset is still a freeze. Before printStatus(), so the boot report says so.
@@ -167,7 +175,7 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
   // on a part the firmware had positively seen not converting. If the restart
   // failed, the Temp value just read is the frozen one and the latch is held
   // on it (tempstuck::tripConfAtBoot, host-tested).
-  if (bootSawShutdown) {
+  if (bootSawShutdown && !ownShutdown) {
     if (tempstuck::tripConfAtBoot(det_, millis(), bootRestarted, online_, tempstuck::countFromReg(reg)))
       ++confTrips_;
     stuck_ = det_.stuck;
@@ -314,40 +322,6 @@ bool TempSenseClass::shutdown() {
 bool TempSenseClass::startContinuous() {
   uint8_t conf = 0;
   return readConf(&conf) && writeConf(static_cast<uint8_t>(conf & ~CONF_SD));
-}
-
-// ⚠️ THE WAKE FROM SleepMode's LIGHT SLEEP IS NOT A BOOT - DO NOT CALL configure().
-// shutdown() wrote SD = 1, and an ACKed write is what the Conf read-back expects
-// (expectedConf_). The analog rail was then cut, so the part comes back at its
-// power-on Conf, SD = 0 - or, if the I2C pull-ups held it up, still SD = 1.
-// configure() leaves expectedConf_ at the SD = 1 value and runs a Conf check
-// on the next poll(), so the first case latched the sensor STUCK (reason conf,
-// fault LED) after every sleep; the second tripped tripConfAtBoot. It also
-// restored the stuck detector from RTC memory as if the ESP32 had reset. Here:
-// the bus back, SD cleared by a write - which re-syncs expectedConf_ to what
-// the part now holds - and one conversion waited for if it had been shut down.
-// The detector is left as it was. The next poll() runs the Conf check and sets
-// the fault from online_ and stuck_, as after any re-init.
-// The read and write are tried twice: these are the first transfers on a bus
-// that was just unpowered, and a failed write leaves expectedConf_ at SD = 1,
-// so one glitch here would latch STUCK on the next Conf check.
-bool TempSenseClass::resume(uint8_t sda_pin, uint8_t scl_pin, uint32_t i2c_hz) {
-  if (dev_ == nullptr) return false;   // configure() never ran
-  Wire.begin(sda_pin, scl_pin, i2c_hz);
-  bool ok = false;
-  for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
-    uint8_t conf = 0;
-    ok = readConf(&conf);
-    if (ok) {
-      const bool wasShut = (conf & CONF_SD) != 0;
-      ok = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
-      if (ok && wasShut) delay(convDelayMs());   // the next read is a new conversion
-    }
-  }
-  uint16_t reg = 0;
-  online_ = ok && readTempReg(&reg);
-  lastConfCheckMs_ = millis() - tempstuck::kConfCheckMs;   // confirm it on the next poll()
-  return online_;
 }
 
 float TempSenseClass::readOneShot() {

@@ -231,6 +231,13 @@ bool busy() {
   }
   return true;
 }
+
+bool confirmPending() {
+  if (armed) return true;                        // the next boot is the new image's
+  if (!nvs_open) return false;                   // no counter: nothing a boot can count against
+  return nvs.getUInt(kBootsKey, 0) != 0;
+}
+
 const Status &status() { return st; }
 
 bool begin(uint32_t totalBytes, uint32_t crc32) {

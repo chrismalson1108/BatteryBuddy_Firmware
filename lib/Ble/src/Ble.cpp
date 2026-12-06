@@ -2173,8 +2173,8 @@ void Ble::dropLinkForSleep() {
     for (auto &peer : g_server->getPeerDevices(false)) g_server->disconnect(peer.first);
   }
   BLEDevice::getAdvertising()->stop();
-  g_need_adv = true;   // poll() restarts advertising once the sleep is over
-  LOG("BLE: link dropped and advertising stopped for light sleep");
+  g_need_adv = true;   // poll() would restart it if the sleep never began
+  LOG("BLE: link dropped and advertising stopped for the sleep test");
 }
 
 void Ble::printStatus() const {

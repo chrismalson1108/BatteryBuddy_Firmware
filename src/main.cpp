@@ -56,7 +56,7 @@
 #include "CrashReport.h"    // why the board last reset, over BLE -> crash::bootReport(), the loop() crumbs
 #include "BootLog.h"        // the boot report's title card and closing summary
 #include "WifiLink.h"       // the uplink (0.35.0)
-#include "SleepMode.h"      // `sleep [s]`: light sleep with the analog rail off (0.47.0)
+#include "SleepMode.h"      // `sleep [s]`: deep sleep with the analog rail off (0.47.0)
 
 // ⚠️ Estimate.h COPIES the crank flag bits that disqualify a crank from SOH,
 // because it must stay free of Sampler.h to run on a host. This is the one
@@ -670,10 +670,15 @@ void setup() {
   // MAX40056 is off at reset; TempSense/AdcSense would otherwise probe a dead
   // rail and look offline. The delay is a conservative settling margin, not a
   // datasheet-cited turn-on time (TI's TPS784-Q1 sheet does not state one).
+  // ⚠️ 0.47.0: SleepMode.wake() FIRST. A sleep test's deep sleep holds EN low,
+  // and the hold outlives the wake: until wake() releases it, the HIGH below
+  // does nothing and the rail stays off. It also says whether this boot is
+  // that wake, for TempSense (SleepMode.h).
+  const bool sleepWake = SleepMode.wake(PIN_ANALOG_LDO_EN);
   pinMode(PIN_ANALOG_LDO_EN, OUTPUT);
   digitalWrite(PIN_ANALOG_LDO_EN, HIGH);
   delay(10);
-  TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
+  TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ, sleepWake);
 
   AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
                      PIN_ADC_CS, PIN_ADC_READY, PIN_ADC_CLKIN);
@@ -690,6 +695,14 @@ void setup() {
                 " before trusting an amp reading");
 
   }
+  // 0.47.0: the pins a sleep test releases (SleepMode.h). On its wake, times
+  // the boot and takes the probe straight from the ADC - so BEFORE
+  // Sampler.begin(), while nothing else owns the bus. Order is the struct's:
+  // LDO, LED r/g/b, temp sda/scl/addr/hz, ADC mosi/miso/sclk/cs/drdy/clkin.
+  SleepMode.begin(SleepPins{PIN_ANALOG_LDO_EN, PIN_LED_R, PIN_LED_G, PIN_LED_B,
+                            PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ,
+                            PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK, PIN_ADC_CS,
+                            PIN_ADC_READY, PIN_ADC_CLKIN});
   // Take over the ADC and start consuming EVERY conversion. Until this
   // existed, poll() read one frame a second and binned the other 3905 - and
   // a crank dip bottoms out in 15-20 ms, so the event this product is for
@@ -703,12 +716,6 @@ void setup() {
   Sampler.begin();
 
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
-  // 0.47.0: the pins a light sleep releases and restores (SleepMode.h). Order
-  // is the struct's: LDO, LED r/g/b, temp sda/scl/addr/hz, ADC mosi/miso/sclk/cs/drdy/clkin.
-  SleepMode.begin(SleepPins{PIN_ANALOG_LDO_EN, PIN_LED_R, PIN_LED_G, PIN_LED_B,
-                            PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ,
-                            PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK, PIN_ADC_CS,
-                            PIN_ADC_READY, PIN_ADC_CLKIN});
 
   LOG.section("Battery health");
   /* ---- SOH from the crank already on flash, ONCE ------------------------- *
@@ -1434,8 +1441,9 @@ void loop() {
   pollEstimators();      // car state, coulomb counting, sample-rate policy
   crash::loopPhase(crash::LP_Console);
   Console.poll();        // serial command line; non-blocking
-  // 0.47.0: a queued `sleep` runs here, after the reply has had its flush delay.
-  // Does nothing unless one is due (SleepMode.h).
+  // 0.47.0: a queued `sleep` runs here, after the reply has had its flush delay,
+  // and a wake's report prints here on the first pass. Does nothing otherwise
+  // (SleepMode.h).
   SleepMode.poll();
   crash::loopPhase(crash::LP_TempSense);
 

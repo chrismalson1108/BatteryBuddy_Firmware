@@ -275,12 +275,22 @@ int main() {
   boolv("LP_Estimators before pollEstimators()",                 before(loopB, "crash::loopPhase(crash::LP_Estimators);", "pollEstimators();"));
   boolv("LP_Console before Console.poll()",                      before(loopB, "crash::loopPhase(crash::LP_Console);", "Console.poll();"));
   boolv("LP_TempSense before TempSense.poll()",                  before(loopB, "crash::loopPhase(crash::LP_TempSense);", "TempSense.poll();"));
-  // 0.47.0: a queued `sleep` runs after the console has queued it, and before the
-  // sensors are read - so the first thing after the wake is a fresh sensor read.
+  // 0.47.0: a queued `sleep` runs after the console has queued it, in the same
+  // pass, before the sensors are read.
   boolv("SleepMode.poll() after Console.poll(), before TempSense.poll()",
         before(loopB, "Console.poll();", "SleepMode.poll();") && before(loopB, "SleepMode.poll();", "TempSense.poll();"));
-  boolv("SleepMode.begin() in setup(), after Console.begin()",
-        before(setupB, "Console.begin(", "SleepMode.begin(") );
+  // 0.47.0, deep sleep. ⚠️ The sleep holds EN (GPIO27) low and the hold outlives
+  // the wake: SleepMode.wake() releases it, so it must come before setup()
+  // drives EN high, or the rail never comes on after a sleep test.
+  boolv("SleepMode.wake() in setup(), BEFORE the analog rail is switched on",
+        before(setupB, "SleepMode.wake(PIN_ANALOG_LDO_EN);", "digitalWrite(PIN_ANALOG_LDO_EN, HIGH);"));
+  boolv("...and TempSense.configure() is told whether this boot is the sleep's wake",
+        has(setupB, "TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ, sleepWake);")
+        && before(setupB, "SleepMode.wake(", "TempSense.configure("));
+  // begin() reads the ADC directly for the wake's probe: after the ADC is
+  // configured, and before Sampler.begin() hands the bus to the sampler task.
+  boolv("SleepMode.begin() after AdcSense.configure(), before Sampler.begin()",
+        before(setupB, "AdcSense.configure(", "SleepMode.begin(") && before(setupB, "SleepMode.begin(", "Sampler.begin();"));
   boolv("LP_Monitor before the monitorEnabled block",            before(loopB, "crash::loopPhase(crash::LP_Monitor);", "if (Console.monitorEnabled())"));
   boolv("LP_FlashHold before applyFlashHold()",                  before(loopB, "crash::loopPhase(crash::LP_FlashHold);", "applyFlashHold();"));
   boolv("LP_StorePoll before Store.poll()",                      before(loopB, "crash::loopPhase(crash::LP_StorePoll);", "Store.poll();"));
@@ -720,15 +730,28 @@ int main() {
     // the latch (after restore(), before the boot report and the re-init), and
     // the first poll() runs the periodic check instead of waiting 10 min.
     const std::string cfg = functionBody(ts, "bool TempSenseClass::configure(");
+    // 0.47.0: ONE exemption - the SD = 1 SleepMode wrote itself before a deep
+    // sleep, on that sleep's wake, AND restarted by an ACKed write. A failed
+    // restart still trips, and the flag defaults to false for every other caller.
     boolv("configure: SD = 1 at boot trips via tempstuck::tripConfAtBoot, after restore(), before printStatus/reinit",
           has(cfg, "const bool bootSawShutdown = readConf(&conf) && (conf & CONF_SD);")
-          && has(cfg, "if (bootSawShutdown) {\n    if (tempstuck::tripConfAtBoot(")
+          && has(cfg, "if (bootSawShutdown && !ownShutdown) {\n    if (tempstuck::tripConfAtBoot(")
           && before(cfg, "tempstuck::restore(det_, g_saved, millis())",
                     "tempstuck::tripConfAtBoot(det_, millis(), bootRestarted, online_, tempstuck::countFromReg(reg))")
           && before(cfg, "online_ = readTempReg(&reg);", "tempstuck::tripConfAtBoot(")
           && before(cfg, "tempstuck::tripConfAtBoot(", "stuck_ = det_.stuck;\n    LOG.field(\"\", \"stuck detector\", \"STUCK - reason conf")
           && before(cfg, "tempstuck::tripConfAtBoot(", "printStatus();")
           && before(cfg, "tempstuck::tripConfAtBoot(", "if (stuck_) reinit();"));
+    {
+      const std::string tsh = readAll("src/TempSense.h");
+      const size_t nOwn = [&cfg] { size_t n = 0, p = 0; while ((p = cfg.find("ownShutdown", p)) != std::string::npos) { ++n; ++p; } return n; }();
+      boolv("configure: the sleep exemption needs the sleep's wake AND an ACKed restart, nothing else",
+            has(cfg, "const bool ownShutdown = bootSawShutdown && afterSleepTest && bootRestarted;")
+            && nOwn == 2   // declared once, read once: in the trip's condition
+            && before(cfg, "const bool ownShutdown", "if (bootSawShutdown && !ownShutdown) {"));
+      boolv("configure: afterSleepTest defaults to false (only SleepMode's wake passes true)",
+            has(tsh, "uint32_t i2c_hz = 400000UL, bool afterSleepTest = false);"));
+    }
     boolv("configure: the first poll() runs the Conf check (lastConfCheckMs_ one period back), never 'now'",
           has(cfg, "lastConfCheckMs_ = millis() - tempstuck::kConfCheckMs;")
           && !has(cfg, "lastConfCheckMs_ = millis();"));

@@ -173,16 +173,18 @@ void ConsoleClass::dispatch(char *line) {
   // 0.35.0: the wifi16 uplink (WifiLink.cpp).
   if (is(line, "wifi")) { wifi::console(arg); return; }
 
-  // 0.47.0: light sleep with the analog rail off, for measuring quiescent
+  // 0.47.0: deep sleep with the analog rail off, for measuring quiescent
   // current (SleepMode.h). Queued, not slept here: the reply must leave over
   // BLE first. Also reachable from the app's developer mode via the remote
   // console - it is deliberately NOT in rcon::kConsoleOnly: the measurement is
   // taken with USB unplugged, so the phone is the only way to start it. `force`
   // waives only the car-state check and the flash hold (SleepPolicy.h); it
-  // changes nothing stored, and the board wakes by itself within the hour.
+  // changes nothing stored, and the board wakes by itself within the hour -
+  // as a reboot, which loses what only RAM held, as the app's Reboot does.
   if (is(line, "sleep")) {
     // `sleep last`: every step of the last sleep, its result and its timing,
-    // kept in RAM - the phone's link is down while they happen.
+    // kept in RTC SRAM - the phone's link is down while they happen, and the
+    // wake is a boot.
     if (sleepmode::subcommand(arg, "last")) { SleepMode.printLast(); return; }
     // `sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]`: the operator's
     // two meter readings and the on-time per wake (measured probe + planned
@@ -677,7 +679,7 @@ void ConsoleClass::help() const {
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
   LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal temp <degC>', 'cal reset',");
   LOG("               'cal self <mA> [--bypass]' (P7; --bypass only after the path test)");
-  LOG("sleep [s] [force] | last | calc   light sleep, rail off (SLEEP_BACKBONE.md)");
+  LOG("sleep [s] [force] | last | calc   deep sleep, rail off (SLEEP_BACKBONE.md)");
   LOG("standby | wake ADC low-power state - refused while the sampler runs");
   LOG("sampler stop   hand the ADC to the console (stops ALL measurement)");
   LOG("sampler start  give it back - only after a `sampler stop` typed here");

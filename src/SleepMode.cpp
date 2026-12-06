@@ -1,4 +1,4 @@
-// SleepMode.cpp - the light-sleep sequence, every step printed and timed. The
+// SleepMode.cpp - the deep-sleep sequence, every step printed and timed. The
 // decisions and arithmetic are in SleepPolicy.h; the header says what the
 // sequence does, and in what order.
 
@@ -6,17 +6,19 @@
 
 #include <SPI.h>
 #include <Wire.h>
+#include <driver/gpio.h>
 #include <esp_ota_ops.h>
+#include <esp_private/esp_clk.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <soc/rtc.h>
 #include <string.h>
 #include <type_traits>
 #include <Ble.h>
 #include <Log.h>
 
 #include "AdcSense.h"
-#include "CrashReport.h"
 #include "Crc32.h"
 #include "Live.h"
 #include "Ota.h"
@@ -32,22 +34,34 @@ inline int64_t nowUs() { return esp_timer_get_time(); }
 // AdcSense::wake() does: the digital filter refills before a reading is valid.
 constexpr uint8_t kSettleFrames = 4;
 
-// ⚠️ THE REPORT IS KEPT IN RTC MEMORY AS BYTES, NEVER AS A SleepReport GLOBAL.
-// SleepReport has member initialisers, so a global of it is constructed at every
-// boot - which would wipe the report before restore() could read it. A POD
-// header and a word array are not constructed. RTC slow memory survives a
-// software restart, a panic and a watchdog reset, not a power-on; it is random
-// after one, hence the magic, the image id and the CRC (sleepmode::restorable).
+// ⚠️ RTC SRAM HOLDS BYTES, NEVER A SleepReport GLOBAL. SleepReport has member
+// initialisers, so a global of it is constructed at every boot - and the wake
+// IS a boot - which would wipe the report before restore() could read it. A
+// POD header and a word array are not constructed. RTC slow memory stays
+// powered through deep sleep (esp_sleep keeps it on while anything is linked
+// into it) and survives a software restart, a panic and a watchdog reset; it
+// is random after a power-on, hence the magic, the image id and the CRC
+// (sleepmode::restorable).
 struct SavedHead {
   uint32_t magic;
   uint32_t image;      // this image's id: the step names point into its flash
-  uint32_t crc;        // over the body, then `count`
-  uint16_t count;      // sleeps this boot when saved
-  uint16_t reserved;
+  uint32_t crc;        // over the body
 };
-static_assert(std::is_trivially_copyable<SleepReport>::value, "the report is copied to RTC memory as bytes");
+static_assert(std::is_trivially_copyable<SleepReport>::value, "the report is copied to RTC SRAM as bytes");
 RTC_NOINIT_ATTR SavedHead g_savedHead;
 RTC_NOINIT_ATTR uint32_t  g_savedBody[(sizeof(SleepReport) + 3) / 4];
+
+// The probe readings, the same way. No pointers in them, so no image id: a
+// reflash that keeps power keeps them.
+struct RingHead {
+  uint32_t magic;
+  uint32_t crc;
+};
+constexpr uint32_t kRingMagic = 0x50524231u;   // "PRB1"
+static_assert(std::is_trivially_copyable<sleepmode::ProbeRing>::value, "the readings are copied to RTC SRAM as bytes");
+RTC_NOINIT_ATTR RingHead g_ringHead;
+RTC_NOINIT_ATTR uint32_t g_ringBody[(sizeof(sleepmode::ProbeRing) + 3) / 4];
+
 uint32_t g_image = 0;
 
 /** First 4 bytes of this image's app_elf_sha256, as Ota.cpp tells builds apart. */
@@ -58,57 +72,208 @@ uint32_t imageId() {
          (static_cast<uint32_t>(d->app_elf_sha256[2]) << 8) | static_cast<uint32_t>(d->app_elf_sha256[3]);
 }
 
-uint32_t savedCrc(uint16_t count) {
-  const uint32_t c = ota::crc32Update(0, reinterpret_cast<const uint8_t*>(g_savedBody), sizeof(SleepReport));
-  const uint8_t n[2] = {static_cast<uint8_t>(count & 0xFF), static_cast<uint8_t>(count >> 8)};
-  return ota::crc32Update(c, n, sizeof n);
+uint32_t crcOf(const uint32_t* body, size_t bytes) {
+  return ota::crc32Update(0, reinterpret_cast<const uint8_t*>(body), bytes);
 }
 
 const char* resetText(int r) {
   switch (r) {
-    case ESP_RST_SW:       return "a software restart";
-    case ESP_RST_PANIC:    return "a panic (crash)";
-    case ESP_RST_INT_WDT:  return "the interrupt watchdog";
-    case ESP_RST_TASK_WDT: return "the task watchdog";
-    case ESP_RST_WDT:      return "a watchdog";
-    case ESP_RST_BROWNOUT: return "a brownout";
-    default:               return "a reset";
+    case ESP_RST_DEEPSLEEP: return "the deep-sleep wake";
+    case ESP_RST_POWERON:   return "a power-on";
+    case ESP_RST_EXT:       return "the reset pin";
+    case ESP_RST_SW:        return "a software restart";
+    case ESP_RST_PANIC:     return "a panic (crash)";
+    case ESP_RST_INT_WDT:   return "the interrupt watchdog";
+    case ESP_RST_TASK_WDT:  return "the task watchdog";
+    case ESP_RST_WDT:       return "a watchdog";
+    case ESP_RST_BROWNOUT:  return "a brownout";
+    default:                return "a reset";
   }
 }
+
+const char* causeText(int c) {
+  return c == static_cast<int>(ESP_SLEEP_WAKEUP_TIMER) ? "the timer" : "NOT the timer";
+}
+
+uint32_t clampU32(uint64_t v) { return v > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(v); }
 }  // namespace
 
-void SleepModeClass::begin(const SleepPins& pins) {
-  pins_   = pins;
-  g_image = imageId();
-  begun_  = true;
+// ---------------------------------------------------------------------------
+//  boot: wake() before the rail, begin() after the sensors
+// ---------------------------------------------------------------------------
+
+bool SleepModeClass::wake(uint8_t ldoPin) {
+  // Stamped first: the boot's split is measured to this point.
+  wakeTick_    = rtc_time_get();
+  wakeUs_      = nowUs();
+  wakeChecked_ = true;
+  // ⚠️ THE HOLD OUTLIVES THE WAKE. gpio_hold_en() on an RTC pad (GPIO27 is
+  // one) keeps it through deep sleep AND after the wake, until gpio_hold_dis()
+  // (driver/gpio.h). While it is held, setup()'s digitalWrite(HIGH) does
+  // nothing and the analog rail stays off - a board reading 0 V and 0 A for
+  // ever. Released on EVERY boot: harmless when nothing is held. Driven low
+  // first, because a released pad otherwise takes its default mode.
+  pinMode(ldoPin, OUTPUT);
+  digitalWrite(ldoPin, LOW);
+  gpio_hold_dis(static_cast<gpio_num_t>(ldoPin));
+
+  g_image      = imageId();
+  restoredWhy_ = static_cast<int>(esp_reset_reason());
   restore();
+  ringLoad();
+  // A report that went to sleep and recorded no wake, on a boot the deep sleep
+  // caused: this is its wake. Anything else that reset the board during the
+  // sleep (a brownout, the reset pin) is not - `sleep last` says so.
+  waking_ = restored_ && !last_.valid && last_.sleepIdx != 0xFF && last_.sleepIdx == last_.nSteps &&
+            restoredWhy_ == static_cast<int>(ESP_RST_DEEPSLEEP);
+  return waking_;
 }
+
+void SleepModeClass::begin(const SleepPins& pins) {
+  pins_ = pins;
+  if (!wakeChecked_) {
+    // Never drive EN from here: the rail is already on and the sensors use it.
+    LOG.field("sleep test", "UNAVAILABLE - SleepMode.wake() did not run before the analog rail (main.cpp)");
+    return;
+  }
+  begun_ = true;
+  char v[120];
+  if (waking_) {
+    recordWake();
+    snprintf(v, sizeof v, "woke from sleep #%u (%lu s of deep sleep) - its report prints after the boot summary",
+             static_cast<unsigned>(last_.number), static_cast<unsigned long>(last_.askedS));
+    LOG.field("sleep test", v);
+  } else if (restored_) {
+    snprintf(v, sizeof v, "sleep #%u's report kept in RTC SRAM through %s - `sleep last`",
+             static_cast<unsigned>(last_.number), resetText(restoredWhy_));
+    LOG.field("sleep test", v);
+  }
+}
+
+void SleepModeClass::recordWake() {
+  const int64_t  usSensors = nowUs();
+  const uint32_t cal       = esp_clk_slowclk_cal_get();
+  last_.cause    = static_cast<int>(esp_sleep_get_wakeup_cause());
+  last_.resetWhy = restoredWhy_;
+
+  // The tick the timer fired at, as esp_deep_sleep_start() set it: from the
+  // tick the sleep started at, plus the length in the same period it used
+  // (esp_clk_slowclk_cal_get(), saved with it). It read its own start tick
+  // microseconds after ours and takes ~0.35 ms of entry overhead off the
+  // length, so this is right to within a millisecond. The ticks since then are
+  // converted with THIS boot's calibration: over a boot that is ~1 % at worst.
+  const uint64_t wakeAt =
+      last_.sleepTick + rtc_time_us_to_slowclk(static_cast<uint64_t>(last_.askedS) * 1000000ULL, last_.calPeriod);
+  const bool clockOk = last_.calPeriod != 0 && wakeTick_ >= wakeAt;
+  const uint64_t sinceWake = clockOk ? rtc_time_slowclk_to_us(wakeTick_ - wakeAt, cal) : 0;
+  const uint64_t sleptUs   = rtc_time_slowclk_to_us(wakeAt - last_.sleepTick, cal);
+  last_.sleptMs = clampU32(sleptUs / 1000u);
+
+  record("deep sleep, timer wake (by the RTC)", clampU32(sleptUs),
+         last_.cause == static_cast<int>(ESP_SLEEP_WAKEUP_TIMER), false);
+  // The boot, split where the app's own clock (esp_timer) starts.
+  record("boot: ROM + bootloader + image load", sleepmode::beforeAppUs(sinceWake, static_cast<uint64_t>(wakeUs_)),
+         clockOk && sinceWake > static_cast<uint64_t>(wakeUs_), true);
+  record("boot: app start -> sensors (setup so far)", clampU32(static_cast<uint64_t>(wakeUs_)), true, true);
+  record("rail on + P3T1755 + ADC configure (setup)", clampU32(static_cast<uint64_t>(usSensors - wakeUs_)),
+         AdcSense.isOnline(), true);
+
+  // The probe, averaged EXACTLY as the app's live view is: Telemetry sends the
+  // mean of every good conversion since its last push (Sampler::intervalMean),
+  // every BLE.streamRateMs() - 500 ms, about 1950 conversions, by default. The
+  // sampler's rule per conversion is copied too: AdcSense.volts()/amps() of a
+  // good frame, skipped if either is not finite. The only difference is the
+  // four frames dropped first, because the part has just been RESET and its
+  // filter is refilling. Read straight from the ADC: Sampler.begin() has not
+  // run yet, so nothing else is on the bus (main.cpp calls begin() before it).
+  int64_t t = nowUs();
+  float volts = NAN, amps = NAN;
+  uint32_t frames = 0;
+  const uint32_t windowMs = sleepmode::probeWindowMs(BLE.streamRateMs());
+  if (AdcSense.isOnline()) {
+    for (uint8_t i = 0; i < kSettleFrames; ++i) AdcSense.sample();
+    double sv = 0.0, si = 0.0;
+    const int64_t until = nowUs() + static_cast<int64_t>(windowMs) * 1000;
+    while (nowUs() < until) {
+      if (!AdcSense.sample()) continue;   // waits for DRDY, bounded by its own timeout
+      const float v = AdcSense.volts(), a = AdcSense.amps();
+      if (!isfinite(v) || !isfinite(a)) continue;
+      sv += v;
+      si += a;
+      ++frames;
+    }
+    if (frames) {
+      volts = static_cast<float>(sv / frames);
+      amps  = static_cast<float>(si / frames);
+    }
+  }
+  last_.volts    = volts;
+  last_.amps     = amps;
+  last_.frames   = frames;
+  last_.windowMs = windowMs;
+  step("probe: live-view mean (4 frames dropped)", t, isfinite(volts), true, false, volts);
+
+  // The reading goes to RTC SRAM, which the next deep sleep keeps.
+  sleepmode::ProbeEntry e{};
+  e.number = last_.number;
+  e.frames = frames > 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(frames);
+  e.rtcS   = clampU32(rtc_time_slowclk_to_us(rtc_time_get(), cal) / 1000000ULL);
+  e.volts  = volts;
+  e.amps   = amps;
+  sleepmode::ringPush(ring_, e);
+  ringSave();
+
+  last_.valid = true;
+  save();
+  waking_    = false;
+  printWake_ = true;   // after the boot report, from poll()
+}
+
+// ---------------------------------------------------------------------------
+//  RTC SRAM
+// ---------------------------------------------------------------------------
 
 void SleepModeClass::save() {
   memcpy(g_savedBody, static_cast<const void*>(&last_), sizeof last_);
-  g_savedHead.count    = count_;
-  g_savedHead.reserved = 0;
-  g_savedHead.image    = g_image;
-  g_savedHead.crc      = savedCrc(count_);
-  g_savedHead.magic    = sleepmode::kSavedMagic;   // last: a reset inside save() fails the CRC instead
+  g_savedHead.image = g_image;
+  g_savedHead.crc   = crcOf(g_savedBody, sizeof(SleepReport));
+  g_savedHead.magic = sleepmode::kSavedMagic;   // last: a reset inside save() fails the CRC instead
 }
 
 void SleepModeClass::restore() {
   const SavedHead h = g_savedHead;
   SleepReport r;
   memcpy(static_cast<void*>(&r), g_savedBody, sizeof r);
-  if (!sleepmode::restorable(h.magic, h.image, g_image, h.crc, savedCrc(h.count), r.nSteps)) return;
+  if (!sleepmode::restorable(h.magic, h.image, g_image, h.crc, crcOf(g_savedBody, sizeof(SleepReport)), r.nSteps))
+    return;
   for (uint8_t i = 0; i < r.nSteps; ++i)
     if (r.steps[i].name == nullptr) return;
-  if (r.sleepIdx != 0xFF && r.sleepIdx > r.nSteps) r.sleepIdx = 0xFF;   // == nSteps: reset during the sleep
-  last_        = r;          // count_ stays 0: the next test is sleep #1 of THIS boot
-  restored_    = true;
-  restoredWhy_ = static_cast<int>(esp_reset_reason());
-  char v[96];
-  snprintf(v, sizeof v, "sleep #%u's report kept through %s - `sleep last`",
-           static_cast<unsigned>(last_.number), resetText(restoredWhy_));
-  LOG.field("sleep test", v);
+  if (r.sleepIdx != 0xFF && r.sleepIdx > r.nSteps) r.sleepIdx = 0xFF;   // == nSteps: asleep, no wake recorded
+  last_     = r;
+  restored_ = true;
 }
+
+void SleepModeClass::ringSave() {
+  memcpy(g_ringBody, static_cast<const void*>(&ring_), sizeof ring_);
+  g_ringHead.crc   = crcOf(g_ringBody, sizeof(sleepmode::ProbeRing));
+  g_ringHead.magic = kRingMagic;   // last, as save()
+}
+
+void SleepModeClass::ringLoad() {
+  sleepmode::ProbeRing r;
+  memcpy(static_cast<void*>(&r), g_ringBody, sizeof r);
+  if (g_ringHead.magic == kRingMagic && g_ringHead.crc == crcOf(g_ringBody, sizeof(sleepmode::ProbeRing)) &&
+      sleepmode::ringSane(r)) {
+    ring_ = r;
+    return;
+  }
+  ring_ = sleepmode::ProbeRing();   // a power-on: empty, and numbering starts at 1
+  ringSave();
+}
+
+// ---------------------------------------------------------------------------
+//  the command
+// ---------------------------------------------------------------------------
 
 sleepmode::Verdict SleepModeClass::verdict(bool force) {
   return sleepmode::decide(static_cast<car::State>(live::get().carState),
@@ -116,7 +281,8 @@ sleepmode::Verdict SleepModeClass::verdict(bool force) {
                            ota::busy(),
                            BLE.bulkActive(),
                            Store.flashHeld(),
-                           force);
+                           force,
+                           ota::confirmPending());
 }
 
 void SleepModeClass::refused(const char* what, sleepmode::Verdict v) {
@@ -124,6 +290,8 @@ void SleepModeClass::refused(const char* what, sleepmode::Verdict v) {
       car::name(static_cast<car::State>(live::get().carState)));
   if (v == sleepmode::Verdict::CarNotParked || v == sleepmode::Verdict::FlashHeld)
     LOG("sleep: on a bench board, `sleep force` waives the car state (never a transfer or a crank)");
+  if (v == sleepmode::Verdict::OtaUnconfirmed)
+    LOG("sleep: wait until the image confirms itself (\"OTA: image confirmed healthy\", ~90 s after the boot)");
 }
 
 bool SleepModeClass::request(uint32_t seconds, bool force) {
@@ -141,55 +309,35 @@ bool SleepModeClass::request(uint32_t seconds, bool force) {
     return false;
   }
   pending_   = true;
-  healArmed_ = false;   // the new test re-arms it when it completes
   seconds_   = seconds;
   force_     = force;
   requestUs_ = nowUs();
   dueMs_     = millis() + sleepmode::kFlushMs;
   // The plan, while the phone can still hear it.
   char line[120];
-  snprintf(line, sizeof line, "sleep: >>> TEST QUEUED - %lu s of light sleep%s - starts in %lu ms. Steps:",
+  snprintf(line, sizeof line, "sleep: >>> TEST QUEUED - %lu s of DEEP sleep%s - starts in %lu ms. Steps:",
            static_cast<unsigned long>(seconds), force ? " (FORCED)" : "",
            static_cast<unsigned long>(sleepmode::kFlushMs));
   LOG(line);
   LOG("sleep:   drop BLE > stop sampler > ADC STANDBY (SPI) > P3T1755 SD=1 (I2C) > pins parked, LED off");
-  LOG("sleep:   > LDO EN low, rail OFF > light sleep", seconds, "s > LDO EN high > ADC RESET (SPI) > probe");
-  LOG("sleep:   > LED back > P3T1755 resume (I2C) > sampler > advertising");
-  LOG("sleep: this monitor goes quiet when the link drops. About", seconds, "s later the board advertises again:",
-      "reconnect and send `sleep last` for every step, SLEEPING/AWAKE and TEST COMPLETED.");
-  LOG("sleep: if the app cannot reconnect, wait: the board restarts itself", sleepmode::kHealAfterS,
-      "s after the wake, and `sleep last` still has the report.");
+  LOG("sleep:   > LDO EN low + held, rail OFF > deep sleep", seconds, "s > the wake is a REBOOT");
+  LOG("sleep:   > EN released, rail on > sensors > probe -> RTC SRAM > advertising, as any boot");
+  LOG("sleep: this monitor goes quiet when the link drops. About", seconds, "s later the board reboots and",
+      "advertises: reconnect and send `sleep last` for every step, SLEEPING/AWAKE and TEST COMPLETED.");
   return true;
 }
 
 void SleepModeClass::poll() {
-  // The safety net (SleepPolicy.h): after a test, an app connecting proves BLE
-  // came back; none within kHealAfterS and the board restarts to bring it back.
-  if (healArmed_) {
-    // Only a connection made after the link was seen down counts: a "connected"
-    // flag left stale from before the sleep proves nothing about BLE now.
-    const bool up = BLE.isConnected();
-    if (!up) healSawDown_ = true;
-    switch (sleepmode::healStep(up && healSawDown_, millis(), healDueMs_)) {
-      case sleepmode::Heal::Cancel:
-        healArmed_  = false;
-        last_.after = static_cast<uint8_t>(sleepmode::After::AppBack);
-        save();
-        LOG("sleep: an app reconnected after the wake - BLE restarted with no reboot",
-            "(no link survives light sleep: it was dropped for the sleep)");
-        break;
-      case sleepmode::Heal::Restart:
-        healArmed_  = false;
-        last_.after = static_cast<uint8_t>(sleepmode::After::HealRestart);
-        save();
-        LOG("sleep: no app connected within", sleepmode::kHealAfterS, "s of the wake - restarting so BLE comes",
-            "back. `sleep last` still has the report.");
-        Serial.flush();
-        esp_restart();
-        break;
-      case sleepmode::Heal::Wait:
-        break;
-    }
+  if (printWake_) {
+    // The wake's half, once, after the boot report: USB serial sees it live,
+    // the app with `sleep last` once it has reconnected.
+    printWake_ = false;
+    printAwake();
+    printSteps(last_.sleepIdx, last_.nSteps);
+    printSummary();
+    printCompletion();
+    printRing();
+    LOG("sleep: the app reconnects as after any reboot - `sleep last` there shows the whole test");
   }
   if (!pending_) return;
   // Wrap-safe: millis() wraps at 49.7 days, and a plain >= would fire early once.
@@ -207,24 +355,28 @@ void SleepModeClass::poll() {
 //  the step record
 // ---------------------------------------------------------------------------
 
-void SleepModeClass::step(const char* name, int64_t t0Us, bool ok, bool probe, bool printNow, float volts) {
+void SleepModeClass::record(const char* name, uint32_t us, bool ok, bool probe, float volts) {
   if (last_.nSteps >= sleepmode::kMaxSteps) return;
-  const int64_t d = nowUs() - t0Us;
   sleepmode::Step& s = last_.steps[last_.nSteps];
   s.name  = name;
-  s.us    = d < 0 ? 0u : (d > 0xFFFFFFFFll ? 0xFFFFFFFFu : static_cast<uint32_t>(d));
+  s.us    = us;
   s.ok    = ok;
   s.probe = probe;
   s.volts = volts;
   ++last_.nSteps;
-  save();   // after the duration was taken: never inside a timed step
-  if (printNow) printStep(static_cast<uint8_t>(last_.nSteps - 1));
+  save();
+}
+
+void SleepModeClass::step(const char* name, int64_t t0Us, bool ok, bool probe, bool printNow, float volts) {
+  const int64_t d = nowUs() - t0Us;   // taken before record(): never time the save
+  record(name, d < 0 ? 0u : clampU32(static_cast<uint64_t>(d)), ok, probe, volts);
+  if (printNow && last_.nSteps > 0) printStep(static_cast<uint8_t>(last_.nSteps - 1));
 }
 
 void SleepModeClass::printStep(uint8_t i) const {
   const sleepmode::Step& s = last_.steps[i];
   char line[128];
-  int n = snprintf(line, sizeof line, "sleep: %c%2u %-42s %-6s %11.3f ms", s.probe ? '*' : ' ',
+  int n = snprintf(line, sizeof line, "sleep: %c%2u %-44s %-6s %11.3f ms", s.probe ? '*' : ' ',
                    static_cast<unsigned>(i + 1), s.name, s.ok ? "ok" : "FAILED", s.us / 1000.0);
   if (isfinite(s.volts) && n > 0 && static_cast<size_t>(n) < sizeof line)
     snprintf(line + n, sizeof line - n, "  %.3f V", s.volts);
@@ -237,22 +389,23 @@ void SleepModeClass::printSteps(uint8_t from, uint8_t to) const {
 
 void SleepModeClass::printSummary() const {
   const uint32_t probeUs = sleepmode::probeMicros(last_.steps, last_.nSteps);
-  char line[160];
+  char line[200];
   snprintf(line, sizeof line,
-           "sleep: slept %lu ms by millis() for %lu s asked; wake cause %d (%s); light-sleep return %d",
-           static_cast<unsigned long>(last_.sleptMs), static_cast<unsigned long>(last_.askedS), last_.cause,
-           last_.cause == static_cast<int>(ESP_SLEEP_WAKEUP_TIMER) ? "the timer" : "NOT the timer", last_.err);
+           "sleep: slept %lu ms by the RTC for %lu s asked; woken by %s (cause %d); the wake booted as %s (reset reason %d)",
+           static_cast<unsigned long>(last_.sleptMs), static_cast<unsigned long>(last_.askedS),
+           causeText(last_.cause), last_.cause, resetText(last_.resetWhy), last_.resetWhy);
   LOG(line);
   snprintf(line, sizeof line,
            "sleep: probe reading = mean of %lu conversions over %lu ms, as the app's live view: %.3f V, %.3f A",
            static_cast<unsigned long>(last_.frames), static_cast<unsigned long>(last_.windowMs),
            last_.volts, last_.amps);
   LOG(line);
-  // The on-time a real wake would cost: the probe, timed above, plus the BLE
-  // window a phone needs to connect, which this test does not run.
+  // The on-time a real wake would cost with this firmware: the * steps, the
+  // boot included, plus the BLE window a phone needs to connect, which this
+  // test does not run.
   const uint32_t onUs = sleepmode::onTimeMicros(probeUs, sleepmode::kDefaultWindowMs);
   snprintf(line, sizeof line,
-           "sleep: >>> ON-TIME per wake = %.3f s  (probe %.3f ms, measured: the * steps; + BLE window %.1f s, planned)",
+           "sleep: >>> ON-TIME per wake = %.3f s  (%.3f ms measured: the * steps, boot included; + BLE window %.1f s, planned)",
            onUs / 1e6, probeUs / 1000.0, sleepmode::kDefaultWindowMs / 1000.0);
   LOG(line);
   snprintf(line, sizeof line,
@@ -262,16 +415,33 @@ void SleepModeClass::printSummary() const {
   LOG("sleep: `sleep calc <awake_mA> <sleep_mA>` turns your two meter readings into Ah/day and the bullet");
 }
 
+void SleepModeClass::printRing() const {
+  if (ring_.count == 0) {
+    LOG("sleep: RTC SRAM holds no probe readings yet");
+    return;
+  }
+  LOG("sleep: probe readings in RTC SRAM (kept through deep sleep and restarts, lost with power) -",
+      ring_.count, "of the last", sleepmode::kProbeRing);
+  for (uint8_t i = 0; i < ring_.count; ++i) {
+    const sleepmode::ProbeEntry& e = sleepmode::ringAt(ring_, i);
+    char line[112];
+    snprintf(line, sizeof line, "sleep:   #%-4u  t+%7lu s  %8.3f V  %9.3f A  %5u conversions",
+             static_cast<unsigned>(e.number), static_cast<unsigned long>(e.rtcS), e.volts, e.amps,
+             static_cast<unsigned>(e.frames));
+    LOG(line);
+  }
+}
+
 void SleepModeClass::printSleeping() const {
-  LOG("sleep: >>> SLEEPING for", last_.askedS, "s - analog rail OFF, BLE off; serial is silent until the wake");
+  LOG("sleep: >>> SLEEPING for", last_.askedS, "s - DEEP sleep: analog rail OFF, CPU, RAM and BLE off;",
+      "the wake is a reboot, and serial is silent until it");
 }
 
 void SleepModeClass::printAwake() const {
-  char line[120];
-  snprintf(line, sizeof line, "sleep: >>> AWAKE after %lu ms by millis() - %s (wake cause %d)",
-           static_cast<unsigned long>(last_.sleptMs),
-           last_.cause == static_cast<int>(ESP_SLEEP_WAKEUP_TIMER) ? "woken by the timer" : "NOT woken by the timer",
-           last_.cause);
+  char line[160];
+  snprintf(line, sizeof line, "sleep: >>> AWAKE after %lu ms by the RTC - woken by %s (cause %d), booted as %s",
+           static_cast<unsigned long>(last_.sleptMs), causeText(last_.cause), last_.cause,
+           resetText(last_.resetWhy));
   LOG(line);
 }
 
@@ -284,36 +454,19 @@ void SleepModeClass::printCompletion() const {
         "steps FAILED (the lines marked FAILED)");
 }
 
-void SleepModeClass::printAfter() const {
-  switch (static_cast<sleepmode::After>(last_.after)) {
-    case sleepmode::After::AppBack:
-      LOG("sleep: after the wake an app reconnected with no reboot - BLE restarted advertising on its own",
-          "(the link itself was dropped for the sleep)");
-      break;
-    case sleepmode::After::HealRestart:
-      LOG("sleep: after the wake no app connected within", sleepmode::kHealAfterS,
-          "s, so the board restarted itself - BLE may not restart after light sleep without a reboot (or no app tried)");
-      break;
-    default:
-      LOG("sleep: no app has connected since the wake; if none does, the board restarts itself",
-          sleepmode::kHealAfterS, "s after it");
-      break;
-  }
-}
-
 void SleepModeClass::printLast() const {
   if (last_.nSteps == 0) {
-    LOG("sleep last: no sleep test to show - `sleep force` runs one (kept through a restart, not a power cut)");
+    LOG("sleep last: no sleep test to show - `sleep force` runs one (RTC SRAM keeps it through the wake, not a power cut)");
+    printRing();
     return;
   }
   if (restored_)
-    LOG("sleep last: (this report was kept through", resetText(restoredWhy_), "- reset reason", restoredWhy_, ")");
+    LOG("sleep last: (kept in RTC SRAM through", resetText(restoredWhy_), "- reset reason", restoredWhy_, ")");
   char head[160];
   snprintf(head, sizeof head, "sleep last: >>> TEST STARTED - sleep #%u, %lu s asked%s - * = part of a real wake-probe-sleep cycle",
            static_cast<unsigned>(last_.number), static_cast<unsigned long>(last_.askedS),
            last_.forced ? " (forced)" : "");
   LOG(head);
-  // sleepIdx == nSteps: it went to sleep and the wake was never recorded.
   const bool slept = last_.sleepIdx != 0xFF && last_.sleepIdx <= last_.nSteps;
   if (slept) {
     printSteps(0, last_.sleepIdx);
@@ -328,21 +481,18 @@ void SleepModeClass::printLast() const {
   if (last_.valid) {
     printSummary();
     printCompletion();
-    printAfter();
-  } else if (last_.aborted) {
-    LOG("sleep: >>> TEST ABORTED - the ADC did not answer after the wake (twice); the board restarted");
+  } else if (slept && last_.sleepIdx == last_.nSteps) {
+    LOG("sleep: >>> TEST DID NOT FINISH - the board went to sleep and booted again as", resetText(restoredWhy_),
+        "- not the timer's wake, so nothing after the sleep was measured");
   } else {
-    char line[160];
-    snprintf(line, sizeof line, "sleep: >>> TEST DID NOT FINISH - the board reset %s step %u (%s)",
-             slept && last_.sleepIdx == last_.nSteps ? "during the light sleep, after" : "after",
-             static_cast<unsigned>(last_.nSteps), restored_ ? resetText(restoredWhy_) : "cause unknown");
-    LOG(line);
+    LOG("sleep: >>> TEST DID NOT FINISH - the board reset after step", last_.nSteps, "as", resetText(restoredWhy_));
   }
+  printRing();
 }
 
 void SleepModeClass::calc(double awakeMa, double sleepMa, uint32_t periodS, uint32_t windowMs) const {
   if (!last_.valid) {
-    LOG("sleep calc: needs a completed sleep test for the probe time - run `sleep force`, then this");
+    LOG("sleep calc: needs a completed sleep test for the on-time - run `sleep force`, then this");
     return;
   }
   const uint32_t probeUs = sleepmode::probeMicros(last_.steps, last_.nSteps);
@@ -354,7 +504,7 @@ void SleepModeClass::calc(double awakeMa, double sleepMa, uint32_t periodS, uint
   }
   char line[200];
   snprintf(line, sizeof line,
-           "sleep calc: on-time per wake %.3f s = probe %.3f ms (measured, sleep #%u) + BLE window %.3f s (planned)",
+           "sleep calc: on-time per wake %.3f s = cycle %.3f ms (measured, boot included, sleep #%u) + BLE window %.3f s (planned)",
            onUs / 1e6, probeUs / 1000.0, static_cast<unsigned>(last_.number), windowMs / 1000.0);
   LOG(line);
   snprintf(line, sizeof line, "sleep calc: one wake every %lu s = awake %.3f %% of the time",
@@ -371,30 +521,31 @@ void SleepModeClass::calc(double awakeMa, double sleepMa, uint32_t periodS, uint
 }
 
 // ---------------------------------------------------------------------------
-//  the sequence
+//  the sequence, down to the sleep. The wake is a boot: recordWake().
 // ---------------------------------------------------------------------------
 
 void SleepModeClass::enter(uint32_t seconds) {
   last_        = SleepReport();
-  last_.number = ++count_;
+  ring_.total  = static_cast<uint16_t>(ring_.total + 1u);   // used even if this test never wakes
+  last_.number = ring_.total;
   last_.askedS = seconds;
   last_.forced = force_;
   restored_    = false;
-  healArmed_   = false;
+  ringSave();
   save();   // the previous report gives way now, not at the first step
   const bool wasSampling = Sampler.running();
   int64_t t;
 
   char head[160];
   snprintf(head, sizeof head,
-           "sleep: >>> TEST STARTED - sleep #%u this boot, %lu s asked%s - each step prints as it happens"
+           "sleep: >>> TEST STARTED - sleep #%u since power-on, %lu s of deep sleep asked%s - each step prints as it happens"
            " (* = part of a real probe cycle)",
-           static_cast<unsigned>(count_), static_cast<unsigned long>(seconds), force_ ? " (forced)" : "");
+           static_cast<unsigned>(last_.number), static_cast<unsigned long>(seconds), force_ ? " (forced)" : "");
   LOG(head);
   step("reply sent to the phone (flush wait)", requestUs_, true, false, true);
 
-  // 1. The phone. No BLE link survives light sleep - the radio is powered
-  //    down - so end it cleanly rather than let the supervision timer end it.
+  // 1. The phone. No BLE link survives a sleep, so end it cleanly - the app
+  //    sees a disconnect - rather than let the supervision timer end it.
   t = nowUs();
   BLE.dropLinkForSleep();
   for (uint8_t i = 0; i < 100 && BLE.isConnected(); ++i) delay(10);   // up to 1 s: a few connection intervals
@@ -419,17 +570,16 @@ void SleepModeClass::enter(uint32_t seconds) {
   // 3. The buses, released. An output held high into an unpowered part leaks
   //    through its input clamps, so the driven lines go LOW. The ADC's own
   //    outputs (MISO, DRDY) are pulled down: 0 V against an unpowered part is
-  //    no current, and DRDY's interrupt does not see a floating line. CS and
-  //    the I2C lines float on their board pull-ups - if those pull-ups are on
-  //    the always-on 3V3 rather than U4's output, they feed the unpowered parts
-  //    through their clamps, and no firmware choice avoids it (SLEEP_BACKBONE.md).
-  //    The LED anodes go low: LED off. Their levels are saved and put back on
-  //    wake: LEDInterface does not re-send an unchanged colour, so a solid LED
-  //    would otherwise stay dark after the wake and look like a board that
-  //    never woke. (OUTPUT includes the input buffer on this core, so
-  //    digitalRead returns the driven level; ezLED drives them digitally.)
+  //    no current. CS and the I2C lines float on their board pull-ups - if
+  //    those are on the always-on 3V3 rather than U4's output, they feed the
+  //    unpowered parts through their clamps, and no firmware choice avoids it
+  //    (SLEEP_BACKBONE.md). The LED anodes go low: LED off.
+  //    ⚠️ THESE ARE DIGITAL PADS, AND DEEP SLEEP DOES NOT HOLD THEM (driver/gpio.h:
+  //    only gpio_deep_sleep_hold_en() would, and nothing here proves it safe to
+  //    use). In the sleep they take whatever the powered-down chip gives them,
+  //    so this parking covers the milliseconds before it. Only GPIO27, an RTC
+  //    pad, is held.
   t = nowUs();
-  const int ledLevel[3] = {digitalRead(pins_.ledR), digitalRead(pins_.ledG), digitalRead(pins_.ledB)};
   SPI.end();
   Wire.end();
   ledcDetachPin(pins_.adcClkin);
@@ -448,132 +598,24 @@ void SleepModeClass::enter(uint32_t seconds) {
 
   printSteps(firstDown, last_.nSteps);
 
-  // 4. The rail. Last, so the parts are asleep before they lose power.
-  //    Printed at once: what follows it is the sleep, not a timed step.
+  // 4. The rail. Last, so the parts are asleep before they lose power. HELD:
+  //    the digital output stops driving when the chip powers down, and R25
+  //    alone would then decide EN. Released by wake() at the boot.
   t = nowUs();
   digitalWrite(pins_.analogLdoEn, LOW);
-  step("analog LDO EN low (GPIO27): rail OFF", t, digitalRead(pins_.analogLdoEn) == LOW, true, true);
+  const esp_err_t held = gpio_hold_en(static_cast<gpio_num_t>(pins_.analogLdoEn));
+  step("analog LDO EN low + held (GPIO27): rail OFF", t,
+       digitalRead(pins_.analogLdoEn) == LOW && held == ESP_OK, true, true);
 
-  // 5. Sleep. The loop watchdog is paused for the whole of it and for the
-  //    restore below, as Console does for a long command; it is re-armed and
-  //    fed once the parts are back. The UART is drained first: anything left
-  //    in it when the clocks stop comes out garbled or not at all.
+  // 5. Sleep. The UART is drained first: what is left in it when the clocks
+  //    stop is lost. The tick and the period are saved last, so the wake can
+  //    find the tick the timer fires at (recordWake()).
   last_.sleepIdx = last_.nSteps;
   printSleeping();
   Serial.flush();
-  t = nowUs();
-  const uint32_t t0ms = millis();
-  disableLoopWDT();
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);
-  const esp_err_t err = esp_light_sleep_start();
-  last_.sleptMs = millis() - t0ms;
-  crash::loopFed();   // the loop's stamp is a minute old: a panic now must not read as a starved loop
-  last_.err     = static_cast<int>(err);
-  last_.cause   = static_cast<int>(esp_sleep_get_wakeup_cause());
-  step("light sleep, timer wake", t,
-       err == ESP_OK && last_.cause == static_cast<int>(ESP_SLEEP_WAKEUP_TIMER), false, false);
-  printAwake();
-  printStep(last_.sleepIdx);
-
-  // ---- TIMED: the probe's waking half - the rail, the ADC, the reading. The
-  // temperature sensor comes after it: its configure() prints a status block.
-  const uint8_t firstUp = last_.nSteps;
-  t = nowUs();
-  pinMode(pins_.analogLdoEn, OUTPUT);
-  digitalWrite(pins_.analogLdoEn, HIGH);
-  delay(10);   // the same settling margin setup() allows the rail
-  step("analog LDO EN high + 10 ms settle", t, true, true, false);
-
-  // configure() RESETs the part and marks it awake (AdcSense.cpp, 0.47.0).
-  t = nowUs();
-  bool adcUp = AdcSense.reinit();
-  if (!adcUp && wasSampling) {
-    delay(50);   // one more try: the rail may have been slow
-    adcUp = AdcSense.reinit();
-  }
-  step("ADC RESET + configure over SPI", t, adcUp, true, false);
-
-  // The probe, averaged EXACTLY as the app's live view is: Telemetry sends the
-  // mean of every good conversion since its last push (Sampler::intervalMean),
-  // every BLE.streamRateMs() - 500 ms, about 1950 conversions, by default. The
-  // sampler's rule per conversion is copied too: AdcSense.volts()/amps() of a
-  // good frame, skipped if either is not finite. The only difference is the
-  // four frames dropped first, because the part has just been RESET and its
-  // filter is refilling - the live view never sees a RESET. So a probe reads
-  // the same number the app would show, at the same noise.
-  t = nowUs();
-  float volts = NAN, amps = NAN;
-  uint32_t frames = 0;
-  const uint32_t windowMs = sleepmode::probeWindowMs(BLE.streamRateMs());
-  if (adcUp) {
-    for (uint8_t i = 0; i < kSettleFrames; ++i) AdcSense.sample();
-    double sv = 0.0, si = 0.0;
-    const int64_t until = nowUs() + static_cast<int64_t>(windowMs) * 1000;
-    while (nowUs() < until) {
-      if (!AdcSense.sample()) continue;   // waits for DRDY, bounded by its own timeout
-      const float v = AdcSense.volts(), a = AdcSense.amps();
-      if (!isfinite(v) || !isfinite(a)) continue;
-      sv += v;
-      si += a;
-      ++frames;
-    }
-    if (frames) {
-      volts = static_cast<float>(sv / frames);
-      amps  = static_cast<float>(si / frames);
-    }
-  }
-  last_.volts    = volts;
-  last_.amps     = amps;
-  last_.frames   = frames;
-  last_.windowMs = windowMs;
-  step("probe: live-view mean (4 frames dropped)", t, isfinite(volts), true, false, volts);
-
-  printSteps(firstUp, last_.nSteps);
-
-  if (wasSampling && !adcUp) {
-    // It answered before the sleep and not after. Carrying on would leave a
-    // board that silently measures nothing; a restart brings everything up
-    // the way a boot does, and the boot report says why it happened. The
-    // report survives it in RTC memory: `sleep last` shows TEST ABORTED.
-    last_.aborted = true;
-    save();
-    LOG("sleep: >>> TEST ABORTED - the ADC did not answer after the wake (twice);",
-        "restarting so the board measures again");
-    Serial.flush();
-    esp_restart();
-  }
-
-  // 6. The rest of the board, printed as it happens.
-  t = nowUs();
-  digitalWrite(pins_.ledR, ledLevel[0]);
-  digitalWrite(pins_.ledG, ledLevel[1]);
-  digitalWrite(pins_.ledB, ledLevel[2]);
-  step("LED restored", t, true, false, true);
-
-  // resume(), NOT configure(): configure() is the boot path, and after
-  // shutdown() its Conf check latched the sensor STUCK on every wake (TempSense.cpp).
-  t = nowUs();
-  const bool tempBack = TempSense.resume(pins_.tempSda, pins_.tempScl, pins_.i2cHz);
-  step("P3T1755 resume over I2C (SD=0, Conf re-synced)", t, tempBack, false, true);
-
-  t = nowUs();
-  if (wasSampling) Sampler.start();
-  step(wasSampling ? "sampler restarted" : "sampler (left stopped)", t,
-       wasSampling ? Sampler.running() : true, false, true);
-
-  enableLoopWDT();
-  crash::loopFed();
-  last_.valid = true;
-  last_.after = static_cast<uint8_t>(sleepmode::After::Pending);
+  last_.calPeriod = esp_clk_slowclk_cal_get();
+  last_.sleepTick = rtc_time_get();
   save();
-  // The safety net (poll()): a fresh app connection cancels it; none within
-  // kHealAfterS and the board restarts so BLE comes back.
-  healDueMs_   = millis() + sleepmode::kHealAfterS * 1000u;
-  healSawDown_ = !BLE.isConnected();
-  healArmed_   = true;
-  printSummary();
-  printCompletion();
-  LOG("sleep: advertising restarts on the next loop pass - reconnect the app and send `sleep last` to see this there");
-  LOG("sleep: if no app connects within", sleepmode::kHealAfterS,
-      "s the board restarts itself to bring BLE back; the report survives it");
+  esp_deep_sleep_start();   // does not return: the wake is a boot, and setup() takes it from there
 }
