@@ -110,7 +110,7 @@ Record image and static RAM in the table for every version.
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
-| 0.47.0 (`sleep [s] [force]`: light sleep, analog rail off; esp_sleep pulls in ~10 KB; firmware.bin 1,439,568 B; static RAM 90,228 B, +120) | 1,432,985 B | 91.1 % of 1.5 MiB |
+| 0.47.0 (`sleep [s] [force]`/`last`/`calc`: light sleep, analog rail off, every step timed in RAM; esp_sleep pulls in ~10 KB; firmware.bin 1,445,232 B; static RAM 90,532 B, +424) | 1,438,645 B | 91.5 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -326,7 +326,11 @@ the ADS131M02 sent STANDBY and the P3T1755 SD=1, the SPI/I2C/CLKIN pins released
 AdcSense and sampler come back and Ble::poll() re-advertises; an ADC that answered before and not
 after restarts the board. Refused unless parked with no OTA, transfer, crank capture or flash hold
 (src/SleepPolicy.h, test/sleepmode_vectors.cpp); `force` waives the car state and flash hold only,
-for a bench board. Any central in range can now blind the board for up to an hour - the same accepted
+for a bench board. Every step is printed on serial and timed into RAM; `sleep last` replays them in the
+app after the wake, and the "probe" steps (parts parked, rail off; rail on, ADC RESET, one settled
+voltage) sum to a wake-probe-sleep cycle's on-time. `sleep calc <awake_mA> <sleep_mA> [period_s]` turns
+the operator's meter readings into Ah/day and the report's bullet - the board measures no current for
+it. `help` must stay under rcon::kOutBytes (4096): it is 3,934 B. Any central in range can now blind the board for up to an hour - the same accepted
 risk as the rest of the remote console. ALSO A FIX: `AdcSense::configure()` marks the part awake
 after an acknowledged RESET; before, a reinit after a STANDBY left it marked asleep and
 sampleNoWait() refused every conversion. NOT BUILT: the two-day sleep FSM, wake on a voltage change
