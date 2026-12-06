@@ -28,6 +28,10 @@ class Ble {
 
   bool isConnected() const;
 
+  // SleepMode (light sleep): ends any link cleanly and stops advertising. The
+  // next poll() after the wake restarts advertising. Nothing else changes.
+  void dropLinkForSleep();
+
   // Call from loop(). Restarts advertising after a disconnect (never from the
   // BLE callback itself) and notifies TELEMETRY at the configured rate.
   void poll();

@@ -56,6 +56,7 @@
 #include "CrashReport.h"    // why the board last reset, over BLE -> crash::bootReport(), the loop() crumbs
 #include "BootLog.h"        // the boot report's title card and closing summary
 #include "WifiLink.h"       // the uplink (0.35.0)
+#include "SleepMode.h"      // `sleep [s]`: light sleep with the analog rail off (0.47.0)
 
 // ⚠️ Estimate.h COPIES the crank flag bits that disqualify a crank from SOH,
 // because it must stay free of Sampler.h to run on a host. This is the one
@@ -702,6 +703,12 @@ void setup() {
   Sampler.begin();
 
   Console.begin(PIN_LED_R, PIN_LED_G, PIN_LED_B);
+  // 0.47.0: the pins a light sleep releases and restores (SleepMode.h). Order
+  // is the struct's: LDO, LED r/g/b, temp sda/scl/addr/hz, ADC mosi/miso/sclk/cs/drdy/clkin.
+  SleepMode.begin(SleepPins{PIN_ANALOG_LDO_EN, PIN_LED_R, PIN_LED_G, PIN_LED_B,
+                            PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ,
+                            PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK, PIN_ADC_CS,
+                            PIN_ADC_READY, PIN_ADC_CLKIN});
 
   LOG.section("Battery health");
   /* ---- SOH from the crank already on flash, ONCE ------------------------- *
@@ -1427,6 +1434,9 @@ void loop() {
   pollEstimators();      // car state, coulomb counting, sample-rate policy
   crash::loopPhase(crash::LP_Console);
   Console.poll();        // serial command line; non-blocking
+  // 0.47.0: a queued `sleep` runs here, after the reply has had its flush delay.
+  // Does nothing unless one is due (SleepMode.h).
+  SleepMode.poll();
   crash::loopPhase(crash::LP_TempSense);
 
   /* ---- the temperature every estimator uses, read WHATEVER `mon` SAYS ----- *

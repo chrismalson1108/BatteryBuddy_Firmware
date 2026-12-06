@@ -275,6 +275,12 @@ int main() {
   boolv("LP_Estimators before pollEstimators()",                 before(loopB, "crash::loopPhase(crash::LP_Estimators);", "pollEstimators();"));
   boolv("LP_Console before Console.poll()",                      before(loopB, "crash::loopPhase(crash::LP_Console);", "Console.poll();"));
   boolv("LP_TempSense before TempSense.poll()",                  before(loopB, "crash::loopPhase(crash::LP_TempSense);", "TempSense.poll();"));
+  // 0.47.0: a queued `sleep` runs after the console has queued it, and before the
+  // sensors are read - so the first thing after the wake is a fresh sensor read.
+  boolv("SleepMode.poll() after Console.poll(), before TempSense.poll()",
+        before(loopB, "Console.poll();", "SleepMode.poll();") && before(loopB, "SleepMode.poll();", "TempSense.poll();"));
+  boolv("SleepMode.begin() in setup(), after Console.begin()",
+        before(setupB, "Console.begin(", "SleepMode.begin(") );
   boolv("LP_Monitor before the monitorEnabled block",            before(loopB, "crash::loopPhase(crash::LP_Monitor);", "if (Console.monitorEnabled())"));
   boolv("LP_FlashHold before applyFlashHold()",                  before(loopB, "crash::loopPhase(crash::LP_FlashHold);", "applyFlashHold();"));
   boolv("LP_StorePoll before Store.poll()",                      before(loopB, "crash::loopPhase(crash::LP_StorePoll);", "Store.poll();"));
