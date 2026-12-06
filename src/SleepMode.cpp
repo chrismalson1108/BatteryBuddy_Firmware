@@ -6,14 +6,18 @@
 
 #include <SPI.h>
 #include <Wire.h>
+#include <esp_ota_ops.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <string.h>
+#include <type_traits>
 #include <Ble.h>
 #include <Log.h>
 
 #include "AdcSense.h"
 #include "CrashReport.h"
+#include "Crc32.h"
 #include "Live.h"
 #include "Ota.h"
 #include "Sampler.h"
@@ -27,11 +31,84 @@ inline int64_t nowUs() { return esp_timer_get_time(); }
 // Frames thrown away after the ADC's RESET before the probe's reading, as
 // AdcSense::wake() does: the digital filter refills before a reading is valid.
 constexpr uint8_t kSettleFrames = 4;
+
+// ⚠️ THE REPORT IS KEPT IN RTC MEMORY AS BYTES, NEVER AS A SleepReport GLOBAL.
+// SleepReport has member initialisers, so a global of it is constructed at every
+// boot - which would wipe the report before restore() could read it. A POD
+// header and a word array are not constructed. RTC slow memory survives a
+// software restart, a panic and a watchdog reset, not a power-on; it is random
+// after one, hence the magic, the image id and the CRC (sleepmode::restorable).
+struct SavedHead {
+  uint32_t magic;
+  uint32_t image;      // this image's id: the step names point into its flash
+  uint32_t crc;        // over the body, then `count`
+  uint16_t count;      // sleeps this boot when saved
+  uint16_t reserved;
+};
+static_assert(std::is_trivially_copyable<SleepReport>::value, "the report is copied to RTC memory as bytes");
+RTC_NOINIT_ATTR SavedHead g_savedHead;
+RTC_NOINIT_ATTR uint32_t  g_savedBody[(sizeof(SleepReport) + 3) / 4];
+uint32_t g_image = 0;
+
+/** First 4 bytes of this image's app_elf_sha256, as Ota.cpp tells builds apart. */
+uint32_t imageId() {
+  const esp_app_desc_t* d = esp_ota_get_app_description();
+  if (d == nullptr) return 0;
+  return (static_cast<uint32_t>(d->app_elf_sha256[0]) << 24) | (static_cast<uint32_t>(d->app_elf_sha256[1]) << 16) |
+         (static_cast<uint32_t>(d->app_elf_sha256[2]) << 8) | static_cast<uint32_t>(d->app_elf_sha256[3]);
+}
+
+uint32_t savedCrc(uint16_t count) {
+  const uint32_t c = ota::crc32Update(0, reinterpret_cast<const uint8_t*>(g_savedBody), sizeof(SleepReport));
+  const uint8_t n[2] = {static_cast<uint8_t>(count & 0xFF), static_cast<uint8_t>(count >> 8)};
+  return ota::crc32Update(c, n, sizeof n);
+}
+
+const char* resetText(int r) {
+  switch (r) {
+    case ESP_RST_SW:       return "a software restart";
+    case ESP_RST_PANIC:    return "a panic (crash)";
+    case ESP_RST_INT_WDT:  return "the interrupt watchdog";
+    case ESP_RST_TASK_WDT: return "the task watchdog";
+    case ESP_RST_WDT:      return "a watchdog";
+    case ESP_RST_BROWNOUT: return "a brownout";
+    default:               return "a reset";
+  }
+}
 }  // namespace
 
 void SleepModeClass::begin(const SleepPins& pins) {
-  pins_  = pins;
-  begun_ = true;
+  pins_   = pins;
+  g_image = imageId();
+  begun_  = true;
+  restore();
+}
+
+void SleepModeClass::save() {
+  memcpy(g_savedBody, static_cast<const void*>(&last_), sizeof last_);
+  g_savedHead.count    = count_;
+  g_savedHead.reserved = 0;
+  g_savedHead.image    = g_image;
+  g_savedHead.crc      = savedCrc(count_);
+  g_savedHead.magic    = sleepmode::kSavedMagic;   // last: a reset inside save() fails the CRC instead
+}
+
+void SleepModeClass::restore() {
+  const SavedHead h = g_savedHead;
+  SleepReport r;
+  memcpy(static_cast<void*>(&r), g_savedBody, sizeof r);
+  if (!sleepmode::restorable(h.magic, h.image, g_image, h.crc, savedCrc(h.count), r.nSteps)) return;
+  for (uint8_t i = 0; i < r.nSteps; ++i)
+    if (r.steps[i].name == nullptr) return;
+  if (r.sleepIdx != 0xFF && r.sleepIdx > r.nSteps) r.sleepIdx = 0xFF;   // == nSteps: reset during the sleep
+  last_        = r;
+  count_       = h.count;
+  restored_    = true;
+  restoredWhy_ = static_cast<int>(esp_reset_reason());
+  char v[96];
+  snprintf(v, sizeof v, "sleep #%u's report kept through %s - `sleep last`",
+           static_cast<unsigned>(last_.number), resetText(restoredWhy_));
+  LOG.field("sleep test", v);
 }
 
 sleepmode::Verdict SleepModeClass::verdict(bool force) {
@@ -65,6 +142,7 @@ bool SleepModeClass::request(uint32_t seconds, bool force) {
     return false;
   }
   pending_   = true;
+  healArmed_ = false;   // the new test re-arms it when it completes
   seconds_   = seconds;
   force_     = force;
   requestUs_ = nowUs();
@@ -77,10 +155,39 @@ bool SleepModeClass::request(uint32_t seconds, bool force) {
   LOG("sleep:   > LED back > P3T1755 configure (I2C) > sampler > advertising");
   LOG("sleep: this monitor goes quiet when the link drops. About", seconds, "s later the board advertises again:",
       "reconnect and send `sleep last` for every step, SLEEPING/AWAKE and TEST COMPLETED.");
+  LOG("sleep: if the app cannot reconnect, wait: the board restarts itself", sleepmode::kHealAfterS,
+      "s after the wake, and `sleep last` still has the report.");
   return true;
 }
 
 void SleepModeClass::poll() {
+  // The safety net (SleepPolicy.h): after a test, an app connecting proves BLE
+  // came back; none within kHealAfterS and the board restarts to bring it back.
+  if (healArmed_) {
+    // Only a connection made after the link was seen down counts: a "connected"
+    // flag left stale from before the sleep proves nothing about BLE now.
+    const bool up = BLE.isConnected();
+    if (!up) healSawDown_ = true;
+    switch (sleepmode::healStep(up && healSawDown_, millis(), healDueMs_)) {
+      case sleepmode::Heal::Cancel:
+        healArmed_  = false;
+        last_.after = static_cast<uint8_t>(sleepmode::After::AppBack);
+        save();
+        LOG("sleep: an app reconnected after the wake - BLE came back from the light sleep");
+        break;
+      case sleepmode::Heal::Restart:
+        healArmed_  = false;
+        last_.after = static_cast<uint8_t>(sleepmode::After::HealRestart);
+        save();
+        LOG("sleep: no app connected within", sleepmode::kHealAfterS, "s of the wake - restarting so BLE comes",
+            "back. `sleep last` still has the report.");
+        Serial.flush();
+        esp_restart();
+        break;
+      case sleepmode::Heal::Wait:
+        break;
+    }
+  }
   if (!pending_) return;
   // Wrap-safe: millis() wraps at 49.7 days, and a plain >= would fire early once.
   if (static_cast<int32_t>(millis() - dueMs_) < 0) return;
@@ -107,6 +214,7 @@ void SleepModeClass::step(const char* name, int64_t t0Us, bool ok, bool probe, b
   s.probe = probe;
   s.volts = volts;
   ++last_.nSteps;
+  save();   // after the duration was taken: never inside a timed step
   if (printNow) printStep(static_cast<uint8_t>(last_.nSteps - 1));
 }
 
@@ -173,28 +281,64 @@ void SleepModeClass::printCompletion() const {
         "steps FAILED (the lines marked FAILED)");
 }
 
+void SleepModeClass::printAfter() const {
+  switch (static_cast<sleepmode::After>(last_.after)) {
+    case sleepmode::After::AppBack:
+      LOG("sleep: after the wake an app reconnected with no restart - BLE came back from the light sleep");
+      break;
+    case sleepmode::After::HealRestart:
+      LOG("sleep: after the wake no app connected within", sleepmode::kHealAfterS,
+          "s, so the board restarted itself - BLE may not come back from light sleep (or no app tried)");
+      break;
+    default:
+      LOG("sleep: no app has connected since the wake; if none does, the board restarts itself",
+          sleepmode::kHealAfterS, "s after it");
+      break;
+  }
+}
+
 void SleepModeClass::printLast() const {
-  if (!last_.valid) {
-    LOG("sleep last: no sleep has finished this boot - `sleep force` runs one (RAM only: a reboot forgets it)");
+  if (last_.nSteps == 0) {
+    LOG("sleep last: no sleep test to show - `sleep force` runs one (kept through a restart, not a power cut)");
     return;
   }
-  LOG("sleep last: >>> TEST STARTED - sleep #", last_.number, "this boot,", last_.askedS, "s asked",
-      last_.forced ? "(forced)" : "", "- * = part of a real wake-probe-sleep cycle");
-  if (last_.sleepIdx < last_.nSteps) {
+  if (restored_)
+    LOG("sleep last: (this report was kept through", resetText(restoredWhy_), "- reset reason", restoredWhy_, ")");
+  char head[160];
+  snprintf(head, sizeof head, "sleep last: >>> TEST STARTED - sleep #%u, %lu s asked%s - * = part of a real wake-probe-sleep cycle",
+           static_cast<unsigned>(last_.number), static_cast<unsigned long>(last_.askedS),
+           last_.forced ? " (forced)" : "");
+  LOG(head);
+  // sleepIdx == nSteps: it went to sleep and the wake was never recorded.
+  const bool slept = last_.sleepIdx != 0xFF && last_.sleepIdx <= last_.nSteps;
+  if (slept) {
     printSteps(0, last_.sleepIdx);
     printSleeping();
-    printAwake();
-    printSteps(last_.sleepIdx, last_.nSteps);
+    if (last_.sleepIdx < last_.nSteps) {
+      printAwake();
+      printSteps(last_.sleepIdx, last_.nSteps);
+    }
   } else {
     printSteps(0, last_.nSteps);
   }
-  printSummary();
-  printCompletion();
+  if (last_.valid) {
+    printSummary();
+    printCompletion();
+    printAfter();
+  } else if (last_.aborted) {
+    LOG("sleep: >>> TEST ABORTED - the ADC did not answer after the wake (twice); the board restarted");
+  } else {
+    char line[160];
+    snprintf(line, sizeof line, "sleep: >>> TEST DID NOT FINISH - the board reset %s step %u (%s)",
+             slept && last_.sleepIdx == last_.nSteps ? "during the light sleep, after" : "after",
+             static_cast<unsigned>(last_.nSteps), restored_ ? resetText(restoredWhy_) : "cause unknown");
+    LOG(line);
+  }
 }
 
 void SleepModeClass::calc(double awakeMa, double sleepMa, uint32_t periodS, uint32_t windowMs) const {
   if (!last_.valid) {
-    LOG("sleep calc: needs one measured sleep this boot for the probe time - run `sleep force`, then this");
+    LOG("sleep calc: needs a completed sleep test for the probe time - run `sleep force`, then this");
     return;
   }
   const uint32_t probeUs = sleepmode::probeMicros(last_.steps, last_.nSteps);
@@ -231,6 +375,9 @@ void SleepModeClass::enter(uint32_t seconds) {
   last_.number = ++count_;
   last_.askedS = seconds;
   last_.forced = force_;
+  restored_    = false;
+  healArmed_   = false;
+  save();   // the previous report gives way now, not at the first step
   const bool wasSampling = Sampler.running();
   int64_t t;
 
@@ -242,7 +389,7 @@ void SleepModeClass::enter(uint32_t seconds) {
   //    rather than let the supervision timer end it under us.
   t = nowUs();
   BLE.dropLinkForSleep();
-  for (uint8_t i = 0; i < 30 && BLE.isConnected(); ++i) delay(10);   // up to 300 ms
+  for (uint8_t i = 0; i < 100 && BLE.isConnected(); ++i) delay(10);   // up to 1 s: a few connection intervals
   step("BLE link dropped, advertising stopped", t, !BLE.isConnected(), false, true);
 
   t = nowUs();
@@ -378,7 +525,9 @@ void SleepModeClass::enter(uint32_t seconds) {
     // It answered before the sleep and not after. Carrying on would leave a
     // board that silently measures nothing; a restart brings everything up
     // the way a boot does, and the boot report says why it happened. The
-    // report is RAM only, so `sleep last` will have nothing after it.
+    // report survives it in RTC memory: `sleep last` shows TEST ABORTED.
+    last_.aborted = true;
+    save();
     LOG("sleep: >>> TEST ABORTED - the ADC did not answer after the wake (twice);",
         "restarting so the board measures again");
     Serial.flush();
@@ -404,7 +553,16 @@ void SleepModeClass::enter(uint32_t seconds) {
   enableLoopWDT();
   crash::loopFed();
   last_.valid = true;
+  last_.after = static_cast<uint8_t>(sleepmode::After::Pending);
+  save();
+  // The safety net (poll()): a fresh app connection cancels it; none within
+  // kHealAfterS and the board restarts so BLE comes back.
+  healDueMs_   = millis() + sleepmode::kHealAfterS * 1000u;
+  healSawDown_ = !BLE.isConnected();
+  healArmed_   = true;
   printSummary();
   printCompletion();
   LOG("sleep: advertising restarts on the next loop pass - reconnect the app and send `sleep last` to see this there");
+  LOG("sleep: if no app connects within", sleepmode::kHealAfterS,
+      "s the board restarts itself to bring BLE back; the report survives it");
 }

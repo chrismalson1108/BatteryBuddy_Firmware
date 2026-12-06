@@ -163,6 +163,30 @@ int main() {
     check("failedSteps of nothing is 0", failedSteps(s, 0) == 0u);
   }
 
+  // ---- the safety net after the wake, and the report that survives a restart -------
+  {
+    check("heal: an app connected cancels it",            healStep(true, 1000u, 500u) == Heal::Cancel);
+    check("heal: an app connected cancels it even when due", healStep(true, 999999u, 500u) == Heal::Cancel);
+    check("heal: not yet due waits",                       healStep(false, 499u, 500u) == Heal::Wait);
+    check("heal: due exactly restarts",                    healStep(false, 500u, 500u) == Heal::Restart);
+    check("heal: past due restarts",                       healStep(false, 700u, 500u) == Heal::Restart);
+    check("heal: wrap-safe - due just past the wrap, now just before it, waits",
+          healStep(false, 0xFFFFFF00u, 0x00000100u) == Heal::Wait);
+    check("heal: wrap-safe - due just before the wrap, now just past it, restarts",
+          healStep(false, 0x00000100u, 0xFFFFFF00u) == Heal::Restart);
+    check("heal: three minutes", kHealAfterS == 180u);
+
+    check("restore: all four match",           restorable(kSavedMagic, 0xAB, 0xAB, 0x1234, 0x1234, 14));
+    check("restore: wrong magic refused",      !restorable(kSavedMagic ^ 1u, 0xAB, 0xAB, 0x1234, 0x1234, 14));
+    check("restore: another image refused (its step names point into other flash)",
+          !restorable(kSavedMagic, 0xAB, 0xAC, 0x1234, 0x1234, 14));
+    check("restore: bad CRC refused",          !restorable(kSavedMagic, 0xAB, 0xAB, 0x1234, 0x1235, 14));
+    check("restore: no steps refused",         !restorable(kSavedMagic, 0xAB, 0xAB, 0x1234, 0x1234, 0));
+    check("restore: more steps than fit refused",
+          !restorable(kSavedMagic, 0xAB, 0xAB, 0x1234, 0x1234, static_cast<uint8_t>(kMaxSteps + 1)));
+    check("restore: exactly kMaxSteps allowed", restorable(kSavedMagic, 0xAB, 0xAB, 0x1234, 0x1234, kMaxSteps));
+  }
+
   // ---- `sleep last` / `sleep calc` routing ------------------------------------
   {
     const char* r = subcommand("last", "last");

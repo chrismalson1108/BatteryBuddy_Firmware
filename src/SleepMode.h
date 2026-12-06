@@ -41,6 +41,8 @@
 // ⚠️ UNVERIFIED ON HARDWARE. Written without a board. What only the bench can
 // show: that advertising comes back after the wake; that millis() advances by
 // the sleep; and the currents. docs/SLEEP_BACKBONE.md says how to measure them.
+// Because the first is unknown, the report survives a restart (RTC memory) and
+// a board no app reconnects to within 3 minutes of the wake restarts itself.
 
 #pragma once
 #include <Arduino.h>
@@ -58,9 +60,13 @@ struct SleepPins {
   uint8_t adcMosi, adcMiso, adcSclk, adcCs, adcReady, adcClkin;
 };
 
-// The last sleep, step by step. RAM only: a reboot forgets it.
+// The last sleep, step by step. Copied to RTC memory at every step, so a
+// software restart, a panic or a watchdog reset keeps it; a power-on (the EN
+// button, a power cut) does not. Must stay trivially copyable for that copy.
 struct SleepReport {
-  bool     valid    = false;
+  bool     valid    = false;  // the test reached TEST COMPLETED
+  bool     aborted  = false;  // the ADC did not come back; the board restarted
+  uint8_t  after    = 0;      // sleepmode::After: what happened after the wake
   uint16_t number   = 0;      // sleeps this boot
   uint32_t askedS   = 0;
   bool     forced   = false;
@@ -80,7 +86,8 @@ struct SleepReport {
 
 class SleepModeClass {
  public:
-  // Stores the pins. Call once in setup(), after the sensors are configured.
+  // Stores the pins and takes back a report a restart left in RTC memory.
+  // Call once in setup(), after the sensors are configured.
   void begin(const SleepPins& pins);
 
   // Queue a sleep. Refused, with the reason printed, unless the car is parked
@@ -93,6 +100,8 @@ class SleepModeClass {
 
   // Call from loop(). Runs a queued sleep once its flush delay has passed.
   // Re-checks the guard first, because the car may have started in the meantime.
+  // After a test, runs the safety net: no app within kHealAfterS of the wake
+  // and the board restarts itself (SleepPolicy.h).
   void poll();
 
   // `sleep last`: every step of the last sleep, with its result and duration.
@@ -118,8 +127,18 @@ class SleepModeClass {
   void printSleeping() const;
   void printAwake() const;
   void printCompletion() const;
+  void printAfter() const;
+  // The report in RTC memory (SleepMode.cpp): save() after every change,
+  // restore() once in begin().
+  void save();
+  void restore();
 
   SleepPins   pins_{};
+  bool        restored_      = false;   // last_ came from before a restart
+  int         restoredWhy_   = 0;       // esp_reset_reason() of that restart
+  bool        healArmed_     = false;   // a test completed and no app has connected since
+  bool        healSawDown_   = false;   // the link has been seen down since it was armed
+  uint32_t    healDueMs_     = 0;
   bool        begun_     = false;
   bool        pending_   = false;
   bool        force_     = false;

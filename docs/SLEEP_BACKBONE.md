@@ -67,6 +67,7 @@ steps:
 | `>>> AWAKE after 60012 ms ... woken by the timer` | the first line after the wake |
 | `>>> TEST COMPLETED - all 14 steps ok` (or `n of 14 steps FAILED`) | the end |
 | `>>> TEST ABORTED` | the ADC did not come back; the board restarts |
+| `>>> TEST DID NOT FINISH` | only in `sleep last`: the board reset part-way (a crash or a watchdog), and says which |
 
 **Where you see them.** The app's monitor runs over BLE, and the link is down
 from step 2 until after step 14. So:
@@ -77,14 +78,25 @@ from step 2 until after step 14. So:
   group straight after the group, because printing between them would add UART
   time to the step being timed;
 - after the wake, reconnect the app and send `sleep last`. It replays the whole
-  test, markers included, from RAM. The record lasts until the next sleep or a
-  reboot. A `TEST ABORTED` restart loses it, so that one shows only on USB
-  serial, or as a fresh boot in `crash`.
+  test, markers included. The report is saved to RTC memory at every step, so
+  it survives a software restart, a crash and a watchdog reset (including the
+  TEST ABORTED restart and the safety net below). **A power-on erases it: the
+  EN button, a power cut, unplugging the supply.** It also gives way to the
+  next test.
+
+**If the app cannot reconnect after the wake, wait. Do not press EN.** Nobody
+knows yet whether BLE comes back from this light sleep on this core; see "Not
+built" below. So 3 minutes after the test completes, a board that no app has
+connected to restarts itself. Bluetooth then comes up as at any boot, and
+`sleep last` still has the report. Its last line says which happened: "an app
+reconnected with no restart" means BLE survives light sleep; "the board
+restarted itself" means it may not. That result is worth a line in your report
+too.
 
 Example (`sleep last`):
 
 ```
-sleep last: >>> TEST STARTED - sleep # 1 this boot, 60 s asked (forced) - * = part of a real wake-probe-sleep cycle
+sleep last: >>> TEST STARTED - sleep #1, 60 s asked (forced) - * = part of a real wake-probe-sleep cycle
 sleep:   1 reply sent to the phone (flush wait)        ok        1503.112 ms
 sleep:   2 BLE link dropped, advertising stopped       ok          41.020 ms
  ...
@@ -100,6 +112,7 @@ sleep: >>> ON-TIME per wake = 5.522 s  (probe 521.877 ms, measured: the * steps;
 sleep: on 9.20 % of the time waking every 60 s; 1.84 % every 300 s
 sleep: `sleep calc <awake_mA> <sleep_mA>` turns your two meter readings into Ah/day and the bullet
 sleep: >>> TEST COMPLETED - sleep # 1 - all 14 steps ok
+sleep: after the wake an app reconnected with no restart - BLE came back from the light sleep
 ```
 
 (The numbers above are illustrative, not measured.)
@@ -130,7 +143,8 @@ asleep, and the sampler would have dropped every conversion after the wake.
    about 0 V. A reading of several volts means the rail is being back-fed (see
    below).
 6. **Wake:** about 60 s later the current rises and the board advertises again.
-   Reconnect and send `sleep last`. It should end `>>> TEST COMPLETED - all 14
+   Reconnect and send `sleep last` (if the app cannot connect, wait for the
+   3-minute safety net: do not press EN). It should end `>>> TEST COMPLETED - all 14
    steps ok`. Note the `>>> ON-TIME per wake` line, and check that the
    voltage on step 11 is the battery's.
 7. Repeat steps 4–6 at least three times and report the range.
@@ -171,19 +185,24 @@ off. So the result is conservative.
 window: 500 ms, the app's live-view interval. Averaging that long keeps the
 reading at live-view noise, which a 10-20 mV wake threshold needs. The rest is
 the 10 ms rail settle (a conservative margin, not a datasheet figure), the
-ADC's RESET and configure, the four settle frames, and the one or two lines
-`AdcSense::configure()` prints (the UART FIFO absorbs most of that). It leaves
-out the chip's own wake-up latency, which software cannot time. If the app's
-stream rate is changed, the window follows it.
+ADC's RESET and configure, the four settle frames, and formatting the ADC
+status block `AdcSense::configure()` prints. That block costs formatting time,
+not UART time: Log's 2 KB TX buffer takes it and the UART drains it in the
+background. It leaves out the chip's own wake-up latency, which software
+cannot time. If the app's stream rate is changed, the window follows it.
 
 `slept ... ms by millis()` in the summary tells whether the ESP32's clock kept
-time through the sleep, which the real cycle's wake timer will rely on. About 60000 for
-a 60 s sleep means it did. A few milliseconds means it did not, and the timer
-would need the RTC instead. `wake cause` should say the timer.
+time through the sleep, which the real cycle's wake timer will rely on. About
+60000 for a 60 s sleep means it did. A few milliseconds means it did not, and
+the timer would need the RTC instead. The wake timer runs from the ESP32's
+internal RC oscillator (this core's `CONFIG_ESP32_RTC_CLK_SRC_INT_RC`),
+calibrated just before the sleep. So a reading a few percent off 60000 is that
+oscillator, not a fault. `wake cause` should say the timer.
 
-**If the board does not advertise within about 10 s of the expected wake,**
-press EN or power-cycle it, then send `crash`: it says whether and why the
-board reset. The sleep-current reading taken during the minute is still valid.
+**If the board does not come back at all** (no advertising after the 3-minute
+safety net either), power-cycle it and send `crash`: it says whether and why
+the board reset. The power cycle erases the step report, but the sleep-current
+reading you took during the minute is still valid.
 
 ## What the number includes
 
@@ -222,4 +241,9 @@ regulator and LED.
 - **Bluetooth off during sleep.** The controller stays initialised, with its
   link dropped and advertising stopped. Fully disabling it would lower the
   floor further, but the Arduino BLE library does not re-initialise its GATT
-  server cleanly afterwards.
+  server cleanly afterwards. Whether the initialised controller comes back
+  from light sleep at all is the open question behind the safety net: this
+  core's sdkconfig uses the main crystal as the controller's low-power clock
+  (`CONFIG_BTDM_CTRL_LPCLK_SEL_MAIN_XTAL`), the crystal stops in light sleep,
+  and nothing in its `libbt` asks the sleep code to keep it running. The first
+  test answers it.

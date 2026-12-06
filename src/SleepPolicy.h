@@ -171,6 +171,44 @@ inline uint32_t probeMicros(const Step* s, size_t n) {
   return sum > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(sum);
 }
 
+// ---- after the wake: the safety net ---------------------------------------------
+//
+// ⚠️ WHETHER BLE COMES BACK AFTER THIS LIGHT SLEEP IS NOT KNOWN. The controller
+// stays initialised through it, its low-power clock is the main crystal
+// (CONFIG_BTDM_CTRL_LPCLK_SEL_MAIN_XTAL in this core's sdkconfig) and the
+// crystal stops in light sleep; nothing in this core's libbt asks the sleep code
+// to keep it. If BLE does not come back, the phone can never ask for `sleep
+// last`. So once a test completes, a board that no app connects to within
+// kHealAfterS restarts itself: BLE comes up as at any boot, and the report, kept
+// in RTC memory (SleepMode.cpp), survives the restart.
+constexpr uint32_t kHealAfterS = 180;
+
+enum class Heal : uint8_t { Wait, Cancel, Restart };
+
+/** One poll of the armed safety net. Wrap-safe on millis(). */
+inline Heal healStep(bool appConnected, uint32_t nowMs, uint32_t dueMs) {
+  if (appConnected) return Heal::Cancel;
+  if (static_cast<int32_t>(nowMs - dueMs) >= 0) return Heal::Restart;
+  return Heal::Wait;
+}
+
+// What happened after the wake, kept in the report.
+enum class After : uint8_t {
+  Pending     = 0,   // no app has connected yet
+  AppBack     = 1,   // an app connected without a restart: BLE survived the light sleep
+  HealRestart = 2,   // none did within kHealAfterS; the board restarted itself
+};
+
+// The report in RTC memory: random after a power-on, so it is shown after a
+// restart only if the magic, this image's id (the step names are pointers into
+// its flash) and the CRC all match, and the step count is possible.
+constexpr uint32_t kSavedMagic = 0x534C5031u;   // "SLP1"
+
+inline bool restorable(uint32_t magic, uint32_t image, uint32_t wantImage, uint32_t crc, uint32_t wantCrc,
+                       uint8_t nSteps) {
+  return magic == kSavedMagic && image == wantImage && crc == wantCrc && nSteps > 0 && nSteps <= kMaxSteps;
+}
+
 /** How many steps failed: the count on the `>>> TEST COMPLETED` line. */
 inline uint8_t failedSteps(const Step* s, size_t n) {
   uint8_t bad = 0;
