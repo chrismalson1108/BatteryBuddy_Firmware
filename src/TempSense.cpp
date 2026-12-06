@@ -328,15 +328,21 @@ bool TempSenseClass::startContinuous() {
 // the part now holds - and one conversion waited for if it had been shut down.
 // The detector is left as it was. The next poll() runs the Conf check and sets
 // the fault from online_ and stuck_, as after any re-init.
+// The read and write are tried twice: these are the first transfers on a bus
+// that was just unpowered, and a failed write leaves expectedConf_ at SD = 1,
+// so one glitch here would latch STUCK on the next Conf check.
 bool TempSenseClass::resume(uint8_t sda_pin, uint8_t scl_pin, uint32_t i2c_hz) {
   if (dev_ == nullptr) return false;   // configure() never ran
   Wire.begin(sda_pin, scl_pin, i2c_hz);
-  uint8_t conf = 0;
-  bool ok = readConf(&conf);
-  if (ok) {
-    const bool wasShut = (conf & CONF_SD) != 0;
-    ok = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
-    if (ok && wasShut) delay(convDelayMs());   // the next read is a new conversion
+  bool ok = false;
+  for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
+    uint8_t conf = 0;
+    ok = readConf(&conf);
+    if (ok) {
+      const bool wasShut = (conf & CONF_SD) != 0;
+      ok = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
+      if (ok && wasShut) delay(convDelayMs());   // the next read is a new conversion
+    }
   }
   uint16_t reg = 0;
   online_ = ok && readTempReg(&reg);

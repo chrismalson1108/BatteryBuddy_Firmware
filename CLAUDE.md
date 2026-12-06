@@ -110,7 +110,7 @@ Record image and static RAM in the table for every version.
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
-| 0.47.0 (`sleep [s] [force]`/`last`/`calc`: light sleep, analog rail off, every step timed in RAM, live-view-mean probe, `>>>` test markers, on-time per wake, report kept in RTC memory (304 + 16 B of .rtc_noinit) and the 90 s BLE safety net; esp_sleep pulls in ~10 KB; firmware.bin 1,450,320 B; static RAM 90,572 B, +464) | 1,443,725 B | 91.8 % of 1.5 MiB |
+| 0.47.0 (`sleep [s] [force]`/`last`/`calc`: light sleep, analog rail off, every step timed in RAM, live-view-mean probe, `>>>` test markers, on-time per wake, report kept in RTC memory (304 + 16 B of .rtc_noinit) and the 90 s BLE safety net; esp_sleep pulls in ~10 KB; firmware.bin 1,450,320 B; static RAM 90,572 B, +464) | 1,443,729 B | 91.8 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
