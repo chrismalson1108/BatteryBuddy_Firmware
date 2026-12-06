@@ -316,6 +316,34 @@ bool TempSenseClass::startContinuous() {
   return readConf(&conf) && writeConf(static_cast<uint8_t>(conf & ~CONF_SD));
 }
 
+// ⚠️ THE WAKE FROM SleepMode's LIGHT SLEEP IS NOT A BOOT - DO NOT CALL configure().
+// shutdown() wrote SD = 1, and an ACKed write is what the Conf read-back expects
+// (expectedConf_). The analog rail was then cut, so the part comes back at its
+// power-on Conf, SD = 0 - or, if the I2C pull-ups held it up, still SD = 1.
+// configure() leaves expectedConf_ at the SD = 1 value and runs a Conf check
+// on the next poll(), so the first case latched the sensor STUCK (reason conf,
+// fault LED) after every sleep; the second tripped tripConfAtBoot. It also
+// restored the stuck detector from RTC memory as if the ESP32 had reset. Here:
+// the bus back, SD cleared by a write - which re-syncs expectedConf_ to what
+// the part now holds - and one conversion waited for if it had been shut down.
+// The detector is left as it was. The next poll() runs the Conf check and sets
+// the fault from online_ and stuck_, as after any re-init.
+bool TempSenseClass::resume(uint8_t sda_pin, uint8_t scl_pin, uint32_t i2c_hz) {
+  if (dev_ == nullptr) return false;   // configure() never ran
+  Wire.begin(sda_pin, scl_pin, i2c_hz);
+  uint8_t conf = 0;
+  bool ok = readConf(&conf);
+  if (ok) {
+    const bool wasShut = (conf & CONF_SD) != 0;
+    ok = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
+    if (ok && wasShut) delay(convDelayMs());   // the next read is a new conversion
+  }
+  uint16_t reg = 0;
+  online_ = ok && readTempReg(&reg);
+  lastConfCheckMs_ = millis() - tempstuck::kConfCheckMs;   // confirm it on the next poll()
+  return online_;
+}
+
 float TempSenseClass::readOneShot() {
   uint8_t saved = 0;
   if (!readConf(&saved))

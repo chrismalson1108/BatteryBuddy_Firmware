@@ -101,8 +101,7 @@ void SleepModeClass::restore() {
   for (uint8_t i = 0; i < r.nSteps; ++i)
     if (r.steps[i].name == nullptr) return;
   if (r.sleepIdx != 0xFF && r.sleepIdx > r.nSteps) r.sleepIdx = 0xFF;   // == nSteps: reset during the sleep
-  last_        = r;
-  count_       = h.count;
+  last_        = r;          // count_ stays 0: the next test is sleep #1 of THIS boot
   restored_    = true;
   restoredWhy_ = static_cast<int>(esp_reset_reason());
   char v[96];
@@ -148,11 +147,14 @@ bool SleepModeClass::request(uint32_t seconds, bool force) {
   requestUs_ = nowUs();
   dueMs_     = millis() + sleepmode::kFlushMs;
   // The plan, while the phone can still hear it.
-  LOG("sleep: >>> TEST QUEUED -", seconds, "s of light sleep", force ? "(FORCED)" : "", "- starts in",
-      sleepmode::kFlushMs, "ms. Steps:");
+  char line[120];
+  snprintf(line, sizeof line, "sleep: >>> TEST QUEUED - %lu s of light sleep%s - starts in %lu ms. Steps:",
+           static_cast<unsigned long>(seconds), force ? " (FORCED)" : "",
+           static_cast<unsigned long>(sleepmode::kFlushMs));
+  LOG(line);
   LOG("sleep:   drop BLE > stop sampler > ADC STANDBY (SPI) > P3T1755 SD=1 (I2C) > pins parked, LED off");
   LOG("sleep:   > LDO EN low, rail OFF > light sleep", seconds, "s > LDO EN high > ADC RESET (SPI) > probe");
-  LOG("sleep:   > LED back > P3T1755 configure (I2C) > sampler > advertising");
+  LOG("sleep:   > LED back > P3T1755 resume (I2C) > sampler > advertising");
   LOG("sleep: this monitor goes quiet when the link drops. About", seconds, "s later the board advertises again:",
       "reconnect and send `sleep last` for every step, SLEEPING/AWAKE and TEST COMPLETED.");
   LOG("sleep: if the app cannot reconnect, wait: the board restarts itself", sleepmode::kHealAfterS,
@@ -383,8 +385,12 @@ void SleepModeClass::enter(uint32_t seconds) {
   const bool wasSampling = Sampler.running();
   int64_t t;
 
-  LOG("sleep: >>> TEST STARTED - sleep #", count_, "this boot,", seconds, "s asked", force_ ? "(forced)" : "",
-      "- each step prints as it happens (* = part of a real probe cycle)");
+  char head[160];
+  snprintf(head, sizeof head,
+           "sleep: >>> TEST STARTED - sleep #%u this boot, %lu s asked%s - each step prints as it happens"
+           " (* = part of a real probe cycle)",
+           static_cast<unsigned>(count_), static_cast<unsigned long>(seconds), force_ ? " (forced)" : "");
+  LOG(head);
   step("reply sent to the phone (flush wait)", requestUs_, true, false, true);
 
   // 1. The phone. No BLE link survives light sleep - the radio is powered
@@ -461,6 +467,7 @@ void SleepModeClass::enter(uint32_t seconds) {
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);
   const esp_err_t err = esp_light_sleep_start();
   last_.sleptMs = millis() - t0ms;
+  crash::loopFed();   // the loop's stamp is a minute old: a panic now must not read as a starved loop
   last_.err     = static_cast<int>(err);
   last_.cause   = static_cast<int>(esp_sleep_get_wakeup_cause());
   step("light sleep, timer wake", t,
@@ -497,7 +504,7 @@ void SleepModeClass::enter(uint32_t seconds) {
   t = nowUs();
   float volts = NAN, amps = NAN;
   uint32_t frames = 0;
-  const uint32_t windowMs = BLE.streamRateMs() ? BLE.streamRateMs() : 500u;
+  const uint32_t windowMs = sleepmode::probeWindowMs(BLE.streamRateMs());
   if (adcUp) {
     for (uint8_t i = 0; i < kSettleFrames; ++i) AdcSense.sample();
     double sv = 0.0, si = 0.0;
@@ -543,9 +550,11 @@ void SleepModeClass::enter(uint32_t seconds) {
   digitalWrite(pins_.ledB, ledLevel[2]);
   step("LED restored", t, true, false, true);
 
+  // resume(), NOT configure(): configure() is the boot path, and after
+  // shutdown() its Conf check latched the sensor STUCK on every wake (TempSense.cpp).
   t = nowUs();
-  const bool tempBack = TempSense.configure(pins_.tempSda, pins_.tempScl, pins_.tempAddr, pins_.i2cHz);
-  step("P3T1755 configure over I2C (+ status print)", t, tempBack, false, true);
+  const bool tempBack = TempSense.resume(pins_.tempSda, pins_.tempScl, pins_.i2cHz);
+  step("P3T1755 resume over I2C (SD=0, Conf re-synced)", t, tempBack, false, true);
 
   t = nowUs();
   if (wasSampling) Sampler.start();

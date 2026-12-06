@@ -19,7 +19,8 @@
 //   6. on wake: EN high, the ADC RESET and configured, then the probe - the
 //      mean of every conversion over the app's live-view window (500 ms by
 //      default, ~1950 conversions), exactly as Telemetry averages them - the
-//      LED restored, the P3T1755 configured, the sampler restarted;
+//      LED restored, the P3T1755 resumed (SD = 0; never configure(), the boot
+//      path, whose Conf check would latch it STUCK), the sampler restarted;
 //      advertising restarts from Ble::poll().
 //
 // DORMANT UNTIL COMMANDED: nothing calls request() but the `sleep` console
@@ -78,7 +79,7 @@ struct SleepReport {
   float    volts    = NAN;
   float    amps     = NAN;
   uint32_t frames   = 0;      // conversions in the mean
-  uint32_t windowMs = 0;      // the live-view window used (BLE.streamRateMs())
+  uint32_t windowMs = 0;      // the live-view window used (sleepmode::probeWindowMs)
   uint8_t  sleepIdx = 0xFF;   // the light-sleep step: `sleep last` puts the SLEEPING/AWAKE markers there
   uint8_t  nSteps   = 0;
   sleepmode::Step steps[sleepmode::kMaxSteps];

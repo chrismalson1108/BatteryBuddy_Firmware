@@ -165,6 +165,13 @@ int main() {
 
   // ---- the safety net after the wake, and the report that survives a restart -------
   {
+    check("window: the live view's default 500 ms is used as is", probeWindowMs(500u) == 500u);
+    check("window: 0 (streaming stopped) is the 500 ms default",  probeWindowMs(0u) == 500u);
+    check("window: 250 ms follows the app",                         probeWindowMs(250u) == 250u);
+    check("window: 20 ms is raised to 100 ms",                      probeWindowMs(20u) == 100u);
+    check("window: 65535 ms is cut to 2000 ms - it is the on-time", probeWindowMs(65535u) == 2000u);
+    check("window: the bounds themselves pass", probeWindowMs(100u) == 100u && probeWindowMs(2000u) == 2000u);
+
     check("heal: an app connected cancels it",            healStep(true, 1000u, 500u) == Heal::Cancel);
     check("heal: an app connected cancels it even when due", healStep(true, 999999u, 500u) == Heal::Cancel);
     check("heal: not yet due waits",                       healStep(false, 499u, 500u) == Heal::Wait);

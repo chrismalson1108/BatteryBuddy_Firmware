@@ -46,7 +46,7 @@ state and the flash hold, never an OTA, a transfer or a crank capture.
 | 10 | ADS131M02 RESET + configure over SPI | * |
 | 11 | probe: 4 frames dropped, then the mean of every conversion over the app's live-view window (500 ms, ~1950 conversions), exactly as Telemetry averages | * |
 | 12 | LED restored | |
-| 13 | P3T1755 configure over I2C (includes its status print) | |
+| 13 | P3T1755 resume over I2C: SD cleared, the expected Conf re-synced | |
 | 14 | sampler restarted; advertising restarts on the next loop pass | |
 
 `*` marks the steps a real wake-probe-sleep cycle would also do. Their sum is
@@ -192,7 +192,9 @@ ADC's RESET and configure, the four settle frames, and formatting the ADC
 status block `AdcSense::configure()` prints. That block costs formatting time,
 not UART time: Log's 2 KB TX buffer takes it and the UART drains it in the
 background. It leaves out the chip's own wake-up latency, which software
-cannot time. If the app's stream rate is changed, the window follows it.
+cannot time. If the app's stream rate is changed, the window follows it,
+clamped to 100-2000 ms (0, streaming stopped, means 500 ms): the window is
+most of the on-time, so an odd app setting must not decide it.
 
 `slept ... ms by millis()` in the summary tells whether the ESP32's clock kept
 time through the sleep, which the real cycle's wake timer will rely on. About

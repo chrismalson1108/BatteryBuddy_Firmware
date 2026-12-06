@@ -128,6 +128,10 @@ class TempSenseClass {
   bool setConversionTime(uint16_t ms);   // 28, 55, 110 or 220 (default 55)
   bool shutdown();                       // SD = 1: stop converting, bus stays up
   bool startContinuous();                // SD = 0 (POR default)
+  // After SleepMode's light sleep (0.47.0), in place of configure(): the bus
+  // back, SD = 0, and the expected Conf re-synced to the part, so the next
+  // Conf check does not latch it STUCK. true when a temperature read succeeds.
+  bool resume(uint8_t sda_pin, uint8_t scl_pin, uint32_t i2c_hz);
   float readOneShot();                   // one conversion while shut down; NAN on any failure
 
   // ---- raw register escape hatch -------------------------------------

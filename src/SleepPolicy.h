@@ -9,8 +9,10 @@
 // can be measured in its lowest-power state (docs/SLEEP_BACKBONE.md). Nothing
 // here decides WHEN a parked car should sleep - that is the two-day FSM, and
 // it is not built. A sleep blinds the board for its whole length: no crank is
-// captured, no SOC counted, no log row written. So by default the guard refuses
-// every state where any of those could matter.
+// captured and no log row written, and the SOC counter does not see the sleep's
+// current - it spans the gap with the current measured just after the wake
+// (main.cpp's estimator dt). So by default the guard refuses every state where
+// any of those could matter.
 //
 // `force` WAIVES THE CAR-STATE CHECK AND THE FLASH HOLD, NOTHING ELSE. A bench
 // board is not in a car: with no shunt its current channel can read hundreds of
@@ -215,6 +217,21 @@ constexpr uint32_t kSavedMagic = 0x534C5031u;   // "SLP1"
 inline bool restorable(uint32_t magic, uint32_t image, uint32_t wantImage, uint32_t crc, uint32_t wantCrc,
                        uint8_t nSteps) {
   return magic == kSavedMagic && image == wantImage && crc == wantCrc && nSteps > 0 && nSteps <= kMaxSteps;
+}
+
+// The probe averages over the app's live-view window, as Telemetry does
+// (BLE.streamRateMs(), 500 ms by default). The app may set that to anything up
+// to 65 s, and the probe time IS the on-time this test reports, so the window
+// is clamped to a sane range; 0 (streaming stopped) means the default.
+constexpr uint32_t kProbeWindowDefaultMs = 500;
+constexpr uint32_t kProbeWindowMinMs     = 100;
+constexpr uint32_t kProbeWindowMaxMs     = 2000;
+
+inline uint32_t probeWindowMs(uint32_t streamMs) {
+  if (streamMs == 0) return kProbeWindowDefaultMs;
+  if (streamMs < kProbeWindowMinMs) return kProbeWindowMinMs;
+  if (streamMs > kProbeWindowMaxMs) return kProbeWindowMaxMs;
+  return streamMs;
 }
 
 /** How many steps failed: the count on the `>>> TEST COMPLETED` line. */
