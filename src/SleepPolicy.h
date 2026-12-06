@@ -171,6 +171,14 @@ inline uint32_t probeMicros(const Step* s, size_t n) {
   return sum > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(sum);
 }
 
+/** How many steps failed: the count on the `>>> TEST COMPLETED` line. */
+inline uint8_t failedSteps(const Step* s, size_t n) {
+  uint8_t bad = 0;
+  for (size_t i = 0; i < n; ++i)
+    if (!s[i].ok && bad < 0xFF) ++bad;
+  return bad;
+}
+
 /**
  * If `arg` starts with the word `word` (then a space or the end), the rest of
  * the line after it with leading spaces skipped; otherwise nullptr. So

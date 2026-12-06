@@ -44,7 +44,7 @@ state and the flash hold, never an OTA, a transfer or a crank capture.
 | 8 | light sleep, timer wake | |
 | 9 | analog LDO EN high + 10 ms settle | * |
 | 10 | ADS131M02 RESET + configure over SPI | * |
-| 11 | first settled voltage (4 frames dropped, then one read) | * |
+| 11 | probe: 4 frames dropped, then the mean of every conversion over the app's live-view window (500 ms, ~1950 conversions), exactly as Telemetry averages | * |
 | 12 | LED restored | |
 | 13 | P3T1755 configure over I2C (includes its status print) | |
 | 14 | sampler restarted; advertising restarts on the next loop pass | |
@@ -52,33 +52,60 @@ state and the flash hold, never an OTA, a transfer or a crank capture.
 `*` marks the steps a real wake-probe-sleep cycle would also do. Their sum is
 the **probe cycle**, the on-time per probe. The rest belong to this test.
 
-**Where you see the steps.** The app's monitor runs over BLE, and the link is
-down from step 2 until after step 14. So:
+**It is dormant until you command it.** Nothing but the `sleep` command starts
+it: no timer, no state machine, no automatic entry. One command queues one test,
+and the test then runs on its own: down, sleep, wake, report.
 
-- before the link drops, the `sleep` reply lists the plan in the app;
-- on USB serial, each step prints as it happens. Steps 4–6 and 9–11 print as a
+**The milestones** print as `sleep: >>> ...` lines, so they stand out from the
+steps:
+
+| marker | when |
+|---|---|
+| `>>> TEST QUEUED` | the reply to your command, with the plan |
+| `>>> TEST STARTED` | 1.5 s later, as the sequence begins |
+| `>>> SLEEPING for 60 s` | the rail is off and the chip is about to sleep |
+| `>>> AWAKE after 60012 ms ... woken by the timer` | the first line after the wake |
+| `>>> TEST COMPLETED - all 14 steps ok` (or `n of 14 steps FAILED`) | the end |
+| `>>> TEST ABORTED` | the ADC did not come back; the board restarts |
+
+**Where you see them.** The app's monitor runs over BLE, and the link is down
+from step 2 until after step 14. So:
+
+- in the app, `>>> TEST QUEUED` and the plan arrive before the link drops; then
+  the monitor goes quiet;
+- on USB serial, every line prints as it happens. Steps 4–6 and 9–11 print as a
   group straight after the group, because printing between them would add UART
   time to the step being timed;
-- after the wake, reconnect the app and send `sleep last`. Every step, its
-  result and its duration are kept in RAM until the next sleep or a reboot.
+- after the wake, reconnect the app and send `sleep last`. It replays the whole
+  test, markers included, from RAM. The record lasts until the next sleep or a
+  reboot. A `TEST ABORTED` restart loses it, so that one shows only on USB
+  serial, or as a fresh boot in `crash`.
 
 Example (`sleep last`):
 
 ```
-sleep last: sleep # 1 this boot, 60 s asked (forced) - * = part of a real wake-probe-sleep cycle
+sleep last: >>> TEST STARTED - sleep # 1 this boot, 60 s asked (forced) - * = part of a real wake-probe-sleep cycle
 sleep:   1 reply sent to the phone (flush wait)        ok        1503.112 ms
 sleep:   2 BLE link dropped, advertising stopped       ok          41.020 ms
  ...
-sleep: * 11 first settled voltage (4 frames dropped)   ok           1.402 ms  12.613 V
+sleep: * 7 analog LDO EN low (GPIO27): rail OFF        ok           0.004 ms
+sleep: >>> SLEEPING for 60 s - analog rail OFF, BLE off; serial is silent until the wake
+sleep: >>> AWAKE after 60011 ms by millis() - woken by the timer (wake cause 4)
+sleep:   8 light sleep, timer wake                     ok       60011.208 ms
  ...
-sleep: probe cycle (the * steps) = 21.877 ms awake; at one probe every 300 s that is 0.0073 % of the time
+sleep: * 11 probe: live-view mean (4 frames dropped)   ok         501.402 ms  12.613 V
+ ...
+sleep: probe reading = mean of 1953 conversions over 500 ms, as the app's live view: 12.613 V, -0.021 A
+sleep: probe cycle (the * steps) = 521.877 ms awake; at one probe every 300 s that is 0.1740 % of the time
+sleep: `sleep calc <awake_mA> <sleep_mA>` turns your two meter readings into the report's bullet
+sleep: >>> TEST COMPLETED - sleep # 1 - all 14 steps ok
 ```
 
 (The numbers above are illustrative, not measured.)
 
 If the ADC answered before the sleep and does not answer after it (two
 tries), the board restarts rather than carry on measuring nothing; serial says
-so first. `AdcSense::configure()` now marks the part awake after an
+`>>> TEST ABORTED` first. `AdcSense::configure()` now marks the part awake after an
 acknowledged RESET. Before 0.47.0 a reconfigure after a STANDBY left it marked
 asleep, and the sampler would have dropped every conversion after the wake.
 
@@ -95,24 +122,25 @@ asleep, and the sampler would have dropped every conversion after the wake.
 3. **Awake, BLE on:** connect the app and note the current range (min to max)
    over about 30 s. This is the always-on figure. Let the app's sync finish:
    `sleep` is refused during a BLE transfer.
-4. **Sleep:** in the developer-mode monitor send `sleep force`. The plan comes
-   back, then the link drops about 1.5 s later.
+4. **Sleep:** in the developer-mode monitor send `sleep force`. `>>> TEST
+   QUEUED` and the plan come back, then the link drops about 1.5 s later.
 5. **Note the sleep current** once it has settled, after about 5 s. If you can,
    also measure U4's output (+3.3 V analog) during the sleep: it should read
    about 0 V. A reading of several volts means the rail is being back-fed (see
    below).
 6. **Wake:** about 60 s later the current rises and the board advertises again.
-   Reconnect and send `sleep last`. Note the probe cycle (ms) and check that
-   every step says `ok` and that the voltage on step 11 is the battery's.
+   Reconnect and send `sleep last`. It should end `>>> TEST COMPLETED - all 14
+   steps ok`. Note the probe cycle (ms), and check that the voltage on step 11
+   is the battery's.
 7. Repeat steps 4–6 at least three times and report the range.
 8. **The bullet:** `sleep calc <awake_mA> <sleep_mA>` with your step 3 and
    step 5 readings. It prints the figures and a sentence like:
 
    ```
-   sleep calc: bullet -> Sleep mode draws 0.90 mA idle; probing every 5 min it uses 2.0 % of the always-on charge (0.022 vs 1.080 Ah/day)
+   sleep calc: bullet -> Sleep mode draws 0.90 mA idle; probing every 5 min it uses 2.2 % of the always-on charge (0.023 vs 1.080 Ah/day)
    ```
 
-   (That example used 45 mA and 0.9 mA and a 25 ms probe. Your numbers decide yours.)
+   (That example used 45 mA, 0.9 mA and a 525 ms probe. Your numbers decide yours.)
 
 The arithmetic, if you would rather do it by hand (T = 300 s, t = probe cycle):
 
@@ -126,12 +154,14 @@ Using the BLE-on current for the probe's few milliseconds overstates the
 probe's share, because the probe runs with the radio off. So the result is
 conservative.
 
-**What the probe time includes and leaves out.** It includes the 10 ms rail
-settle, which is a conservative margin and not a datasheet figure. It also
-includes the four settle frames, and the one or two lines `AdcSense::configure()`
-prints (the UART FIFO absorbs most of that). It leaves out the chip's own
-wake-up latency, which software cannot time. A real probe could be shorter once
-the rail settle is checked on a scope.
+**What the probe time includes and leaves out.** Most of it is the averaging
+window: 500 ms, the app's live-view interval. Averaging that long keeps the
+reading at live-view noise, which a 10-20 mV wake threshold needs. The rest is
+the 10 ms rail settle (a conservative margin, not a datasheet figure), the
+ADC's RESET and configure, the four settle frames, and the one or two lines
+`AdcSense::configure()` prints (the UART FIFO absorbs most of that). It leaves
+out the chip's own wake-up latency, which software cannot time. If the app's
+stream rate is changed, the window follows it.
 
 `slept ... ms by millis()` in the summary tells whether the ESP32's clock kept
 time through the sleep, which the 5-minute timer will rely on. About 60000 for

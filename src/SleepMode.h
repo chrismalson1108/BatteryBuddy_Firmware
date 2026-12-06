@@ -16,13 +16,24 @@
 //   4. U4's EN (GPIO27) goes low: the 3.3 V analog rail, the ADS131M02, the
 //      P3T1755 and the MAX40056 lose power;
 //   5. esp_light_sleep_start() with a timer wake of N seconds;
-//   6. on wake: EN high, the ADC RESET and configured, one settled voltage
-//      read (the probe), the LED restored, the P3T1755 configured, the sampler
-//      restarted; advertising restarts from Ble::poll().
+//   6. on wake: EN high, the ADC RESET and configured, then the probe - the
+//      mean of every conversion over the app's live-view window (500 ms by
+//      default, ~1950 conversions), exactly as Telemetry averages them - the
+//      LED restored, the P3T1755 configured, the sampler restarted;
+//      advertising restarts from Ble::poll().
+//
+// DORMANT UNTIL COMMANDED: nothing calls request() but the `sleep` console
+// command (USB or the app's remote console). There is no timer, no trigger and
+// no automatic entry.
+//
+// The milestones print as `sleep: >>> ...` lines so they stand out from the
+// steps: TEST QUEUED (the command's reply), TEST STARTED, SLEEPING for N s,
+// AWAKE after N ms, then TEST COMPLETED with the count of failed steps, or
+// TEST ABORTED if the ADC never came back and the board restarts.
 //
 // The phone's link is down from step 1 to after step 6, so the steps print
 // live only on USB serial. Each step's result and duration is kept in RAM and
-// `sleep last` replays them in the app. Steps 2-4 and the wake's rail, ADC and
+// `sleep last` replays them in the app, markers included. Steps 2-4 and the wake's rail, ADC and
 // first voltage are the ones a real wake-probe-sleep cycle would do; their sum
 // is the on-time per probe, which `sleep calc` turns into the report's numbers
 // from the operator's meter readings. The firmware measures no current.
@@ -56,7 +67,13 @@ struct SleepReport {
   uint32_t sleptMs  = 0;      // millis() across esp_light_sleep_start()
   int      cause    = 0;      // esp_sleep_get_wakeup_cause()
   int      err      = 0;      // esp_light_sleep_start()'s return
-  float    volts    = NAN;    // the probe's settled reading
+  // The probe's reading: the mean of every good conversion over the app's
+  // live-view window, as Sampler::intervalMean gives Telemetry.
+  float    volts    = NAN;
+  float    amps     = NAN;
+  uint32_t frames   = 0;      // conversions in the mean
+  uint32_t windowMs = 0;      // the live-view window used (BLE.streamRateMs())
+  uint8_t  sleepIdx = 0xFF;   // the light-sleep step: `sleep last` puts the SLEEPING/AWAKE markers there
   uint8_t  nSteps   = 0;
   sleepmode::Step steps[sleepmode::kMaxSteps];
 };
@@ -96,6 +113,10 @@ class SleepModeClass {
   void printStep(uint8_t i) const;
   void printSteps(uint8_t from, uint8_t to) const;
   void printSummary() const;
+  // The `>>>` markers: the same lines live and in `sleep last`.
+  void printSleeping() const;
+  void printAwake() const;
+  void printCompletion() const;
 
   SleepPins   pins_{};
   bool        begun_     = false;

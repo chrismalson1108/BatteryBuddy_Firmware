@@ -155,6 +155,12 @@ int main() {
     Step big[2] = {Step{nm, 0xFFFFFFF0u, true, true, NAN}, Step{nm, 0xFFFFFFF0u, true, true, NAN}};
     check("probeMicros saturates rather than wrapping", probeMicros(big, 2) == 0xFFFFFFFFu);
     check("kMaxSteps has room for the 14 steps the sequence records", kMaxSteps >= 14);
+    check("failedSteps of five ok steps is 0", failedSteps(s, 5) == 0u);
+    s[1].ok = false;
+    s[4].ok = false;
+    check("failedSteps counts each step that is not ok (2 of 5)", failedSteps(s, 5) == 2u);
+    check("failedSteps looks only at the first n", failedSteps(s, 1) == 0u);
+    check("failedSteps of nothing is 0", failedSteps(s, 0) == 0u);
   }
 
   // ---- `sleep last` / `sleep calc` routing ------------------------------------
