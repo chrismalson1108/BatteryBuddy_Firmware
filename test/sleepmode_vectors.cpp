@@ -8,6 +8,7 @@
 // refuse, the parked states must allow, and `force` must waive the car state
 // and the flash hold - never a transfer or a crank capture.
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -139,6 +140,104 @@ int main() {
 
   // The flush delay is a real delay: long enough for a reply, short enough to feel prompt.
   check("flush delay is between 0.5 s and 5 s", kFlushMs >= 500 && kFlushMs <= 5000);
+
+  // ---- the step record: only the probe steps count toward the on-time ------------
+  {
+    Step s[5];
+    const char* nm = "x";
+    s[0] = Step{nm, 1500000u, true, false, NAN};   // flush wait: this test's, not the probe's
+    s[1] = Step{nm, 120u,     true, true,  NAN};   // ADC STANDBY
+    s[2] = Step{nm, 60000000u, true, false, NAN};  // the sleep itself
+    s[3] = Step{nm, 10100u,   true, true,  NAN};   // rail on + settle
+    s[4] = Step{nm, 9000u,    true, true,  12.6f}; // ADC up + first voltage
+    check("probeMicros sums only the probe steps (120 + 10100 + 9000)", probeMicros(s, 5) == 19220u);
+    check("probeMicros of nothing is 0", probeMicros(s, 0) == 0u);
+    Step big[2] = {Step{nm, 0xFFFFFFF0u, true, true, NAN}, Step{nm, 0xFFFFFFF0u, true, true, NAN}};
+    check("probeMicros saturates rather than wrapping", probeMicros(big, 2) == 0xFFFFFFFFu);
+    check("kMaxSteps has room for the 14 steps the sequence records", kMaxSteps >= 14);
+  }
+
+  // ---- `sleep last` / `sleep calc` routing ------------------------------------
+  {
+    const char* r = subcommand("last", "last");
+    check("subcommand: 'last' -> empty rest", r != nullptr && *r == '\0');
+    r = subcommand("calc 45 0.9", "calc");
+    check("subcommand: 'calc 45 0.9' -> '45 0.9'", r != nullptr && std::strcmp(r, "45 0.9") == 0);
+    r = subcommand("calc   45", "calc");
+    check("subcommand: extra spaces skipped", r != nullptr && std::strcmp(r, "45") == 0);
+    check("subcommand: 'calcx' is not calc",   subcommand("calcx", "calc") == nullptr);
+    check("subcommand: 'lastly' is not last",  subcommand("lastly", "last") == nullptr);
+    check("subcommand: '60' is not last",      subcommand("60", "last") == nullptr);
+    check("subcommand: no argument -> nullptr", subcommand(nullptr, "last") == nullptr);
+    check("subcommand: 'force' is not last (so `sleep force` still sleeps)", subcommand("force", "last") == nullptr);
+  }
+
+  // ---- `sleep calc` arguments: two meter readings and an optional period ------------
+  {
+    double a = -1, s = -1;
+    uint32_t p = 0;
+    check("calc: '45 0.9' -> 45 mA, 0.9 mA, 300 s",
+          parseCalc("45 0.9", &a, &s, &p) && a == 45.0 && s == 0.9 && p == 300u);
+    check("calc: '45 0.9 600' -> period 600 s", parseCalc("45 0.9 600", &a, &s, &p) && p == 600u);
+    check("calc: '45 0' -> a zero sleep current is allowed", parseCalc("45 0", &a, &s, &p) && s == 0.0);
+    check("calc: '.5 .25' -> leading-dot decimals", parseCalc(".5 .25", &a, &s, &p) && a == 0.5 && s == 0.25);
+    auto calcRefused = [](const char* in) {
+      double a2 = 7, s2 = 7;
+      uint32_t p2 = 7;
+      return !parseCalc(in, &a2, &s2, &p2) && a2 == 7 && s2 == 7 && p2 == 7u;   // untouched
+    };
+    check("calc: one number refused",                        calcRefused("45"));
+    check("calc: nothing refused",                           calcRefused(""));
+    check("calc: null refused",                              calcRefused(nullptr));
+    check("calc: sleep above awake refused (swapped pair)",  calcRefused("0.9 45"));
+    check("calc: a sign refused",                            calcRefused("45 -1"));
+    check("calc: an exponent refused",                       calcRefused("45 1e-3"));
+    check("calc: a unit refused",                            calcRefused("45mA 0.9"));
+    check("calc: two dots refused",                          calcRefused("4.5.1 0.9"));
+    check("calc: zero awake current refused",                calcRefused("0 0"));
+    check("calc: over 5000 mA awake refused",                calcRefused("6000 1"));
+    check("calc: period under 10 s refused",                 calcRefused("45 0.9 5"));
+    check("calc: period over a day refused",                 calcRefused("45 0.9 86401"));
+    check("calc: fractional period refused",                 calcRefused("45 0.9 30.5"));
+    check("calc: anything after the period refused",         calcRefused("45 0.9 300 x"));
+  }
+
+  // ---- the arithmetic, against a hand-worked example ------------------------------
+  // 45 mA awake, 0.9 mA asleep, a 25 ms probe every 300 s:
+  //   avg = (45 * 0.025 + 0.9 * 299.975) / 300 = 271.1025 / 300 = 0.903675 mA
+  //   always on 45 * 24 / 1000 = 1.080 Ah/day; sleeping 0.903675 * 0.024 = 0.0216882 Ah/day
+  //   0.903675 / 45 = 2.0081667 % of always-on; awake 0.025 / 300 = 0.0083333 % of the time
+  {
+    Projection p;
+    const bool ok = project(45.0, 0.9, 0.025, 300.0, &p);
+    auto near = [](double got, double want) { return std::fabs(got - want) <= 1e-6 * std::fabs(want) + 1e-12; };
+    check("project: the worked example is accepted", ok);
+    check("project: average 0.903675 mA",              ok && near(p.avgMa, 0.903675));
+    check("project: always on 1.080 Ah/day",           ok && near(p.ahDayAlwaysOn, 1.08));
+    check("project: sleeping 0.0216882 Ah/day",        ok && near(p.ahDaySleeping, 0.0216882));
+    check("project: 2.0081667 % of always-on",         ok && near(p.pctOfAlwaysOn, 2.00816667));
+    check("project: awake 0.0083333 % of the time",    ok && std::fabs(p.awakePct - 0.0083333) < 1e-6);
+    Projection same;
+    check("project: sleep current == awake current is 100 % of always-on",
+          project(45.0, 45.0, 0.025, 300.0, &same) && near(same.pctOfAlwaysOn, 100.0));
+    Projection bad;
+    check("project: refuses a period not longer than the probe", !project(45.0, 0.9, 300.0, 300.0, &bad));
+    check("project: refuses a zero awake current",               !project(0.0, 0.0, 0.025, 300.0, &bad));
+    check("project: refuses NaN",                                !project(NAN, 0.9, 0.025, 300.0, &bad));
+    check("project: refuses a zero probe time",                  !project(45.0, 0.9, 0.0, 300.0, &bad));
+
+    char b[200];
+    formatBullet(b, sizeof b, 0.9, p, 300);
+    check("bullet: the worked example's sentence, exactly",
+          std::strcmp(b, "Sleep mode draws 0.90 mA idle; probing every 5 min it uses 2.0 % of the always-on "
+                         "charge (0.022 vs 1.080 Ah/day)") == 0);
+    if (std::strstr(b, "Sleep mode draws 0.90") == nullptr) std::printf("    got: %s\n", b);
+    formatBullet(b, sizeof b, 0.9, p, 90);
+    check("bullet: a period that is not whole minutes says seconds", std::strstr(b, "every 90 s") != nullptr);
+    char tiny[8];
+    formatBullet(tiny, sizeof tiny, 0.9, p, 300);
+    check("bullet: a short buffer is cut, never overrun", std::strlen(tiny) == sizeof tiny - 1);
+  }
 
   std::printf("%d failure(s)\n", fails);
   return fails == 0 ? 0 : 1;

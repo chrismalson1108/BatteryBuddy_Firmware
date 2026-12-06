@@ -181,9 +181,25 @@ void ConsoleClass::dispatch(char *line) {
   // waives only the car-state check and the flash hold (SleepPolicy.h); it
   // changes nothing stored, and the board wakes by itself within the hour.
   if (is(line, "sleep")) {
+    // `sleep last`: every step of the last sleep, its result and its timing,
+    // kept in RAM - the phone's link is down while they happen.
+    if (sleepmode::subcommand(arg, "last")) { SleepMode.printLast(); return; }
+    // `sleep calc <awake_mA> <sleep_mA> [period_s]`: the operator's two meter
+    // readings and the measured probe time, as the report's bullet. The board
+    // measures no current here; it only does the arithmetic.
+    if (const char *rest = sleepmode::subcommand(arg, "calc")) {
+      double awakeMa = 0, sleepMa = 0;
+      uint32_t periodS = 0;
+      if (!sleepmode::parseCalc(rest, &awakeMa, &sleepMa, &periodS)) {
+        LOG("usage: sleep calc <awake_mA> <sleep_mA> [period_s]   (your meter readings; period default 300 s)");
+        return;
+      }
+      SleepMode.calc(awakeMa, sleepMa, periodS);
+      return;
+    }
     sleepmode::Request r;
     if (!sleepmode::parseArgs(arg, &r)) {
-      LOG("usage: sleep [seconds] [force]   (5..3600 s, default 60; force: bench board, waives the car state)");
+      LOG("usage: sleep [seconds] [force] | sleep last | sleep calc <awake_mA> <sleep_mA> [period_s]");
       return;
     }
     SleepMode.request(r.seconds, r.force);
@@ -659,9 +675,7 @@ void ConsoleClass::help() const {
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
   LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal temp <degC>', 'cal reset',");
   LOG("               'cal self <mA> [--bypass]' (P7; --bypass only after the path test)");
-  LOG("sleep [s]      light sleep, analog rail OFF, wakes itself after s (5..3600, default 60);");
-  LOG("               refused unless parked. The BLE link drops. For the quiescent-current test");
-  LOG("sleep [s] force  the same on a bench board: waives the car-state check only");
+  LOG("sleep [s] [force] | last | calc   light sleep, rail off (SLEEP_BACKBONE.md)");
   LOG("standby | wake ADC low-power state - refused while the sampler runs");
   LOG("sampler stop   hand the ADC to the console (stops ALL measurement)");
   LOG("sampler start  give it back - only after a `sampler stop` typed here");

@@ -1,27 +1,35 @@
 // SleepMode - light sleep with the analog rail OFF, for measuring the board's
-// quiescent current. The pure decisions are in SleepPolicy.h.
+// quiescent current. The pure decisions and arithmetic are in SleepPolicy.h.
 //
 //   setup():  SleepMode.begin(kSleepPins);
-//   console:  sleep [5..3600] [force] (also from the app's developer mode, via the
-//                                      remote console - no new opcode)
-//   loop():   SleepMode.poll();      (one call; does nothing unless a sleep is due)
+//   console:  sleep [5..3600] [force]      (also from the app's developer mode,
+//             sleep last                    via the remote console - no new
+//             sleep calc <awake_mA> <sleep_mA> [period_s]        opcode)
+//   loop():   SleepMode.poll();            (does nothing unless a sleep is due)
 //
-// WHAT A SLEEP DOES, IN ORDER (SleepMode.cpp):
-//   1. the phone's link is dropped and advertising stops; the console reply has
-//      had kFlushMs to leave first;
-//   2. the ADC goes to STANDBY and the P3T1755 to SHUTDOWN, over their own buses;
-//   3. the SPI, I2C and LEDC pins are released, and the LED pins driven low;
+// WHAT A SLEEP DOES, IN ORDER (SleepMode.cpp). Every step is printed and timed:
+//   1. the reply leaves over BLE (kFlushMs), then the link is dropped and
+//      advertising stops;
+//   2. the sampler stops; the ADC goes to STANDBY (SPI) and the P3T1755 to
+//      SHUTDOWN (I2C);
+//   3. the SPI, I2C and LEDC pins are released, the LED goes dark;
 //   4. U4's EN (GPIO27) goes low: the 3.3 V analog rail, the ADS131M02, the
 //      P3T1755 and the MAX40056 lose power;
 //   5. esp_light_sleep_start() with a timer wake of N seconds;
-//   6. on wake: EN high, TempSense and AdcSense reconfigured (the parts lost
-//      their registers with their power), the sampler restarted if it had been
-//      running, and advertising restarts from Ble::poll().
+//   6. on wake: EN high, the ADC RESET and configured, one settled voltage
+//      read (the probe), the LED restored, the P3T1755 configured, the sampler
+//      restarted; advertising restarts from Ble::poll().
 //
-// ⚠️ UNVERIFIED ON HARDWARE. This was written without a board. What only the
-// bench can show: that advertising comes back after the wake; that millis()
-// advances by the sleep (the clock the estimators use); and what the
-// quiescent current is. docs/SLEEP_BACKBONE.md says how to measure it.
+// The phone's link is down from step 1 to after step 6, so the steps print
+// live only on USB serial. Each step's result and duration is kept in RAM and
+// `sleep last` replays them in the app. Steps 2-4 and the wake's rail, ADC and
+// first voltage are the ones a real wake-probe-sleep cycle would do; their sum
+// is the on-time per probe, which `sleep calc` turns into the report's numbers
+// from the operator's meter readings. The firmware measures no current.
+//
+// ⚠️ UNVERIFIED ON HARDWARE. Written without a board. What only the bench can
+// show: that advertising comes back after the wake; that millis() advances by
+// the sleep; and the currents. docs/SLEEP_BACKBONE.md says how to measure them.
 
 #pragma once
 #include <Arduino.h>
@@ -37,6 +45,20 @@ struct SleepPins {
   uint8_t tempAddr;
   uint32_t i2cHz;
   uint8_t adcMosi, adcMiso, adcSclk, adcCs, adcReady, adcClkin;
+};
+
+// The last sleep, step by step. RAM only: a reboot forgets it.
+struct SleepReport {
+  bool     valid    = false;
+  uint16_t number   = 0;      // sleeps this boot
+  uint32_t askedS   = 0;
+  bool     forced   = false;
+  uint32_t sleptMs  = 0;      // millis() across esp_light_sleep_start()
+  int      cause    = 0;      // esp_sleep_get_wakeup_cause()
+  int      err      = 0;      // esp_light_sleep_start()'s return
+  float    volts    = NAN;    // the probe's settled reading
+  uint8_t  nSteps   = 0;
+  sleepmode::Step steps[sleepmode::kMaxSteps];
 };
 
 class SleepModeClass {
@@ -56,17 +78,34 @@ class SleepModeClass {
   // Re-checks the guard first, because the car may have started in the meantime.
   void poll();
 
+  // `sleep last`: every step of the last sleep, with its result and duration.
+  void printLast() const;
+
+  // `sleep calc`: the operator's meter readings and the measured probe time,
+  // as the report's figures and bullet. Needs one sleep this boot.
+  void calc(double awakeMa, double sleepMa, uint32_t periodS) const;
+
  private:
   sleepmode::Verdict verdict(bool force);
   void refused(const char* what, sleepmode::Verdict v);
   void enter(uint32_t seconds);
+  // Record one step: its duration from t0Us to now. Printed at once when
+  // printNow, else later by printSteps() (inside a timed section a print
+  // would add its own UART time to the step after it).
+  void step(const char* name, int64_t t0Us, bool ok, bool probe, bool printNow, float volts = NAN);
+  void printStep(uint8_t i) const;
+  void printSteps(uint8_t from, uint8_t to) const;
+  void printSummary() const;
 
-  SleepPins pins_{};
-  bool      begun_   = false;
-  bool      pending_ = false;
-  bool      force_   = false;
-  uint32_t  seconds_ = 0;
-  uint32_t  dueMs_   = 0;
+  SleepPins   pins_{};
+  bool        begun_     = false;
+  bool        pending_   = false;
+  bool        force_     = false;
+  uint32_t    seconds_   = 0;
+  uint32_t    dueMs_     = 0;
+  int64_t     requestUs_ = 0;
+  uint16_t    count_     = 0;
+  SleepReport last_;
 };
 
 extern SleepModeClass SleepMode;

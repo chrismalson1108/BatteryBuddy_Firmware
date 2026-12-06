@@ -1,5 +1,6 @@
-// SleepMode.cpp - the light-sleep sequence. The decisions are in SleepPolicy.h;
-// the header says what the sequence does, and in what order.
+// SleepMode.cpp - the light-sleep sequence, every step printed and timed. The
+// decisions and arithmetic are in SleepPolicy.h; the header says what the
+// sequence does, and in what order.
 
 #include "SleepMode.h"
 
@@ -7,6 +8,7 @@
 #include <Wire.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include <Ble.h>
 #include <Log.h>
 
@@ -19,6 +21,13 @@
 #include "TempSense.h"
 
 SleepModeClass SleepMode;
+
+namespace {
+inline int64_t nowUs() { return esp_timer_get_time(); }
+// Frames thrown away after the ADC's RESET before the probe's reading, as
+// AdcSense::wake() does: the digital filter refills before a reading is valid.
+constexpr uint8_t kSettleFrames = 4;
+}  // namespace
 
 void SleepModeClass::begin(const SleepPins& pins) {
   pins_  = pins;
@@ -55,12 +64,18 @@ bool SleepModeClass::request(uint32_t seconds, bool force) {
     refused("refused", v);
     return false;
   }
-  pending_ = true;
-  seconds_ = seconds;
-  force_   = force;
-  dueMs_   = millis() + sleepmode::kFlushMs;
-  LOG("sleep:", seconds, "s of light sleep in", sleepmode::kFlushMs, "ms", force ? "(FORCED)." : ".",
-      "The BLE link will drop; the board wakes by its own timer.");
+  pending_   = true;
+  seconds_   = seconds;
+  force_     = force;
+  requestUs_ = nowUs();
+  dueMs_     = millis() + sleepmode::kFlushMs;
+  // The plan, while the phone can still hear it.
+  LOG("sleep:", seconds, "s of light sleep", force ? "(FORCED)" : "", "starting in", sleepmode::kFlushMs, "ms. Steps:");
+  LOG("sleep:   drop BLE > stop sampler > ADC STANDBY (SPI) > P3T1755 SD=1 (I2C) > pins parked, LED off");
+  LOG("sleep:   > LDO EN low, rail OFF > light sleep", seconds, "s > LDO EN high > ADC RESET (SPI) > first voltage");
+  LOG("sleep:   > LED back > P3T1755 configure (I2C) > sampler > advertising");
+  LOG("sleep: the app loses the link now. After the wake, reconnect and send `sleep last`",
+      "for every step with its result and timing.");
   return true;
 }
 
@@ -77,19 +92,127 @@ void SleepModeClass::poll() {
   enter(seconds_);
 }
 
+// ---------------------------------------------------------------------------
+//  the step record
+// ---------------------------------------------------------------------------
+
+void SleepModeClass::step(const char* name, int64_t t0Us, bool ok, bool probe, bool printNow, float volts) {
+  if (last_.nSteps >= sleepmode::kMaxSteps) return;
+  const int64_t d = nowUs() - t0Us;
+  sleepmode::Step& s = last_.steps[last_.nSteps];
+  s.name  = name;
+  s.us    = d < 0 ? 0u : (d > 0xFFFFFFFFll ? 0xFFFFFFFFu : static_cast<uint32_t>(d));
+  s.ok    = ok;
+  s.probe = probe;
+  s.volts = volts;
+  ++last_.nSteps;
+  if (printNow) printStep(static_cast<uint8_t>(last_.nSteps - 1));
+}
+
+void SleepModeClass::printStep(uint8_t i) const {
+  const sleepmode::Step& s = last_.steps[i];
+  char line[128];
+  int n = snprintf(line, sizeof line, "sleep: %c%2u %-42s %-6s %11.3f ms", s.probe ? '*' : ' ',
+                   static_cast<unsigned>(i + 1), s.name, s.ok ? "ok" : "FAILED", s.us / 1000.0);
+  if (isfinite(s.volts) && n > 0 && static_cast<size_t>(n) < sizeof line)
+    snprintf(line + n, sizeof line - n, "  %.3f V", s.volts);
+  LOG(line);
+}
+
+void SleepModeClass::printSteps(uint8_t from, uint8_t to) const {
+  for (uint8_t i = from; i < to && i < last_.nSteps; ++i) printStep(i);
+}
+
+void SleepModeClass::printSummary() const {
+  const uint32_t probeUs = sleepmode::probeMicros(last_.steps, last_.nSteps);
+  char line[160];
+  snprintf(line, sizeof line,
+           "sleep: slept %lu ms by millis() for %lu s asked; wake cause %d (%s); light-sleep return %d",
+           static_cast<unsigned long>(last_.sleptMs), static_cast<unsigned long>(last_.askedS), last_.cause,
+           last_.cause == static_cast<int>(ESP_SLEEP_WAKEUP_TIMER) ? "the timer" : "NOT the timer", last_.err);
+  LOG(line);
+  snprintf(line, sizeof line,
+           "sleep: probe cycle (the * steps) = %.3f ms awake; at one probe every %lu s that is %.4f %% of the time",
+           probeUs / 1000.0, static_cast<unsigned long>(sleepmode::kDefaultPeriodS),
+           100.0 * (probeUs / 1e6) / sleepmode::kDefaultPeriodS);
+  LOG(line);
+  LOG("sleep: `sleep calc <awake_mA> <sleep_mA>` turns your two meter readings into the report's bullet");
+}
+
+void SleepModeClass::printLast() const {
+  if (!last_.valid) {
+    LOG("sleep last: no sleep has finished this boot - `sleep force` runs one (RAM only: a reboot forgets it)");
+    return;
+  }
+  LOG("sleep last: sleep #", last_.number, "this boot,", last_.askedS, "s asked", last_.forced ? "(forced)" : "",
+      "- * = part of a real wake-probe-sleep cycle");
+  printSteps(0, last_.nSteps);
+  printSummary();
+}
+
+void SleepModeClass::calc(double awakeMa, double sleepMa, uint32_t periodS) const {
+  if (!last_.valid) {
+    LOG("sleep calc: needs one measured sleep this boot for the probe time - run `sleep force`, then this");
+    return;
+  }
+  const uint32_t probeUs = sleepmode::probeMicros(last_.steps, last_.nSteps);
+  sleepmode::Projection p;
+  if (!sleepmode::project(awakeMa, sleepMa, probeUs / 1e6, static_cast<double>(periodS), &p)) {
+    LOG("sleep calc: cannot project - the period must be longer than the probe's", probeUs / 1000.0, "ms");
+    return;
+  }
+  char line[200];
+  snprintf(line, sizeof line,
+           "sleep calc: probe %.3f ms awake (sleep #%u) every %lu s = awake %.4f %% of the time",
+           probeUs / 1000.0, static_cast<unsigned>(last_.number), static_cast<unsigned long>(periodS), p.awakePct);
+  LOG(line);
+  snprintf(line, sizeof line, "sleep calc: always on  %.3f mA -> %.4f Ah/day", awakeMa, p.ahDayAlwaysOn);
+  LOG(line);
+  snprintf(line, sizeof line,
+           "sleep calc: sleeping   %.3f mA + probes -> %.4f mA average -> %.4f Ah/day (%.1f %% of always-on, %.1f %% saved)",
+           sleepMa, p.avgMa, p.ahDaySleeping, p.pctOfAlwaysOn, 100.0 - p.pctOfAlwaysOn);
+  LOG(line);
+  sleepmode::formatBullet(line, sizeof line, sleepMa, p, periodS);
+  LOG("sleep calc: bullet ->", line);
+}
+
+// ---------------------------------------------------------------------------
+//  the sequence
+// ---------------------------------------------------------------------------
+
 void SleepModeClass::enter(uint32_t seconds) {
+  last_        = SleepReport();
+  last_.number = ++count_;
+  last_.askedS = seconds;
+  last_.forced = force_;
   const bool wasSampling = Sampler.running();
-  Serial.flush();
+  int64_t t;
+
+  LOG("sleep: ---- sleep #", count_, "- each step prints as it happens (* = part of a real probe cycle)");
+  step("reply sent to the phone (flush wait)", requestUs_, true, false, true);
 
   // 1. The phone. A BLE link cannot survive light sleep, so end it cleanly
   //    rather than let the supervision timer end it under us.
+  t = nowUs();
   BLE.dropLinkForSleep();
   for (uint8_t i = 0; i < 30 && BLE.isConnected(); ++i) delay(10);   // up to 300 ms
+  step("BLE link dropped, advertising stopped", t, !BLE.isConnected(), false, true);
+
+  t = nowUs();
+  if (wasSampling) Sampler.stop();
+  step(wasSampling ? "sampler stopped" : "sampler (was not running)", t, !Sampler.running(), false, true);
+
+  // ---- TIMED: the probe's going-down half. Printed together after the last
+  // of them, because a print between two steps adds its UART time to the next.
+  const uint8_t firstDown = last_.nSteps;
 
   // 2. The ICs, over their own buses, while they still have power.
-  if (wasSampling) Sampler.stop();
+  t = nowUs();
   const bool adcStandby = AdcSense.standby();
-  const bool tempShut   = TempSense.shutdown();
+  step("ADC STANDBY over SPI", t, adcStandby, true, false);
+  t = nowUs();
+  const bool tempShut = TempSense.shutdown();
+  step("P3T1755 shutdown over I2C (SD=1)", t, tempShut, true, false);
 
   // 3. The buses, released. An output held high into an unpowered part leaks
   //    through its input clamps, so the driven lines go LOW. The ADC's own
@@ -103,6 +226,7 @@ void SleepModeClass::enter(uint32_t seconds) {
   //    would otherwise stay dark after the wake and look like a board that
   //    never woke. (OUTPUT includes the input buffer on this core, so
   //    digitalRead returns the driven level; ezLED drives them digitally.)
+  t = nowUs();
   const int ledLevel[3] = {digitalRead(pins_.ledR), digitalRead(pins_.ledG), digitalRead(pins_.ledB)};
   SPI.end();
   Wire.end();
@@ -118,42 +242,63 @@ void SleepModeClass::enter(uint32_t seconds) {
   pinMode(pins_.ledR, OUTPUT); digitalWrite(pins_.ledR, LOW);
   pinMode(pins_.ledG, OUTPUT); digitalWrite(pins_.ledG, LOW);
   pinMode(pins_.ledB, OUTPUT); digitalWrite(pins_.ledB, LOW);
+  step("pins parked, SPI/I2C released, LED dark", t, true, true, false);
 
-  // The BLE link is gone by now, so this line and the ones after it reach the
-  // serial monitor only. The phone gets the `sleep` reply from the earlier
-  // flush delay.
-  LOG("sleep: ADC standby", adcStandby ? "ok" : "NOT confirmed",
-      "- P3T1755 shutdown", tempShut ? "ok" : "NOT confirmed",
-      "- analog rail OFF, light sleep for", seconds, "s");
+  printSteps(firstDown, last_.nSteps);
+  LOG("sleep: next: LDO EN low (GPIO27), analog rail OFF, light sleep for", seconds,
+      "s - serial is silent until the wake");
   Serial.flush();
 
   // 4. The rail. Last, so the parts are asleep before they lose power.
+  const uint8_t railOffIdx = last_.nSteps;
+  t = nowUs();
   digitalWrite(pins_.analogLdoEn, LOW);
+  step("analog LDO EN low (GPIO27): rail OFF", t, digitalRead(pins_.analogLdoEn) == LOW, true, false);
 
   // 5. Sleep. The loop watchdog is paused for the whole of it and for the
   //    restore below, as Console does for a long command; it is re-armed and
   //    fed once the parts are back.
-  const uint32_t t0 = millis();
+  t = nowUs();
+  const uint32_t t0ms = millis();
   disableLoopWDT();
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);
   const esp_err_t err = esp_light_sleep_start();
-  const uint32_t slept = millis() - t0;
-  const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  last_.sleptMs = millis() - t0ms;
+  last_.err     = static_cast<int>(err);
+  last_.cause   = static_cast<int>(esp_sleep_get_wakeup_cause());
+  step("light sleep, timer wake", t,
+       err == ESP_OK && last_.cause == static_cast<int>(ESP_SLEEP_WAKEUP_TIMER), false, false);
 
-  // 6. Wake. The rail first, then the parts get their configuration back.
+  // ---- TIMED: the probe's waking half - the rail, the ADC, one voltage. The
+  // temperature sensor comes after it: its configure() prints a status block.
+  t = nowUs();
   pinMode(pins_.analogLdoEn, OUTPUT);
   digitalWrite(pins_.analogLdoEn, HIGH);
   delay(10);   // the same settling margin setup() allows the rail
-  digitalWrite(pins_.ledR, ledLevel[0]);
-  digitalWrite(pins_.ledG, ledLevel[1]);
-  digitalWrite(pins_.ledB, ledLevel[2]);
-  const bool tempBack = TempSense.configure(pins_.tempSda, pins_.tempScl, pins_.tempAddr, pins_.i2cHz);
+  step("analog LDO EN high + 10 ms settle", t, true, true, false);
+
   // configure() RESETs the part and marks it awake (AdcSense.cpp, 0.47.0).
-  if (!AdcSense.reinit() && wasSampling) {
+  t = nowUs();
+  bool adcUp = AdcSense.reinit();
+  if (!adcUp && wasSampling) {
     delay(50);   // one more try: the rail may have been slow
-    AdcSense.reinit();
+    adcUp = AdcSense.reinit();
   }
-  if (wasSampling && !AdcSense.isOnline()) {
+  step("ADC RESET + configure over SPI", t, adcUp, true, false);
+
+  t = nowUs();
+  float volts = NAN;
+  if (adcUp) {
+    for (uint8_t i = 0; i < kSettleFrames; ++i) AdcSense.sample();
+    if (AdcSense.sample()) volts = AdcSense.volts();
+  }
+  last_.volts = volts;
+  step("first settled voltage (4 frames dropped)", t, isfinite(volts), true, false, volts);
+
+  LOG("sleep: ---- awake");
+  printSteps(railOffIdx, last_.nSteps);
+
+  if (wasSampling && !adcUp) {
     // It answered before the sleep and not after. Carrying on would leave a
     // board that silently measures nothing; a restart brings everything up
     // the way a boot does, and the boot report says why it happened.
@@ -161,14 +306,26 @@ void SleepModeClass::enter(uint32_t seconds) {
     Serial.flush();
     esp_restart();
   }
+
+  // 6. The rest of the board, printed as it happens.
+  t = nowUs();
+  digitalWrite(pins_.ledR, ledLevel[0]);
+  digitalWrite(pins_.ledG, ledLevel[1]);
+  digitalWrite(pins_.ledB, ledLevel[2]);
+  step("LED restored", t, true, false, true);
+
+  t = nowUs();
+  const bool tempBack = TempSense.configure(pins_.tempSda, pins_.tempScl, pins_.tempAddr, pins_.i2cHz);
+  step("P3T1755 configure over I2C (+ status print)", t, tempBack, false, true);
+
+  t = nowUs();
   if (wasSampling) Sampler.start();
+  step(wasSampling ? "sampler restarted" : "sampler (left stopped)", t,
+       wasSampling ? Sampler.running() : true, false, true);
+
   enableLoopWDT();
   crash::loopFed();
-
-  LOG("sleep: woke after", slept, "ms, asked", seconds * 1000u, "ms; esp_err",
-      static_cast<int>(err), "wake cause", static_cast<int>(cause),
-      "(timer is", static_cast<int>(ESP_SLEEP_WAKEUP_TIMER), ")");
-  LOG("sleep: ADC", AdcSense.isOnline() ? "answering" : "NOT answering",
-      "- P3T1755", tempBack ? "configured" : "NOT configured",
-      "- sampler", Sampler.running() ? "running" : "stopped");
+  last_.valid = true;
+  printSummary();
+  LOG("sleep: advertising restarts on the next loop pass - reconnect the app, then `sleep last`");
 }

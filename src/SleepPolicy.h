@@ -22,8 +22,11 @@
 // using the link or about to write the flash, whatever the car is doing.
 
 #pragma once
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "CarState.h"
@@ -136,6 +139,160 @@ inline bool parseArgs(const char* arg, Request* out) {
   }
   *out = r;
   return true;
+}
+
+// ---- the step record: what `sleep last` replays ------------------------------
+//
+// Every step of a sleep is timed and kept in RAM, because the phone's link is
+// down for most of them: the app's dev-mode monitor sees them only when it
+// asks afterwards. `probe` marks the steps a real wake-probe-sleep cycle would
+// also do (park the parts, rail off; rail on, ADC up, one settled voltage) -
+// their sum is the on-time per probe. The BLE drop, the sampler stop/start and
+// the temperature sensor's re-configure are this test's, not the probe's.
+//
+// ⚠️ THE FIRMWARE TIMES, IT DOES NOT MEASURE CURRENT. The currents come from
+// the operator's meter, typed into `sleep calc`.
+
+constexpr uint8_t kMaxSteps = 16;
+
+struct Step {
+  const char* name;    // a string literal
+  uint32_t    us;      // how long the step took
+  bool        ok;
+  bool        probe;   // part of a real wake-probe-sleep cycle
+  float       volts;   // the probe's reading on the step that took it, else NAN
+};
+
+/** The on-time of one wake-probe-sleep cycle: the probe steps, summed. */
+inline uint32_t probeMicros(const Step* s, size_t n) {
+  uint64_t sum = 0;
+  for (size_t i = 0; i < n; ++i)
+    if (s[i].probe) sum += s[i].us;
+  return sum > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(sum);
+}
+
+/**
+ * If `arg` starts with the word `word` (then a space or the end), the rest of
+ * the line after it with leading spaces skipped; otherwise nullptr. So
+ * subcommand("calc 45 0.9", "calc") is "45 0.9" and subcommand("calcx", "calc")
+ * is nullptr.
+ */
+inline const char* subcommand(const char* arg, const char* word) {
+  if (arg == nullptr) return nullptr;
+  const size_t n = strlen(word);
+  if (strncmp(arg, word, n) != 0) return nullptr;
+  const char* p = arg + n;
+  if (*p != '\0' && *p != ' ' && *p != '\t') return nullptr;
+  while (*p == ' ' || *p == '\t') ++p;
+  return p;
+}
+
+// One whitespace-delimited token from *p into out (at most cap - 1 chars).
+// Advances *p. 0 when there is none; SIZE_MAX when it does not fit.
+inline size_t nextToken(const char** p, char* out, size_t cap) {
+  const char* s = *p;
+  while (*s == ' ' || *s == '\t') ++s;
+  size_t n = 0;
+  while (s[n] != '\0' && s[n] != ' ' && s[n] != '\t') ++n;
+  *p = s + n;
+  if (n == 0) return 0;
+  if (n >= cap) return static_cast<size_t>(-1);
+  memcpy(out, s, n);
+  out[n] = '\0';
+  return n;
+}
+
+// A plain decimal number, the whole token: "45", "0.9", ".5". No sign, no
+// exponent, no unit - a meter reading typed by hand, refused if it is anything else.
+inline bool parseMa(const char* tok, double* out) {
+  size_t digits = 0, dots = 0;
+  for (const char* c = tok; *c != '\0'; ++c) {
+    if (*c >= '0' && *c <= '9') ++digits;
+    else if (*c == '.') ++dots;
+    else return false;
+  }
+  if (digits == 0 || dots > 1) return false;
+  *out = strtod(tok, nullptr);
+  return true;
+}
+
+constexpr uint32_t kDefaultPeriodS = 300;     // one probe every 5 minutes
+constexpr uint32_t kMinPeriodS     = 10;
+constexpr uint32_t kMaxPeriodS     = 86400;   // one a day
+constexpr double   kMaxAwakeMa     = 5000.0;  // a typing error, not a board
+
+/**
+ * `sleep calc <awake_mA> <sleep_mA> [period_s]`, the part after "calc". The
+ * sleep current may not exceed the awake one (a swapped pair is a typing
+ * error); the period defaults to 300 s. *outs untouched on refusal.
+ */
+inline bool parseCalc(const char* rest, double* awakeMa, double* sleepMa, uint32_t* periodS) {
+  if (rest == nullptr) return false;
+  char tok[24];
+  const char* p = rest;
+  double a = 0, s = 0;
+  uint32_t per = kDefaultPeriodS;
+  size_t n = nextToken(&p, tok, sizeof tok);
+  if (n == 0 || n == static_cast<size_t>(-1) || !parseMa(tok, &a)) return false;
+  n = nextToken(&p, tok, sizeof tok);
+  if (n == 0 || n == static_cast<size_t>(-1) || !parseMa(tok, &s)) return false;
+  n = nextToken(&p, tok, sizeof tok);
+  if (n == static_cast<size_t>(-1)) return false;
+  if (n > 0) {
+    if (n > 5) return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if (tok[i] < '0' || tok[i] > '9') return false;
+      v = v * 10u + static_cast<uint32_t>(tok[i] - '0');
+    }
+    if (v < kMinPeriodS || v > kMaxPeriodS) return false;
+    per = v;
+    if (nextToken(&p, tok, sizeof tok) != 0) return false;   // nothing after the period
+  }
+  if (!(a > 0.0) || a > kMaxAwakeMa || !(s >= 0.0) || s > a) return false;
+  *awakeMa = a;
+  *sleepMa = s;
+  *periodS = per;
+  return true;
+}
+
+struct Projection {
+  double awakePct;        // % of each period the board is awake
+  double avgMa;           // average current over a period, sleeping and probing
+  double ahDayAlwaysOn;   // never sleeping: the awake current all day
+  double ahDaySleeping;   // sleeping, with one probe per period
+  double pctOfAlwaysOn;   // ahDaySleeping as a % of ahDayAlwaysOn
+};
+
+/**
+ * The charge arithmetic behind the bullet. Awake current for awakeS of every
+ * periodS, the sleep current for the rest:
+ *   avg = (I_awake * t_awake + I_sleep * (T - t_awake)) / T
+ *   Ah/day = avg [mA] * 24 h / 1000
+ * Using the board's normal (BLE on) current for the probe's few milliseconds
+ * overstates the probe's share, so the result is conservative.
+ */
+inline bool project(double awakeMa, double sleepMa, double awakeS, double periodS, Projection* out) {
+  if (!(awakeMa > 0.0) || !(sleepMa >= 0.0) || !(awakeS > 0.0) || !(periodS > awakeS)) return false;
+  Projection p;
+  p.awakePct      = 100.0 * awakeS / periodS;
+  p.avgMa         = (awakeMa * awakeS + sleepMa * (periodS - awakeS)) / periodS;
+  p.ahDayAlwaysOn = awakeMa * 24.0 / 1000.0;
+  p.ahDaySleeping = p.avgMa * 24.0 / 1000.0;
+  p.pctOfAlwaysOn = 100.0 * p.avgMa / awakeMa;
+  *out = p;
+  return true;
+}
+
+/** The one-line summary for the report, into buf. Returns snprintf's count. */
+inline int formatBullet(char* buf, size_t n, double sleepMa, const Projection& p, uint32_t periodS) {
+  char every[16];
+  if (periodS % 60u == 0) snprintf(every, sizeof every, "%u min", static_cast<unsigned>(periodS / 60u));
+  else                    snprintf(every, sizeof every, "%u s", static_cast<unsigned>(periodS));
+  return snprintf(buf, n,
+                  "Sleep mode draws %.2f mA idle; probing every %s it uses %.1f %% of the always-on "
+                  "charge (%.3f vs %.3f Ah/day)",
+                  sleepMa, every, p.pctOfAlwaysOn, p.ahDaySleeping, p.ahDayAlwaysOn);
 }
 
 }  // namespace sleepmode
