@@ -110,6 +110,7 @@ Record image and static RAM in the table for every version.
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
+| 0.47.0 (`sleep [s] [force]`: light sleep, analog rail off; esp_sleep pulls in ~10 KB; firmware.bin 1,439,568 B; static RAM 90,228 B, +120) | 1,432,985 B | 91.1 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -257,13 +258,13 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
 
 ```
 src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store Ota
-          Console Monitor StatusLed LEDInterface CrashReport BootLog FsOps main
+          Console Monitor StatusLed LEDInterface CrashReport BootLog FsOps SleepMode main
           PURE (host-tested, gnu++11-checked): Estimate OcvWindows RestWindow
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
           CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot RestDespike
-          WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink)
+          WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink) SleepPolicy (0.47.0)
           WifiLink (Arduino; its radio half compiles only with BB_WIFI=1)
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h, CalCmd.h,
           RemoteConsole.h, BulkStage.h (the resumable bulk stager)   Fault
@@ -315,7 +316,23 @@ partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.i
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.46.0** (2026-11-05, on 0.45.0 and stage A's 0.45.1; NOT FLASHED. The one
+Current version: **0.47.0** (2026-12-05, on 0.46.0, branch `feat/sleep-backbone`; NOT FLASHED. The
+light-sleep backbone for the quiescent-current DVT, docs/SLEEP_BACKBONE.md. Console `sleep [5..3600]
+[force]` (default 60 s), also from the app's developer mode through the remote console (0x19; no new
+opcode, no wire change, deliberately not rcon::kConsoleOnly - the measurement is taken with USB
+unplugged): after a 1.5 s flush the BLE link is dropped and advertising stopped, the sampler stopped,
+the ADS131M02 sent STANDBY and the P3T1755 SD=1, the SPI/I2C/CLKIN pins released, the LED off, U4 EN
+(GPIO27) low, then `esp_light_sleep_start()` with a timer wake; on wake the rail, LED, TempSense,
+AdcSense and sampler come back and Ble::poll() re-advertises; an ADC that answered before and not
+after restarts the board. Refused unless parked with no OTA, transfer, crank capture or flash hold
+(src/SleepPolicy.h, test/sleepmode_vectors.cpp); `force` waives the car state and flash hold only,
+for a bench board. Any central in range can now blind the board for up to an hour - the same accepted
+risk as the rest of the remote console. ALSO A FIX: `AdcSense::configure()` marks the part awake
+after an acknowledged RESET; before, a reinit after a STANDBY left it marked asleep and
+sampleNoWait() refused every conversion. NOT BUILT: the two-day sleep FSM, wake on a voltage change
+(the battery voltage reaches only the unpowered ADS131M02 - a board change), BT off during sleep.)
+
+0.46.0 (2026-11-05, on 0.45.0 and stage A's 0.45.1; NOT FLASHED. The one
 build every board runs. (1) The 16 MB table and header again, `BB_WIFI=0`, ADC OSR 1024,
 capture revision 4, with stage A's upload guard (`scripts/check_flash_size.py`). (2) Crank
 numbering survives a wiped or moved LittleFS: `Store::saveCrank` raises the NVS seq floor to

@@ -20,7 +20,13 @@ console command.
 | 3 | SPI, I2C, CLKIN (LEDC) released; MOSI/SCLK/CLKIN driven low; MISO/DRDY pulled down; LED off | no output held high into an unpowered part |
 | 4 | GPIO27 low: U4 (TPS78433B) EN off | ADS131M02, P3T1755, MAX40056 lose power |
 | 5 | `esp_light_sleep_start()`, timer wake after N s | the measurement window |
-| 6 | EN high, 10 ms; TempSense and AdcSense reconfigured; sampler restarted; advertising restarts | the parts lost their registers with their power |
+| 6 | EN high, 10 ms; LED restored; TempSense and AdcSense reconfigured; sampler restarted; advertising restarts | the parts lost their registers with their power |
+
+If the ADC answered before the sleep and does not answer after it (two
+tries), the board restarts rather than carry on measuring nothing; the console
+says so first. `AdcSense::configure()` now marks the part awake after an
+acknowledged RESET. Before 0.47.0 a reconfigure after a STANDBY left it marked
+asleep, and the sampler would have dropped every conversion after the wake.
 
 The command is refused unless the car is parked (Resting or ParkedActive) and
 no OTA, BLE transfer, crank capture or flash hold is in progress. **On a bench

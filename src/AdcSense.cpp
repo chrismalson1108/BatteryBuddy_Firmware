@@ -429,6 +429,13 @@ bool AdcSenseClass::configure(uint8_t mosi_pin, uint8_t miso_pin, uint8_t sclk_p
   const bool ack_ok = (ack == kRstAck);
   const bool id_ok  = ((id >> 8) == kIdHighByte);
   online_ = ack_ok && id_ok;
+  // ⚠️ A RESET THE PART ACKNOWLEDGED LEAVES IT CONVERTING, WHATEVER awake_ SAID.
+  // standby() clears awake_, and nothing but wake() set it again, so a
+  // reconfigure after a STANDBY - the light sleep's wake (0.47.0, SleepMode),
+  // or the zero-frame watchdog's reinit() - left a converting part marked
+  // asleep, and sample()/sampleNoWait() refused every conversion from it: the
+  // sampler would count all of them as dropped and the board stop measuring.
+  if (ack_ok) awake_ = true;
 
   if (online_) probeCrc();
   zeroNow_ = Calib.currentZeroCounts();   // from NVS; NOT measured at boot

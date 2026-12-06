@@ -98,7 +98,12 @@ void SleepModeClass::enter(uint32_t seconds) {
   //    the I2C lines float on their board pull-ups - if those pull-ups are on
   //    the always-on 3V3 rather than U4's output, they feed the unpowered parts
   //    through their clamps, and no firmware choice avoids it (SLEEP_BACKBONE.md).
-  //    The LED anodes go low: LED off.
+  //    The LED anodes go low: LED off. Their levels are saved and put back on
+  //    wake: LEDInterface does not re-send an unchanged colour, so a solid LED
+  //    would otherwise stay dark after the wake and look like a board that
+  //    never woke. (OUTPUT includes the input buffer on this core, so
+  //    digitalRead returns the driven level; ezLED drives them digitally.)
+  const int ledLevel[3] = {digitalRead(pins_.ledR), digitalRead(pins_.ledG), digitalRead(pins_.ledB)};
   SPI.end();
   Wire.end();
   ledcDetachPin(pins_.adcClkin);
@@ -125,14 +130,13 @@ void SleepModeClass::enter(uint32_t seconds) {
   // 4. The rail. Last, so the parts are asleep before they lose power.
   digitalWrite(pins_.analogLdoEn, LOW);
 
-  // 5. Sleep. The loop watchdog is paused for the whole of it, as Console does
-  //    for a long command; it is re-armed and fed on the way out.
+  // 5. Sleep. The loop watchdog is paused for the whole of it and for the
+  //    restore below, as Console does for a long command; it is re-armed and
+  //    fed once the parts are back.
   const uint32_t t0 = millis();
   disableLoopWDT();
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);
   const esp_err_t err = esp_light_sleep_start();
-  enableLoopWDT();
-  crash::loopFed();
   const uint32_t slept = millis() - t0;
   const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
 
@@ -140,9 +144,26 @@ void SleepModeClass::enter(uint32_t seconds) {
   pinMode(pins_.analogLdoEn, OUTPUT);
   digitalWrite(pins_.analogLdoEn, HIGH);
   delay(10);   // the same settling margin setup() allows the rail
+  digitalWrite(pins_.ledR, ledLevel[0]);
+  digitalWrite(pins_.ledG, ledLevel[1]);
+  digitalWrite(pins_.ledB, ledLevel[2]);
   const bool tempBack = TempSense.configure(pins_.tempSda, pins_.tempScl, pins_.tempAddr, pins_.i2cHz);
-  AdcSense.reinit();
-  if (wasSampling && AdcSense.isOnline()) Sampler.start();
+  // configure() RESETs the part and marks it awake (AdcSense.cpp, 0.47.0).
+  if (!AdcSense.reinit() && wasSampling) {
+    delay(50);   // one more try: the rail may have been slow
+    AdcSense.reinit();
+  }
+  if (wasSampling && !AdcSense.isOnline()) {
+    // It answered before the sleep and not after. Carrying on would leave a
+    // board that silently measures nothing; a restart brings everything up
+    // the way a boot does, and the boot report says why it happened.
+    LOG("sleep: the ADC did not answer after the wake (twice) - restarting so the board measures again");
+    Serial.flush();
+    esp_restart();
+  }
+  if (wasSampling) Sampler.start();
+  enableLoopWDT();
+  crash::loopFed();
 
   LOG("sleep: woke after", slept, "ms, asked", seconds * 1000u, "ms; esp_err",
       static_cast<int>(err), "wake cause", static_cast<int>(cause),
