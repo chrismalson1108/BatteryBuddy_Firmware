@@ -173,15 +173,23 @@ inline uint32_t probeMicros(const Step* s, size_t n) {
 
 // ---- after the wake: the safety net ---------------------------------------------
 //
-// ⚠️ WHETHER BLE COMES BACK AFTER THIS LIGHT SLEEP IS NOT KNOWN. The controller
-// stays initialised through it, its low-power clock is the main crystal
-// (CONFIG_BTDM_CTRL_LPCLK_SEL_MAIN_XTAL in this core's sdkconfig) and the
-// crystal stops in light sleep; nothing in this core's libbt asks the sleep code
-// to keep it. If BLE does not come back, the phone can never ask for `sleep
-// last`. So once a test completes, a board that no app connects to within
-// kHealAfterS restarts itself: BLE comes up as at any boot, and the report, kept
-// in RTC memory (SleepMode.cpp), survives the restart.
-constexpr uint32_t kHealAfterS = 180;
+// ⚠️ NO BLE LINK SURVIVES LIGHT SLEEP. The radio is powered down in it, which is
+// why the link is dropped first. Espressif's sleep-mode guide says to disable
+// Bluetooth (esp_bluedroid_disable, esp_bt_controller_disable) before light
+// sleep; this test does not, because the Arduino BLE library does not rebuild
+// its GATT server cleanly after a disable. So the controller stays initialised
+// through the sleep - an UNSUPPORTED combination - and whether it restarts
+// advertising after the wake without a reboot is untested on this board. Its
+// low-power clock is the main crystal (CONFIG_BTDM_CTRL_LPCLK_SEL_MAIN_XTAL in
+// this core's sdkconfig), which stops in light sleep; sources in
+// docs/SLEEP_BACKBONE.md. If advertising does not restart, the phone can never ask for
+// `sleep last`. So once a test completes, a board that no app connects to
+// within kHealAfterS restarts itself: BLE comes up as at any boot, and the
+// report, kept in RTC memory (SleepMode.cpp), survives the restart. Forum
+// reports with this exact setup (Arduino BLE, manual light sleep) say BLE often
+// does not reconnect after the wake, so the restart is the EXPECTED path, and
+// 90 s keeps the wait short: an app that is trying reconnects within seconds.
+constexpr uint32_t kHealAfterS = 90;
 
 enum class Heal : uint8_t { Wait, Cancel, Restart };
 
@@ -195,7 +203,7 @@ inline Heal healStep(bool appConnected, uint32_t nowMs, uint32_t dueMs) {
 // What happened after the wake, kept in the report.
 enum class After : uint8_t {
   Pending     = 0,   // no app has connected yet
-  AppBack     = 1,   // an app connected without a restart: BLE survived the light sleep
+  AppBack     = 1,   // an app connected with no reboot: BLE restarted after the wake on its own
   HealRestart = 2,   // none did within kHealAfterS; the board restarted itself
 };
 

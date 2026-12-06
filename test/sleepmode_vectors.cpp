@@ -174,7 +174,8 @@ int main() {
           healStep(false, 0xFFFFFF00u, 0x00000100u) == Heal::Wait);
     check("heal: wrap-safe - due just before the wrap, now just past it, restarts",
           healStep(false, 0x00000100u, 0xFFFFFF00u) == Heal::Restart);
-    check("heal: three minutes", kHealAfterS == 180u);
+    check("heal: 90 s - long enough for an app that is trying, short when BLE needs the restart",
+          kHealAfterS == 90u);
 
     check("restore: all four match",           restorable(kSavedMagic, 0xAB, 0xAB, 0x1234, 0x1234, 14));
     check("restore: wrong magic refused",      !restorable(kSavedMagic ^ 1u, 0xAB, 0xAB, 0x1234, 0x1234, 14));

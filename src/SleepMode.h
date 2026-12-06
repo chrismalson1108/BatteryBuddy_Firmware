@@ -42,7 +42,7 @@
 // show: that advertising comes back after the wake; that millis() advances by
 // the sleep; and the currents. docs/SLEEP_BACKBONE.md says how to measure them.
 // Because the first is unknown, the report survives a restart (RTC memory) and
-// a board no app reconnects to within 3 minutes of the wake restarts itself.
+// a board no app reconnects to within 90 s of the wake restarts itself.
 
 #pragma once
 #include <Arduino.h>

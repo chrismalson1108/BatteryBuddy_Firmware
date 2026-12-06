@@ -173,7 +173,8 @@ void SleepModeClass::poll() {
         healArmed_  = false;
         last_.after = static_cast<uint8_t>(sleepmode::After::AppBack);
         save();
-        LOG("sleep: an app reconnected after the wake - BLE came back from the light sleep");
+        LOG("sleep: an app reconnected after the wake - BLE restarted with no reboot",
+            "(no link survives light sleep: it was dropped for the sleep)");
         break;
       case sleepmode::Heal::Restart:
         healArmed_  = false;
@@ -284,11 +285,12 @@ void SleepModeClass::printCompletion() const {
 void SleepModeClass::printAfter() const {
   switch (static_cast<sleepmode::After>(last_.after)) {
     case sleepmode::After::AppBack:
-      LOG("sleep: after the wake an app reconnected with no restart - BLE came back from the light sleep");
+      LOG("sleep: after the wake an app reconnected with no reboot - BLE restarted advertising on its own",
+          "(the link itself was dropped for the sleep)");
       break;
     case sleepmode::After::HealRestart:
       LOG("sleep: after the wake no app connected within", sleepmode::kHealAfterS,
-          "s, so the board restarted itself - BLE may not come back from light sleep (or no app tried)");
+          "s, so the board restarted itself - BLE may not restart after light sleep without a reboot (or no app tried)");
       break;
     default:
       LOG("sleep: no app has connected since the wake; if none does, the board restarts itself",
@@ -385,8 +387,8 @@ void SleepModeClass::enter(uint32_t seconds) {
       "- each step prints as it happens (* = part of a real probe cycle)");
   step("reply sent to the phone (flush wait)", requestUs_, true, false, true);
 
-  // 1. The phone. A BLE link cannot survive light sleep, so end it cleanly
-  //    rather than let the supervision timer end it under us.
+  // 1. The phone. No BLE link survives light sleep - the radio is powered
+  //    down - so end it cleanly rather than let the supervision timer end it.
   t = nowUs();
   BLE.dropLinkForSleep();
   for (uint8_t i = 0; i < 100 && BLE.isConnected(); ++i) delay(10);   // up to 1 s: a few connection intervals

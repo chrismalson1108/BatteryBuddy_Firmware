@@ -84,14 +84,17 @@ from step 2 until after step 14. So:
   EN button, a power cut, unplugging the supply.** It also gives way to the
   next test.
 
-**If the app cannot reconnect after the wake, wait. Do not press EN.** Nobody
-knows yet whether BLE comes back from this light sleep on this core; see "Not
-built" below. So 3 minutes after the test completes, a board that no app has
+**If the app cannot reconnect after the wake, wait. Do not press EN.** Expect
+this. No BLE link survives light sleep: the radio is powered down, so the link
+is dropped before the sleep. Espressif's guide says to disable Bluetooth before
+a manual light sleep, which this test does not (see "Bluetooth and light sleep"
+below), and forum reports with this exact setup say BLE often does not
+reconnect after it. So 90 s after the test completes, a board that no app has
 connected to restarts itself. Bluetooth then comes up as at any boot, and
 `sleep last` still has the report. Its last line says which happened: "an app
-reconnected with no restart" means BLE survives light sleep; "the board
-restarted itself" means it may not. That result is worth a line in your report
-too.
+reconnected with no reboot" means BLE restarted on its own after the wake;
+"the board restarted itself" means it needed the reboot (or no app tried).
+That result is worth a line in your report too.
 
 Example (`sleep last`):
 
@@ -112,7 +115,7 @@ sleep: >>> ON-TIME per wake = 5.522 s  (probe 521.877 ms, measured: the * steps;
 sleep: on 9.20 % of the time waking every 60 s; 1.84 % every 300 s
 sleep: `sleep calc <awake_mA> <sleep_mA>` turns your two meter readings into Ah/day and the bullet
 sleep: >>> TEST COMPLETED - sleep # 1 - all 14 steps ok
-sleep: after the wake an app reconnected with no restart - BLE came back from the light sleep
+sleep: after the wake an app reconnected with no reboot - BLE restarted advertising on its own (the link itself was dropped for the sleep)
 ```
 
 (The numbers above are illustrative, not measured.)
@@ -144,7 +147,7 @@ asleep, and the sampler would have dropped every conversion after the wake.
    below).
 6. **Wake:** about 60 s later the current rises and the board advertises again.
    Reconnect and send `sleep last` (if the app cannot connect, wait for the
-   3-minute safety net: do not press EN). It should end `>>> TEST COMPLETED - all 14
+   90 s safety net: do not press EN). It should end `>>> TEST COMPLETED - all 14
    steps ok`. Note the `>>> ON-TIME per wake` line, and check that the
    voltage on step 11 is the battery's.
 7. Repeat steps 4–6 at least three times and report the range.
@@ -199,7 +202,7 @@ internal RC oscillator (this core's `CONFIG_ESP32_RTC_CLK_SRC_INT_RC`),
 calibrated just before the sleep. So a reading a few percent off 60000 is that
 oscillator, not a fault. `wake cause` should say the timer.
 
-**If the board does not come back at all** (no advertising after the 3-minute
+**If the board does not come back at all** (no advertising after the 90 s
 safety net either), power-cycle it and send `crash`: it says whether and why
 the board reset. The power cycle erases the step report, but the sleep-current
 reading you took during the minute is still valid.
@@ -226,6 +229,51 @@ honest bullet is the measured figure, with a note that the DevKit regulator and
 supply chain set the floor. A module-on-board design would remove the DevKit
 regulator and LED.
 
+## Bluetooth and light sleep
+
+What Espressif documents:
+
+- In light sleep the radio is powered down. Before a manual light sleep
+  (`esp_light_sleep_start()`), the application must disable Bluetooth
+  (`esp_bluedroid_disable()`, `esp_bt_controller_disable()`). No Bluetooth
+  connection is kept through light sleep, whether or not those are called.
+  ([Sleep Modes, ESP-IDF v4.4.7](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32/api-reference/system/sleep_modes.html),
+  the IDF under Arduino-ESP32 2.0.17; the
+  [current page](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/sleep_modes.html)
+  states the second part outright.)
+- The supported way to keep a BLE link through sleep is BT modem sleep with
+  *automatic* light sleep (power management): the controller wakes the chip
+  when it needs to. On the ESP32 the controller then needs a low-power clock:
+  either the main crystal, which stays powered during light sleep and raises
+  the sleep current, or an external 32 kHz crystal.
+  ([BLE low-power guide, ESP-IDF v5.2](https://docs.espressif.com/projects/esp-idf/en/v5.2.8/esp32/api-guides/ble/ble-low-power-mode.html))
+
+What that means here:
+
+- This test leaves the controller initialised, with the link dropped and
+  advertising stopped, then calls `esp_light_sleep_start()`. That is the
+  combination Espressif says not to use. Forum reports with Arduino BLE and a
+  manual light sleep describe BLE failing to reconnect after the wake, both
+  when only advertising was restarted and when the controller was disabled and
+  re-enabled ([PlatformIO forum](https://community.platformio.org/t/light-sleep-with-lorawan-and-ble-esp32/17620),
+  [esp32.com](https://esp32.com/viewtopic.php?p=112061)). Hence the 90 s
+  safety net: expect it.
+- This core (prebuilt Arduino-ESP32 2.0.17) is built with power management
+  off (`CONFIG_PM_ENABLE` not set) and the main crystal as the controller's
+  clock (`CONFIG_BTDM_CTRL_LPCLK_SEL_MAIN_XTAL`). So the "keep the link" path
+  needs a custom core build. On this module it would also keep the crystal
+  running through the sleep: no external 32 kHz crystal is fitted.
+- The sleep current measured here is the floor with Bluetooth off the air. It
+  is the right figure for the planned cycle, where BLE is on only for a 5 s
+  window per wake. It is not the figure for a design that holds a link through
+  the sleep.
+
+For the real cycle, that leaves two ways: disable and re-enable Bluetooth
+around each sleep, which Espressif supports but which the forum reports call
+fragile with the Arduino BLE library; or automatic light sleep, which needs a
+custom core build and costs sleep current on this module. Tomorrow's last line
+("reconnected with no reboot" or "restarted itself") is the first data point.
+
 ## Not built yet
 
 - **The real cycle:** sleep, wake every 5 min, probe the voltage, keep it in
@@ -241,9 +289,4 @@ regulator and LED.
 - **Bluetooth off during sleep.** The controller stays initialised, with its
   link dropped and advertising stopped. Fully disabling it would lower the
   floor further, but the Arduino BLE library does not re-initialise its GATT
-  server cleanly afterwards. Whether the initialised controller comes back
-  from light sleep at all is the open question behind the safety net: this
-  core's sdkconfig uses the main crystal as the controller's low-power clock
-  (`CONFIG_BTDM_CTRL_LPCLK_SEL_MAIN_XTAL`), the crystal stops in light sleep,
-  and nothing in its `libbt` asks the sleep code to keep it running. The first
-  test answers it.
+  server cleanly afterwards. See "Bluetooth and light sleep" above.

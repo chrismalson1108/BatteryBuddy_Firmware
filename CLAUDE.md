@@ -110,7 +110,7 @@ Record image and static RAM in the table for every version.
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
-| 0.47.0 (`sleep [s] [force]`/`last`/`calc`: light sleep, analog rail off, every step timed in RAM, live-view-mean probe, `>>>` test markers, on-time per wake, report kept in RTC memory (304 + 16 B of .rtc_noinit) and the 180 s BLE safety net; esp_sleep pulls in ~10 KB; firmware.bin 1,450,192 B; static RAM 90,572 B, +464) | 1,443,597 B | 91.8 % of 1.5 MiB |
+| 0.47.0 (`sleep [s] [force]`/`last`/`calc`: light sleep, analog rail off, every step timed in RAM, live-view-mean probe, `>>>` test markers, on-time per wake, report kept in RTC memory (304 + 16 B of .rtc_noinit) and the 90 s BLE safety net; esp_sleep pulls in ~10 KB; firmware.bin 1,450,336 B; static RAM 90,572 B, +464) | 1,443,753 B | 91.8 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -337,10 +337,13 @@ runs in this test). `sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]` (on
 5 s window by default) turns the operator's meter readings into Ah/day and the report's bullet - the
 board measures no current for it. THE REPORT SURVIVES A RESTART: copied at every step into RTC memory
 (`RTC_NOINIT_ATTR` bytes, never a SleepReport global - its initialisers would wipe it at boot; magic,
-image id, CRC), restored in SleepMode.begin(); a power-on erases it. SAFETY NET: whether BLE comes back
-from light sleep with the controller initialised is UNKNOWN (LPCLK is the main XTAL, which stops), so a
-completed test that sees no fresh app connection within sleepmode::kHealAfterS (180 s) restarts the
-board; `sleep last` says which happened. `help` must stay under rcon::kOutBytes (4096): it is 3,934 B. Any central in range can now blind the board for up to an hour - the same accepted
+image id, CRC), restored in SleepMode.begin(); a power-on erases it. SAFETY NET: NO BLE LINK SURVIVES LIGHT SLEEP
+(the radio is powered down; it is dropped first, and Espressif says to disable BT before light sleep,
+which this test does not). Whether the controller, left initialised, restarts advertising after the wake
+WITHOUT A REBOOT is UNKNOWN (LPCLK is the main XTAL, which stops), so a completed test that sees no fresh
+app connection within sleepmode::kHealAfterS (90 s) restarts the board - the EXPECTED path: Espressif
+does not support manual light sleep with BT enabled, and forum reports say Arduino BLE often does not
+reconnect after it; `sleep last` says which happened. `help` must stay under rcon::kOutBytes (4096): it is 3,934 B. Any central in range can now blind the board for up to an hour - the same accepted
 risk as the rest of the remote console. ALSO A FIX: `AdcSense::configure()` marks the part awake
 after an acknowledged RESET; before, a reinit after a STANDBY left it marked asleep and
 sampleNoWait() refused every conversion. NOT BUILT: the two-day sleep FSM, wake on a voltage change
