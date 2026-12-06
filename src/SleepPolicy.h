@@ -224,22 +224,43 @@ inline bool parseMa(const char* tok, double* out) {
   return true;
 }
 
-constexpr uint32_t kDefaultPeriodS = 300;     // one probe every 5 minutes
+// One wake a minute: the trade-off chosen on 2026-12-05 (a 5 s window per
+// minute, against 1.6 % on-time at 5 minutes, for a more responsive board).
+// `sleep calc ... 300` gives the 5-minute figure.
+constexpr uint32_t kDefaultPeriodS = 60;
 constexpr uint32_t kMinPeriodS     = 10;
 constexpr uint32_t kMaxPeriodS     = 86400;   // one a day
 constexpr double   kMaxAwakeMa     = 5000.0;  // a typing error, not a board
 
+// The BLE window each wake of the real cycle holds open so a phone can find
+// and connect to the board: 5 s ("1 s is not enough time for a phone to
+// connect", 2026-12-05). PLANNED, NOT MEASURED: this test drops the link
+// before it sleeps and runs no window. The on-time per wake is the measured
+// probe plus this window.
+constexpr uint32_t kDefaultWindowMs = 5000;
+constexpr uint32_t kMaxWindowMs     = 60000;
+
+/** The on-time of one wake: the measured probe cycle plus the BLE window. Saturates. */
+inline uint32_t onTimeMicros(uint32_t probeUs, uint32_t windowMs) {
+  const uint64_t us = static_cast<uint64_t>(probeUs) + static_cast<uint64_t>(windowMs) * 1000u;
+  return us > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(us);
+}
+
 /**
- * `sleep calc <awake_mA> <sleep_mA> [period_s]`, the part after "calc". The
- * sleep current may not exceed the awake one (a swapped pair is a typing
- * error); the period defaults to 300 s. *outs untouched on refusal.
+ * `sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]`, the part after
+ * "calc". The sleep current may not exceed the awake one (a swapped pair is a
+ * typing error). The period defaults to 60 s and must be a whole number; the
+ * BLE window defaults to 5 s, may be a decimal from 0 to 60 s, and can be
+ * given only after a period. *outs untouched on refusal.
  */
-inline bool parseCalc(const char* rest, double* awakeMa, double* sleepMa, uint32_t* periodS) {
+inline bool parseCalc(const char* rest, double* awakeMa, double* sleepMa, uint32_t* periodS,
+                      uint32_t* windowMs) {
   if (rest == nullptr) return false;
   char tok[24];
   const char* p = rest;
   double a = 0, s = 0;
   uint32_t per = kDefaultPeriodS;
+  uint32_t win = kDefaultWindowMs;
   size_t n = nextToken(&p, tok, sizeof tok);
   if (n == 0 || n == static_cast<size_t>(-1) || !parseMa(tok, &a)) return false;
   n = nextToken(&p, tok, sizeof tok);
@@ -255,12 +276,20 @@ inline bool parseCalc(const char* rest, double* awakeMa, double* sleepMa, uint32
     }
     if (v < kMinPeriodS || v > kMaxPeriodS) return false;
     per = v;
-    if (nextToken(&p, tok, sizeof tok) != 0) return false;   // nothing after the period
+    n = nextToken(&p, tok, sizeof tok);
+    if (n == static_cast<size_t>(-1)) return false;
+    if (n > 0) {
+      double w = 0;
+      if (!parseMa(tok, &w) || w > kMaxWindowMs / 1000.0) return false;
+      win = static_cast<uint32_t>(w * 1000.0 + 0.5);
+      if (nextToken(&p, tok, sizeof tok) != 0) return false;   // nothing after the window
+    }
   }
   if (!(a > 0.0) || a > kMaxAwakeMa || !(s >= 0.0) || s > a) return false;
-  *awakeMa = a;
-  *sleepMa = s;
-  *periodS = per;
+  *awakeMa  = a;
+  *sleepMa  = s;
+  *periodS  = per;
+  *windowMs = win;
   return true;
 }
 
@@ -277,8 +306,9 @@ struct Projection {
  * periodS, the sleep current for the rest:
  *   avg = (I_awake * t_awake + I_sleep * (T - t_awake)) / T
  *   Ah/day = avg [mA] * 24 h / 1000
- * Using the board's normal (BLE on) current for the probe's few milliseconds
- * overstates the probe's share, so the result is conservative.
+ * The awake (BLE on) current is applied to the whole on-time. That fits the
+ * BLE window; for the probe, whose radio is off, it overstates, so the result
+ * is conservative.
  */
 inline bool project(double awakeMa, double sleepMa, double awakeS, double periodS, Projection* out) {
   if (!(awakeMa > 0.0) || !(sleepMa >= 0.0) || !(awakeS > 0.0) || !(periodS > awakeS)) return false;
@@ -292,15 +322,22 @@ inline bool project(double awakeMa, double sleepMa, double awakeS, double period
   return true;
 }
 
-/** The one-line summary for the report, into buf. Returns snprintf's count. */
-inline int formatBullet(char* buf, size_t n, double sleepMa, const Projection& p, uint32_t periodS) {
+/**
+ * The one-line summary for the report, into buf. onS is the on-time per wake:
+ * a second or more prints as "5.5 s", less as "25 ms". Returns snprintf's count.
+ */
+inline int formatBullet(char* buf, size_t n, double sleepMa, const Projection& p, uint32_t periodS,
+                        double onS) {
   char every[16];
   if (periodS % 60u == 0) snprintf(every, sizeof every, "%u min", static_cast<unsigned>(periodS / 60u));
   else                    snprintf(every, sizeof every, "%u s", static_cast<unsigned>(periodS));
+  char on[16];
+  if (onS >= 1.0) snprintf(on, sizeof on, "%.1f s", onS);
+  else            snprintf(on, sizeof on, "%.0f ms", onS * 1000.0);
   return snprintf(buf, n,
-                  "Sleep mode draws %.2f mA idle; probing every %s it uses %.1f %% of the always-on "
+                  "Sleep mode draws %.2f mA idle; waking for %s every %s it uses %.1f %% of the always-on "
                   "charge (%.3f vs %.3f Ah/day)",
-                  sleepMa, every, p.pctOfAlwaysOn, p.ahDaySleeping, p.ahDayAlwaysOn);
+                  sleepMa, on, every, p.pctOfAlwaysOn, p.ahDaySleeping, p.ahDayAlwaysOn);
 }
 
 }  // namespace sleepmode

@@ -137,12 +137,18 @@ void SleepModeClass::printSummary() const {
            static_cast<unsigned long>(last_.frames), static_cast<unsigned long>(last_.windowMs),
            last_.volts, last_.amps);
   LOG(line);
+  // The on-time a real wake would cost: the probe, timed above, plus the BLE
+  // window a phone needs to connect, which this test does not run.
+  const uint32_t onUs = sleepmode::onTimeMicros(probeUs, sleepmode::kDefaultWindowMs);
   snprintf(line, sizeof line,
-           "sleep: probe cycle (the * steps) = %.3f ms awake; at one probe every %lu s that is %.4f %% of the time",
-           probeUs / 1000.0, static_cast<unsigned long>(sleepmode::kDefaultPeriodS),
-           100.0 * (probeUs / 1e6) / sleepmode::kDefaultPeriodS);
+           "sleep: >>> ON-TIME per wake = %.3f s  (probe %.3f ms, measured: the * steps; + BLE window %.1f s, planned)",
+           onUs / 1e6, probeUs / 1000.0, sleepmode::kDefaultWindowMs / 1000.0);
   LOG(line);
-  LOG("sleep: `sleep calc <awake_mA> <sleep_mA>` turns your two meter readings into the report's bullet");
+  snprintf(line, sizeof line,
+           "sleep: on %.2f %% of the time waking every 60 s; %.2f %% every 300 s",
+           100.0 * (onUs / 1e6) / 60.0, 100.0 * (onUs / 1e6) / 300.0);
+  LOG(line);
+  LOG("sleep: `sleep calc <awake_mA> <sleep_mA>` turns your two meter readings into Ah/day and the bullet");
 }
 
 void SleepModeClass::printSleeping() const {
@@ -186,29 +192,33 @@ void SleepModeClass::printLast() const {
   printCompletion();
 }
 
-void SleepModeClass::calc(double awakeMa, double sleepMa, uint32_t periodS) const {
+void SleepModeClass::calc(double awakeMa, double sleepMa, uint32_t periodS, uint32_t windowMs) const {
   if (!last_.valid) {
     LOG("sleep calc: needs one measured sleep this boot for the probe time - run `sleep force`, then this");
     return;
   }
   const uint32_t probeUs = sleepmode::probeMicros(last_.steps, last_.nSteps);
+  const uint32_t onUs    = sleepmode::onTimeMicros(probeUs, windowMs);
   sleepmode::Projection p;
-  if (!sleepmode::project(awakeMa, sleepMa, probeUs / 1e6, static_cast<double>(periodS), &p)) {
-    LOG("sleep calc: cannot project - the period must be longer than the probe's", probeUs / 1000.0, "ms");
+  if (!sleepmode::project(awakeMa, sleepMa, onUs / 1e6, static_cast<double>(periodS), &p)) {
+    LOG("sleep calc: cannot project - the period must be longer than the on-time's", onUs / 1e6, "s");
     return;
   }
   char line[200];
   snprintf(line, sizeof line,
-           "sleep calc: probe %.3f ms awake (sleep #%u) every %lu s = awake %.4f %% of the time",
-           probeUs / 1000.0, static_cast<unsigned>(last_.number), static_cast<unsigned long>(periodS), p.awakePct);
+           "sleep calc: on-time per wake %.3f s = probe %.3f ms (measured, sleep #%u) + BLE window %.3f s (planned)",
+           onUs / 1e6, probeUs / 1000.0, static_cast<unsigned>(last_.number), windowMs / 1000.0);
+  LOG(line);
+  snprintf(line, sizeof line, "sleep calc: one wake every %lu s = awake %.3f %% of the time",
+           static_cast<unsigned long>(periodS), p.awakePct);
   LOG(line);
   snprintf(line, sizeof line, "sleep calc: always on  %.3f mA -> %.4f Ah/day", awakeMa, p.ahDayAlwaysOn);
   LOG(line);
   snprintf(line, sizeof line,
-           "sleep calc: sleeping   %.3f mA + probes -> %.4f mA average -> %.4f Ah/day (%.1f %% of always-on, %.1f %% saved)",
+           "sleep calc: sleeping   %.3f mA + wakes -> %.4f mA average -> %.4f Ah/day (%.1f %% of always-on, %.1f %% saved)",
            sleepMa, p.avgMa, p.ahDaySleeping, p.pctOfAlwaysOn, 100.0 - p.pctOfAlwaysOn);
   LOG(line);
-  sleepmode::formatBullet(line, sizeof line, sleepMa, p, periodS);
+  sleepmode::formatBullet(line, sizeof line, sleepMa, p, periodS, onUs / 1e6);
   LOG("sleep calc: bullet ->", line);
 }
 

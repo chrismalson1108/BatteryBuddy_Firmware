@@ -98,9 +98,10 @@ class SleepModeClass {
   // `sleep last`: every step of the last sleep, with its result and duration.
   void printLast() const;
 
-  // `sleep calc`: the operator's meter readings and the measured probe time,
-  // as the report's figures and bullet. Needs one sleep this boot.
-  void calc(double awakeMa, double sleepMa, uint32_t periodS) const;
+  // `sleep calc`: the operator's meter readings and the on-time per wake (the
+  // measured probe plus the planned BLE window), as the report's figures and
+  // bullet. Needs one sleep this boot.
+  void calc(double awakeMa, double sleepMa, uint32_t periodS, uint32_t windowMs) const;
 
  private:
   sleepmode::Verdict verdict(bool force);

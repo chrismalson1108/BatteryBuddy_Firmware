@@ -110,7 +110,7 @@ Record image and static RAM in the table for every version.
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
-| 0.47.0 (`sleep [s] [force]`/`last`/`calc`: light sleep, analog rail off, every step timed in RAM, live-view-mean probe, `>>>` test markers; esp_sleep pulls in ~10 KB; firmware.bin 1,446,784 B; static RAM 90,540 B, +432) | 1,440,189 B | 91.6 % of 1.5 MiB |
+| 0.47.0 (`sleep [s] [force]`/`last`/`calc`: light sleep, analog rail off, every step timed in RAM, live-view-mean probe, `>>>` test markers, on-time per wake; esp_sleep pulls in ~10 KB; firmware.bin 1,447,440 B; static RAM 90,540 B, +432) | 1,440,849 B | 91.6 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -331,9 +331,11 @@ step is printed on serial and timed into RAM, the milestones as `sleep: >>> TEST
 SLEEPING / AWAKE / TEST COMPLETED (n FAILED) / TEST ABORTED` lines; `sleep last` replays them in the
 app after the wake, markers included, and the "probe" steps (parts parked, rail off; rail on, ADC RESET, then the mean
 of every conversion over the app's live-view window, BLE.streamRateMs() = 500 ms, averaged exactly as
-Sampler::intervalMean averages Telemetry) sum to a wake-probe-sleep cycle's on-time. `sleep calc <awake_mA> <sleep_mA> [period_s]` turns
-the operator's meter readings into Ah/day and the report's bullet - the board measures no current for
-it. `help` must stay under rcon::kOutBytes (4096): it is 3,934 B. Any central in range can now blind the board for up to an hour - the same accepted
+Sampler::intervalMean averages Telemetry) sum to the probe's on-time. The summary's `>>> ON-TIME per
+wake` is that measured probe plus a PLANNED 5 s BLE window (sleepmode::kDefaultWindowMs; no window
+runs in this test). `sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]` (one wake per 60 s and a
+5 s window by default) turns the operator's meter readings into Ah/day and the report's bullet - the
+board measures no current for it. `help` must stay under rcon::kOutBytes (4096): it is 3,934 B. Any central in range can now blind the board for up to an hour - the same accepted
 risk as the rest of the remote console. ALSO A FIX: `AdcSense::configure()` marks the part awake
 after an acknowledged RESET; before, a reinit after a STANDBY left it marked asleep and
 sampleNoWait() refused every conversion. NOT BUILT: the two-day sleep FSM, wake on a voltage change

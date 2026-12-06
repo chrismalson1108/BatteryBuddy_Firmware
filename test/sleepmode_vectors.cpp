@@ -178,19 +178,23 @@ int main() {
     check("subcommand: 'force' is not last (so `sleep force` still sleeps)", subcommand("force", "last") == nullptr);
   }
 
-  // ---- `sleep calc` arguments: two meter readings and an optional period ------------
+  // ---- `sleep calc` arguments: two meter readings, an optional period and window ----
   {
     double a = -1, s = -1;
-    uint32_t p = 0;
-    check("calc: '45 0.9' -> 45 mA, 0.9 mA, 300 s",
-          parseCalc("45 0.9", &a, &s, &p) && a == 45.0 && s == 0.9 && p == 300u);
-    check("calc: '45 0.9 600' -> period 600 s", parseCalc("45 0.9 600", &a, &s, &p) && p == 600u);
-    check("calc: '45 0' -> a zero sleep current is allowed", parseCalc("45 0", &a, &s, &p) && s == 0.0);
-    check("calc: '.5 .25' -> leading-dot decimals", parseCalc(".5 .25", &a, &s, &p) && a == 0.5 && s == 0.25);
+    uint32_t p = 0, w = 0;
+    check("calc: '45 0.9' -> 45 mA, 0.9 mA, one wake a minute, a 5 s window",
+          parseCalc("45 0.9", &a, &s, &p, &w) && a == 45.0 && s == 0.9 && p == 60u && w == 5000u);
+    check("calc: '45 0.9 600' -> period 600 s, window still 5 s",
+          parseCalc("45 0.9 600", &a, &s, &p, &w) && p == 600u && w == 5000u);
+    check("calc: '45 0.9 300 2.5' -> window 2500 ms", parseCalc("45 0.9 300 2.5", &a, &s, &p, &w) && p == 300u && w == 2500u);
+    check("calc: '45 0.9 60 0' -> no window: the probe alone", parseCalc("45 0.9 60 0", &a, &s, &p, &w) && w == 0u);
+    check("calc: '45 0.9 60 60' -> the 60 s ceiling is allowed", parseCalc("45 0.9 60 60", &a, &s, &p, &w) && w == 60000u);
+    check("calc: '45 0' -> a zero sleep current is allowed", parseCalc("45 0", &a, &s, &p, &w) && s == 0.0);
+    check("calc: '.5 .25' -> leading-dot decimals", parseCalc(".5 .25", &a, &s, &p, &w) && a == 0.5 && s == 0.25);
     auto calcRefused = [](const char* in) {
       double a2 = 7, s2 = 7;
-      uint32_t p2 = 7;
-      return !parseCalc(in, &a2, &s2, &p2) && a2 == 7 && s2 == 7 && p2 == 7u;   // untouched
+      uint32_t p2 = 7, w2 = 7;
+      return !parseCalc(in, &a2, &s2, &p2, &w2) && a2 == 7 && s2 == 7 && p2 == 7u && w2 == 7u;   // untouched
     };
     check("calc: one number refused",                        calcRefused("45"));
     check("calc: nothing refused",                           calcRefused(""));
@@ -205,7 +209,19 @@ int main() {
     check("calc: period under 10 s refused",                 calcRefused("45 0.9 5"));
     check("calc: period over a day refused",                 calcRefused("45 0.9 86401"));
     check("calc: fractional period refused",                 calcRefused("45 0.9 30.5"));
-    check("calc: anything after the period refused",         calcRefused("45 0.9 300 x"));
+    check("calc: a word where the window goes refused",      calcRefused("45 0.9 300 x"));
+    check("calc: a window over 60 s refused",                calcRefused("45 0.9 300 60.5"));
+    check("calc: a negative window refused",                 calcRefused("45 0.9 300 -5"));
+    check("calc: a window with a unit refused",              calcRefused("45 0.9 300 5s"));
+    check("calc: anything after the window refused",         calcRefused("45 0.9 300 5 x"));
+  }
+
+  // ---- the on-time per wake: the measured probe plus the planned BLE window ----------
+  {
+    check("onTime: 521.877 ms probe + 5 s window = 5.521877 s",  onTimeMicros(521877u, 5000u) == 5521877u);
+    check("onTime: a zero window is the probe alone",            onTimeMicros(521877u, 0u) == 521877u);
+    check("onTime: the default window is 5 s",                   kDefaultWindowMs == 5000u);
+    check("onTime: saturates rather than wrapping",              onTimeMicros(0xFFFFFF00u, 60000u) == 0xFFFFFFFFu);
   }
 
   // ---- the arithmetic, against a hand-worked example ------------------------------
@@ -233,16 +249,40 @@ int main() {
     check("project: refuses a zero probe time",                  !project(45.0, 0.9, 0.0, 300.0, &bad));
 
     char b[200];
-    formatBullet(b, sizeof b, 0.9, p, 300);
+    formatBullet(b, sizeof b, 0.9, p, 300, 0.025);
     check("bullet: the worked example's sentence, exactly",
-          std::strcmp(b, "Sleep mode draws 0.90 mA idle; probing every 5 min it uses 2.0 % of the always-on "
-                         "charge (0.022 vs 1.080 Ah/day)") == 0);
-    if (std::strstr(b, "Sleep mode draws 0.90") == nullptr) std::printf("    got: %s\n", b);
-    formatBullet(b, sizeof b, 0.9, p, 90);
+          std::strcmp(b, "Sleep mode draws 0.90 mA idle; waking for 25 ms every 5 min it uses 2.0 % of the "
+                         "always-on charge (0.022 vs 1.080 Ah/day)") == 0);
+    if (std::strstr(b, "waking for 25 ms") == nullptr) std::printf("    got: %s\n", b);
+    formatBullet(b, sizeof b, 0.9, p, 90, 0.025);
     check("bullet: a period that is not whole minutes says seconds", std::strstr(b, "every 90 s") != nullptr);
     char tiny[8];
-    formatBullet(tiny, sizeof tiny, 0.9, p, 300);
+    formatBullet(tiny, sizeof tiny, 0.9, p, 300, 0.025);
     check("bullet: a short buffer is cut, never overrun", std::strlen(tiny) == sizeof tiny - 1);
+  }
+
+  // ---- the chosen cycle, by hand: 5.5 s on (probe + 5 s window) every 60 s -----------
+  // 45 mA awake, 0.9 mA asleep:
+  //   avg = (45 * 5.5 + 0.9 * 54.5) / 60 = (247.5 + 49.05) / 60 = 4.9425 mA
+  //   sleeping 4.9425 * 0.024 = 0.11862 Ah/day; 4.9425 / 45 = 10.983333 % of always-on
+  //   awake 5.5 / 60 = 9.1666667 % of the time
+  {
+    Projection p;
+    const bool ok = project(45.0, 0.9, 5.5, 60.0, &p);
+    auto near = [](double got, double want) { return std::fabs(got - want) <= 1e-6 * std::fabs(want) + 1e-12; };
+    check("cycle: accepted",                              ok);
+    check("cycle: average 4.9425 mA",                     ok && near(p.avgMa, 4.9425));
+    check("cycle: sleeping 0.11862 Ah/day",               ok && near(p.ahDaySleeping, 0.11862));
+    check("cycle: 10.983333 % of always-on",              ok && near(p.pctOfAlwaysOn, 10.98333333));
+    check("cycle: awake 9.1666667 % of the time",         ok && near(p.awakePct, 9.16666667));
+    char b[200];
+    formatBullet(b, sizeof b, 0.9, p, 60, 5.5);
+    check("cycle: the bullet, exactly",
+          std::strcmp(b, "Sleep mode draws 0.90 mA idle; waking for 5.5 s every 1 min it uses 11.0 % of the "
+                         "always-on charge (0.119 vs 1.080 Ah/day)") == 0);
+    if (std::strstr(b, "waking for 5.5 s") == nullptr) std::printf("    got: %s\n", b);
+    Projection bad;
+    check("cycle: refuses a period no longer than the on-time", !project(45.0, 0.9, 10.0, 10.0, &bad));
   }
 
   std::printf("%d failure(s)\n", fails);

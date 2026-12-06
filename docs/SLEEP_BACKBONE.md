@@ -21,7 +21,7 @@ from your meter. `sleep calc` only does the arithmetic with the numbers you type
 | `sleep force` | sleep 60 s now (the `force` is for a bench board, see below) |
 | `sleep 120 force` | the same for 120 s (5..3600) |
 | `sleep last` | every step of the last sleep: result, duration, the probe's voltage |
-| `sleep calc <awake_mA> <sleep_mA> [period_s]` | your two meter readings → the report's numbers and bullet |
+| `sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]` | your two meter readings → Ah/day and the report's bullet (one wake per 60 s and a 5 s BLE window by default) |
 
 Plain `sleep` refuses unless the car is parked (Resting or ParkedActive) and no
 OTA, BLE transfer, crank capture or flash hold is in progress. **On a bench
@@ -96,8 +96,9 @@ sleep:   8 light sleep, timer wake                     ok       60011.208 ms
 sleep: * 11 probe: live-view mean (4 frames dropped)   ok         501.402 ms  12.613 V
  ...
 sleep: probe reading = mean of 1953 conversions over 500 ms, as the app's live view: 12.613 V, -0.021 A
-sleep: probe cycle (the * steps) = 521.877 ms awake; at one probe every 300 s that is 0.1740 % of the time
-sleep: `sleep calc <awake_mA> <sleep_mA>` turns your two meter readings into the report's bullet
+sleep: >>> ON-TIME per wake = 5.522 s  (probe 521.877 ms, measured: the * steps; + BLE window 5.0 s, planned)
+sleep: on 9.20 % of the time waking every 60 s; 1.84 % every 300 s
+sleep: `sleep calc <awake_mA> <sleep_mA>` turns your two meter readings into Ah/day and the bullet
 sleep: >>> TEST COMPLETED - sleep # 1 - all 14 steps ok
 ```
 
@@ -130,19 +131,31 @@ asleep, and the sampler would have dropped every conversion after the wake.
    below).
 6. **Wake:** about 60 s later the current rises and the board advertises again.
    Reconnect and send `sleep last`. It should end `>>> TEST COMPLETED - all 14
-   steps ok`. Note the probe cycle (ms), and check that the voltage on step 11
-   is the battery's.
+   steps ok`. Note the `>>> ON-TIME per wake` line, and check that the
+   voltage on step 11 is the battery's.
 7. Repeat steps 4–6 at least three times and report the range.
 8. **The bullet:** `sleep calc <awake_mA> <sleep_mA>` with your step 3 and
    step 5 readings. It prints the figures and a sentence like:
 
    ```
-   sleep calc: bullet -> Sleep mode draws 0.90 mA idle; probing every 5 min it uses 2.2 % of the always-on charge (0.023 vs 1.080 Ah/day)
+   sleep calc: bullet -> Sleep mode draws 0.90 mA idle; waking for 5.5 s every 1 min it uses 11.0 % of the always-on charge (0.119 vs 1.080 Ah/day)
    ```
 
-   (That example used 45 mA, 0.9 mA and a 525 ms probe. Your numbers decide yours.)
+   (That example used 45 mA, 0.9 mA and a 5.522 s on-time: a 522 ms probe
+   plus the 5 s window. Your numbers decide yours.) For 5 minutes:
+   `sleep calc 45 0.9 300`. For another window: `sleep calc 45 0.9 60 3`.
 
-The arithmetic, if you would rather do it by hand (T = 300 s, t = probe cycle):
+**The on-time per wake** is what the battery-drain arithmetic needs, and the
+summary prints it as `>>> ON-TIME per wake`. It has two parts:
+
+- **the probe, measured:** the `*` steps, timed on this board (about 0.5 s,
+  mostly the 500 ms averaging window);
+- **the BLE window, planned:** 5 s for a phone to find and connect to the
+  board. This test drops the link before it sleeps and runs no window, so the
+  5 s is the design figure, not a measurement.
+
+The arithmetic, if you would rather do it by hand (T = 60 s, t = on-time =
+probe + 5 s):
 
 ```
 average mA     = (I_awake * t + I_sleep * (T - t)) / T
@@ -150,9 +163,9 @@ Ah/day         = average mA * 24 / 1000
 % of always-on = average mA / I_awake * 100
 ```
 
-Using the BLE-on current for the probe's few milliseconds overstates the
-probe's share, because the probe runs with the radio off. So the result is
-conservative.
+The BLE-on current is applied to the whole on-time. That is right for the
+window. For the probe it overstates, because the probe runs with the radio
+off. So the result is conservative.
 
 **What the probe time includes and leaves out.** Most of it is the averaging
 window: 500 ms, the app's live-view interval. Averaging that long keeps the
@@ -164,7 +177,7 @@ out the chip's own wake-up latency, which software cannot time. If the app's
 stream rate is changed, the window follows it.
 
 `slept ... ms by millis()` in the summary tells whether the ESP32's clock kept
-time through the sleep, which the 5-minute timer will rely on. About 60000 for
+time through the sleep, which the real cycle's wake timer will rely on. About 60000 for
 a 60 s sleep means it did. A few milliseconds means it did not, and the timer
 would need the RTC instead. `wake cause` should say the timer.
 

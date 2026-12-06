@@ -184,22 +184,24 @@ void ConsoleClass::dispatch(char *line) {
     // `sleep last`: every step of the last sleep, its result and its timing,
     // kept in RAM - the phone's link is down while they happen.
     if (sleepmode::subcommand(arg, "last")) { SleepMode.printLast(); return; }
-    // `sleep calc <awake_mA> <sleep_mA> [period_s]`: the operator's two meter
-    // readings and the measured probe time, as the report's bullet. The board
-    // measures no current here; it only does the arithmetic.
+    // `sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]`: the operator's
+    // two meter readings and the on-time per wake (measured probe + planned
+    // BLE window), as the report's bullet. The board measures no current here;
+    // it only does the arithmetic.
     if (const char *rest = sleepmode::subcommand(arg, "calc")) {
       double awakeMa = 0, sleepMa = 0;
-      uint32_t periodS = 0;
-      if (!sleepmode::parseCalc(rest, &awakeMa, &sleepMa, &periodS)) {
-        LOG("usage: sleep calc <awake_mA> <sleep_mA> [period_s]   (your meter readings; period default 300 s)");
+      uint32_t periodS = 0, windowMs = 0;
+      if (!sleepmode::parseCalc(rest, &awakeMa, &sleepMa, &periodS, &windowMs)) {
+        LOG("usage: sleep calc <awake_mA> <sleep_mA> [period_s] [window_s] - your meter readings;",
+            "by default one wake per 60 s and a 5 s BLE window");
         return;
       }
-      SleepMode.calc(awakeMa, sleepMa, periodS);
+      SleepMode.calc(awakeMa, sleepMa, periodS, windowMs);
       return;
     }
     sleepmode::Request r;
     if (!sleepmode::parseArgs(arg, &r)) {
-      LOG("usage: sleep [seconds] [force] | sleep last | sleep calc <awake_mA> <sleep_mA> [period_s]");
+      LOG("usage: sleep [seconds] [force] | sleep last | sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]");
       return;
     }
     SleepMode.request(r.seconds, r.force);
