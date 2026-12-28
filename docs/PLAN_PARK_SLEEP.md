@@ -6,8 +6,14 @@ deepest tier, stop BLE advertising entirely while the car is parked". Code:
 `src/ParkSleep.h` (pure policy), `src/ParkStore.{h,cpp}` (NVS + `park` console
 command), `lib/Ble/src/Ble.cpp` (`applyAdvertisingRate`, `startAdvertising`),
 `src/main.cpp` (`pollPark`, `applyDuty`), `src/StatusLed.*`. Tests:
-`test/parksleep_vectors.cpp` (132 checks), `test/remoteconsole_vectors.cpp`
+`test/parksleep_vectors.cpp` (220 checks, three fuzzers), `test/remoteconsole_vectors.cpp`
 (`park adcduty` is console-only).
+
+**Revision 2 (same day, Chris: "I cannot re-flash any board; test it as hard as
+you can and ship it"):** failsafes so a board can never end up permanently
+invisible (section 2.2), the advertiser rebuilt as a pure, fuzzed state machine
+driven by the controller's own completion events (section 4.1), and the
+pre-existing service-UUID accumulation fixed (section 1.2).
 
 Every value below marked **CHRIS** is a best-justified default that he should
 confirm; everything marked **BENCH** cannot be known without a board.
@@ -36,6 +42,16 @@ restarts the advertiser (only with no phone on the link). This changes today's
 behaviour for every board, Awake tier included: the table is the same, it is
 just finally applied. Pinned in `test/parksleep_vectors.cpp`.
 
+### 1.2 A second latent bug, found in the review
+
+`startAdvertising()` ran after every disconnect and called
+`addServiceUUID(SVC_UUID)` each time. That call APPENDS to a vector, so the
+advertised UUID list grew by 16 bytes per phone session; from the second
+session it no longer fits the 31-byte advertisement, and every `start()`
+allocated 16 x sessions bytes. What Bluedroid then advertised was never observed
+(the app's `BBUD-` name-prefix fallback would hide a missing UUID). The
+advertisement is now configured once, in `begin()`.
+
 ## 2. The tiers
 
 | tier | entered when | radio | LED | ADC | flash |
@@ -59,7 +75,31 @@ this pass, above 1 V, ADC online, sampler running); no raised fault
 jump; no SOC decline since the snapshot; rest-voltage SOC known and >= `lowSocPct`.
 The console's `park` prints which of these is holding it.
 
-### 2.1 Why these defaults
+### 2.2 The failsafes: a board must never end up permanently invisible
+
+There is no re-flash path for boards in cars, so Silent is bounded four ways
+(`src/ParkSleep.h`, all host-tested):
+
+1. **Beacon:** every 30 minutes Silent advertises for 30 s at the medium rate
+   (500-750 ms, 40-60 events). A scanning phone finds it within about a second
+   of the window opening; somebody beside a silent car waits at most 30 minutes
+   without touching it. Cost: medium is 0.31-0.94 mA on the 3.3 V rail, so 30 s
+   in 1800 s averages **0.005-0.016 mA** - about 6 % of what Silent saves.
+2. **Hard cap:** Silent ends for good (Light, 5-6 s) once the park reaches
+   silentDays + 14 = **21 days**, until the next drive. It is measured on the
+   persisted no-drive clock, so a reboot cannot extend it, and a corrupted clock
+   (any value past 21 days) can only mean "never Silent". Fourteen days of
+   Silent saves at most 0.03-0.09 Ah; past three weeks being findable is worth
+   more.
+3. **Advertiser fault latch:** any start that failed or timed out since the last
+   drive refuses Silent until the next drive.
+4. **Reboot into advertising:** a boot counts as a phone link and resets the
+   calm clock, so every boot advertises for at least 15 minutes whatever NVS
+   says. As the last resort the advertiser reboots the board after 8 failed
+   starts in a row (about 95 s of retries with backoff), never more often than
+   every 10 minutes of uptime, never in a key/crank/drive state.
+
+### 2.3 Why these defaults
 
 - **lightDays = 3.** A daily driver never reaches it (the clock resets at every
   start); a weekend car does on Wednesday. Light changes nothing anybody can
@@ -86,6 +126,7 @@ disagree**: "130 mA for ~1.5 ms per event" gives 0.1 mA at 2 s, but it also says
 | today, Resting | 2.25 s | 0.087-0.26 mA | - |
 | Light | 5.5 s | 0.035-0.106 mA | **0.05-0.15 mA** |
 | Silent | off | 0 | **0.087-0.26 mA** |
+| Silent with its beacon (30 s in 30 min at medium) | - | 0.005-0.016 mA | **0.08-0.25 mA** |
 | watch (Light with something to report) | 0.625 s | 0.31-0.94 mA | costs 0.2-0.7 mA more |
 
 **Status LED (Light and Silent).** On the V1 board the RGB LED's green channel
@@ -146,6 +187,7 @@ until power-cycled. Silent keeps that rule's reason and removes its premise:
 - **A board that cannot see the car is never silent.** An ADC that stops, goes
   offline, or reads under 1 V (the all-zero failure) sets `measuring = false`
   and Silent ends on that pass.
+- **The advertiser cannot believe it is on while it is off** (section 4.1).
 - **Unbonded GATT, so nothing goes stale.** Ble.cpp has no `BLESecurity`, no
   bonding, no stored keys; the address is the chip's public BT MAC
   (`esp_read_mac(ESP_MAC_BT)`), and the name `BBUD-XXXX` and service UUID are
@@ -153,6 +195,40 @@ until power-cycled. Silent keeps that rule's reason and removes its premise:
   every disconnect today, so the app reconnects exactly as it does now (scan on
   service UUID / name prefix, connect). No host test can show the radio does it;
   that is bench check B2.
+
+### 4.1 The advertiser, rebuilt after an adversarial review
+
+What the review found in the first version's stop/restart path:
+
+- `BLEAdvertising::start()` returns `void` and swallows every error (it logs and
+  returns). The controller reports the real outcome later as
+  `ESP_GAP_BLE_ADV_START_COMPLETE_EVT`. So the first version, and every version
+  before it, could believe it was advertising when the controller had refused.
+- A start issued just before a phone connects can complete beside the live
+  connection (Bluedroid allows more than one).
+- A start whose completion is lost, or that times out, may still have started
+  the radio. **The fuzzer found this one:** with a lost completion followed by
+  Silent during the retry backoff, the gate sent no stop and the radio stayed
+  up. The opposite of the feared failure, but the same class: belief and radio
+  disagreeing.
+
+Now `park::AdvGate` (pure) makes every decision once per loop pass, from what
+the controller said: `onGap()` (chained with `BLEDevice::setCustomGapHandler`,
+recording only, under a spinlock, on the BTC task) feeds it START_COMPLETE
+status and STOP_COMPLETE. A start with no completion in 2 s is a failure; a
+failure retries after 1, 2, 4 ... 32 s with a stop first; only a STOP_COMPLETE
+proves the controller idle, so a change of interval or a pass that wants
+nothing sends a stop until one arrives (re-sent every 10 s); a start completing
+beside a connection is stopped; `Ble::poll()` runs it every pass, so nothing
+waits for a state edge; 8 failures in a row reboots (above). Nothing it does
+blocks: `stop()`/`start()` only queue HCI commands, so the task watchdog is not
+involved. Tested in `test/parksleep_vectors.cpp` against a simulated controller
+over 1,000 chaotic sequences (refused starts, lost start and stop completions,
+connects and disconnects at random, 1-4 pass event delays): after 75 s of
+healthy controller the radio always runs exactly the wanted interval, or
+nothing when nothing is wanted, and never advertises beside a connection for
+more than 8 passes. Three hand mutations of the gate (no idle proof, no
+timeout, no connected-race stop) each fail the suite.
 
 **What Silent costs the user:** while silent, a phone cannot find the board
 until the car is used or something comes on - in practice, opening the door.
@@ -221,6 +297,26 @@ confirming `wake()` restored real readings - not zeros, not a watchdog re-init.
 No host test can show that. Recommendation: keep it off in 0.47.0 regardless of
 the tier decision.
 
+## 6.1 OTA compatibility (checked in code, not on a board)
+
+- **Into 0.47.0:** every image since 0.28 accepts an OTA image when
+  `total <= next slot size && crc32 != 0` (`ota::beginAllowed`), with no version
+  check on the board. The slots: 3 MiB (`partitions_wifi16.csv`, 0x300000) and
+  1.5 MiB (`partitions_ota.csv`, 0x180000, the table every 4 MB-table board has
+  had since v0.27). firmware.bin is 1,439,712 B: 45.8 % and 91.5 %, margins
+  1,706,016 B and 133,152 B. The app offers it when `version_code` is higher and
+  `size_bytes` fits the board's reported slot (`src/lib/firmwareUpdate.ts`);
+  `scripts/release_check.py` refuses a version not newer than the live one on
+  each channel; 0.47.0 > 0.46.0.
+- **Out of 0.47.0:** Ota.cpp/OtaPolicy.h are unchanged, so a later image is
+  accepted exactly as 0.46.0 would. A board in Silent is reached for an OTA the
+  way it is for anything else: the car used, a door opened, or the beacon.
+- **Rollback:** the new image confirms itself after 90 s, 1000 loop passes and
+  > 270,000 conversions, none of which this change touches (no ADC duty by
+  default). That also means a BLE fault would NOT roll back: the image would
+  confirm with a broken radio. The advertiser's reboot and the 15-minute boot
+  advertising are the net for that, not the OTA rollback.
+
 ## 7. Bench checks (none performed - no board was available)
 
 - B1. `park` on the console prints sane values; `park light 1` / `park silent 1`
@@ -235,6 +331,12 @@ the tier decision.
   turn section 3's ranges into numbers.
 - B5. Pull the ADC's CS or DRDY in Silent (or `sampler stop`): advertising
   must restart on the same pass.
+- B5a. In Silent, a scanner sees a 30 s burst every 30 minutes.
+- B5b. Reboot a silent board (power cycle): it advertises at once.
+- B5c. On the console, `ble`/logs show no "advertising start FAILED" across a
+  day of park/drive cycles - the GAP-event path is the one part of the gate the
+  host cannot exercise (it assumes Bluedroid delivers ADV_START_COMPLETE and
+  ADV_STOP_COMPLETE through BLEDevice's handler, which the core's source shows).
 - B6. (Only if the opt-in is ever wanted) the soak in section 6.
 
 ## 8. Configuration and the app

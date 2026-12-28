@@ -182,7 +182,8 @@ static bool            g_adc_parked = false;
 // LED and applyDuty() follow, and park's own pass clock (it must advance on
 // passes with no reading too - see pollPark()).
 static park::Tier      g_park_tier  = park::Tier::Awake;
-static bool            g_park_watch = false;
+static bool            g_park_watch = false;   // watch() as last logged
+static bool            g_park_adv   = false;   // watch() || beacon(), as last handed to BLE
 static uint32_t        g_park_ms    = 0;
 // The newest crank seq SOH has been evaluated for - see evaluateCrankForSoh.
 static uint32_t        g_last_soh_seq = 0;
@@ -937,7 +938,7 @@ static void pollOcvRestore() {
  */
 static void pollPark(car::State st, const Aggregates& a, bool haveReading) {
   const uint32_t now = millis();
-  const float dt = g_park_ms ? (now - g_park_ms) / 1000.0f : 0.0f;
+  const float dt = g_park_ms ? park::elapsedS(now, g_park_ms) : 0.0f;   // wrap-safe
   g_park_ms = now;
 
   park::Inputs in;
@@ -946,9 +947,12 @@ static void pollPark(car::State st, const Aggregates& a, bool haveReading) {
   in.connected  = BLE.isConnected();
   in.sinceLinkS = BLE.secondsSinceLink();
   // A conversion this pass, above 1 V (the all-zero STANDBY failure reads 0 V), ADC online, sampler running.
-  in.measuring  = haveReading && a.volts > 1.0f && AdcSense.isOnline() && Sampler.running();
+  in.measuring  = park::measuringOf(haveReading, a.volts, AdcSense.isOnline(), Sampler.running());
   // Any raised fault, or the latched Rin jump (RawState kRawRinJump): never silent over an alarm.
-  in.alert      = Fault.any() || socstore::rinBaseline().jumped;
+  in.alert      = park::alertOf(Fault.any(), socstore::rinBaseline().jumped);
+  // A failed or timed-out advertising start since the last drive: no Silent until the next one.
+  if (park::isDrive(st)) BLE.clearAdvertiserFault();
+  in.advFault   = BLE.advertiserFaulted();
   // The decline signal: the classifier's settled rest voltage as SOC - the current channel plays no part.
   const float rv = g_car.restVolts();
   in.voltSoc    = isfinite(rv) ? est::socFromOcv(rv, commissionedChemistry(), g_temp_c) : NAN;
@@ -957,13 +961,19 @@ static void pollPark(car::State st, const Aggregates& a, bool haveReading) {
   park::Tracker& t = parkstore::tracker();
   const park::Tier tier = t.update(parkstore::config(), in);
   const bool watch = t.watch();
-  BLE.setParkPolicy((uint8_t)tier, watch);
+  // The beacon (Silent's failsafe window) advertises at the watch rate; it is
+  // not logged, it opens every 30 minutes.
+  const bool advUp = watch || t.beacon();
+  BLE.setParkPolicy((uint8_t)tier, advUp);
   StatusLed.setParked(tier != park::Tier::Awake);
   if (tier != g_park_tier || watch != g_park_watch) {
     LOG("Park:", park::tierName(g_park_tier), "->", park::tierName(tier), watch ? "(watch)" : "",
         "after", t.quietSeconds() / 3600u, "h parked; not silent because:", park::holdName(t.hold()));
-    g_park_tier  = tier;
     g_park_watch = watch;
+  }
+  if (tier != g_park_tier || advUp != g_park_adv) {
+    g_park_tier = tier;
+    g_park_adv  = advUp;
     BLE.applyAdvertisingRate();
   }
   parkstore::poll(Store.flashHeld());

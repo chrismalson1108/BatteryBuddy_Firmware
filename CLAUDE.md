@@ -110,7 +110,7 @@ Record image and static RAM in the table for every version.
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
-| 0.47.0 (park sleep: ParkSleep.h, ParkStore, advertiser restart, `park` console; +9,928 B over 0.46.0; firmware.bin 1,438,400 B, 91.5 % of 1.5 MiB; static RAM 90,188 B, +80) | 1,431,829 B | 91.0 % of 1.5 MiB |
+| 0.47.0 (park sleep: ParkSleep.h incl. AdvGate, ParkStore, GAP-event-driven advertiser, Silent failsafes, `park` console; +11,232 B over 0.46.0; firmware.bin 1,439,712 B, 91.5 % of 1.5 MiB; static RAM 90,252 B, +144) | 1,433,133 B | 91.1 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -333,7 +333,14 @@ non-Resting state. Those conditions make Resting in Light advertise at 500-750 m
 NEVER let anything stop the classifier seeing conversions while advertising can be off. (2)
 `Ble::applyAdvertisingRate()` now STOPS AND RESTARTS the advertiser on a changed interval: before,
 the setters only wrote a struct start() reads, so a state edge changed nothing until the next
-disconnect, and a phone dropped mid-drive left 100-150 ms advertising for the whole park. (3) NVS
+disconnect, and a phone dropped mid-drive left 100-150 ms advertising for the whole park. And
+start() returns void, so the decision is park::AdvGate's (pure, fuzzed), fed the controller's
+ADV_START/STOP_COMPLETE events by onGap(), run every loop pass: start timeout 2 s, retries 1-32 s,
+a stop until a STOP_COMPLETE proves it idle, reboot after 8 failures (>= 10 min up). The service
+UUID is added once (it was appended on every disconnect). FAILSAFES, because no board can be
+re-flashed: a 30 s medium-rate beacon every 30 min in Silent; Silent ends for good at 21 days parked
+(7 + kSilentMaxDays 14, on the persisted clock); an advertiser fault refuses Silent until a drive;
+every boot advertises for 15 min. (3) NVS
 "bbpark": config and the no-drive clock (hourly, never during the flash hold). (4) Console `park ...`,
 over the remote console too, except `park adcduty` (rcon::kConsoleOnly): the opt-in that applies
 dutyForWhenProven() in Light only - UNPROVEN, default off, car::dutyFor() untouched. No wire change;

@@ -71,6 +71,9 @@ class Ble {
    * ------------------------------------------------------------------------ */
   void setParkPolicy(uint8_t tier, bool watch);
   bool advertisingOff() const;
+  /** park::AdvGate::everFailed - a start failed or timed out since the last clear (a drive). */
+  bool advertiserFaulted() const;
+  void clearAdvertiserFault();
   /** Seconds since the last connect or disconnect, or since boot if none. */
   uint32_t secondsSinceLink() const;
 

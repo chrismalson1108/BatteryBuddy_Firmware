@@ -89,9 +89,19 @@ static volatile uint32_t  g_link_ms    = 0;
 // advertiser is actually running. See applyAdvertisingRate().
 static park::Tier         g_park_tier  = park::Tier::Awake;
 static bool               g_park_watch = false;
-static park::Adv          g_adv_applied = { 0xFFFF, 0xFFFF };   // nothing applied yet
-static bool               g_adv_running = false;
-static volatile bool      g_need_adv   = false;
+// The advertiser's state machine (park::AdvGate, pure, test/parksleep_vectors.cpp).
+// loopTask only. It learns what the controller actually did from the GAP
+// completion events below - BLEAdvertising::start() returns void and swallows
+// every error, so calling it proves nothing.
+static park::AdvGate      g_adv;
+// GAP completion events, written on the Bluedroid BTC task by onGap(), read on
+// loopTask under g_adv_mux. Only the newest matters: kind 1 start ok, 2 start
+// failed, 3 stopped. seq moves on every event.
+static portMUX_TYPE       g_adv_mux    = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t           g_adv_ev_seq = 0;
+static uint8_t            g_adv_ev_kind = 0;
+static uint32_t           g_adv_ev_seen = 0;   // loopTask's copy of seq
+static volatile bool      g_need_adv   = false; // a disconnect the gate has not been told about
 static BLECharacteristic *g_bulk        = nullptr;
 static BLECharacteristic *g_ota_status  = nullptr;
 static BLECharacteristic *g_raw_state   = nullptr;
@@ -535,7 +545,6 @@ class ServerCallbacks : public BLEServerCallbacks {
     crash::BleScope scope(crash::BP_OnDisconnect);
     g_connected = false;
     g_link_ms = millis();
-    g_adv_running = false;   // the stack stopped advertising for this link; poll() restarts it
     crash::connected(false);
     g_need_adv  = true;
     // The parked request dies with the session. ⚠️ NOT g_bulk_cancel = true:
@@ -1134,6 +1143,35 @@ uint32_t Ble::installedAt() const { return g_comm.installed_at; }
 uint8_t  Ble::chemistry() const { return g_comm.chemistry; }
 bool     Ble::commissioned() const { return g_comm.rated_cca > 0; }
 
+/**
+ * The GAP events that say what the controller really did with a start or a
+ * stop. Chained after BLEDevice's own handler (setCustomGapHandler), on the
+ * Bluedroid BTC task: it only records, under the spinlock, and returns.
+ */
+static void onGap(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
+  uint8_t kind = 0;
+  if (event == ESP_GAP_BLE_ADV_START_COMPLETE_EVT)
+    kind = (param && param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) ? 1 : 2;
+  else if (event == ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT)
+    kind = 3;
+  if (!kind) return;
+  portENTER_CRITICAL(&g_adv_mux);
+  g_adv_ev_kind = kind;
+  ++g_adv_ev_seq;
+  portEXIT_CRITICAL(&g_adv_mux);
+}
+
+/**
+ * Once, from begin(): what the advertisement says. Restarts go through
+ * applyAdvertisingRate() and never come back here.
+ *
+ * ⚠️ addServiceUUID APPENDS, IT DOES NOT SET. Before 0.47.0 this ran after
+ * EVERY disconnect, so the UUID list grew by 16 bytes per session: from the
+ * second session the advertisement (31 bytes) could no longer hold the list,
+ * and every start() allocated 16 x sessions bytes. What Bluedroid did with the
+ * oversized list was never observed; the app's name-prefix fallback would
+ * have hidden a missing UUID. Once is the fix.
+ */
 void Ble::startAdvertising() {
   BLEAdvertising *adv = BLEDevice::getAdvertising();
   // ⚠️ THE SERVICE UUID MUST BE IN THE ADVERTISEMENT. bleTransport.ts calls
@@ -1143,20 +1181,8 @@ void Ble::startAdvertising() {
   adv->setScanResponse(true);
   adv->setMinPreferred(0x06);
   adv->setMaxPreferred(0x12);
-  // 0.47.0: the interval for NOW, and in park sleep's Silent tier no start at
-  // all - a disconnect while silent (the 15-minute link grace makes that rare)
-  // stays silent until the classifier wakes it (applyAdvertisingRate()).
-  const park::Adv want = currentAdv();
-  g_adv_applied = want;
-  if (want.off()) {
-    g_adv_running = false;
-    LOG("BLE: park silent - not advertising until the car is used, a load comes on, or there is something to report");
-    return;
-  }
-  adv->setMinInterval(want.minU);
-  adv->setMaxInterval(want.maxU);
-  BLEDevice::startAdvertising();
-  g_adv_running = true;
+  BLEDevice::setCustomGapHandler(onGap);
+  applyAdvertisingRate();
 }
 
 void Ble::setParkPolicy(uint8_t tier, bool watch) {
@@ -1164,7 +1190,9 @@ void Ble::setParkPolicy(uint8_t tier, bool watch) {
   g_park_watch = watch;
 }
 
-bool Ble::advertisingOff() const { return g_adv_applied.off() && !g_connected; }
+bool Ble::advertisingOff() const { return g_adv.applied().off() && !g_connected; }
+bool Ble::advertiserFaulted() const { return g_adv.everFailed(); }
+void Ble::clearAdvertiserFault() { g_adv.clearEverFailed(); }
 
 uint32_t Ble::secondsSinceLink() const { return (millis() - g_link_ms) / 1000u; }
 
@@ -1174,7 +1202,8 @@ park::Adv Ble::currentAdv() const {
 
 /**
  * Advertise fast when the phone is plausibly nearby, slowly when it is not -
- * and, in park sleep's Silent tier ONLY (0.47.0, src/ParkSleep.h), not at all.
+ * and, in park sleep's Silent tier ONLY (0.47.0, src/ParkSleep.h), not at all
+ * outside the 30 s beacon every 30 min.
  *
  * ⚠️ SLOWLY, AND OFF ONLY WHILE THE CLASSIFIER CAN STILL TURN IT BACK ON.
  * Turning advertising off is the obvious saving and on its own it is a trap:
@@ -1189,6 +1218,8 @@ park::Adv Ble::currentAdv() const {
  * crank, a charge, a fault or a falling SOC calls this function in the same
  * loop pass and advertising restarts. That is the whole argument; anything that
  * stops the classifier seeing conversions while advertising is off breaks it.
+ * The failsafes behind it (beacon, 14-day cap, advertiser-fault latch, reboot)
+ * are listed in ParkSleep.h.
  *
  * ⚠️ AND THE SAVING IS REAL, WHICH IS WHY IT IS WORTH THE COMPLEXITY. An ESP32
  * advertising on three channels burns roughly 130 mA for ~1.5 ms per event:
@@ -1200,37 +1231,51 @@ park::Adv Ble::currentAdv() const {
  * (Those two lines do not agree with each other - 130 mA x 1.5 ms every 2 s is
  * 0.1 mA, not 1.1 - so docs/PLAN_PARK_SLEEP.md quotes a range, not a number.)
  *
- * ⚠️ THE INTERVAL ONLY TAKES EFFECT WHEN ADVERTISING (RE)STARTS. Arduino's
- * setMinInterval/setMaxInterval write a struct that BLEAdvertising::start()
- * reads; before 0.47.0 this function only wrote the struct, so a state edge
- * changed nothing until the next disconnect restarted advertising - a board
+ * ⚠️ THE INTERVAL ONLY TAKES EFFECT WHEN ADVERTISING (RE)STARTS, AND start()
+ * REPORTS NOTHING. Arduino's setMinInterval/setMaxInterval write a struct that
+ * BLEAdvertising::start() reads; before 0.47.0 this function only wrote the
+ * struct, so a state edge changed nothing until the next disconnect - a board
  * whose phone dropped mid-drive advertised at 100-150 ms for the rest of the
- * park. Now a CHANGED interval stops and restarts the advertiser (only while no
- * phone is connected: the stack has already stopped it for the link, and
- * onDisconnect's restart picks up whatever this pass decided).
+ * park. And start() returns void: the outcome arrives later as a GAP event.
+ * So the decision is park::AdvGate's (pure, tested through every interleaving
+ * with connects, failures and timeouts), fed the GAP events by onGap(), and
+ * this runs on EVERY loop pass (Ble::poll) as well as on each state edge.
  *
  * The intervals are in 0.625 ms units, which is the BLE spec's own unit and the
  * reason these numbers look arbitrary. The table is park::advFor.
  */
 void Ble::applyAdvertisingRate() {
-  const park::Adv want = currentAdv();
-  if (want == g_adv_applied) return;
-  if (g_connected) return;              // onDisconnect -> poll() -> startAdvertising() applies it
-  BLEAdvertising *adv = BLEDevice::getAdvertising();
-  if (g_adv_running) adv->stop();
-  g_adv_running = false;
-  const bool wasOff = g_adv_applied.off();
-  g_adv_applied = want;
-  if (want.off()) {
-    LOG("BLE: advertising OFF (park silent) - the ADC/classifier keeps running and wakes it");
-    return;
+  const uint32_t now = millis();
+  // What the controller did since the last pass. Only the newest event counts.
+  uint32_t seq; uint8_t kind;
+  portENTER_CRITICAL(&g_adv_mux);
+  seq = g_adv_ev_seq; kind = g_adv_ev_kind;
+  portEXIT_CRITICAL(&g_adv_mux);
+  if (seq != g_adv_ev_seen) {
+    g_adv_ev_seen = seq;
+    const uint8_t failsBefore = g_adv.failStreak();
+    if (kind == 1)      g_adv.onStartComplete(true, now);
+    else if (kind == 2) g_adv.onStartComplete(false, now);
+    else                g_adv.onStopped();
+    if (kind == 2 && failsBefore == 0) LOG("BLE: advertising start FAILED - retrying (the controller refused it)");
+    if (kind == 1 && failsBefore > 0)  LOG("BLE: advertising recovered after", failsBefore, "failed starts");
   }
-  adv->setMinInterval(want.minU);
-  adv->setMaxInterval(want.maxU);
-  if (g_connected) return;              // a central connected while we stopped: it owns the link now
-  adv->start();
-  g_adv_running = true;
-  if (wasOff) LOG("BLE: advertising again (park silent ended)");
+  if (g_need_adv) { g_need_adv = false; g_adv.onDisconnect(now); }
+
+  const park::Adv want = currentAdv();
+  const bool wasOff = g_adv.applied().off();
+  const uint8_t act = g_adv.step(want, g_connected, now);
+  if (!act) return;
+  BLEAdvertising *adv = BLEDevice::getAdvertising();
+  if (act & park::AdvGate::kStop) adv->stop();
+  if (act & park::AdvGate::kStart) {
+    adv->setMinInterval(want.minU);
+    adv->setMaxInterval(want.maxU);
+    adv->start();
+    if (wasOff && !want.off()) LOG("BLE: advertising again");
+  } else if (want.off() && !wasOff) {
+    LOG("BLE: advertising OFF (park silent) - the ADC/classifier keeps running and wakes it");
+  }
 }
 
 void Ble::formatName(char *out, size_t n) {
@@ -2151,11 +2196,22 @@ static void servicePending() {
 void Ble::poll() {
   // loop() sets LP_BlePoll before calling this; the sub-steps are named here
   // so a death inside the bulk pump reads BleBulk, not "somewhere in BLE".
-  if (g_need_adv) {
-    g_need_adv = false;
-    crash::loopPhase(crash::LP_BleAdvertise);
-    startAdvertising();
-    if (g_adv_running) LOG("BLE: advertising again");
+  // EVERY PASS (0.47.0): the advertiser converges on what this pass wants - a
+  // disconnect, a failed or timed-out start, a late start beside a connection -
+  // without waiting for a state edge. A cheap compare when nothing changed.
+  crash::loopPhase(crash::LP_BleAdvertise);
+  applyAdvertisingRate();
+  // The last resort (park::AdvGate::shouldReboot): starts keep failing and the
+  // board has been up 10 minutes. Every boot advertises; a board that cannot is
+  // unreachable, and there is no re-flash path. Never while a crank is plausible.
+  {
+    const car::State cs = (car::State)live::get().carState;
+    if (g_adv.shouldReboot(millis()) && !g_connected
+        && (cs == car::State::Resting || cs == car::State::ParkedActive || cs == car::State::Unknown)) {
+      LOG("BLE: advertising failed", g_adv.failStreak(), "times in a row - rebooting so the board can be found");
+      delay(100);
+      esp_restart();
+    }
   }
   crash::loopPhase(crash::LP_BlePending);
   servicePending();                  // BEFORE the connected check - see the pending block

@@ -62,7 +62,9 @@ void printStatus() {
   LOG("  parked without a drive", t.quietSeconds() / 3600u, "h (", t.quietSeconds() / 86400u, "days )");
   LOG("  light after", cfg_.lightDays, "days; silent after", cfg_.silentDays, "days -",
       cfg_.silentEnabled ? "silent tier on" : "silent tier OFF");
-  LOG("  not silent because:", park::holdName(t.hold()));
+  LOG("  not silent because:", park::holdName(t.hold()), t.beacon() ? "- BEACON window open" : "");
+  LOG("  silent ends for good after", cfg_.silentDays + park::kSilentMaxDays, "days parked; beacon",
+      park::kBeaconWindowS, "s every", park::kBeaconPeriodS / 60u, "min;", t.advFault() ? "ADVERTISER FAULT latched" : "");
   LOG("  snapshot: rest-voltage SOC", t.snapVolt(), "%, counted SOC", t.snapCount(), "% (nan = none yet)");
   LOG("  drop since snapshot", t.dropPct(), "points (watch at", cfg_.declinePct, ");",
       "low under", cfg_.lowSocPct, "%;", t.declined() ? "DECLINED" : "", t.low() ? "LOW" : "");
@@ -92,15 +94,18 @@ void begin() {
   }
   open_ = true;
   // isKey() first: an absent key logs a Preferences NOT_FOUND error (SocStore.cpp does the same).
-  park::Config c;
-  if (prefs.isKey(kEn)) c.enabled       = prefs.getUChar(kEn, 1) != 0;
-  if (prefs.isKey(kLd)) c.lightDays     = prefs.getUShort(kLd, c.lightDays);
-  if (prefs.isKey(kSe)) c.silentEnabled = prefs.getUChar(kSe, 1) != 0;
-  if (prefs.isKey(kSd)) c.silentDays    = prefs.getUShort(kSd, c.silentDays);
-  if (prefs.isKey(kDp)) c.declinePct    = prefs.getUChar(kDp, c.declinePct);
-  if (prefs.isKey(kLp)) c.lowSocPct     = prefs.getUChar(kLp, c.lowSocPct);
-  if (prefs.isKey(kAd)) c.adcDutyOptIn  = prefs.getUChar(kAd, 0) != 0;
-  cfg_ = park::sanitize(c);
+  // park::loadConfig decides (pure, test/parksleep_vectors.cpp): missing keys
+  // are defaults, any stored value is brought into range, and only exactly 1
+  // turns the ADC opt-in on - a corrupted namespace cannot make a bad config.
+  park::StoredConfig st;
+  if ((st.hasEn = prefs.isKey(kEn))) st.en = prefs.getUChar(kEn, 1);
+  if ((st.hasLd = prefs.isKey(kLd))) st.ld = prefs.getUShort(kLd, 3);
+  if ((st.hasSe = prefs.isKey(kSe))) st.se = prefs.getUChar(kSe, 1);
+  if ((st.hasSd = prefs.isKey(kSd))) st.sd = prefs.getUShort(kSd, 7);
+  if ((st.hasDp = prefs.isKey(kDp))) st.dp = prefs.getUChar(kDp, 5);
+  if ((st.hasLp = prefs.isKey(kLp))) st.lp = prefs.getUChar(kLp, 50);
+  if ((st.hasAd = prefs.isKey(kAd))) st.ad = prefs.getUChar(kAd, 0);
+  cfg_ = park::loadConfig(st);
 
   const uint32_t q  = prefs.isKey(kQ)  ? prefs.getUInt(kQ, 0) : 0u;
   const uint16_t sv = prefs.isKey(kSv) ? prefs.getUShort(kSv, 0xFFFF) : 0xFFFF;
