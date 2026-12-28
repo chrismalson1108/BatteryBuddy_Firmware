@@ -5,10 +5,11 @@
 // (test/sleepmode_vectors.cpp) can pin all of it, and the header compiles as
 // gnu++11 like every pure header (scripts/run_host_tests.sh, step 4).
 //
-// ⚠️ THIS IS A BENCH TOOL, NOT THE PARKED-CAR SLEEP. It exists so the hardware
-// can be measured in its lowest-power state (docs/SLEEP_BACKBONE.md). Nothing
-// here decides WHEN a parked car should sleep - that is the two-day FSM, and
-// it is not built. A sleep blinds the board for its whole length: no crank is
+// ⚠️ THIS SAYS WHETHER A SLEEP IS SAFE NOW, NOT WHEN A PARKED CAR SHOULD SLEEP.
+// The rest of it serves the `sleep` bench test, which measures the hardware in
+// its lowest-power state (docs/SLEEP_BACKBONE.md). WHEN is SleepCycle.h's
+// (0.48.0), and it asks decide() below before every sleep.
+// A sleep blinds the board for its whole length: no crank is
 // captured and no log row written, and the SOC counter does not see the sleep's
 // current. So by default the guard refuses every state where any of those
 // could matter.
@@ -332,17 +333,28 @@ constexpr uint32_t kMinPeriodS     = 10;
 constexpr uint32_t kMaxPeriodS     = 86400;   // one a day
 constexpr double   kMaxAwakeMa     = 5000.0;  // a typing error, not a board
 
-// The BLE window each wake of the real cycle holds open so a phone can find
-// and connect to the board: 5 s ("1 s is not enough time for a phone to
-// connect", 2026-12-05). PLANNED, NOT MEASURED: this test drops the link
-// before it sleeps and runs no window. The on-time per wake is the measured
-// probe plus this window.
+// A wake of the real cycle is on for 5 s IN ALL (the user, 2026-12-28): the
+// restart, the voltage probe and going back down included. BLE advertises from
+// early in the restart to the end of it, so a phone gets what the restart leaves.
+// kMinAdvMs is the least it may get: if the restart ever took most of the 5 s the
+// wake runs a little over, because a board no phone can reach would be worse ("1 s
+// is not enough time for a phone to connect", 2026-12-05). The bench test drops the
+// link before it sleeps and runs no window, so its 5 s is planned, not measured.
 constexpr uint32_t kDefaultWindowMs = 5000;
 constexpr uint32_t kMaxWindowMs     = 60000;
+constexpr uint32_t kMinAdvMs        = 2000;
 
-/** The on-time of one wake: the measured probe cycle plus the BLE window. Saturates. */
+/**
+ * The on-time of one wake: the whole window, or the measured probe cycle plus
+ * kMinAdvMs where that is longer (never too low: advertising really starts before the
+ * probe does). A window of 0 is a wake with no BLE at all, the probe cycle alone.
+ * Saturates.
+ */
 inline uint32_t onTimeMicros(uint32_t probeUs, uint32_t windowMs) {
-  const uint64_t us = static_cast<uint64_t>(probeUs) + static_cast<uint64_t>(windowMs) * 1000u;
+  if (windowMs == 0) return probeUs;
+  const uint64_t window = static_cast<uint64_t>(windowMs) * 1000u;
+  const uint64_t least  = static_cast<uint64_t>(probeUs) + static_cast<uint64_t>(kMinAdvMs) * 1000u;
+  const uint64_t us = window > least ? window : least;
   return us > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(us);
 }
 
@@ -350,8 +362,8 @@ inline uint32_t onTimeMicros(uint32_t probeUs, uint32_t windowMs) {
  * `sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]`, the part after
  * "calc". The sleep current may not exceed the awake one (a swapped pair is a
  * typing error). The period defaults to 60 s and must be a whole number; the
- * BLE window defaults to 5 s, may be a decimal from 0 to 60 s, and can be
- * given only after a period. *outs untouched on refusal.
+ * window (the time on per wake) defaults to 5 s, may be a decimal from 0 to 60 s,
+ * and can be given only after a period. *outs untouched on refusal.
  */
 inline bool parseCalc(const char* rest, double* awakeMa, double* sleepMa, uint32_t* periodS,
                       uint32_t* windowMs) {
@@ -407,8 +419,7 @@ struct Projection {
  *   avg = (I_awake * t_awake + I_sleep * (T - t_awake)) / T
  *   Ah/day = avg [mA] * 24 h / 1000
  * The awake (BLE on) current is applied to the whole on-time. That fits the
- * BLE window; for the probe, whose radio is off, it overstates, so the result
- * is conservative.
+ * advertising part; for the rest it may overstate, so the result is conservative.
  */
 inline bool project(double awakeMa, double sleepMa, double awakeS, double periodS, Projection* out) {
   if (!(awakeMa > 0.0) || !(sleepMa >= 0.0) || !(awakeS > 0.0) || !(periodS > awakeS)) return false;

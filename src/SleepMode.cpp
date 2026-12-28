@@ -172,7 +172,9 @@ void SleepModeClass::recordWake() {
   record("deep sleep, timer wake (by the RTC)", clampU32(sleptUs),
          last_.cause == static_cast<int>(ESP_SLEEP_WAKEUP_TIMER), false);
   // The boot, split where the app's own clock (esp_timer) starts.
-  record("boot: ROM + bootloader + image load", sleepmode::beforeAppUs(sinceWake, static_cast<uint64_t>(wakeUs_)),
+  const uint32_t preAppUs = sleepmode::beforeAppUs(sinceWake, static_cast<uint64_t>(wakeUs_));
+  preAppMs_ = preAppUs / 1000u;
+  record("boot: ROM + bootloader + image load", preAppUs,
          clockOk && sinceWake > static_cast<uint64_t>(wakeUs_), true);
   record("boot: app start -> sensors (setup so far)", clampU32(static_cast<uint64_t>(wakeUs_)), true, true);
   record("rail on + P3T1755 + ADC configure (setup)", clampU32(static_cast<uint64_t>(usSensors - wakeUs_)),
@@ -226,7 +228,8 @@ void SleepModeClass::recordWake() {
   last_.valid = true;
   save();
   waking_    = false;
-  printWake_ = true;   // after the boot report, from poll()
+  woke_      = true;
+  printWake_ = !last_.cycle;   // a test's: after the boot report, from poll(). `sleep last` shows either
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +351,17 @@ void SleepModeClass::poll() {
     refused("cancelled at the last moment", v);
     return;
   }
-  enter(seconds_);
+  enter(seconds_, false);
+}
+
+uint32_t SleepModeClass::onMs() const {
+  return woke_ ? preAppMs_ + clampU32(static_cast<uint64_t>(nowUs()) / 1000u) : 0u;
+}
+
+void SleepModeClass::sleepForCycle(uint32_t seconds, bool forced) {
+  force_     = forced;
+  requestUs_ = nowUs();
+  enter(seconds, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -400,13 +413,12 @@ void SleepModeClass::printSummary() const {
            static_cast<unsigned long>(last_.frames), static_cast<unsigned long>(last_.windowMs),
            last_.volts, last_.amps);
   LOG(line);
-  // The on-time a real wake would cost with this firmware: the * steps, the
-  // boot included, plus the BLE window a phone needs to connect, which this
-  // test does not run.
+  // The on-time a real wake would cost with this firmware: 5 s in all, unless the
+  // * steps leave advertising less than its minimum (sleepmode::onTimeMicros).
   const uint32_t onUs = sleepmode::onTimeMicros(probeUs, sleepmode::kDefaultWindowMs);
   snprintf(line, sizeof line,
-           "sleep: >>> ON-TIME per wake = %.3f s  (%.3f ms measured: the * steps, boot included; + BLE window %.1f s, planned)",
-           onUs / 1e6, probeUs / 1000.0, sleepmode::kDefaultWindowMs / 1000.0);
+           "sleep: >>> ON-TIME per wake = %.3f s in all, planned  (%.3f ms measured: the * steps, boot included)",
+           onUs / 1e6, probeUs / 1000.0);
   LOG(line);
   snprintf(line, sizeof line,
            "sleep: on %.2f %% of the time waking every 60 s; %.2f %% every 300 s",
@@ -504,8 +516,8 @@ void SleepModeClass::calc(double awakeMa, double sleepMa, uint32_t periodS, uint
   }
   char line[200];
   snprintf(line, sizeof line,
-           "sleep calc: on-time per wake %.3f s = cycle %.3f ms (measured, boot included, sleep #%u) + BLE window %.3f s (planned)",
-           onUs / 1e6, probeUs / 1000.0, static_cast<unsigned>(last_.number), windowMs / 1000.0);
+           "sleep calc: on-time per wake %.3f s in all, planned (%.3f ms of it measured: boot and probe, sleep #%u)",
+           onUs / 1e6, probeUs / 1000.0, static_cast<unsigned>(last_.number));
   LOG(line);
   snprintf(line, sizeof line, "sleep calc: one wake every %lu s = awake %.3f %% of the time",
            static_cast<unsigned long>(periodS), p.awakePct);
@@ -524,12 +536,13 @@ void SleepModeClass::calc(double awakeMa, double sleepMa, uint32_t periodS, uint
 //  the sequence, down to the sleep. The wake is a boot: recordWake().
 // ---------------------------------------------------------------------------
 
-void SleepModeClass::enter(uint32_t seconds) {
+void SleepModeClass::enter(uint32_t seconds, bool cycle) {
   last_        = SleepReport();
   ring_.total  = static_cast<uint16_t>(ring_.total + 1u);   // used even if this test never wakes
   last_.number = ring_.total;
   last_.askedS = seconds;
   last_.forced = force_;
+  last_.cycle  = cycle;
   restored_    = false;
   ringSave();
   save();   // the previous report gives way now, not at the first step
@@ -541,19 +554,20 @@ void SleepModeClass::enter(uint32_t seconds) {
            "sleep: >>> TEST STARTED - sleep #%u since power-on, %lu s of deep sleep asked%s - each step prints as it happens"
            " (* = part of a real probe cycle)",
            static_cast<unsigned>(last_.number), static_cast<unsigned long>(seconds), force_ ? " (forced)" : "");
-  LOG(head);
-  step("reply sent to the phone (flush wait)", requestUs_, true, false, true);
+  if (cycle) LOG("Sleep: >>> SLEEPING for", seconds, "s - `sleep last` after a wake shows the steps");
+  else       LOG(head);
+  if (!cycle) step("reply sent to the phone (flush wait)", requestUs_, true, false, true);
 
   // 1. The phone. No BLE link survives a sleep, so end it cleanly - the app
   //    sees a disconnect - rather than let the supervision timer end it.
   t = nowUs();
   BLE.dropLinkForSleep();
   for (uint8_t i = 0; i < 100 && BLE.isConnected(); ++i) delay(10);   // up to 1 s: a few connection intervals
-  step("BLE link dropped, advertising stopped", t, !BLE.isConnected(), false, true);
+  step("BLE link dropped, advertising stopped", t, !BLE.isConnected(), false, !cycle);
 
   t = nowUs();
   if (wasSampling) Sampler.stop();
-  step(wasSampling ? "sampler stopped" : "sampler (was not running)", t, !Sampler.running(), false, true);
+  step(wasSampling ? "sampler stopped" : "sampler (was not running)", t, !Sampler.running(), false, !cycle);
 
   // ---- TIMED: the probe's going-down half. Printed together after the last
   // of them, because a print between two steps adds its UART time to the next.
@@ -596,7 +610,7 @@ void SleepModeClass::enter(uint32_t seconds) {
   pinMode(pins_.ledB, OUTPUT); digitalWrite(pins_.ledB, LOW);
   step("pins parked, SPI/I2C released, LED dark", t, true, true, false);
 
-  printSteps(firstDown, last_.nSteps);
+  if (!cycle) printSteps(firstDown, last_.nSteps);
 
   // 4. The rail. Last, so the parts are asleep before they lose power. HELD:
   //    the digital output stops driving when the chip powers down, and R25
@@ -605,16 +619,22 @@ void SleepModeClass::enter(uint32_t seconds) {
   digitalWrite(pins_.analogLdoEn, LOW);
   const esp_err_t held = gpio_hold_en(static_cast<gpio_num_t>(pins_.analogLdoEn));
   step("analog LDO EN low + held (GPIO27): rail OFF", t,
-       digitalRead(pins_.analogLdoEn) == LOW && held == ESP_OK, true, true);
+       digitalRead(pins_.analogLdoEn) == LOW && held == ESP_OK, true, !cycle);
 
   // 5. Sleep. The UART is drained first: what is left in it when the clocks
   //    stop is lost. The tick and the period are saved last, so the wake can
   //    find the tick the timer fires at (recordWake()).
   last_.sleepIdx = last_.nSteps;
-  printSleeping();
+  if (!cycle) printSleeping();
+  // ⚠️ NO TIMER, NO SLEEP. Without a wake source the board would never come back.
+  if (esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL) != ESP_OK) {
+    LOG("sleep: the wake timer was REFUSED - restarting instead of sleeping");
+    Serial.flush();
+    esp_restart();
+  }
   Serial.flush();
-  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);
   last_.calPeriod = esp_clk_slowclk_cal_get();
+  last_.onMs      = onMs();
   last_.sleepTick = rtc_time_get();
   save();
   esp_deep_sleep_start();   // does not return: the wake is a boot, and setup() takes it from there

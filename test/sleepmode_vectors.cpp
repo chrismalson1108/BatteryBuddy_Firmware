@@ -286,9 +286,11 @@ int main() {
     check("calc: anything after the window refused",         calcRefused("45 0.9 300 5 x"));
   }
 
-  // ---- the on-time per wake: the measured probe plus the planned BLE window ----------
+  // ---- the on-time per wake: 5 s in all, or the probe plus 2 s of advertising if longer ----------
   {
-    check("onTime: 521.877 ms probe + 5 s window = 5.521877 s",  onTimeMicros(521877u, 5000u) == 5521877u);
+    check("onTime: a 1.9 s restart and probe fit inside the 5 s", onTimeMicros(1900000u, 5000u) == 5000000u);
+    check("onTime: 3 s is the most that fits",                   onTimeMicros(3000000u, 5000u) == 5000000u);
+    check("onTime: 3.5 s runs over, advertising keeps its 2 s",  onTimeMicros(3500000u, 5000u) == 5500000u);
     check("onTime: a zero window is the probe alone",            onTimeMicros(521877u, 0u) == 521877u);
     check("onTime: the default window is 5 s",                   kDefaultWindowMs == 5000u);
     check("onTime: saturates rather than wrapping",              onTimeMicros(0xFFFFFF00u, 60000u) == 0xFFFFFFFFu);
@@ -331,7 +333,7 @@ int main() {
     check("bullet: a short buffer is cut, never overrun", std::strlen(tiny) == sizeof tiny - 1);
   }
 
-  // ---- the chosen cycle, by hand: 5.5 s on (probe + 5 s window) every 60 s -----------
+  // ---- a wake that ran over, by hand: 5.5 s on every 60 s -----------------------------
   // 45 mA awake, 0.9 mA asleep:
   //   avg = (45 * 5.5 + 0.9 * 54.5) / 60 = (247.5 + 49.05) / 60 = 4.9425 mA
   //   sleeping 4.9425 * 0.024 = 0.11862 Ah/day; 4.9425 / 45 = 10.983333 % of always-on
@@ -353,6 +355,19 @@ int main() {
     if (std::strstr(b, "waking for 5.5 s") == nullptr) std::printf("    got: %s\n", b);
     Projection bad;
     check("cycle: refuses a period no longer than the on-time", !project(45.0, 0.9, 10.0, 10.0, &bad));
+  }
+
+  // ---- the chosen cycle, by hand: 5 s on every 60 s -----------------------------------
+  // 45 mA awake, 0.9 mA asleep:
+  //   avg = (45 * 5 + 0.9 * 55) / 60 = (225 + 49.5) / 60 = 4.575 mA; * 0.024 = 0.1098 Ah/day
+  //   4.575 / 45 = 10.1666667 % of always-on; awake 5 / 60 = 8.3333333 % of the time
+  {
+    Projection p;
+    const bool ok = project(45.0, 0.9, onTimeMicros(1900000u, kDefaultWindowMs) / 1e6, 60.0, &p);
+    auto near = [](double got, double want) { return std::fabs(got - want) <= 1e-6 * std::fabs(want) + 1e-12; };
+    check("5 s cycle: average 4.575 mA, 0.1098 Ah/day", ok && near(p.avgMa, 4.575) && near(p.ahDaySleeping, 0.1098));
+    check("5 s cycle: 10.1666667 % of always-on, awake 8.3333333 % of the time",
+          ok && near(p.pctOfAlwaysOn, 10.16666667) && near(p.awakePct, 8.33333333));
   }
 
   std::printf("%d failure(s)\n", fails);

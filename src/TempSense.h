@@ -49,7 +49,7 @@ class TempSenseClass {
   // only when it is needed. Call once from setup(). Returns true when a
   // temperature read succeeds at i2c_addr (0x48..0x4F, datasheet Table 4).
   //
-  // afterSleepTest (0.47.0): this boot is the wake from SleepMode's deep sleep,
+  // afterSleepTest (0.48.0): this boot is the wake from SleepMode's deep sleep,
   // which shut the part down itself (SD = 1) before cutting the rail. If the
   // I2C pull-ups held it up through the sleep it is still shut down, and that
   // SD = 1 is ours, not the 2026-10-18 freeze: it is restarted as usual but

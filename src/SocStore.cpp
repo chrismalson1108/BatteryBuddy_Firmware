@@ -167,6 +167,12 @@ bool saveRin() {
 
 }  // namespace
 
+static bool skip_boot_count_ = false;
+void skipBootCount() { skip_boot_count_ = true; }
+void countSleep() {
+  if (open_) prefs.putUInt(kBoots, ++snap_.reboots);
+}
+
 void begin() {
   if (!prefs.begin(kNs, false)) {
     LOG("SocStore: NVS would not open - estimator state will not survive a reboot");
@@ -174,8 +180,8 @@ void begin() {
   }
   open_ = true;
 
-  snap_.reboots = prefs.getUInt(kBoots, 0) + 1;
-  prefs.putUInt(kBoots, snap_.reboots);
+  snap_.reboots = prefs.getUInt(kBoots, 0);
+  if (!skip_boot_count_) prefs.putUInt(kBoots, ++snap_.reboots);
 
   // eng_ep is independent of the snapshot too: a board with no SOC snapshot can still know when the engine
   // last ran. Absent = 0 = unknown, so REST_8H stays clear until the engine runs again (B4.7).

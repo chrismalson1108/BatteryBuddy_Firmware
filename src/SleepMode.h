@@ -30,10 +30,11 @@
 //      as Telemetry averages them - and writes it to RTC SRAM. BLE advertises
 //      as after any reboot, and the app reconnects to it.
 //
-// DORMANT UNTIL COMMANDED: nothing calls request() but the `sleep` console
-// command (USB or the app's remote console). There is no timer, no trigger and
-// no automatic entry. On a boot that is not a sleep test's wake, wake() and
-// begin() only release a hold that is not there and read RTC SRAM.
+// TWO CALLERS: the `sleep` console command (USB or the app's remote console), a
+// single measured sleep; and the automatic sleep cycle (SleepAuto.cpp, off by
+// default), one sleep per period through sleepForCycle(). On a boot that is
+// neither's wake, wake() and begin() only release a hold that is not there and
+// read RTC SRAM.
 //
 // The milestones print as `sleep: >>> ...` lines: TEST QUEUED (the command's
 // reply), TEST STARTED, SLEEPING for N s, then after the wake AWAKE, TEST
@@ -72,8 +73,10 @@ struct SleepPins {
 struct SleepReport {
   bool     valid     = false;  // the wake was recorded: TEST COMPLETED
   bool     forced    = false;
+  bool     cycle     = false;  // one sleep of the automatic cycle, not a `sleep` test
   uint16_t number    = 0;      // the test's number since power-on (the probe ring's total)
   uint32_t askedS    = 0;
+  uint32_t onMs      = 0;      // onMs() as this sleep began: the whole time on of the wake before it
   uint32_t sleptMs   = 0;      // the sleep by the RTC: its start to the tick the timer fired at
   int      cause     = 0;      // esp_sleep_get_wakeup_cause() on the wake's boot
   int      resetWhy  = 0;      // esp_reset_reason() of that boot: ESP_RST_DEEPSLEEP
@@ -111,6 +114,23 @@ class SleepModeClass {
 
   bool pending() const { return pending_; }
 
+  // --- for the sleep cycle (SleepAuto.cpp, 0.48.0) ---
+  // Would a sleep be allowed right now, and if not, why.
+  bool ready(bool force) { return begun_ && !pending_ && verdict(force) == sleepmode::Verdict::Ok; }
+  const char* refusal(bool force) { return begun_ ? sleepmode::verdictText(verdict(force)) : "not started"; }
+  // Sleep now, as one sleep of a cycle: the same steps and record, one line
+  // printed instead of the test's. Does not return. The caller has checked ready().
+  void sleepForCycle(uint32_t seconds, bool forced);
+  // This boot is a sleep's wake and its probe was recorded; the figures.
+  bool     wokeThisBoot() const { return woke_; }
+  uint32_t lastSleptMs() const { return last_.sleptMs; }
+  // Time on since the timer fired, the ROM and the bootloader included (0 on a
+  // boot that is no sleep's wake), and the same for the previous wake, whole.
+  uint32_t onMs() const;
+  uint32_t lastOnMs() const { return last_.onMs; }
+  float    lastVolts() const { return last_.volts; }
+  float    lastAmps() const { return last_.amps; }
+
   // Call from loop(). Prints a wake's report on the first pass after the boot;
   // runs a queued sleep once its flush delay has passed, re-checking the guard
   // first because the car may have started in the meantime.
@@ -120,15 +140,15 @@ class SleepModeClass {
   // the probe readings RTC SRAM holds.
   void printLast() const;
 
-  // `sleep calc`: the operator's meter readings and the on-time per wake (the
-  // measured cycle plus the planned BLE window), as the report's figures and
-  // bullet. Needs a completed test since power-on.
+  // `sleep calc`: the operator's meter readings and the on-time per wake
+  // (sleepmode::onTimeMicros), as the report's figures and bullet. Needs a
+  // completed test since power-on.
   void calc(double awakeMa, double sleepMa, uint32_t periodS, uint32_t windowMs) const;
 
  private:
   sleepmode::Verdict verdict(bool force);
   void refused(const char* what, sleepmode::Verdict v);
-  void enter(uint32_t seconds);   // does not return: the wake is a boot
+  void enter(uint32_t seconds, bool cycle);   // does not return: the wake is a boot
   void recordWake();
   // Record one step: its duration from t0Us to now (step) or as given
   // (record). Printed at once when printNow, else later by printSteps()
@@ -154,8 +174,10 @@ class SleepModeClass {
   bool        wakeChecked_ = false;   // wake() has run this boot
   bool        waking_      = false;   // this boot is a sleep test's wake
   bool        printWake_   = false;   // its report is still to print (poll())
+  bool        woke_        = false;   // recordWake() ran this boot
   uint64_t    wakeTick_    = 0;       // rtc_time_get() as wake() was entered
   int64_t     wakeUs_      = 0;       // esp_timer_get_time() then: microseconds since the app started
+  uint32_t    preAppMs_    = 0;       // the timer firing to the app starting, by the RTC
   bool        restored_    = false;   // last_ came from before this boot
   int         restoredWhy_ = 0;       // esp_reset_reason() of this boot
   bool        begun_       = false;

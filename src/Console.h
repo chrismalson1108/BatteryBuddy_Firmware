@@ -49,6 +49,9 @@ class ConsoleClass {
   // main() gates the background work on these.
   bool monitorEnabled() const { return monitor_; }
   bool ledOverride() const { return led_override_; }
+  // A line was typed on USB serial since the boot: a sleep cycle's window stays
+  // awake for it (SleepAuto.cpp). A line from the app needs a link, which does the same.
+  bool used() const { return used_; }
 
  private:
   void dispatch(char *line);
@@ -59,6 +62,7 @@ class ConsoleClass {
   uint8_t r_ = 0, g_ = 0, b_ = 0;
   bool    monitor_      = true;
   bool    led_override_ = false;
+  bool    used_         = false;
   bool    sampler_parked_ = false;   // `sampler stop` typed here; only that is resumable
   char    buf_[48];
   uint8_t len_ = 0;

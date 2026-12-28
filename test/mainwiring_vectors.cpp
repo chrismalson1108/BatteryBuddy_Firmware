@@ -275,11 +275,11 @@ int main() {
   boolv("LP_Estimators before pollEstimators()",                 before(loopB, "crash::loopPhase(crash::LP_Estimators);", "pollEstimators();"));
   boolv("LP_Console before Console.poll()",                      before(loopB, "crash::loopPhase(crash::LP_Console);", "Console.poll();"));
   boolv("LP_TempSense before TempSense.poll()",                  before(loopB, "crash::loopPhase(crash::LP_TempSense);", "TempSense.poll();"));
-  // 0.47.0: a queued `sleep` runs after the console has queued it, in the same
+  // 0.48.0: a queued `sleep` runs after the console has queued it, in the same
   // pass, before the sensors are read.
   boolv("SleepMode.poll() after Console.poll(), before TempSense.poll()",
         before(loopB, "Console.poll();", "SleepMode.poll();") && before(loopB, "SleepMode.poll();", "TempSense.poll();"));
-  // 0.47.0, deep sleep. ⚠️ The sleep holds EN (GPIO27) low and the hold outlives
+  // 0.48.0, deep sleep. ⚠️ The sleep holds EN (GPIO27) low and the hold outlives
   // the wake: SleepMode.wake() releases it, so it must come before setup()
   // drives EN high, or the rail never comes on after a sleep test.
   boolv("SleepMode.wake() in setup(), BEFORE the analog rail is switched on",
@@ -730,7 +730,7 @@ int main() {
     // the latch (after restore(), before the boot report and the re-init), and
     // the first poll() runs the periodic check instead of waiting 10 min.
     const std::string cfg = functionBody(ts, "bool TempSenseClass::configure(");
-    // 0.47.0: ONE exemption - the SD = 1 SleepMode wrote itself before a deep
+    // 0.48.0: ONE exemption - the SD = 1 SleepMode wrote itself before a deep
     // sleep, on that sleep's wake, AND restarted by an ACKed write. A failed
     // restart still trips, and the flag defaults to false for every other caller.
     boolv("configure: SD = 1 at boot trips via tempstuck::tripConfAtBoot, after restore(), before printStatus/reinit",

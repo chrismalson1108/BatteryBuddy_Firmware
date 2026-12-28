@@ -18,7 +18,8 @@
 #include "Live.h"          // `soc`: the anchor kind and age the wire carries
 #include "WifiLink.h"      // `wifi` (0.35.0)
 #include "ParkStore.h"     // `park` (0.47.0)
-#include "SleepMode.h"     // `sleep [s]` (0.47.0)
+#include "SleepMode.h"     // `sleep [s]` (0.48.0)
+#include "SleepAuto.h"     // `sleep auto` (0.48.0)
 
 ConsoleClass Console;
 
@@ -112,7 +113,7 @@ void ConsoleClass::poll() {
     // module exists to prevent.
     if (c == '\r' || c == '\n') {
       buf_[len_] = '\0';
-      if (len_ > 0) { Serial.println(); dispatch(buf_); }
+      if (len_ > 0) { used_ = true; Serial.println(); dispatch(buf_); }
       len_ = 0;
       continue;
     }
@@ -174,7 +175,7 @@ void ConsoleClass::dispatch(char *line) {
   // 0.35.0: the wifi16 uplink (WifiLink.cpp).
   if (is(line, "wifi")) { wifi::console(arg); return; }
 
-  // 0.47.0: deep sleep with the analog rail off, for measuring quiescent
+  // 0.48.0: deep sleep with the analog rail off, for measuring quiescent
   // current (SleepMode.h). Queued, not slept here: the reply must leave over
   // BLE first. Also reachable from the app's developer mode via the remote
   // console - it is deliberately NOT in rcon::kConsoleOnly: the measurement is
@@ -187,16 +188,17 @@ void ConsoleClass::dispatch(char *line) {
     // kept in RTC SRAM - the phone's link is down while they happen, and the
     // wake is a boot.
     if (sleepmode::subcommand(arg, "last")) { SleepMode.printLast(); return; }
+    // `sleep auto ...`: the automatic sleep cycle's status and settings (SleepAuto.cpp).
+    if (const char *rest = sleepmode::subcommand(arg, "auto")) { SleepAuto.console(rest); return; }
     // `sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]`: the operator's
-    // two meter readings and the on-time per wake (measured probe + planned
-    // BLE window), as the report's bullet. The board measures no current here;
-    // it only does the arithmetic.
+    // two meter readings and the on-time per wake, as the report's bullet. The
+    // board measures no current here; it only does the arithmetic.
     if (const char *rest = sleepmode::subcommand(arg, "calc")) {
       double awakeMa = 0, sleepMa = 0;
       uint32_t periodS = 0, windowMs = 0;
       if (!sleepmode::parseCalc(rest, &awakeMa, &sleepMa, &periodS, &windowMs)) {
         LOG("usage: sleep calc <awake_mA> <sleep_mA> [period_s] [window_s] - your meter readings;",
-            "by default one wake per 60 s and a 5 s BLE window");
+            "by default one wake per 60 s, on for 5 s in all");
         return;
       }
       SleepMode.calc(awakeMa, sleepMa, periodS, windowMs);
@@ -204,7 +206,7 @@ void ConsoleClass::dispatch(char *line) {
     }
     sleepmode::Request r;
     if (!sleepmode::parseArgs(arg, &r)) {
-      LOG("usage: sleep [seconds] [force] | sleep last | sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]");
+      LOG("usage: sleep [seconds] [force] | sleep auto | sleep last | sleep calc <awake_mA> <sleep_mA> [period_s] [window_s]");
       return;
     }
     SleepMode.request(r.seconds, r.force);
@@ -686,7 +688,7 @@ void ConsoleClass::help() const {
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
   LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal temp <degC>', 'cal reset',");
   LOG("               'cal self <mA> [--bypass]' (P7; --bypass only after the path test)");
-  LOG("sleep [s] [force] | last | calc   deep sleep, rail off (SLEEP_BACKBONE.md)");
+  LOG("sleep [s] [force] | last | calc   one deep sleep, rail off; 'sleep auto' the cycle");
   LOG("standby | wake ADC low-power state - refused while the sampler runs");
   LOG("sampler stop   hand the ADC to the console (stops ALL measurement)");
   LOG("sampler start  give it back - only after a `sampler stop` typed here");

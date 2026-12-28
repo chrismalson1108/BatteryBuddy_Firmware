@@ -163,7 +163,7 @@ bool busy();
  * True when the next boot would count against an unconfirmed image: the
  * running one came by OTA and has not yet confirmed itself (the boot counter
  * is not 0), or an update is armed and the next boot is the new image's.
- * SleepMode's deep sleep (0.47.0) is a reboot, so it refuses while this holds:
+ * SleepMode's deep sleep (0.48.0) is a reboot, so it refuses while this holds:
  * two quick sleeps after an OTA would otherwise roll the board back. False on
  * a USB-flashed image, which never arms the counter. Reads NVS: not per pass.
  */

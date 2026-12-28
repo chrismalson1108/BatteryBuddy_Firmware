@@ -31,6 +31,7 @@
 #include "../../../src/Console.h"   // Console.runRemote, the remote console (0.36.0)
 #include "../../../src/Store.h"
 #include "../../../src/Clock.h"   // clk::secondsSinceSync, for TF_TIME_SYNCED
+#include "../../../src/SleepAuto.h"  // CHR_SLEEP and the 0x1D/0x1E opcodes (0.48.0)
 #include "../../../src/WifiLink.h"   // wifi16 builds: the uplink behind CHR_WIFI and the WiFi opcodes (0.35.0)
 #if BB_WIFI
 #include <esp_bt.h>                  // the BLE-only controller, see Ble::begin
@@ -68,6 +69,9 @@ static constexpr const char *CHR_WIFI_SCAN    = BB_UUID("000d");   // READ, 184 
 // 0.36.0, both builds: the remote console's reply (RemoteConsole.h for the frame).
 static constexpr const char *CHR_CONSOLE_OUT  = BB_UUID("000e");   // NOTIFY, 2 + <= 128 B
 
+// 0.48.0: the sleep cycle's state and settings (BleWire.h packSleepState).
+static constexpr const char *CHR_SLEEP        = BB_UUID("000f");   // READ, 26 B
+
 // ⚠️ OTA DATA IS ITS OWN CHARACTERISTIC AND NOT AN OPCODE ON CHR_COMMAND.
 // A command frame is opcode + argLen + arg + crc16, and argLen is ONE BYTE -
 // so the largest payload it can carry is 255 and the frame overhead is paid on
@@ -101,6 +105,17 @@ static portMUX_TYPE       g_adv_mux    = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t           g_adv_ev_seq = 0;
 static uint8_t            g_adv_ev_kind = 0;
 static uint32_t           g_adv_ev_seen = 0;   // loopTask's copy of seq
+static uint32_t           g_adv_on_ms = 0;     // millis() of the newest start it confirmed (0.48.0)
+// 0.48.0, the sleep cycle: loopTask only. The scan response is replaced (name +
+// manufacturer data) only once there is something to say, so a board with
+// automatic sleep off advertises exactly what it always did.
+static bool               g_sleep_window = false;
+static uint8_t            g_sleep_mfr[8] = {};
+static size_t             g_sleep_mfr_n  = 0;
+static bool               g_scan_rsp_custom = false;
+static bool               g_adv_ready    = false;   // begin() has a stack to configure
+static bool               g_sleep_stale  = false;   // CHR_SLEEP's value is out of date: refresh it next pass
+static volatile bool      g_linked       = false;   // onConnect ran at least once this boot
 static volatile bool      g_need_adv   = false; // a disconnect the gate has not been told about
 static BLECharacteristic *g_bulk        = nullptr;
 static BLECharacteristic *g_ota_status  = nullptr;
@@ -110,6 +125,7 @@ static BLECharacteristic *g_wifi        = nullptr;
 static BLECharacteristic *g_wifi_scan   = nullptr;
 #endif
 static BLECharacteristic *g_console_out = nullptr;
+static BLECharacteristic *g_sleep       = nullptr;
 static void notifyOtaStatus();   // defined with the OTA block, below
 
 /* -------------------------------------------------------------------------- *
@@ -512,6 +528,7 @@ class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override {
     crash::BleScope scope(crash::BP_OnConnect);
     g_connected = true;
+    g_linked = true;
     g_link_ms = millis();
     // The crumbs' clock for "how long after the connect did it die": every
     // sync starts within a second of this, and the deaths come ~11 s later.
@@ -885,6 +902,17 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         LOG("BLE: factory reset is not implemented on this firmware - ignored");
         break;
 
+      // 0.48.0: the sleep cycle. Queued by SleepAuto, applied by loopTask: the
+      // settings are an NVS write, and a sleep ends this very task.
+      case CMD_SET_SLEEP_CONFIG:
+        if (SleepAuto.queueConfig(arg, arglen)) LOG("BLE: sleep settings received - queued for loop()");
+        else LOG("BLE: SetSleepConfig refused - 7 bytes, each field in range (docs/APP_SLEEP_INTEGRATION.md)");
+        break;
+      case CMD_SLEEP_NOW:
+        SleepAuto.queueNow();
+        LOG("BLE: sleep now requested - queued for loop()");
+        break;
+
       case CMD_REBOOT:
         // Performed by loopTask on its next pass, after the pending block has
         // been serviced - a SetTime written in the same breath is not lost.
@@ -1061,6 +1089,14 @@ static void publishStatus() {
   g_status->setValue(b, SIZE_STATUS);
 }
 
+/** loopTask (and begin()): what CHR_SLEEP says, refreshed about once a second. */
+static void publishSleep() {
+  if (!g_sleep) return;
+  uint8_t b[SIZE_SLEEP_STATE];
+  SleepAuto.pack(b);
+  g_sleep->setValue(b, SIZE_SLEEP_STATE);
+}
+
 bool Ble::bulkActive() const { return g_xfer.phase != BulkXfer::Phase::Idle; }
 
 #if BB_WIFI
@@ -1155,10 +1191,46 @@ static void onGap(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
   else if (event == ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT)
     kind = 3;
   if (!kind) return;
+  const uint32_t now = millis();
   portENTER_CRITICAL(&g_adv_mux);
   g_adv_ev_kind = kind;
   ++g_adv_ev_seq;
+  if (kind == 1) g_adv_on_ms = now;
   portEXIT_CRITICAL(&g_adv_mux);
+}
+
+// ---- 0.48.0, the sleep cycle: what the scan response says ------------------------
+static void applyScanResponse(const char *name) {
+  if (!g_adv_ready || (g_sleep_mfr_n == 0 && !g_scan_rsp_custom)) return;
+  BLEAdvertisementData d;
+  d.setName(name);                         // the app's fallback scan filter reads it
+  if (g_sleep_mfr_n) d.setManufacturerData(std::string((const char *)g_sleep_mfr, g_sleep_mfr_n));
+  BLEDevice::getAdvertising()->setScanResponseData(d);
+  g_scan_rsp_custom = true;
+}
+
+void Ble::setSleepAdvert(bool window, const uint8_t *mfr, size_t n) {
+  g_sleep_window = window;
+  g_sleep_stale  = true;   // called on every change of state or settings
+  if (n > sizeof g_sleep_mfr || mfr == nullptr) n = 0;
+  if (n == g_sleep_mfr_n && (n == 0 || memcmp(mfr, g_sleep_mfr, n) == 0)) return;
+  if (n) memcpy(g_sleep_mfr, mfr, n);
+  g_sleep_mfr_n = n;
+  applyScanResponse(name_);
+}
+uint32_t Ble::advertisingForMs() const {
+  if (!g_adv.running()) return 0;
+  portENTER_CRITICAL(&g_adv_mux);
+  const uint32_t on = g_adv_on_ms;
+  portEXIT_CRITICAL(&g_adv_mux);
+  return millis() - on;
+}
+bool Ble::linkedThisBoot() const { return g_linked; }
+bool Ble::lastCall() {
+  BLEDevice::getAdvertising()->stop();
+  g_need_adv = true;
+  for (uint8_t i = 0; i < 6 && !g_connected; ++i) delay(10);
+  return g_connected;
 }
 
 /**
@@ -1182,6 +1254,8 @@ void Ble::startAdvertising() {
   adv->setMinPreferred(0x06);
   adv->setMaxPreferred(0x12);
   BLEDevice::setCustomGapHandler(onGap);
+  g_adv_ready = true;
+  applyScanResponse(name_);
   applyAdvertisingRate();
 }
 
@@ -1197,6 +1271,7 @@ void Ble::clearAdvertiserFault() { g_adv.clearEverFailed(); }
 uint32_t Ble::secondsSinceLink() const { return (millis() - g_link_ms) / 1000u; }
 
 park::Adv Ble::currentAdv() const {
+  if (g_sleep_window) return park::advFast();   // up for seconds: be found in them (0.48.0)
   return park::advFor((car::State)live::get().carState, g_park_tier, g_park_watch);
 }
 
@@ -1416,6 +1491,12 @@ void Ble::begin() {
   g_console_out = svc->createCharacteristic(CHR_CONSOLE_OUT, BLECharacteristic::PROPERTY_NOTIFY);
   g_console_out->addDescriptor(new BLE2902());
   g_console_out->setCallbacks(new NotifyStatusCallbacks("console out"));
+
+  // 0.48.0: the sleep cycle's state. Now the last, so a handle budget running
+  // short loses it first. 14 characteristics and 6 descriptors are 35 handles of 48.
+  // No callback: poll() refreshes the value, so a read runs nothing of ours.
+  g_sleep = svc->createCharacteristic(CHR_SLEEP, BLECharacteristic::PROPERTY_READ);
+  publishSleep();
 
   // ---- DeviceInfo, static for the life of a boot (codec.ts offsets) --------
   {
@@ -2215,6 +2296,11 @@ void Ble::poll() {
   }
   crash::loopPhase(crash::LP_BlePending);
   servicePending();                  // BEFORE the connected check - see the pending block
+  {
+    static uint32_t lastSleepMs = 0;
+    const uint32_t t = millis();
+    if (g_sleep_stale || t - lastSleepMs >= 1000u) { g_sleep_stale = false; lastSleepMs = t; publishSleep(); }
+  }
   if (!g_connected) {
     // ⚠️ F3: A DISCONNECT ENDS THE TRANSFER. pumpBulk drops its cursor on
     // !g_connected, but pumpBulk is not reached while disconnected - so the
@@ -2285,7 +2371,7 @@ void Ble::dropLinkForSleep() {
   }
   BLEDevice::getAdvertising()->stop();
   g_need_adv = true;   // poll() would restart it if the sleep never began
-  LOG("BLE: link dropped and advertising stopped for the sleep test");
+  LOG("BLE: link dropped and advertising stopped for the sleep");
 }
 
 void Ble::printStatus() const {
