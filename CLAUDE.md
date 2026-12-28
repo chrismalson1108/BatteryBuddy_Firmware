@@ -111,6 +111,7 @@ Record image and static RAM in the table for every version.
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
 | 0.47.0 (park sleep: ParkSleep.h incl. AdvGate, ParkStore, GAP-event-driven advertiser, Silent failsafes, `park` console; +11,232 B over 0.46.0; firmware.bin 1,439,712 B, 91.5 % of 1.5 MiB; static RAM 90,252 B, +144) | 1,433,133 B | 91.1 % of 1.5 MiB |
+| 0.48.0 (deep sleep: SleepCycle.h, SleepPolicy.h, SleepAuto, SleepMode, CHR_SLEEP, opcodes 0x1D/0x1E; +33,744 B over 0.47.0; firmware.bin 1,473,584 B, 93.7 % of 1.5 MiB, 99,280 B left; static RAM 91,204 B, +952) | 1,466,877 B | 93.3 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -195,6 +196,10 @@ clear`, `sampler stop`, `wifi psk|token|forget` among them.
 **0.47.0:** the same remote console runs `park ...`, so any central in range can turn park sleep
 off, or set `park silent 1` so a board stops advertising after a day parked (it still wakes on a door,
 key, crank or charge). `park adcduty` is console-only.
+**0.48.0:** SetSleepConfig (0x1D) and SleepNow (0x1E) let any central in range turn automatic deep
+sleep on or off, change its settings, or put a parked board to sleep, and the remote console runs
+`sleep ...`, `sleep auto now force` included. A sleeping board can be reached for a few seconds a
+minute and can miss an engine start.
 
 The two hardenings that shipped stop a malformed client, not an attacker:
 `ota::begin` refuses `crc32 == 0`, and SetTime is refused outside 2020..2100.
@@ -261,13 +266,14 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
 
 ```
 src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store Ota
-          Console Monitor StatusLed LEDInterface CrashReport BootLog FsOps SleepMode main
+          Console Monitor StatusLed LEDInterface CrashReport BootLog FsOps SleepMode SleepAuto main
           PURE (host-tested, gnu++11-checked): Estimate OcvWindows RestWindow
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
           CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot RestDespike
-          WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink) ParkSleep (0.47.0) SleepPolicy (0.48.0)
+          WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink) ParkSleep (0.47.0)
+          SleepPolicy SleepCycle (0.48.0)
           ParkStore (Arduino: park sleep's NVS "bbpark" and the `park` command)
           WifiLink (Arduino; its radio half compiles only with BB_WIFI=1)
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h, CalCmd.h,
@@ -283,7 +289,8 @@ test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
           littlefs/ - the storage harness (build.sh, shims, store_harness.cpp)
           third_party/littlefs - littlefs v2.9.1, vendored on purpose (the board's)
 docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER PLAN_PARK_SLEEP STORAGE_POLICY
-          RESET_INVESTIGATION_2026-10-01
+          RESET_INVESTIGATION_2026-10-01 SLEEP_BACKBONE (deep sleep, its bench checks)
+          APP_SLEEP_INTEGRATION (deep sleep, what the app must do)
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
           ocv_replay/ - the real-rest replay behind docs/OCV_DESPIKE_2026-10-27.md (bb-read, read-only)
 partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.ini
@@ -320,7 +327,31 @@ partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.i
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.47.0** (2026-12-28, on 0.46.0; NOT FLASHED, NOT MEASURED; docs/PLAN_PARK_SLEEP.md.
+Current version: **0.48.0** (2026-12-28, on 0.47.0; branch `feat/deep-sleep`; NOT MERGED, NOT FLASHED,
+NOT MEASURED; docs/SLEEP_BACKBONE.md, and docs/APP_SLEEP_INTEGRATION.md for the app. An optional
+deep-sleep cycle, on Luke's request, **OFF BY DEFAULT** (`sleepcycle::kEnabledByDefault`); `sleep auto
+on` or SetSleepConfig turns it on. (1) After 48 h parked with no drive and no phone the board
+deep-sleeps, analog rail off (GPIO27 held low), and wakes every 60 s **FOR 5 S IN ALL**, restart and
+going down included, timed from the tick the timer fired at (`SleepMode.onMs()`,
+`sleepcycle::windowStep`): the 500 ms voltage mean, then fast advertising. It stays awake for a phone,
+a 20 mV change since the last wake, 0.5 A, 13.2 V, no reading, or advertising that will not start.
+Advertising never gets under 2 s (`sleepmode::kMinAdvMs`); only a restart too slow for that runs past
+5 s. Awake again, it goes back to sleep after 15 quiet minutes until the next drive. (2) ⚠️ EVERY WAKE
+IS TIMED, THERE IS NO INTERRUPT WAKE: the radio is off and the battery voltage reaches only the
+unpowered ADC, so a phone or a change is seen up to 60 s late and **a crank between wakes is not
+recorded**. This is the ONE exception to 0.47.0's rule below that the classifier must see conversions
+whenever advertising can be off: the timed wake stands in for it. (3) A wake is a boot.
+`SleepAuto.load()` must run before socstore::begin() (one restart is counted per sleep, not per wake)
+and before BLE.begin(); `SleepMode.wake()` must release GPIO27 before the rail is switched on. RTC
+SRAM carries the last voltage and the rest and park clocks, and is used once, so a crash in a wake
+leads to an ordinary boot. (4) Wire: CHR_SLEEP b0a7000f (26 B, READ), SetSleepConfig 0x1D, SleepNow
+0x1E, and 8 bytes of manufacturer data in the scan response while automatic sleep is on or during a
+wake; with it off, a board advertises exactly as 0.47.0 did. (5) `sleep force`, `sleep last` and `sleep
+calc` are the bench test for a current meter. The app must follow docs/APP_SLEEP_INTEGRATION.md before
+anyone turns automatic sleep on: today's app gives up connecting after 12 s and reads each wake as a
+restart.)
+
+0.47.0 (2026-12-28, on 0.46.0; NOT FLASHED, NOT MEASURED; docs/PLAN_PARK_SLEEP.md.
 Park sleep, on Chris's request. (1) Tiers (src/ParkSleep.h, pure, test/parksleep_vectors.cpp): Awake
 (today's behaviour); Light after 3 days parked with no crank/charge/run (Resting advertises 5.0-6.0 s,
 the steady green LED goes dark); Silent after 7 days, Resting, and nothing to report: **BLE
