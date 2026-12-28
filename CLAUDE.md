@@ -261,13 +261,13 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
 
 ```
 src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store Ota
-          Console Monitor StatusLed LEDInterface CrashReport BootLog FsOps main
+          Console Monitor StatusLed LEDInterface CrashReport BootLog FsOps SleepMode main
           PURE (host-tested, gnu++11-checked): Estimate OcvWindows RestWindow
           VoltScale Soc RinTrend CarState CrankRecord CrankGate CrankAnalysis CrankSlots
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
           CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot RestDespike
-          WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink) ParkSleep (0.47.0)
+          WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink) ParkSleep (0.47.0) SleepPolicy (0.48.0)
           ParkStore (Arduino: park sleep's NVS "bbpark" and the `park` command)
           WifiLink (Arduino; its radio half compiles only with BB_WIFI=1)
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h, CalCmd.h,

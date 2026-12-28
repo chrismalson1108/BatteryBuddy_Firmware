@@ -2277,6 +2277,17 @@ void Ble::setStreamRateMs(uint16_t ms) {
 
 bool Ble::isConnected() const { return g_connected; }
 
+void Ble::dropLinkForSleep() {
+  if (g_server) {
+    // The disconnect is asynchronous: onDisconnect() clears g_connected when
+    // the stack gets to it. SleepMode waits for that before sleeping.
+    for (auto &peer : g_server->getPeerDevices(false)) g_server->disconnect(peer.first);
+  }
+  BLEDevice::getAdvertising()->stop();
+  g_need_adv = true;   // poll() would restart it if the sleep never began
+  LOG("BLE: link dropped and advertising stopped for the sleep test");
+}
+
 void Ble::printStatus() const {
   LOG("----------------------------------------");
   LOG("BLE:", g_connected ? "connected" : "advertising", " as", name_);
