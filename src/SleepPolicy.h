@@ -333,7 +333,7 @@ constexpr uint32_t kMinPeriodS     = 10;
 constexpr uint32_t kMaxPeriodS     = 86400;   // one a day
 constexpr double   kMaxAwakeMa     = 5000.0;  // a typing error, not a board
 
-// A wake of the real cycle is on for 5 s IN ALL (the user, 2026-12-28): the
+// A wake of the real cycle is on for 5 s IN ALL (decided 2026-12-28): the
 // restart, the voltage probe and going back down included. BLE advertises from
 // early in the restart to the end of it, so a phone gets what the restart leaves.
 // kMinAdvMs is the least it may get: if the restart ever took most of the 5 s the

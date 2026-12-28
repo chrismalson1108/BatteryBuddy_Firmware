@@ -85,8 +85,8 @@ void SleepAutoClass::load() {
   if (in_window_)
     LOG.field("sleep cycle", "timed wake", carry_.wakes + 1u, "- on for", cfg_.windowS, "s in all unless something wakes it");
   else
-    LOG.field("sleep cycle", cfg_.enabled ? "on" : "off", "- after", cfg_.afterH, "h parked, a wake every",
-              cfg_.periodS, "s; idle", idle_.idleS() / 3600u, "h",
+    LOG.field("sleep cycle", cfg_.enabled ? "on" : "off", "- after", cfg_.afterH,
+              "h with no phone and no change in the car, a wake every", cfg_.periodS, "s; so far", idle_.idleS() / 3600u, "h",
               last_wake_ == Wake::Reset ? "- the last cycle ended in a reset" : "");
 }
 
@@ -149,7 +149,7 @@ EntryInputs SleepAutoClass::entryInputs(car::State st) const {
   in.measuring  = measuring_;
   in.advFault   = BLE.advertiserFaulted();
   in.maySleep   = SleepMode.ready(false);
-  in.armed      = armed_;
+  in.armed      = idle_.armed();
   in.idleS      = idle_.idleS();
   in.calmS      = idle_.calmS();
   in.sinceLinkS = BLE.secondsSinceLink();
@@ -205,7 +205,6 @@ void SleepAutoClass::poll() {
   const Aggregates a = Sampler.snapshot();
   measuring_ = park::measuringOf(isfinite(a.volts), a.volts, AdcSense.isOnline(), Sampler.running());
   idle_.update(st, BLE.isConnected(), dt);
-  if (park::isDrive(st)) armed_ = false;                              // the car was used: the full park again
   if (st != car::State::Resting && st != car::State::Unknown) rest_carry_s_ = 0;
 
   if (now_pending_ && static_cast<int32_t>(now - now_due_ms_) >= 0) {
@@ -251,7 +250,7 @@ void SleepAutoClass::goSleep() {
 void SleepAutoClass::fullWake(Wake why) {
   in_window_ = false;
   last_wake_ = why;
-  armed_     = cfg_.enabled && why != Wake::Reset;
+  idle_.arm(cfg_.enabled && why != Wake::Reset);   // an hour of quiet is enough now, until the car is used
   // Only a wake that says nothing happened to the car keeps the rest going.
   if (why != Wake::Phone && why != Wake::Console && why != Wake::Advertiser && why != Wake::Blocked) rest_carry_s_ = 0;
   pushAdvert();
@@ -260,9 +259,8 @@ void SleepAutoClass::fullWake(Wake why) {
 
 void SleepAutoClass::pushAdvert() {
   uint8_t b[kAdvBytes];
-  packAdv(b, cfg_.enabled, in_window_, cfg_);
-  const bool say = cfg_.enabled || in_window_;
-  BLE.setSleepAdvert(in_window_, say ? b : nullptr, say ? sizeof b : 0);
+  packAdv(b, cfg_.enabled, cfg_);
+  BLE.setSleepAdvert(in_window_, in_window_ ? b : nullptr, in_window_ ? sizeof b : 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -286,7 +284,7 @@ void SleepAutoClass::queueNow() {
 }
 
 void SleepAutoClass::setConfig(const Config& c) {
-  if (cfg_.enabled && !c.enabled) armed_ = false;
+  if (cfg_.enabled && !c.enabled) idle_.arm(false);
   cfg_ = c;
   bool ok = nvs_open_;
   if (nvs_open_) {
@@ -316,10 +314,12 @@ void SleepAutoClass::requestNow(bool force) {
 }
 
 void SleepAutoClass::printStatus() const {
-  LOG("automatic sleep", cfg_.enabled ? "ON" : "OFF", armed_ ? "- armed (sleeps after 15 quiet minutes)" : "");
-  LOG("  after", cfg_.afterH, "h parked; every", cfg_.periodS, "s it is on for", cfg_.windowS,
-      "s in all; wakes on a change of", cfg_.deltaMv, "mV");
-  LOG("  parked with no drive or phone:", idle_.idleS() / 60u, "min; resting", idle_.calmS() / 60u, "min");
+  LOG("automatic sleep", cfg_.enabled ? "ON" : "OFF",
+      idle_.armed() ? "- woken from a sleep: sleeps again after a quiet hour, until the car is used" : "");
+  LOG("  first sleep after", cfg_.afterH, "h with no phone and no change in the car; then every", cfg_.periodS,
+      "s it is on for", cfg_.windowS, "s in all");
+  LOG("  wakes on a voltage change of", cfg_.deltaMv, "mV or more, up or down");
+  LOG("  no phone and no change in the car:", idle_.idleS() / 60u, "min; resting", idle_.calmS() / 60u, "min");
   LOG("  waiting on:", holdName(entry_.hold));
   if (entry_.inS != kNotScheduled) LOG("  sleeps in", entry_.inS, "s if nothing changes");
   LOG("  last wake:", wakeName(last_wake_), "- slept", carry_.sleptS, "s in", carry_.wakes, "wakes");
@@ -351,7 +351,7 @@ void SleepAutoClass::console(const char* arg) {
   LOG("usage: sleep auto                status");
   LOG("       sleep auto on | off       automatic sleep");
   LOG("       sleep auto now [force]    start sleeping now; force = bench board");
-  LOG("       sleep auto after <h>      hours parked first (1..720)");
+  LOG("       sleep auto after <h>      quiet hours before the first sleep (1..720)");
   LOG("       sleep auto every <s>      one wake per this long (20..600, at least the window + 10)");
   LOG("       sleep auto window <s>     time on per wake, restart included (3..30)");
   LOG("       sleep auto change <mV>    a voltage change that wakes it (5..200)");
@@ -359,7 +359,7 @@ void SleepAutoClass::console(const char* arg) {
 
 void SleepAutoClass::pack(uint8_t* b) const {
   wire::SleepStateInputs in = {};
-  in.state  = static_cast<uint8_t>(in_window_ ? State::Window : armed_ ? State::Armed : State::Awake);
+  in.state  = static_cast<uint8_t>(in_window_ ? State::Window : idle_.armed() ? State::Armed : State::Awake);
   in.autoOn = cfg_.enabled;
   in.forced = carry_.forced != 0;
   in.lastWake = static_cast<uint8_t>(last_wake_);

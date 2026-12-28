@@ -19,12 +19,12 @@ Every value below marked **CHRIS** is a best-justified default that he should
 confirm; everything marked **BENCH** cannot be known without a board.
 
 **Update, 0.48.0:** an optional deep-sleep cycle now sits beside these tiers
-(`docs/SLEEP_BACKBONE.md`, off by default). With it on, a board parked 48 h sleeps
-and wakes every 60 s, for 5 s in all, to check the voltage and advertise, so it
-normally never reaches Silent at 7 days. Section 4's rule, that the classifier keeps running
-whenever advertising is off, does not hold during those sleeps: the timed wake takes
-its place, and a car event can be seen up to 60 s late. With it off, everything below
-is unchanged.
+(`docs/SLEEP_BACKBONE.md`, on by default). After 48 h with no phone and no change in
+the car's state the board sleeps and wakes every 60 s, for 5 s in all, to check the
+voltage and advertise, so it normally never reaches Silent at 7 days. Section 4's rule,
+that the classifier keeps running whenever advertising is off, does not hold during
+those sleeps: the timed wake takes its place, and a car event can be seen up to 60 s
+late. With it off, everything below is unchanged.
 
 ## 1. What exists, and what this changes
 

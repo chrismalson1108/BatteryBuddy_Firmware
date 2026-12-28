@@ -602,7 +602,7 @@ inline void packWifiLink(const WifiLinkInputs &in, uint8_t *b) {
 //   1     state: 0 awake, 1 sleep window, 2 armed (sleepcycle::State)
 //   2     flags: SLF_*
 //   3     why the last sleep ended (sleepcycle::Wake)
-//   4-5   hours parked before it sleeps      6-7  wake period, s
+//   4-5   quiet hours before it sleeps       6-7  wake period, s
 //   8     time on per wake, s                9    wake threshold, mV
 //   10-13 seconds until it sleeps; 0xFFFFFFFF = nothing scheduled
 //   14-17 seconds asleep in the last cycle   18-21 timed wakes in it

@@ -107,8 +107,8 @@ static uint8_t            g_adv_ev_kind = 0;
 static uint32_t           g_adv_ev_seen = 0;   // loopTask's copy of seq
 static uint32_t           g_adv_on_ms = 0;     // millis() of the newest start it confirmed (0.48.0)
 // 0.48.0, the sleep cycle: loopTask only. The scan response is replaced (name +
-// manufacturer data) only once there is something to say, so a board with
-// automatic sleep off advertises exactly what it always did.
+// manufacturer data) only once there is something to say, so a board that has
+// not slept advertises exactly what it always did.
 static bool               g_sleep_window = false;
 static uint8_t            g_sleep_mfr[8] = {};
 static size_t             g_sleep_mfr_n  = 0;

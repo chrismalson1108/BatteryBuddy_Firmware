@@ -61,7 +61,6 @@ class SleepAutoClass {
   sleepcycle::Entry  told_{sleepcycle::Hold::Off, sleepcycle::kNotScheduled};   // entryAfterPhone()
   bool     nvs_open_    = false;
   bool     in_window_   = false;
-  bool     armed_       = false;
   bool     rest_taken_  = false;
   bool     measuring_   = false;
   uint32_t rest_carry_s_ = 0;

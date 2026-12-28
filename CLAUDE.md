@@ -111,7 +111,7 @@ Record image and static RAM in the table for every version.
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
 | 0.47.0 (park sleep: ParkSleep.h incl. AdvGate, ParkStore, GAP-event-driven advertiser, Silent failsafes, `park` console; +11,232 B over 0.46.0; firmware.bin 1,439,712 B, 91.5 % of 1.5 MiB; static RAM 90,252 B, +144) | 1,433,133 B | 91.1 % of 1.5 MiB |
-| 0.48.0 (deep sleep: SleepCycle.h, SleepPolicy.h, SleepAuto, SleepMode, CHR_SLEEP, opcodes 0x1D/0x1E; +33,744 B over 0.47.0; firmware.bin 1,473,584 B, 93.7 % of 1.5 MiB, 99,280 B left; static RAM 91,204 B, +952) | 1,466,877 B | 93.3 % of 1.5 MiB |
+| 0.48.0 (deep sleep: SleepCycle.h, SleepPolicy.h, SleepAuto, SleepMode, CHR_SLEEP, opcodes 0x1D/0x1E; +34,032 B over 0.47.0; firmware.bin 1,473,872 B, 93.7 % of 1.5 MiB, 98,992 B left; static RAM 91,204 B, +952) | 1,467,165 B | 93.3 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -328,28 +328,33 @@ partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.i
   than the live one.
 
 Current version: **0.48.0** (2026-12-28, on 0.47.0; branch `feat/deep-sleep`; NOT MERGED, NOT FLASHED,
-NOT MEASURED; docs/SLEEP_BACKBONE.md, and docs/APP_SLEEP_INTEGRATION.md for the app. An optional
-deep-sleep cycle, on Luke's request, **OFF BY DEFAULT** (`sleepcycle::kEnabledByDefault`); `sleep auto
-on` or SetSleepConfig turns it on. (1) After 48 h parked with no drive and no phone the board
-deep-sleeps, analog rail off (GPIO27 held low), and wakes every 60 s **FOR 5 S IN ALL**, restart and
-going down included, timed from the tick the timer fired at (`SleepMode.onMs()`,
-`sleepcycle::windowStep`): the 500 ms voltage mean, then fast advertising. It stays awake for a phone,
-a 20 mV change since the last wake, 0.5 A, 13.2 V, no reading, or advertising that will not start.
-Advertising never gets under 2 s (`sleepmode::kMinAdvMs`); only a restart too slow for that runs past
-5 s. Awake again, it goes back to sleep after 15 quiet minutes until the next drive. (2) ⚠️ EVERY WAKE
-IS TIMED, THERE IS NO INTERRUPT WAKE: the radio is off and the battery voltage reaches only the
-unpowered ADC, so a phone or a change is seen up to 60 s late and **a crank between wakes is not
-recorded**. This is the ONE exception to 0.47.0's rule below that the classifier must see conversions
-whenever advertising can be off: the timed wake stands in for it. (3) A wake is a boot.
+NOT MEASURED; docs/SLEEP_BACKBONE.md, and docs/APP_SLEEP_INTEGRATION.md for the app. A deep-sleep
+cycle, on Luke's request, ⚠️ **ON BY DEFAULT** (`sleepcycle::kEnabledByDefault`, Luke, 2026-12-28), SO A
+MERGE STARTS IT ON EVERY BOARD THAT TAKES THE UPDATE: do SLEEP_BACKBONE.md section 2 on a bench board
+first, and release the app change first. (1) The first sleep comes after 48 h with no phone and no
+change in the car's state (Resting throughout; a door begins it again). The board deep-sleeps, analog
+rail off (GPIO27 held low), and wakes every 60 s **FOR 5 S IN ALL**, restart and going down included,
+timed from the tick the timer fired at (`SleepMode.onMs()`, `sleepcycle::windowStep`): the 500 ms
+voltage mean, then fast advertising. It stays awake for a phone, a 10 mV change since the last wake (up
+or down), 0.5 A, 13.2 V, no reading, or advertising that will not start. Advertising never gets under
+2 s (`sleepmode::kMinAdvMs`); only a restart too slow for that runs past 5 s. After a wake it sleeps
+again after ONE quiet hour (`kCalmS`; a phone or a door begins the hour again), until the car is USED
+(`sleepcycle::inUse`: key on, crank, engine, charger), which brings the 48 h back. A door is ParkedActive,
+0.5 A to under 2 A; one that draws 2 A or more reads as the key. The rules run start to finish in
+test/sleepcycle_vectors.cpp. (2) ⚠️ EVERY WAKE IS TIMED, THERE IS NO INTERRUPT WAKE: the radio is off
+and the battery voltage reaches only the unpowered ADC, so a phone or a change is seen up to 60 s late
+and **a crank between wakes is not recorded**, not even right after a door. This is the ONE exception to
+0.47.0's rule below that the classifier must see conversions whenever advertising can be off: the timed
+wake stands in for it. (3) A wake is a boot.
 `SleepAuto.load()` must run before socstore::begin() (one restart is counted per sleep, not per wake)
 and before BLE.begin(); `SleepMode.wake()` must release GPIO27 before the rail is switched on. RTC
 SRAM carries the last voltage and the rest and park clocks, and is used once, so a crash in a wake
 leads to an ordinary boot. (4) Wire: CHR_SLEEP b0a7000f (26 B, READ), SetSleepConfig 0x1D, SleepNow
-0x1E, and 8 bytes of manufacturer data in the scan response while automatic sleep is on or during a
-wake; with it off, a board advertises exactly as 0.47.0 did. (5) `sleep force`, `sleep last` and `sleep
-calc` are the bench test for a current meter. The app must follow docs/APP_SLEEP_INTEGRATION.md before
-anyone turns automatic sleep on: today's app gives up connecting after 12 s and reads each wake as a
-restart.)
+0x1E, and 8 bytes of manufacturer data in the scan response during a timed wake only; an awake board
+advertises exactly as 0.47.0 did. (5) `sleep force`, `sleep last` and `sleep calc` are the bench test for
+a current meter. (6) The app must follow docs/APP_SLEEP_INTEGRATION.md: today's gives up connecting after
+12 s, reads each wake as a restart, and connects by itself whenever it is opened near the car or the
+phone comes home, which begins the 48 h again every time.)
 
 0.47.0 (2026-12-28, on 0.46.0; NOT FLASHED, NOT MEASURED; docs/PLAN_PARK_SLEEP.md.
 Park sleep, on Chris's request. (1) Tiers (src/ParkSleep.h, pure, test/parksleep_vectors.cpp): Awake

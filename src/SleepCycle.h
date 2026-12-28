@@ -5,10 +5,19 @@
 // PURE, NO ARDUINO, gnu++11: test/sleepcycle_vectors.cpp drives it on a host.
 // SleepAuto.cpp is the glue; SleepMode.cpp does the sleeping.
 //
+// THE RULES (decided 2026-12-28), ON BY DEFAULT
+//   First sleep   after afterH = 48 h with no phone connected and no change in the
+//                 car's state: Resting throughout.
+//   After a wake  back to sleep after kCalmS = 1 h of the same. A phone or a door
+//                 starts the hour again, not the 48 h.
+//   Car used      the key on, a start, the engine or a charger brings the 48 h back
+//                 (inUse).
+//   Voltage       a change of deltaMv = 10 mV or more since the last wake, up or
+//                 down, ends the sleep.
+//
 // THE STATES
 //   Awake   the board as it always was.
-//   Armed   awake again after a sleep (a phone, a voltage change). Sleeps again
-//           after kCalmS of quiet instead of the full park. A drive disarms it.
+//   Armed   awake again after a sleep, so the hour is enough. Using the car disarms it.
 //   Window  a timed wake whose probe found nothing: on for windowS IN ALL, the
 //           restart included, advertising fast so a phone can connect. Then back
 //           to deep sleep.
@@ -20,7 +29,7 @@
 // voltage change" are both: wake every periodS, compare the voltage with the
 // last wake's, advertise until windowS is up. So a change is seen up to periodS
 // late, and an engine started with no earlier change IS NOT CAPTURED if the board
-// was asleep at that moment. That is why the default is OFF (kEnabledByDefault).
+// was asleep at that moment.
 
 #pragma once
 #include <math.h>
@@ -33,17 +42,18 @@
 
 namespace sleepcycle {
 
-// ⚠️ OFF UNTIL IT HAS RUN ON A BOARD. A merge to main is offered to every
-// connected phone and the boards in cars cannot be re-flashed; nothing here has
-// been measured on hardware. `sleep auto on` or the app (0x1D) turns it on.
-constexpr bool kEnabledByDefault = false;
+// ⚠️ ON BY DEFAULT, SO A MERGE TO main PUTS IT ON EVERY BOARD THAT TAKES THE UPDATE,
+// and the boards in cars cannot be re-flashed. None of this has run on a board yet:
+// do SLEEP_BACKBONE.md section 2 on a bench board before merging. `sleep auto off` or
+// the app (0x1D) turns it off.
+constexpr bool kEnabledByDefault = true;
 
 struct Config {
   bool     enabled = kEnabledByDefault;
-  uint16_t afterH  = 48;    // hours parked with no drive and no phone
+  uint16_t afterH  = 48;    // hours with no phone and no change in the car, before the first sleep
   uint16_t periodS = 60;    // one wake per period
   uint8_t  windowS = 5;     // time on per wake: restart, probe and advertising together
-  uint8_t  deltaMv = 20;    // a change this big since the last wake ends the sleep
+  uint8_t  deltaMv = 10;    // a change this big since the last wake, up or down, ends the sleep
 };
 
 constexpr uint16_t kMinAfterH = 1,   kMaxAfterH = 720;
@@ -200,7 +210,7 @@ inline uint32_t sleepSeconds(const Config& c, uint32_t upMs) {
 }
 
 // ---- going to sleep ------------------------------------------------------------------
-constexpr uint32_t kCalmS = 900;   // Resting, and no phone, this long before any automatic sleep
+constexpr uint32_t kCalmS = 3600;   // Resting, and no phone, this long before any automatic sleep
 
 /** Why an automatic sleep is not happening. On the wire (CHR_SLEEP byte 22): append only. */
 enum class Hold : uint8_t {
@@ -213,8 +223,8 @@ inline const char* holdName(Hold h) {
     case Hold::NotParked:    return "the car is not resting";
     case Hold::NotMeasuring: return "the ADC is not measuring";
     case Hold::Phone:        return "a phone is connected";
-    case Hold::Calm:         return "waiting for 15 quiet minutes";
-    case Hold::Waiting:      return "not parked long enough";
+    case Hold::Calm:         return "waiting for a quiet hour";
+    case Hold::Waiting:      return "not enough hours without a phone or a change in the car";
     case Hold::Advertiser:   return "an advertising start failed since the last drive";
     case Hold::Busy:         return "an update, a transfer or a held log";
   }
@@ -228,7 +238,7 @@ struct EntryInputs {
   bool       advFault   = false;
   bool       maySleep   = false;
   bool       armed      = false;
-  uint32_t   idleS      = 0;       // parked with no drive and no phone (Idle below)
+  uint32_t   idleS      = 0;       // no phone and no change in the car (Idle below)
   uint32_t   calmS      = 0;       // Resting without a break
   uint32_t   sinceLinkS = 0;       // since the last connect, disconnect or boot
 };
@@ -263,29 +273,47 @@ inline Entry entryAfterPhone(EntryInputs in, const Config& c) {
   if (in.connected) {
     in.connected  = false;
     in.sinceLinkS = 0;
-    in.idleS      = 0;   // a connection starts the long park again (Idle::update)
+    in.idleS      = 0;   // before the first sleep a connection starts the 48 h again (Idle::update)
   }
   return entry(in, c);
 }
 
 /**
- * Seconds parked with no drive and no phone, and how long Resting has lasted.
- * The idle count is kept in NVS (hourly, and once when it goes back to zero), so
- * a board that resets still gets there; a reset loses up to an hour and never
- * adds one. The calm count is RAM only: every boot starts it again.
+ * The car is being used, which brings the 48 h back. A door or a light is not use: it
+ * reads as ParkedActive, 0.5 A to under 2 A.
+ * ⚠️ VOLTAGE AND CURRENT ARE ALL THE BOARD SEES (CarState.h): a door whose lights draw
+ * 2 A or more reads as KeyOn, and brings the 48 h back too.
+ */
+inline bool inUse(car::State st) {
+  return st == car::State::KeyOn || st == car::State::Cranking || st == car::State::Charging ||
+         st == car::State::RunningNotCharging;
+}
+
+/**
+ * The two clocks, and which one applies.
+ *   idle   for the first sleep: seconds with no phone and no change in the car's
+ *          state. Kept in NVS (hourly, and once when it goes back to zero), so a
+ *          board that resets still gets there; a reset loses up to an hour and
+ *          never adds one.
+ *   calm   for the hour after a wake: Resting without a break. RAM only, so every
+ *          boot starts it again.
+ *   armed  awake again after a sleep, so the hour is enough. Using the car ends it.
  */
 constexpr uint32_t kSaveEveryS = 3600;
 class Idle {
  public:
   void restore(uint32_t s) { idle_ = saved_ = s; frac_ = 0.0f; calm_ = 0.0f; }
   void credit(uint32_t s)  { idle_ = idle_ > UINT32_MAX - s ? UINT32_MAX : idle_ + s; }
+  void arm(bool on) { armed_ = on; }
   void update(car::State st, bool connected, float dtS) {
     const bool dt = isfinite(dtS) && dtS > 0.0f;
-    if (st != car::State::Resting) calm_ = 0.0f;
-    else if (dt && calm_ < 1e6f)   calm_ += dtS;
-    const bool drive = st == car::State::Cranking || st == car::State::Charging || st == car::State::RunningNotCharging;
-    if (drive || connected) { idle_ = 0; frac_ = 0.0f; return; }
-    if (dt && (st == car::State::Resting || st == car::State::ParkedActive)) {
+    const bool resting = st == car::State::Resting;
+    if (!resting) calm_ = 0.0f;
+    else if (dt && calm_ < 1e6f) calm_ += dtS;
+    if (inUse(st)) armed_ = false;
+    // Unknown is "no reading", not a change in the car: it neither counts nor resets.
+    if (connected || (!resting && st != car::State::Unknown)) { idle_ = 0; frac_ = 0.0f; return; }
+    if (dt && resting) {
       frac_ += dtS;
       const uint32_t whole = static_cast<uint32_t>(frac_);
       frac_ -= static_cast<float>(whole);
@@ -294,12 +322,14 @@ class Idle {
   }
   uint32_t idleS() const { return idle_; }
   uint32_t calmS() const { return static_cast<uint32_t>(calm_); }
+  bool     armed() const { return armed_; }
   uint32_t savedS() const { return saved_; }
   bool saveDue() const { return idle_ < saved_ || idle_ - saved_ >= kSaveEveryS; }
   void markSaved() { saved_ = idle_; }
  private:
   uint32_t idle_ = 0, saved_ = 0;
   float    frac_ = 0.0f, calm_ = 0.0f;
+  bool     armed_ = false;
 };
 
 // ---- what RTC SRAM carries from sleep to sleep -----------------------------------------
@@ -340,19 +370,20 @@ inline bool carrySane(const Carry& c, uint32_t wantCrc) {
 
 // ---- the advertisement -------------------------------------------------------------------
 //
-// Manufacturer data in the SCAN RESPONSE, only while automatic sleep is on or a
-// cycle is running. Company 0xFFFF is the Bluetooth SIG's "no company" value, so
-// the marker byte says it is ours. [FF FF][B5][version][flags][period u16][window].
+// Manufacturer data in the SCAN RESPONSE, only during a timed wake: an awake board
+// advertises exactly what 0.47.0 did. Company 0xFFFF is the Bluetooth SIG's "no
+// company" value, so the marker byte says it is ours.
+// [FF FF][B5][version][flags][period u16][window].
 constexpr size_t  kAdvBytes   = 8;
 constexpr uint8_t kAdvMarker  = 0xB5;
 constexpr uint8_t kAdvVersion = 1;
-constexpr uint8_t kAdvAutoOn   = 1 << 0;   // automatic sleep is on: the board may be asleep later
-constexpr uint8_t kAdvSleeping = 1 << 1;   // this is a sleep window: gone again in window seconds
-inline void packAdv(uint8_t* b, bool autoOn, bool sleeping, const Config& c) {
+constexpr uint8_t kAdvAutoOn   = 1 << 0;   // clear only when SleepNow started a sleep with automatic sleep off
+constexpr uint8_t kAdvSleeping = 1 << 1;   // asleep: this is a timed wake, over within window seconds
+inline void packAdv(uint8_t* b, bool autoOn, const Config& c) {
   b[0] = b[1] = 0xFF;
   b[2] = kAdvMarker;
   b[3] = kAdvVersion;
-  b[4] = static_cast<uint8_t>((autoOn ? kAdvAutoOn : 0) | (sleeping ? kAdvSleeping : 0));
+  b[4] = static_cast<uint8_t>((autoOn ? kAdvAutoOn : 0) | kAdvSleeping);
   b[5] = static_cast<uint8_t>(c.periodS & 0xFF);
   b[6] = static_cast<uint8_t>(c.periodS >> 8);
   b[7] = c.windowS;

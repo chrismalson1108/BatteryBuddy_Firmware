@@ -4,10 +4,13 @@ For whoever adds sleep support to the app (`chrismalson1108/BatteryBuddy`). App 
 and line numbers refer to app `main` at 0bb5f87. How the firmware does it is in
 `docs/SLEEP_BACKBONE.md`; the app does not need it.
 
-**Status: tested on a computer, never run on a monitor.** Automatic sleep is **off by
-default**, so nothing changes for a user until the app or the console turns it on. The
-code in this guide was type-checked against the app's source and run against the
-firmware's own test bytes. It has not run on a phone.
+**Status: tested on a computer, never run on a monitor.** The code in this guide was
+type-checked against the app's source and run against the firmware's own test bytes. It has
+not run on a phone.
+
+**Automatic sleep is on by default.** A monitor that installs 0.48.0 will start sleeping,
+whatever version of the app is on the phone. So the app changes here should reach phones
+**before** that firmware is released.
 
 ## 1. What the app has to handle
 
@@ -25,24 +28,31 @@ Today's app gets four things wrong with a sleeping monitor:
 |---|---|---|---|
 | 1 | A connection attempt gives up after 12 s (`CONNECT_MS`, `bleTransport.ts:275`). The monitor can be reached for about 3-4 s in every 60, so most attempts fail and the user reads "Couldn't connect". | Allow about two minutes, and say the monitor is asleep. | 5, 6 |
 | 2 | Every wake is a restart. Three connections in 6 hours raise "the monitor keeps restarting". | Leave reset reason 8 out of that count. | 7.1 |
-| 3 | A connected phone keeps the monitor awake. | Let go of a parked car. iOS does this in the background already; Android does not. | 5.4 |
+| 3 | The app connects by itself when it is opened near the car or the phone comes home. Each time, the 48-hour wait before the first sleep starts again, so a car parked at home may never sleep. | Leave a parked car alone unless someone asks for it. | 5.4 |
 | 4 | An engine start while the monitor is asleep is not recorded. | Say so, instead of showing a trip with no start. | 7.4 |
 
 ## 2. How the monitor behaves
 
-The numbers are the defaults. The app can change them (section 4.2).
+The numbers are the defaults. The app can change them (section 4.2), except the 1 hour.
 
 | state | when | can a phone connect? |
 |---|---|---|
-| Awake | always, if automatic sleep is off. Otherwise until the car has been parked 48 h with no drive and no phone connection. | yes, as today |
+| Awake | until there have been 48 hours with no phone connected and no change in the car's state. A phone, a door, the key, a charger or a start each begin the 48 hours again. | yes, as today |
 | Asleep | between wakes | no |
 | Window | once a minute while sleeping, for 5 s in all: it restarts, averages the battery voltage for half a second, and advertises every 100-150 ms until the 5 s are up | yes, for about 3-4 s |
-| Armed | awake again after a sleep, until the next drive | yes. It sleeps again after 15 minutes with no phone and no load. |
+| Armed | awake again after a sleep, until the car is next used | yes. It sleeps again after 1 hour with no phone and no load. |
+
+While it is armed, a phone or a door begins the 1 hour again, not the 48. The hour counts
+from when the phone disconnects or the door light goes out: the monitor never sleeps with a
+phone connected or something drawing 0.5 A or more.
+**Using the car brings the 48 hours back:** the key on, a start, the engine running or a
+charger. The monitor sees only voltage and current, so it tells a door from the key by the
+draw: 0.5 A to under 2 A is a door or a light, 2 A or more is the key.
 
 These end the sleep:
 
 - a phone connects during a window;
-- the battery voltage has moved 20 mV or more since the previous wake;
+- the battery voltage has moved 10 mV or more, up or down, since the previous wake;
 - 0.5 A or more is flowing, or the voltage is 13.2 V or higher (engine running or a charger);
 - the voltage reading failed, or the car's state changed during the window.
 
@@ -73,7 +83,7 @@ All numbers are little-endian. Checksums are the app's existing `crc16`.
 | 1 | state | 0 awake, 1 window, 2 armed. A connected phone reads 0 or 2, because connecting ends the window. |
 | 2 | flags | bit 0: automatic sleep is on. Bit 1: the last sleep was a bench test. |
 | 3 | why the last sleep ended | table below |
-| 4-5 | hours parked before it sleeps | u16 |
+| 4-5 | quiet hours before the first sleep | u16. Quiet: no phone, no change in the car's state. |
 | 6-7 | seconds between wakes | u16 |
 | 8 | seconds on per wake, the restart included | u8 |
 | 9 | voltage change that wakes it, mV | u8 |
@@ -106,11 +116,11 @@ connecting, after sending a sleep command, and while a sleep screen is open. Byt
 |---|---|
 | 0 | nothing |
 | 1 | automatic sleep is off |
-| 2 | the car is in use |
+| 2 | something is on: a door light, the key, the engine |
 | 3 | the monitor is not measuring |
 | 4 | a phone is connected (not seen in practice: bytes 10-13 and 22 already assume this phone leaves) |
-| 5 | 15 quiet minutes |
-| 6 | the parked time in bytes 4-5 |
+| 5 | one quiet hour (after a wake or a restart) |
+| 6 | the quiet hours in bytes 4-5 |
 | 7 | a Bluetooth start failed since the last drive |
 | 8 | an update, a transfer or a held log |
 
@@ -124,11 +134,11 @@ Send them on the command characteristic (`b0a70005`) with `encodeCommand`.
 
 | bytes | field | allowed | default |
 |---|---|---|---|
-| 0 | automatic sleep | 0 or 1 | 0 |
-| 1-2 | hours parked first | 1-720 | 48 |
+| 0 | automatic sleep | 0 or 1 | 1 |
+| 1-2 | quiet hours before the first sleep | 1-720 | 48 |
 | 3-4 | seconds between wakes | 20-600, and at least the window + 10 | 60 |
 | 5 | seconds on per wake, the restart included | 3-30 | 5 |
-| 6 | wake on a change of, mV | 5-200 | 20 |
+| 6 | wake on a change of, mV, up or down | 5-200 | 10 |
 
 If any field is out of range the monitor ignores the whole command, and it sends no
 reply. So read the state 500 ms later and compare all five values. Retry the read for up
@@ -140,15 +150,15 @@ is in use, during an update or a transfer, and for about 90 s after a firmware u
 
 ### 4.3 The "asleep" mark in the advertisement
 
-While automatic sleep is on, or during any sleep window, the scan response carries 8
-bytes of manufacturer data next to the name:
+During each timed wake the scan response carries 8 bytes of manufacturer data next to the
+name. An awake monitor does not send them; it advertises what it does today.
 
 | bytes | value |
 |---|---|
 | 0-1 | `FF FF` (no company) |
 | 2 | `B5` (BatteryBuddy) |
 | 3 | 1 (version) |
-| 4 | bit 0: automatic sleep is on. Bit 1: **asleep, this is a window** |
+| 4 | bit 1: **asleep**, always set. Bit 0: automatic sleep is on; clear only when SleepNow started the sleep with it off. |
 | 5-6 | seconds between wakes |
 | 7 | seconds on per wake, the restart included |
 
@@ -159,20 +169,17 @@ advertisement, or not at all (iOS in the background, for example). `BleScanner` 
 every later event for a monitor it has already listed (`seen`, `bleTransport.ts:1035`), so
 let a later event add the mark to the existing entry.
 
-A monitor with automatic sleep off advertises exactly what it does today.
-
 ### 4.4 Test bytes
 
 These are pinned in the firmware's tests, so the app's tests should use the same ones.
 
 | what | bytes |
 |---|---|
-| Sleep state: armed, on, last woken by a phone, 48 h / 60 s / 5 s / 20 mV, sleeps in 840 s, slept 7200 s in 136 wakes, waiting for quiet time | `0102010130003c00051448030000201c0000880000000500671a` |
-| SetSleepConfig: on, 48 h, 60 s, 5 s, 20 mV | `1d070130003c000514d18b` |
+| Sleep state: armed, on, last woken by a phone, 48 h / 60 s / 5 s / 10 mV, sleeps in 3600 s, slept 7200 s in 136 wakes, waiting for the quiet hour | `0102010130003c00050a100e0000201c000088000000050074e8` |
+| SetSleepConfig with the defaults: on, 48 h, 60 s, 5 s, 10 mV | `1d070130003c00050a2e78` |
 | SleepNow | `1e00733d` |
-| Mark, asleep in a window | `ffffb501033c0005` |
-| Mark, awake with automatic sleep on | `ffffb501013c0005` |
-| Mark, SleepNow with automatic sleep off | `ffffb501023c0005` |
+| Mark, asleep | `ffffb501033c0005` |
+| Mark, asleep after SleepNow with automatic sleep off | `ffffb501023c0005` |
 
 ## 5. Connecting to a sleeping monitor
 
@@ -183,7 +190,9 @@ keep a small record per monitor (`SleepMemory` in the appendix), saved each time
 state is read and closed when the link ends. `likelyAsleep()` turns it into a guess:
 
 - this phone sent SleepNow and the link then dropped: asleep;
-- automatic sleep is on, and the time in bytes 10-13 has passed since the link ended: probably asleep;
+- automatic sleep is on, and the time in bytes 10-13 has passed since the link ended: probably
+  asleep. If they said "nothing scheduled" because a door light was on, say, the time is 1 hour
+  when the state was armed and the 48 hours otherwise;
 - a scan saw the mark with bit 1 set: asleep for certain.
 
 It is a guess because the car may have been driven since, so word it that way. Clear the
@@ -215,14 +224,24 @@ Today's retry loop (12 s attempts, up to 60 s apart) finds a sleeping monitor on
 
 ### 5.4 Letting go
 
-The monitor stays awake while any phone is connected, and for 15 minutes after. Every
-connection also restarts the 48 hours if the monitor has not slept since the last drive.
-So:
+The monitor never sleeps while a phone is connected. Any connection counts, including one
+the app makes by itself:
 
+- **before the first sleep,** it begins the 48 hours again;
+- **after a sleep,** it keeps the monitor awake for an hour after the phone leaves.
+
+Today's app connects by itself every time it is opened near the car (`autoConnectNearby`).
+On iOS, leaving the parked spot without the car also opens a connection request
+(`keeper.wake`) that completes when the phone comes home. **With either one happening daily,
+a car parked at home never gets its 48 hours.** So, for a car that is parked:
+
+- **Opening the app:** connect only when the user opens that car's screen or taps Connect,
+  not for every car in range at launch.
+- **Leaving the parked spot (iOS):** close the request again if nothing has connected after
+  about 10 minutes. The phone left without the car.
 - **iOS in the background:** the 10-minute release of a parked car (`PARKED_REST_AFTER_MS`)
-  is right as it is. But a request is allowed to reopen by itself after 24 h (`REST_MAX_MS`)
-  or 12 h (`RELEASE_MAX_MS`), and near the car that wakes the monitor for about 25 minutes.
-  While `likelyAsleep()` is true, wait for the user or a geofence departure instead.
+  is right as it is. But a request may reopen by itself after 24 h (`REST_MAX_MS`) or 12 h
+  (`RELEASE_MAX_MS`). Wait for the user or a departure instead.
 - **Android:** nothing releases a parked car today. Add the same 10-minute rule.
 - **After SleepNow:** treat the drop as a disconnect the user asked for. Any automatic
   reconnect finds the next window and wakes the monitor again.
@@ -316,8 +335,9 @@ that is under 12 hours old. Otherwise the charge reads "not anchored" until it t
 resting reading, normally within a minute of waking once the car has been parked 12 hours.
 **For the first minute, keep showing the last known charge** instead of "unknown".
 
-The time parked carries on through the sleep. A phone that wakes the monitor after 12
-hours parked therefore gets a resting-voltage reading taken just then.
+The time at rest carries on through the sleep. A phone that wakes the monitor after 12
+hours at rest therefore gets a resting-voltage reading taken just then. If a voltage change
+or a load ended the sleep, the 12 hours begin again.
 
 ### 7.3 Log and clock
 
@@ -330,9 +350,10 @@ hours parked therefore gets a resting-voltage reading taken just then.
 ### 7.4 Engine starts it slept through
 
 If the engine starts between two wakes with no earlier sign, the start is not measured. If
-a door or the ignition moved the voltage at an earlier wake, the monitor was already awake
-and records it as usual. A start in the first 10 s after a wake is recorded with the
-existing "resting voltage uncertain" flag.
+an earlier wake noticed a door or the key, the monitor was already awake and records it as
+usual. With the defaults that is about one time in three when the car is started 20 s after
+the door opens, so the first start after a sleep will often be missing. A start in the first
+10 s after a wake is recorded with the existing "resting voltage uncertain" flag.
 
 When a trip has no engine start, read byte 3. A 4 (woke to a running engine) or a 9
 (restarted during the sleep) supports saying: "The monitor was asleep when the engine
@@ -342,16 +363,17 @@ started, so this start was not measured." Do not count it as a failed or missing
 
 Show it only when the characteristic is there (section 3).
 
-- **Sleep when parked:** on or off. Under it: "Saves the car battery. When asleep, the
-  monitor can take up to a minute to connect, and it can miss an engine start."
+- **Sleep when parked:** on (default) or off. Under it: "Saves the car battery. When asleep,
+  the monitor can take up to a minute to connect, and it can miss an engine start."
 - **After:** 1 day, 2 days (default), 1 week.
 - **Check every:** 1 minute (default), 2 minutes, 5 minutes. Longer saves more battery and
   takes longer to connect.
 - **Sleep now:** a button, with "You will be disconnected. The monitor stays asleep until
   you reconnect or the battery voltage changes."
 - Leave the window length and the voltage threshold to Developer Mode.
-- **Status line,** from the sleep state: "Sleeps in about 2 days if the car is not used",
-  or what it is waiting for (byte 22), and "Last sleep: 9 h, ended when you connected".
+- **Status line,** from the sleep state: "Sleeps after 2 days without a phone or the car
+  being used", or "Sleeps about 1 hour after you disconnect" while it is armed, or what it is
+  waiting for (byte 22). Then "Last sleep: 9 h, ended when you connected".
 
 ## 9. Files to change
 
@@ -389,9 +411,8 @@ Show it only when the characteristic is there (section 3).
  
 ```
 
-The app release that understands this should reach phones before anyone turns automatic
-sleep on. Older app versions still work with a sleeping monitor, with the problems in
-section 1.
+Release this version of the app before the firmware, because the firmware sleeps by default.
+Older app versions still work with a sleeping monitor, with the problems in section 1.
 
 ## 10. Tests to add in the app
 
@@ -401,7 +422,8 @@ section 1.
   each new command has a row.
 - `argSleepConfig` refuses each field just outside its limits, and a 20 s period with an
   11 s window.
-- `likelyAsleep`: off, never read, just before and just after the time, after SleepNow.
+- `likelyAsleep`: off, never read, just before and just after the time, a door open at the
+  last read (armed and not armed), after SleepNow.
 - `connectionWords`: the three rows in section 6. Live and "Bluetooth is off" still win.
 - `countRecentBoots`: five connections with reset reason 8 count as none.
 - Simulator: connect to a sleeping monitor and check that it takes one attempt.
@@ -418,6 +440,10 @@ really took.
 - Nothing here has run on a monitor: not the sleep, the wake, the restart time (and so how
   much of the 5 s is left for a phone), nor advertising after a wake.
 - The battery saving has not been measured.
+- How often a car's own electronics will wake it. At rest, one real car's voltage moved
+  1 mV or less from one reading to the next, but it also had brief dips of 6-11 mV when
+  something on the car switched on for a moment. A wake that catches one of 10 mV or more
+  keeps the monitor up for an hour. If that happens too often, raise the threshold.
 - The Bluetooth link has no authentication. As with every other command, any phone in range
   can change these settings or send SleepNow.
 
@@ -440,24 +466,24 @@ export enum SleepPhase { Awake = 0, Window = 1, Armed = 2 }
 /** Byte 3: what ended the last sleep. A later firmware may add codes. */
 export enum SleepWake {
   None = 0, Phone = 1, Voltage = 2, Load = 3, Charging = 4, NoReading = 5,
-  CarInUse = 6, Console = 7, NoAdvertising = 8, Reset = 9, Blocked = 10,
+  CarChanged = 6, Console = 7, NoAdvertising = 8, Reset = 9, Blocked = 10,
 }
 
 /** Byte 22: what an automatic sleep is waiting for. A later firmware may add codes. */
 export enum SleepHold {
-  None = 0, Off = 1, CarInUse = 2, NotMeasuring = 3, Phone = 4,
+  None = 0, Off = 1, SomethingOn = 2, NotMeasuring = 3, Phone = 4,
   QuietTime = 5, ParkedTime = 6, NoAdvertising = 7, Busy = 8,
 }
 
 export interface SleepConfig {
   enabled: boolean;
-  /** Hours parked, with no drive and no phone, before the first sleep. 1..720 */
+  /** Hours with no phone and no change in the car's state, before the first sleep. 1..720 */
   afterHours: number;
   /** One wake per this many seconds. 20..600, and at least windowS + 10 */
   periodS: number;
   /** Seconds on per wake, the restart included. 3..30 */
   windowS: number;
-  /** A battery voltage change between two wakes that ends the sleep, mV. 5..200 */
+  /** A battery voltage change between two wakes, up or down, that ends the sleep, mV. 5..200 */
   changeMv: number;
 }
 
@@ -517,7 +543,7 @@ export function argSleepConfig(c: SleepConfig): Uint8Array {
   return b;
 }
 
-/** The mark in the scan response. null: another device's data, or a monitor with automatic sleep off. */
+/** The mark in the scan response, sent only while asleep. null: another device's data. */
 export interface SleepAdvert { autoOn: boolean; asleep: boolean; periodS: number; windowS: number }
 
 export function parseSleepAdvert(manufacturerData: string | null | undefined): SleepAdvert | null {
@@ -528,12 +554,17 @@ export function parseSleepAdvert(manufacturerData: string | null | undefined): S
   return { autoOn: (b[4] & 1) !== 0, asleep: (b[4] & 2) !== 0, periodS: b[5] | (b[6] << 8), windowS: b[7] };
 }
 
+/** After a wake, until the car is used, the monitor sleeps again after this long without a phone or a load. */
+export const QUIET_HOUR_S = 3600;
+
 /** Kept per monitor, so the app has something to say while no link is up. */
 export interface SleepMemory {
   enabled: boolean;
   afterHours: number;
   periodS: number;
-  /** From the last read before the link ended. */
+  /** From the last read before the link ended: phase was Armed, so one quiet hour is enough. */
+  armed: boolean;
+  /** From the same read. null if something was on at that moment, such as a door light. */
   sleepsInS: number | null;
   linkEndedMs: number;
   /** This phone sent SleepNow and the link then dropped. */
@@ -545,7 +576,8 @@ export function likelyAsleep(m: SleepMemory | null, nowMs: number): boolean {
   if (!m) return false;
   if (m.sentToSleep) return true;
   if (!m.enabled) return false;
-  return nowMs - m.linkEndedMs >= (m.sleepsInS ?? m.afterHours * 3600) * 1000;
+  const waitS = m.sleepsInS ?? (m.armed ? QUIET_HOUR_S : m.afterHours * 3600);
+  return nowMs - m.linkEndedMs >= waitS * 1000;
 }
 
 /** How long one attempt may take: the usual 12 s, or two wakes and a margin, so one missed window is not a failure. */
