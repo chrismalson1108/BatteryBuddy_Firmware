@@ -10,13 +10,17 @@
 //      nothing still gets one empty LAST frame). The text is the bytes Serial
 //      got - "[   millis] " stamps and CRLFs included.
 //
-// ⚠️ THE CONSOLE IS NOT A SIDE DOOR. Two commands were made console-only on
-// purpose, and a free-text terminal over BLE would undo both by typing them:
+// ⚠️ THE CONSOLE IS NOT A SIDE DOOR. Three commands were made console-only on
+// purpose, and a free-text terminal over BLE would undo all three by typing them:
 //   - `crash erase` (Console.cpp): the core dump is the evidence of the last
 //     death, and the GATT server is unauthenticated - only a cable may erase it.
 //   - `zero force` (Console.cpp): an operator at a serial cable can see the
 //     bench; a phone in a car park cannot. There is NO BLE path to it at all:
 //     the draft opcode 0x18 was removed before 0.36.0 merged and is refused.
+//   - `park adcduty` (0.47.0, ParkStore.cpp): ADC STANDBY duty cycling, which
+//     made a real ADS131M02 return all-zero counts (CarState.h, 2026-09-25)
+//     and is unproven on hardware. It is turned on at a bench, by a cable,
+//     never from a phone in a car park.
 // They are kConsoleOnly below, refused BEFORE Console sees the line. Matching
 // is word by word, case-insensitive, on spaces AND tabs, from the first word:
 // "ZERO   force", " zero force " and "zero force now" are all refused, which
@@ -48,6 +52,7 @@ constexpr uint8_t kFlagRefused   = 0x04;  // the line was NOT run; the text says
 constexpr const char *kConsoleOnly[] = {
   "crash erase",
   "zero force",
+  "park adcduty",
 };
 // Unbounded exports: serial (or CHR_BULK_DATA) only.
 constexpr const char *kSerialOnlyExports[] = {

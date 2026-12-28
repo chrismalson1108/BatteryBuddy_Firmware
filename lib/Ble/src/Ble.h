@@ -20,6 +20,7 @@
 
 #pragma once
 #include <Arduino.h>
+#include "../../../src/ParkSleep.h"
 
 class Ble {
  public:
@@ -63,6 +64,16 @@ class Ble {
    */
   void applyAdvertisingRate();
 
+  /* --- park sleep (0.47.0, src/ParkSleep.h, docs/PLAN_PARK_SLEEP.md) ------- *
+   * main.cpp hands over park::Tracker's tier and watch flag every pass, BEFORE
+   * the state-edge applyAdvertisingRate() call, so the edge out of a park uses
+   * the new tier. advertisingOff(): Silent, and no phone on the link.
+   * ------------------------------------------------------------------------ */
+  void setParkPolicy(uint8_t tier, bool watch);
+  bool advertisingOff() const;
+  /** Seconds since the last connect or disconnect, or since boot if none. */
+  uint32_t secondsSinceLink() const;
+
   /** A bulk transfer (crank list, waveform, samples) is streaming. */
   bool bulkActive() const;
 
@@ -86,6 +97,7 @@ class Ble {
 
  private:
   void startAdvertising();
+  park::Adv currentAdv() const;
   void notifyTelemetry();
 
   char     name_[16]    = {0};

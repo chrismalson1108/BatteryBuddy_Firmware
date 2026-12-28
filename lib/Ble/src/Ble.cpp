@@ -6,6 +6,7 @@
 #include "RemoteConsole.h"   // CMD_CONSOLE_LINE's refusals and CHR_CONSOLE_OUT's frames - test/remoteconsole_vectors.cpp
 
 #include "../../../src/CarState.h"
+#include "../../../src/ParkSleep.h"   // park::advFor - the advertising table, pinned by test/parksleep_vectors.cpp (0.47.0)
 #include "../../../src/Live.h"
 #include "../../../src/Version.h"
 #include "../../../src/Ota.h"
@@ -82,6 +83,14 @@ static BLEServer         *g_server     = nullptr;
 static BLECharacteristic *g_telemetry  = nullptr;
 static BLECharacteristic *g_status     = nullptr;
 static volatile bool      g_connected  = false;
+// millis() of the last connect or disconnect; 0 = none since boot (park::Inputs.sinceLinkS).
+static volatile uint32_t  g_link_ms    = 0;
+// 0.47.0 park sleep: what main.cpp's park::Tracker said this pass, and what the
+// advertiser is actually running. See applyAdvertisingRate().
+static park::Tier         g_park_tier  = park::Tier::Awake;
+static bool               g_park_watch = false;
+static park::Adv          g_adv_applied = { 0xFFFF, 0xFFFF };   // nothing applied yet
+static bool               g_adv_running = false;
 static volatile bool      g_need_adv   = false;
 static BLECharacteristic *g_bulk        = nullptr;
 static BLECharacteristic *g_ota_status  = nullptr;
@@ -493,6 +502,7 @@ class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override {
     crash::BleScope scope(crash::BP_OnConnect);
     g_connected = true;
+    g_link_ms = millis();
     // The crumbs' clock for "how long after the connect did it die": every
     // sync starts within a second of this, and the deaths come ~11 s later.
     crash::connected(true);
@@ -524,6 +534,8 @@ class ServerCallbacks : public BLEServerCallbacks {
   void onDisconnect(BLEServer *) override {
     crash::BleScope scope(crash::BP_OnDisconnect);
     g_connected = false;
+    g_link_ms = millis();
+    g_adv_running = false;   // the stack stopped advertising for this link; poll() restarts it
     crash::connected(false);
     g_need_adv  = true;
     // The parked request dies with the session. ⚠️ NOT g_bulk_cancel = true:
@@ -1131,18 +1143,52 @@ void Ble::startAdvertising() {
   adv->setScanResponse(true);
   adv->setMinPreferred(0x06);
   adv->setMaxPreferred(0x12);
-  applyAdvertisingRate();
+  // 0.47.0: the interval for NOW, and in park sleep's Silent tier no start at
+  // all - a disconnect while silent (the 15-minute link grace makes that rare)
+  // stays silent until the classifier wakes it (applyAdvertisingRate()).
+  const park::Adv want = currentAdv();
+  g_adv_applied = want;
+  if (want.off()) {
+    g_adv_running = false;
+    LOG("BLE: park silent - not advertising until the car is used, a load comes on, or there is something to report");
+    return;
+  }
+  adv->setMinInterval(want.minU);
+  adv->setMaxInterval(want.maxU);
   BLEDevice::startAdvertising();
+  g_adv_running = true;
+}
+
+void Ble::setParkPolicy(uint8_t tier, bool watch) {
+  g_park_tier  = tier <= (uint8_t)park::Tier::Silent ? (park::Tier)tier : park::Tier::Awake;
+  g_park_watch = watch;
+}
+
+bool Ble::advertisingOff() const { return g_adv_applied.off() && !g_connected; }
+
+uint32_t Ble::secondsSinceLink() const { return (millis() - g_link_ms) / 1000u; }
+
+park::Adv Ble::currentAdv() const {
+  return park::advFor((car::State)live::get().carState, g_park_tier, g_park_watch);
 }
 
 /**
- * Advertise fast when the phone is plausibly nearby, slowly when it is not.
+ * Advertise fast when the phone is plausibly nearby, slowly when it is not -
+ * and, in park sleep's Silent tier ONLY (0.47.0, src/ParkSleep.h), not at all.
  *
- * ⚠️ SLOWLY, NEVER OFF. Turning advertising off is the obvious saving and it is
- * a trap: this board has no second radio, no button routed to a GPIO and no
- * other wake path, so a board that stops advertising cannot be asked to start
- * again. It would be unreachable until the next power cycle - on a device
- * bolted to a battery terminal.
+ * ⚠️ SLOWLY, AND OFF ONLY WHILE THE CLASSIFIER CAN STILL TURN IT BACK ON.
+ * Turning advertising off is the obvious saving and on its own it is a trap:
+ * this board has no second radio, no button routed to a GPIO and no other wake
+ * path, so a board that stops advertising cannot be asked to start again. It
+ * would be unreachable until the next power cycle - on a device bolted to a
+ * battery terminal. Park sleep's Silent tier stops it anyway, on Chris's
+ * request (2026-12-28), and it is safe ONLY because the wake path is the
+ * car::Classifier, which keeps running on every continuous ADC conversion in
+ * every tier: no MCU sleep, no ADC duty in Silent (park::duty), and Silent is
+ * refused outright while the ADC is not measuring. A door-open load, a key, a
+ * crank, a charge, a fault or a falling SOC calls this function in the same
+ * loop pass and advertising restarts. That is the whole argument; anything that
+ * stops the classifier seeing conversions while advertising is off breaks it.
  *
  * ⚠️ AND THE SAVING IS REAL, WHICH IS WHY IT IS WORTH THE COMPLEXITY. An ESP32
  * advertising on three channels burns roughly 130 mA for ~1.5 ms per event:
@@ -1151,31 +1197,40 @@ void Ble::startAdvertising() {
  * Against a 13 mA parked budget, fast advertising alone costs about as much as
  * the entire ADC. A car that sits for a week is not being looked at, and 2 s
  * costs a few seconds of connect latency when somebody finally walks up to it.
+ * (Those two lines do not agree with each other - 130 mA x 1.5 ms every 2 s is
+ * 0.1 mA, not 1.1 - so docs/PLAN_PARK_SLEEP.md quotes a range, not a number.)
+ *
+ * ⚠️ THE INTERVAL ONLY TAKES EFFECT WHEN ADVERTISING (RE)STARTS. Arduino's
+ * setMinInterval/setMaxInterval write a struct that BLEAdvertising::start()
+ * reads; before 0.47.0 this function only wrote the struct, so a state edge
+ * changed nothing until the next disconnect restarted advertising - a board
+ * whose phone dropped mid-drive advertised at 100-150 ms for the rest of the
+ * park. Now a CHANGED interval stops and restarts the advertiser (only while no
+ * phone is connected: the stack has already stopped it for the link, and
+ * onDisconnect's restart picks up whatever this pass decided).
  *
  * The intervals are in 0.625 ms units, which is the BLE spec's own unit and the
- * reason these numbers look arbitrary.
+ * reason these numbers look arbitrary. The table is park::advFor.
  */
 void Ble::applyAdvertisingRate() {
+  const park::Adv want = currentAdv();
+  if (want == g_adv_applied) return;
+  if (g_connected) return;              // onDisconnect -> poll() -> startAdvertising() applies it
   BLEAdvertising *adv = BLEDevice::getAdvertising();
-  const car::State st = (car::State)live::get().carState;
-  uint16_t minU, maxU;
-  switch (st) {
-    case car::State::Charging:
-    case car::State::Cranking:
-    case car::State::KeyOn:
-    case car::State::RunningNotCharging:
-      // Somebody is at the car. Connect in well under a second.
-      minU = 160; maxU = 240;          // 100-150 ms
-      break;
-    case car::State::ParkedActive:
-      minU = 800; maxU = 1200;         // 500-750 ms
-      break;
-    default:                            // Resting, Unknown
-      minU = 3200; maxU = 4000;        // 2.0-2.5 s
-      break;
+  if (g_adv_running) adv->stop();
+  g_adv_running = false;
+  const bool wasOff = g_adv_applied.off();
+  g_adv_applied = want;
+  if (want.off()) {
+    LOG("BLE: advertising OFF (park silent) - the ADC/classifier keeps running and wakes it");
+    return;
   }
-  adv->setMinInterval(minU);
-  adv->setMaxInterval(maxU);
+  adv->setMinInterval(want.minU);
+  adv->setMaxInterval(want.maxU);
+  if (g_connected) return;              // a central connected while we stopped: it owns the link now
+  adv->start();
+  g_adv_running = true;
+  if (wasOff) LOG("BLE: advertising again (park silent ended)");
 }
 
 void Ble::formatName(char *out, size_t n) {
@@ -2100,7 +2155,7 @@ void Ble::poll() {
     g_need_adv = false;
     crash::loopPhase(crash::LP_BleAdvertise);
     startAdvertising();
-    LOG("BLE: advertising again");
+    if (g_adv_running) LOG("BLE: advertising again");
   }
   crash::loopPhase(crash::LP_BlePending);
   servicePending();                  // BEFORE the connected check - see the pending block

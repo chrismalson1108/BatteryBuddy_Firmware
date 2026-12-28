@@ -17,6 +17,7 @@
 #include "SocStore.h"      // `soc`: the saved estimator state and the gains_v1 backup (0.34.0)
 #include "Live.h"          // `soc`: the anchor kind and age the wire carries
 #include "WifiLink.h"      // `wifi` (0.35.0)
+#include "ParkStore.h"     // `park` (0.47.0)
 
 ConsoleClass Console;
 
@@ -544,6 +545,12 @@ void ConsoleClass::dispatch(char *line) {
 
   if (is(line, "store")) { Store.printStatus(); return; }
 
+  // park (0.47.0, ParkStore.cpp): park sleep's tier, clock and settings. Runs
+  // over the app's remote console too, EXCEPT `park adcduty`: rcon::kConsoleOnly
+  // refuses it before this line sees it - the ADC STANDBY duty is unproven on
+  // hardware (CarState.h, 2026-09-25) and is switched only by a cable.
+  if (is(line, "park")) { parkstore::console(arg); return; }
+
   // soc: the counter's anchor as the wire reports it, the snapshot restored at
   // boot, and the learned v1 gains 0.34.0 set aside (NVS gains_v1, amendment
   // C28 - printed here so the values are not only in a boot LOG line).
@@ -659,6 +666,7 @@ void ConsoleClass::help() const {
   LOG("ble            BLE name, service UUID and stream rate");
   LOG("wifi           the wifi16 uplink: state, last attempt, heap; 'wifi' lists its commands");
   LOG("store          LittleFS usage, cranks on flash, log rows");
+  LOG("park           park sleep: tier, days parked, why not BLE-silent; 'park x' lists settings");
   LOG("soc            the counter's anchor (kind, age), guard refusals, saved state, gains_v1 backup");
   LOG("log csv        dump the slow log as CSV to paste into Excel");
   LOG("log every <s>  set the slow-log interval (0 = off)");

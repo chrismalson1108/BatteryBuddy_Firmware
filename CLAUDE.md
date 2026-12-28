@@ -110,6 +110,7 @@ Record image and static RAM in the table for every version.
 | 0.44.0 (conversion path no longer prints; SAMPLES_LOST no longer refused at est::sohGate; static RAM 113,624 B) | 2,012,929 B | 64.0 % |
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
+| 0.47.0 (park sleep: ParkSleep.h, ParkStore, advertiser restart, `park` console; +9,928 B over 0.46.0; firmware.bin 1,438,400 B, 91.5 % of 1.5 MiB; static RAM 90,188 B, +80) | 1,431,829 B | 91.0 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -191,6 +192,9 @@ installed; 0x18 stays retired and `zero force` console-only. The remote
 console (0x19) lets the same central run ANY console command but `crash erase`,
 `zero force` and the three bulk exports - `cal reset`, `log clear`, `crank
 clear`, `sampler stop`, `wifi psk|token|forget` among them.
+**0.47.0:** the same remote console runs `park ...`, so any central in range can turn park sleep
+off, or set `park silent 1` so a board stops advertising after a day parked (it still wakes on a door,
+key, crank or charge). `park adcduty` is console-only.
 
 The two hardenings that shipped stop a malformed client, not an attacker:
 `ota::begin` refuses `crc32 == 0`, and SetTime is refused outside 2020..2100.
@@ -263,7 +267,8 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           CrankLayouts StorePolicy ClockMath OtaPolicy Crc32 LogSample LogCodec
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
           CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot RestDespike
-          WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink)
+          WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink) ParkSleep (0.47.0)
+          ParkStore (Arduino: park sleep's NVS "bbpark" and the `park` command)
           WifiLink (Arduino; its radio half compiles only with BB_WIFI=1)
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h, CalCmd.h,
           RemoteConsole.h, BulkStage.h (the resumable bulk stager)   Fault
@@ -277,7 +282,7 @@ test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
           currentguard_vectors.cpp and crankanalysis_vectors.cpp (B4.7; in-sample pins)
           littlefs/ - the storage harness (build.sh, shims, store_harness.cpp)
           third_party/littlefs - littlefs v2.9.1, vendored on purpose (the board's)
-docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER STORAGE_POLICY
+docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER PLAN_PARK_SLEEP STORAGE_POLICY
           RESET_INVESTIGATION_2026-10-01
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
           ocv_replay/ - the real-rest replay behind docs/OCV_DESPIKE_2026-10-27.md (bb-read, read-only)
@@ -315,7 +320,26 @@ partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.i
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.46.0** (2026-11-05, on 0.45.0 and stage A's 0.45.1; NOT FLASHED. The one
+Current version: **0.47.0** (2026-12-28, on 0.46.0; NOT FLASHED, NOT MEASURED; docs/PLAN_PARK_SLEEP.md.
+Park sleep, on Chris's request. (1) Tiers (src/ParkSleep.h, pure, test/parksleep_vectors.cpp): Awake
+(today's behaviour); Light after 3 days parked with no crank/charge/run (Resting advertises 5.0-6.0 s,
+the steady green LED goes dark); Silent after 7 days, Resting, and nothing to report: **BLE
+ADVERTISING STOPS ENTIRELY**. Safe only because the MCU never sleeps and the ADC is never duty-cycled
+in Silent: the car::Classifier on continuous conversions is the wake path (a door, key, crank, charge
+restarts advertising in the same loop pass), and Silent is refused while the ADC is not measuring, on
+any fault or the Rin jump latch, after an SOC drop of 5 points since the Light snapshot (rest-voltage
+SOC first, coulomb SOC can only add), below 50 % SOC, within 15 min of a phone link, boot or any
+non-Resting state. Those conditions make Resting in Light advertise at 500-750 ms instead ("watch").
+NEVER let anything stop the classifier seeing conversions while advertising can be off. (2)
+`Ble::applyAdvertisingRate()` now STOPS AND RESTARTS the advertiser on a changed interval: before,
+the setters only wrote a struct start() reads, so a state edge changed nothing until the next
+disconnect, and a phone dropped mid-drive left 100-150 ms advertising for the whole park. (3) NVS
+"bbpark": config and the no-drive clock (hourly, never during the flash hold). (4) Console `park ...`,
+over the remote console too, except `park adcduty` (rcon::kConsoleOnly): the opt-in that applies
+dutyForWhenProven() in Light only - UNPROVEN, default off, car::dutyFor() untouched. No wire change;
+the app must do nothing, but a silent board is invisible to it until the car is used or a door opens.)
+
+0.46.0 (2026-11-05, on 0.45.0 and stage A's 0.45.1; NOT FLASHED. The one
 build every board runs. (1) The 16 MB table and header again, `BB_WIFI=0`, ADC OSR 1024,
 capture revision 4, with stage A's upload guard (`scripts/check_flash_size.py`). (2) Crank
 numbering survives a wiped or moved LittleFS: `Store::saveCrank` raises the NVS seq floor to
