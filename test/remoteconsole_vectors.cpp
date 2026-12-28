@@ -99,13 +99,20 @@ static rcon::Verdict chk(const std::string& line) {
   return rcon::check(reinterpret_cast<const uint8_t*>(line.data()), line.size());
 }
 
-// Console::dispatch's parse, for `crash erase` and `zero force` only.
+// Console::dispatch's parse, for `crash erase`, `zero force` and (0.47.0) `park adcduty` only.
 static bool wouldRunConsoleOnly(const std::string& in) {
   std::vector<char> b(in.begin(), in.end()); b.push_back('\0');
   char* line = b.data();
   char* arg = std::strchr(line, ' ');
   if (arg) { *arg = '\0'; ++arg; while (*arg == ' ') ++arg; }
   if (strcasecmp(line, "crash") == 0) return arg && strcasecmp(arg, "erase") == 0;
+  // parkstore::console: "<sub> [value]" split at the first space; adcduty runs with on|off.
+  if (strcasecmp(line, "park") == 0) {
+    if (!arg) return false;
+    char* v = std::strchr(arg, ' ');
+    if (v) { *v = '\0'; ++v; while (*v == ' ') ++v; }
+    return strcasecmp(arg, "adcduty") == 0 && v && (strcasecmp(v, "on") == 0 || strcasecmp(v, "off") == 0);
+  }
   if (strcasecmp(line, "zero") == 0) {
     char* nv = arg ? std::strchr(arg, ' ') : nullptr;
     if (nv) { *nv = '\0'; ++nv; while (*nv == ' ') ++nv; }
@@ -171,16 +178,18 @@ int main() {
 
   std::puts("\n-- rcon::check: the denylist ---------------------------------------------");
   {
-    yes("kConsoleOnly is exactly { crash erase, zero force }",
-        sizeof(rcon::kConsoleOnly) / sizeof(rcon::kConsoleOnly[0]) == 2
-        && std::strcmp(rcon::kConsoleOnly[0], "crash erase") == 0 && std::strcmp(rcon::kConsoleOnly[1], "zero force") == 0);
+    yes("kConsoleOnly is exactly { crash erase, zero force, park adcduty }",
+        sizeof(rcon::kConsoleOnly) / sizeof(rcon::kConsoleOnly[0]) == 3
+        && std::strcmp(rcon::kConsoleOnly[0], "crash erase") == 0 && std::strcmp(rcon::kConsoleOnly[1], "zero force") == 0
+        && std::strcmp(rcon::kConsoleOnly[2], "park adcduty") == 0);
     yes("kSerialOnlyExports is { log csv, crank csv, crank dump }",
         sizeof(rcon::kSerialOnlyExports) / sizeof(rcon::kSerialOnlyExports[0]) == 3
         && std::strcmp(rcon::kSerialOnlyExports[0], "log csv") == 0
         && std::strcmp(rcon::kSerialOnlyExports[1], "crank csv") == 0
         && std::strcmp(rcon::kSerialOnlyExports[2], "crank dump") == 0);
     const char* refused[] = { "crash erase", "CRASH ERASE", "Crash Erase", "  crash   erase  ", "crash erase now",
-                              "zero force", "ZERO FORCE", "zero  force", "zero force ", " zero force", "zero force 2" };
+                              "zero force", "ZERO FORCE", "zero  force", "zero force ", " zero force", "zero force 2",
+                              "park adcduty on", "PARK ADCDUTY ON", "park  adcduty off", "park adcduty" };
     for (const char* l : refused) {
       char what[96]; std::snprintf(what, sizeof what, "'%s' -> ConsoleOnly", l);
       yes(what, chk(l) == rcon::Verdict::ConsoleOnly);
@@ -193,7 +202,9 @@ int main() {
     const char* run[] = { "help", "?", "cal", "cal volts 12.6", "zero", "zero measure", "zero measure 2048", "crash",
                           "crash erasee", "zero forced", "zeroforce", "log", "log every 60", "crank", "crank list",
                           "crank clear", "temp conf", "wifi psk hunter22", "sampler stop", "ble",
-                          "crank floor", "crank floor 11", "CRANK  FLOOR 11" };
+                          "crank floor", "crank floor 11", "CRANK  FLOOR 11",
+                          "park", "park light 3", "park silent off", "park silent 7", "park decline 5", "park reset",
+                          "park adcdutyx on" };
     for (const char* l : run) {
       char what[96]; std::snprintf(what, sizeof what, "'%s' -> Run", l);
       yes(what, chk(l) == rcon::Verdict::Run);
@@ -211,7 +222,8 @@ int main() {
 
   std::puts("\n-- the denylist against Console's own parse (exhaustive, 5 tokens) -------");
   {
-    const char* tok[] = { "zero", "ZERO", "force", "Force", "crash", "erase", "ERASE", "x", " ", "  " };
+    const char* tok[] = { "zero", "ZERO", "force", "Force", "crash", "erase", "ERASE", "x", " ", "  ",
+                          "park", "adcduty", "ADCDUTY", "on", "off" };
     const int T = sizeof tok / sizeof tok[0];
     size_t lines = 0, wouldRun = 0, leaked = 0;
     std::string firstLeak;
@@ -231,7 +243,7 @@ int main() {
       }
     }
     char what[128];
-    std::snprintf(what, sizeof what, "%zu lines, %zu that dispatch() would run as crash erase / zero force: none reach Console",
+    std::snprintf(what, sizeof what, "%zu lines, %zu that dispatch() would run as crash erase / zero force / park adcduty: none reach Console",
                   lines, wouldRun);
     yes(what, wouldRun > 10 && leaked == 0);
     if (leaked) std::printf("    first leak: '%s'\n", firstLeak.c_str());

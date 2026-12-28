@@ -30,9 +30,10 @@ void StatusLedClass::begin(uint8_t r_pin, uint8_t g_pin, uint8_t b_pin) {
   LED.begin(r_pin, g_pin, b_pin);   // LED starts off; loop()'s first update() shows the real status
 }
 
-StatusLedClass::State StatusLedClass::read() {
+StatusLedClass::State StatusLedClass::read() const {
   if (Fault.any())       return State::Fault;       // any module reported an error
   if (BLE.isConnected()) return State::Connected;
+  if (parked_)           return State::Parked;      // 0.47.0: long park, nothing to show
   return State::Nominal;
 }
 
@@ -47,6 +48,7 @@ void StatusLedClass::update() {
       case State::Fault:     LED.blinkTimes(LedColor::Red,   kFaultFlash, kCueMs); break;
       case State::Connected: LED.blinkTimes(LedColor::Blue,  kBleFlash,   kCueMs); break;
       case State::Nominal:   LED.blinkTimes(LedColor::Green, kOkFlash,    kCueMs); break;
+      case State::Parked:    LED.off(); break;   // no cue: going dark is the cue
     }
   } else if (!settled_ && !LED.busy()) {     // cue done -> steady indication
     settled_ = true;
@@ -54,6 +56,7 @@ void StatusLedClass::update() {
       case State::Fault:     LED.blink(LedColor::Red,  kFaultMs); break;
       case State::Connected: LED.blink(LedColor::Blue, kBleMs);   break;
       case State::Nominal:   LED.solid(LedColor::Green);          break;
+      case State::Parked:    LED.off();                           break;
     }
   }
 

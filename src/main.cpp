@@ -56,6 +56,9 @@
 #include "CrashReport.h"    // why the board last reset, over BLE -> crash::bootReport(), the loop() crumbs
 #include "BootLog.h"        // the boot report's title card and closing summary
 #include "WifiLink.h"       // the uplink (0.35.0)
+#include "ParkSleep.h"      // park sleep tiers: advertising, LED, opt-in ADC duty (0.47.0)
+#include "ParkStore.h"      // park sleep's NVS half and `park` console command
+#include <Fault.h>
 
 // ⚠️ Estimate.h COPIES the crank flag bits that disqualify a crank from SOH,
 // because it must stay free of Sampler.h to run on a host. This is the one
@@ -175,6 +178,13 @@ static float           g_temp_c = NAN;       // refreshed ~1 Hz by the monitor p
 static uint32_t        g_temp_live_ms = 0;   // when TempSense last gave a live value (tempstuck::estimatorTemp)
 static uint32_t        g_duty_mark_ms = 0;
 static bool            g_adc_parked = false;
+// 0.47.0 park sleep (ParkSleep.h): the tier and watch flag the advertiser, the
+// LED and applyDuty() follow, and park's own pass clock (it must advance on
+// passes with no reading too - see pollPark()).
+static park::Tier      g_park_tier  = park::Tier::Awake;
+static bool            g_park_watch = false;   // watch() as last logged
+static bool            g_park_adv   = false;   // watch() || beacon(), as last handed to BLE
+static uint32_t        g_park_ms    = 0;
 // The newest crank seq SOH has been evaluated for - see evaluateCrankForSoh.
 static uint32_t        g_last_soh_seq = 0;
 /* ---- the flash hold's clocks (fw:FW-04, StorePolicy.h) -------------------- *
@@ -592,6 +602,7 @@ void setup() {
   // that was perfectly good ten minutes ago.
   socstore::begin();
   socstore::applyTo(g_soc, Store.epochNow());
+  parkstore::begin();    // park sleep's config and no-drive clock (0.47.0)
   // The last OCV reading (B5.2). Only LOADED here: the clock has not been
   // synced this boot, so whether its epoch is in the future cannot be judged
   // yet - pollOcvRestore() decides once the app's SetTime has landed.
@@ -779,7 +790,10 @@ void setup() {
  * through a standby gap that this code opened.
  */
 static void applyDuty(car::State st) {
-  const car::Duty d = car::dutyFor(st);
+  // 0.47.0: park::duty IS car::dutyFor (continuous everywhere) unless the
+  // console-only, hardware-unproven `park adcduty on` is set - and even then
+  // only in the Light tier, never in Silent (whose wake path is the classifier).
+  const car::Duty d = park::duty(st, g_park_tier, parkstore::config().adcDutyOptIn);
   if (d.periodMs == 0) {
     if (g_adc_parked) { AdcSense.wake(); g_adc_parked = false; }
     return;
@@ -905,6 +919,64 @@ static void pollOcvRestore() {
   }
   LOG("OCV: last reading from before the reboot", g_ocv_snap.volts, "V epoch", g_ocv_snap.epoch, "-",
       ocvsnap::restoreName(r), r == ocvsnap::Restore::Apply ? "(published, not anchored)" : "");
+}
+
+/**
+ * Park sleep, once per pass (0.47.0; src/ParkSleep.h, docs/PLAN_PARK_SLEEP.md).
+ *
+ * ⚠️ EVERY PASS, INCLUDING PASSES WITH NO READING. It runs above
+ * pollEstimators' `if (!haveReading) return;` on purpose: an ADC that stops
+ * delivering is `measuring == false`, which takes the board out of Silent and
+ * restarts advertising. Placed below that return, a board that went silent and
+ * then lost its ADC would never be told, and would stay unreachable.
+ *
+ * ⚠️ THE WAKE IS THIS PASS, NOT A POLL. `st` is this pass's classification; a
+ * KeyOn/Cranking/Charging/RunningNotCharging (or ParkedActive: a door) makes
+ * the tracker return Awake/Light now, BLE gets the policy now, and
+ * applyAdvertisingRate() restarts the advertiser before loop() returns. The
+ * state-edge call further down then finds nothing left to change.
+ */
+static void pollPark(car::State st, const Aggregates& a, bool haveReading) {
+  const uint32_t now = millis();
+  const float dt = g_park_ms ? park::elapsedS(now, g_park_ms) : 0.0f;   // wrap-safe
+  g_park_ms = now;
+
+  park::Inputs in;
+  in.st         = st;
+  in.dtS        = dt;
+  in.connected  = BLE.isConnected();
+  in.sinceLinkS = BLE.secondsSinceLink();
+  // A conversion this pass, above 1 V (the all-zero STANDBY failure reads 0 V), ADC online, sampler running.
+  in.measuring  = park::measuringOf(haveReading, a.volts, AdcSense.isOnline(), Sampler.running());
+  // Any raised fault, or the latched Rin jump (RawState kRawRinJump): never silent over an alarm.
+  in.alert      = park::alertOf(Fault.any(), socstore::rinBaseline().jumped);
+  // A failed or timed-out advertising start since the last drive: no Silent until the next one.
+  if (park::isDrive(st)) BLE.clearAdvertiserFault();
+  in.advFault   = BLE.advertiserFaulted();
+  // The decline signal: the classifier's settled rest voltage as SOC - the current channel plays no part.
+  const float rv = g_car.restVolts();
+  in.voltSoc    = isfinite(rv) ? est::socFromOcv(rv, commissionedChemistry(), g_temp_c) : NAN;
+  in.countSoc   = live::get().socPct;   // NaN unless anchored with a capacity
+
+  park::Tracker& t = parkstore::tracker();
+  const park::Tier tier = t.update(parkstore::config(), in);
+  const bool watch = t.watch();
+  // The beacon (Silent's failsafe window) advertises at the watch rate; it is
+  // not logged, it opens every 30 minutes.
+  const bool advUp = watch || t.beacon();
+  BLE.setParkPolicy((uint8_t)tier, advUp);
+  StatusLed.setParked(tier != park::Tier::Awake);
+  if (tier != g_park_tier || watch != g_park_watch) {
+    LOG("Park:", park::tierName(g_park_tier), "->", park::tierName(tier), watch ? "(watch)" : "",
+        "after", t.quietSeconds() / 3600u, "h parked; not silent because:", park::holdName(t.hold()));
+    g_park_watch = watch;
+  }
+  if (tier != g_park_tier || advUp != g_park_adv) {
+    g_park_tier = tier;
+    g_park_adv  = advUp;
+    BLE.applyAdvertisingRate();
+  }
+  parkstore::poll(Store.flashHeld());
 }
 
 static void pollEstimators() {
@@ -1339,6 +1411,7 @@ static void pollEstimators() {
   crash::loopPhase(crash::LP_SocStore);      // the ten-minute NVS save lives in here
   socstore::poll(g_soc, Store.epochNow());
   crash::loopPhase(crash::LP_Estimators);
+  pollPark(st, a, haveReading);   // BEFORE the haveReading return - see pollPark()
 
   // Everything from here on acts on THIS pass's reading: a crank evaluated
   // against it, a capture mode chosen by it, a transition seen in it.
