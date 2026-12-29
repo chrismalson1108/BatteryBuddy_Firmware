@@ -18,6 +18,7 @@
 #include "Live.h"          // `soc`: the anchor kind and age the wire carries
 #include "WifiLink.h"      // `wifi` (0.35.0)
 #include "ParkStore.h"     // `park` (0.47.0)
+#include "ZeroStore.h"     // `zero auto` (0.49.0)
 
 ConsoleClass Console;
 
@@ -395,6 +396,9 @@ void ConsoleClass::dispatch(char *line) {
     // the zero. It calls AdcSense.measureZero and nothing that writes.
     char *nv = arg ? strchr(arg, ' ') : nullptr;
     if (nv) { *nv = '\0'; ++nv; while (*nv == ' ') ++nv; }
+    // `zero auto ...` (0.49.0): the zero from the car's own rest. It takes no zero
+    // here and now - AutoZero.h decides at known rest.
+    if (arg && is(arg, "auto")) { zerostore::console(nv); return; }
     if (arg && is(arg, "measure")) {
       double nn = 1024.0;
       if (nv && *nv && (!parseNumber(nv, &nn) || nn < 16.0 || nn > 16384.0 || (double)(uint32_t)nn != nn)) {
@@ -412,7 +416,7 @@ void ConsoleClass::dispatch(char *line) {
     // remote console REFUSES this line (rcon::kConsoleOnly), and the draft
     // opcode 0x18 was removed before 0.36.0 merged (it is refused).
     const bool force = arg && is(arg, "force");
-    if ((arg && *arg && !force) || (nv && *nv)) { LOG("usage: zero  |  zero force  |  zero measure [n]"); return; }
+    if ((arg && *arg && !force) || (nv && *nv)) { LOG("usage: zero  |  zero force  |  zero measure [n]  |  zero auto"); return; }
     LOG("Zeroing the current channel - NO current must be flowing through the shunt.");
     LOG("This is saved to NVS with the board temperature and survives a reflash.");
     if (force) LOG("FORCE: an offset outside the normal band will be stored (2 A ceiling).");
@@ -645,6 +649,7 @@ void ConsoleClass::help() const {
   LOG("zero force     same, but stores an offset outside the normal band, or one with no usable");
   LOG("               board temperature (unstamped, flagged ZERO_FORCED) - bench only");
   LOG("zero measure   print the offset (n frames, default 1024) - stores NOTHING");
+  LOG("zero auto      the zero and its tempco from 6 h of rest: status, on|off, draw <mA>");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
   LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal temp <degC>', 'cal reset',");
   LOG("               'cal self <mA> [--bypass]' (P7; --bypass only after the path test)");

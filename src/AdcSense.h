@@ -95,6 +95,9 @@ class AdcSenseClass {
   bool  zeroCurrent(uint16_t n = 256, calpol::ZeroMode mode = calpol::ZeroMode::Strict);
   int32_t currentZeroCounts() const;        // as stored
   int32_t effectiveZeroCounts() const { return zeroNow_; }   // temp-corrected
+  // Amps per raw count at the shunt Calib holds now (143.05 uA at 100 uOhm): what
+  // amps() multiplies by. For turning a reading back into raw counts (ZeroStore.cpp).
+  float   ampsPerCount() const;
 
   // `zero measure [n]` (0.34.0, B3.6): average n raw frames and PRINT the
   // offset - counts, mA at the current shunt, the cached median temperature,

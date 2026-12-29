@@ -86,6 +86,13 @@ class CalibClass {
   // (calpol::zeroTempVerdict, 0.34.0 B5.2).
   bool    setCurrentZero(int32_t counts, float tempC, bool force = false, bool forcedNoTemp = false,
                           bool benchOverride = false);
+  // 0.49.0: a zero taken from the car's own rest (AutoZero.h; ZeroStore.cpp is the
+  // only caller). Always stamped: refused without a usable temperature. Refused
+  // outside the offset band unless `beyondBand` says autozero::judge reached it by
+  // small steps from a standing zero, and past the 2 A ceiling whatever it says.
+  // Sets ZERO_AUTO, clears ZERO_FORCED.
+  bool    setCurrentZeroAuto(int32_t counts, float tempC, bool beyondBand);
+  bool    zeroAuto() const { return prov_.zeroAuto; }
 
   // The band is in ZeroGuard.h, with the bench measurement that set it. It
   // used to be 2000 here, derived from the amplifier alone, and it refused
@@ -106,6 +113,10 @@ class CalibClass {
   // apparent current, divide) and set it with `cal itc`.
   float currentTcCountsPerC() const { return i_tc_; }
   bool  setCurrentTcCountsPerC(float c);
+  // 0.49.0: the tempco fitted from rest (AutoZero.h). The same bound; sets ITC_AUTO,
+  // which `cal itc` clears.
+  bool  setCurrentTcAuto(float c);
+  bool  itcAuto() const { return prov_.itcAuto; }
 
   // ---- board temperature (0.39.0) ----------------------------------------
   // degC ADDED to the P3T1755's reading (TempSense::cachedCelsius() and

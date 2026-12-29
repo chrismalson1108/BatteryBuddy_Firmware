@@ -54,6 +54,7 @@
 #include "Console.h"        // serial command line for bring-up -> Console.poll()
 #include "Monitor.h"        // the ~1 Hz status block on the console -> Monitor.poll()
 #include "CrashReport.h"    // why the board last reset, over BLE -> crash::bootReport(), the loop() crumbs
+#include "ZeroStore.h"      // auto zero: the current zero and its tempco from rest (0.49.0)
 #include "BootLog.h"        // the boot report's title card and closing summary
 #include "WifiLink.h"       // the uplink (0.35.0)
 #include "ParkSleep.h"      // park sleep tiers: advertising, LED, opt-in ADC duty (0.47.0)
@@ -591,6 +592,7 @@ void setup() {
 
   LOG.section("Calibration");
   Calib.begin();         // load calibration BEFORE anything reads a sensor
+  zerostore::begin();    // auto zero's config and tempco fit (0.49.0)
   LOG.section("Clock and storage");
   // The clock must be up before anything timestamps a row.
   clk::begin();
@@ -1092,6 +1094,13 @@ static void pollEstimators() {
       const bool fallbackOk = iguard::currentVerdict(a.volts, a.amps, fs) == iguard::IVerdict::Accept;
       const soc::PassCharge pc = soc::passCharge(passAs, passSeconds, refusedS, a.amps, fallbackOk, dt);
       if (pc.integrate) g_soc.sample(pc.amps, g_temp_c, pc.dt);
+      // 0.49.0: the zero and its tempco from the car's own rest (AutoZero.h). AFTER
+      // sample(): at known rest it takes back what this pass just counted.
+      zerostore::PollInputs z;
+      z.volts = a.volts; z.amps = pc.amps; z.dtS = pc.dt; z.tempC = g_temp_c;
+      z.integrated = pc.integrate; z.refused = refusedS > 0.0;
+      z.active = a.cranking || (car::telemetryFlags(st) & car::kTfEngineRunning) != 0;
+      zerostore::poll(z, g_soc);
     }
 
     // REST_8H's engine clock (C16): ENGINE_RUNNING states or 5 A either way this

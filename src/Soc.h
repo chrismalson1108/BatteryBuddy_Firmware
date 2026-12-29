@@ -521,6 +521,32 @@ class Tracker {
     }
   }
 
+  /**
+   * Known rest (AutoZero.h, 0.49.0): take back what the count integrated while
+   * the car sat at its standing draw, and count that draw instead.
+   *
+   * `countedChgAs` (>= 0) and `countedDsgAs` (<= 0) are the amp-seconds sample()
+   * was given over that time, `restAs` what really flowed (<= 0: the standing
+   * draw, and a bypassing self-current). The same gains as closeWindow(), at
+   * `tempC`. The park and trip sums are NOT touched: they report what the shunt
+   * read, and the app shows them as such.
+   * Returns the points of SOC applied; 0 while unanchored or with no capacity,
+   * when closeWindow() counted nothing either.
+   */
+  float replaceRestCharge(double countedChgAs, double countedDsgAs, double restAs, float tempC) {
+    if (!anchored_ || !(capacityAh_ > 0.0f)) return 0.0f;
+    if (!isfinite(countedChgAs) || !isfinite(countedDsgAs) || !isfinite(restAs)) return 0.0f;
+    const float t = isfinite(tempC) ? tempC : 25.0f;
+    const float full = fullChargeAsFromAh(capacityAh_, t);
+    if (!(full > 0.0f)) return 0.0f;
+    const int b = tempBand(t);
+    const double rest = restAs > 0.0 ? restAs * g_.chg[b] : restAs * g_.dsg[b];
+    const float d = (float)((rest - countedChgAs * g_.chg[b] - countedDsgAs * g_.dsg[b]) / full) * 100.0f;
+    const float before = soc_;
+    soc_ = clamp(soc_ + d);
+    return soc_ - before;
+  }
+
   /* ---- park window -------------------------------------------------- *
    * Opened when the engine stops and closed when it starts, so "since the car
    * was turned off" is literal. Idempotent for the same reason startTrip is:

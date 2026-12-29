@@ -31,6 +31,7 @@
 #include "../../../src/Console.h"   // Console.runRemote, the remote console (0.36.0)
 #include "../../../src/Store.h"
 #include "../../../src/Clock.h"   // clk::secondsSinceSync, for TF_TIME_SYNCED
+#include "../../../src/ZeroStore.h"   // auto zero's two Config bits (0.49.0)
 #include "../../../src/WifiLink.h"   // wifi16 builds: the uplink behind CHR_WIFI and the WiFi opcodes (0.35.0)
 #if BB_WIFI
 #include <esp_bt.h>                  // the BLE-only controller, see Ble::begin
@@ -449,6 +450,10 @@ static void publishConfig() {
   in.shuntVerified   = Calib.shuntVerified();
   in.zeroForced      = Calib.zeroForced();
   in.selfCurrentSet  = Calib.selfCurrentSet();
+  in.zeroAuto        = Calib.zeroAuto();         // 0.49.0: byte 28 bits 6-7, byte 30 bits 3-4
+  in.itcAuto         = Calib.itcAuto();
+  in.autoZeroOn      = zerostore::config().enabled;
+  in.restLoad        = zerostore::restLoad();
   uint8_t b[SIZE_CONFIG];
   packConfig(in, b);
   chr->setValue(b, SIZE_CONFIG);

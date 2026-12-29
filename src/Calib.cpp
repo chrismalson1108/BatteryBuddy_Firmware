@@ -3,6 +3,7 @@
 #include "Calib.h"
 
 #include "VoltScale.h"   // the historical scales and migratedVoltTrim()
+#include "ZeroTemp.h"    // zerotemp::usable: the stamp an automatic zero must have (0.49.0)
 #include "Clock.h"       // stampNow(): synced since power-on, and the epoch
 
 #include <Preferences.h>
@@ -37,6 +38,8 @@ constexpr const char *kKeyISelf  = "iself";   // float A, 0..0.2: `cal self`, 0 
 constexpr const char *kKeyIBypas = "ibypass"; // bool: P7's path test says it bypasses the shunt (C15)
 // 0.39.0: the board-temperature offset, degC added to the P3T1755's reading.
 constexpr const char *kKeyTOff   = "toff";    // float degC, |x| <= kMaxTempOffsetC; absent = 0
+constexpr const char *kKeyZAuto  = "izauto";  // bool: the zero was taken from rest (0.49.0, AutoZero.h)
+constexpr const char *kKeyTcAuto = "itcauto"; // bool: the tempco was fitted from rest
 constexpr float kMaxTempOffsetC = 10.0f;
 
 // Bumped only if the stored layout changes meaning. A board carrying an older
@@ -106,6 +109,8 @@ void CalibClass::load() {
   prov_.shuntVerified = prefs.isKey(kKeyShVer)  && prefs.getBool(kKeyShVer, false);
   prov_.zeroForced    = prefs.isKey(kKeyZForce) && prefs.getBool(kKeyZForce, false);
   prov_.selfBypass    = prefs.isKey(kKeyIBypas) && prefs.getBool(kKeyIBypas, false);
+  prov_.zeroAuto      = prefs.isKey(kKeyZAuto)  && prefs.getBool(kKeyZAuto, false);
+  prov_.itcAuto       = prefs.isKey(kKeyTcAuto) && prefs.getBool(kKeyTcAuto, false);
   const float self    = prefs.isKey(kKeyISelf) ? prefs.getFloat(kKeyISelf, 0.0f) : 0.0f;
   prov_.selfA = calpol::selfCurrentOk(self) ? self : 0.0f;
   // isKey() first, as above: no 0.38 store has it. Out of range reads 0 - the
@@ -248,7 +253,9 @@ bool CalibClass::save() {
          && prefs.putBool (kKeyZForce, prov_.zeroForced)
          && prefs.putFloat(kKeyISelf,  prov_.selfA)
          && prefs.putBool (kKeyIBypas, prov_.selfBypass)
-         && prefs.putFloat(kKeyTOff,   t_off_c_);
+         && prefs.putFloat(kKeyTOff,   t_off_c_)
+         && prefs.putBool (kKeyZAuto,  prov_.zeroAuto)
+         && prefs.putBool (kKeyTcAuto, prov_.itcAuto);
 
   // Read one value back before stamping the magic. A commit can report success
   // and still not land; this costs a single NVS read on a path that only runs
@@ -410,12 +417,35 @@ bool CalibClass::setCurrentZero(int32_t counts, float tempC, bool force, bool fo
   return save();
 }
 
+// A zero from the car's own rest (0.49.0). autozero::judge has already decided
+// it; these are the bounds nothing may pass whatever it decided.
+bool CalibClass::setCurrentZeroAuto(int32_t counts, float tempC, bool beyondBand) {
+  if (!zerotemp::usable(tempC)) return false;
+  const int32_t m = zeroguard::magnitude(counts);
+  if (m > zeroguard::kForceCeilingCounts) return false;
+  if (m > zeroguard::kMaxPlausibleZeroCounts && !beyondBand) return false;
+  i_zero_   = counts;
+  i_zero_c_ = tempC;
+  zeroed_   = true;
+  calpol::onAutoZero(prov_, stampNow());
+  return save();
+}
+
+bool CalibClass::setCurrentTcAuto(float c) {
+  if (!isfinite(c) || fabsf(c) > 1000.0f) return false;
+  i_tc_ = c;
+  prov_.itcAuto = true;
+  calpol::onTrim(prov_, stampNow());
+  return save();
+}
+
 bool CalibClass::setCurrentTcCountsPerC(float c) {
   if (!isfinite(c) || fabsf(c) > 1000.0f) {
     LOG("Calib: refusing a tempco of", c, "counts/degC - expected tens");
     return false;
   }
   i_tc_ = c;
+  prov_.itcAuto = false;   // typed in
   calpol::onTrim(prov_, stampNow());
   const bool ok = save();
   LOG("Calib: current tempco =", i_tc_,
@@ -458,7 +488,8 @@ void CalibClass::print() const {
   // 0.34.0 (B3.6): what the values rest on. Utc(0) prints "never": no date, or
   // the clock was not synced when the last step ran.
   LOG.field("provenance", prov_.shuntVerified ? "shunt verified (--ref)" : "shunt NOT verified",
-            prov_.zeroForced ? "| zero FORCED" : "");
+            prov_.zeroForced ? "| zero FORCED" : "", prov_.zeroAuto ? "| zero from rest (auto)" : "",
+            prov_.itcAuto ? "| tempco fitted from rest" : "");
   LOG.field("self-current mA", prov_.selfA * 1000.0f,
             selfCurrentSet() ? "bypass confirmed (P7)" : "- not used (unmeasured or path unconfirmed)");
   LOG.field("calibrated at", Utc(prov_.calAt));

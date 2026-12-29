@@ -51,6 +51,10 @@ struct Provenance {
                                    // taken with no usable board temperature (unstamped, B5.2)
   float    selfA = 0.0f;           // measured board supply current, A; 0 = not measured
   bool     selfBypass = false;     // P7's path test recorded that it BYPASSES the shunt (C15)
+  // 0.49.0 (AutoZero.h): the stored zero was taken from the car's own rest, not by
+  // hand; and the tempco was fitted from rest, not typed in. Config byte 28 bits 6-7.
+  bool     zeroAuto = false;
+  bool     itcAuto = false;
 };
 
 /** `cal shunt <ohm> [--ref]`: --ref sets SHUNT_VERIFIED, a plain one clears it. */
@@ -78,6 +82,19 @@ inline void onShunt(Provenance &p, bool ref, uint32_t stamp) {
 inline void onZeroStored(Provenance &p, zeroguard::Verdict v, uint32_t stamp, bool forcedNoTemp = false) {
   p.zeroForced = (v == zeroguard::Verdict::AcceptForced) || (v == zeroguard::Verdict::AcceptBenchOverride)
                  || forcedNoTemp;
+  p.zeroAuto = false;   // a zero by hand, whatever it rests on
+  p.calAt = stamp;
+}
+
+/**
+ * A zero taken from the car's own rest (0.49.0, AutoZero.h). ZERO_AUTO (Config
+ * byte 28 bit 6): the reading at rest was SET, so it says nothing about the
+ * car's standing draw. Never ZERO_FORCED: it is always stamped, and it passes
+ * the band or was reached by small steps from a zero that did.
+ */
+inline void onAutoZero(Provenance &p, uint32_t stamp) {
+  p.zeroAuto = true;
+  p.zeroForced = false;
   p.calAt = stamp;
 }
 

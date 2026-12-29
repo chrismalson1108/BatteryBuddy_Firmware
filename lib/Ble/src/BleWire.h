@@ -405,6 +405,12 @@ struct ConfigInputs {
   bool     itcReported;
   float    itcCountsPerC;               // Calib.currentTcCountsPerC(); 0 = no correction
   bool     shuntVerified, zeroForced, selfCurrentSet;
+  // Auto zero (0.49.0, src/AutoZero.h): byte 28 bits 6-7 and byte 30 bits 3-4, all
+  // four spare and 0 until now. Sent only with itcReported, like bits 3-5.
+  bool     zeroAuto;     // the stored zero was taken from the car's own rest
+  bool     itcAuto;      // the tempco in bytes 36-37 was fitted from rest
+  bool     autoZeroOn;   // auto zero is switched on
+  bool     restLoad;     // the last known rest read more discharge than the zero allows
 };
 
 /**
@@ -452,7 +458,11 @@ inline void packConfig(const ConfigInputs &in, uint8_t *b) {
                          | (in.complete        ? 0x04 : 0)
                          | (p && in.shuntVerified  ? 0x08 : 0)
                          | (p && in.zeroForced     ? 0x10 : 0)
-                         | (p && in.selfCurrentSet ? 0x20 : 0)));
+                         | (p && in.selfCurrentSet ? 0x20 : 0)
+                         // Bits 6-7 (0.49.0): ZERO_AUTO - the zero was SET at rest, so the rest
+                         // reading says nothing about the car's standing draw - and ITC_AUTO.
+                         | (p && in.zeroAuto       ? 0x40 : 0)
+                         | (p && in.itcAuto        ? 0x80 : 0)));
   put_u8 (b, 29, configZeroTempByte(in.zeroTempC));
   // ---- bytes 30-37, zero on every firmware before 0.28 (FW-08) --------------
   // ⚠️ BIT 7 OF BYTE 30 SAYS "THESE BYTES MEAN SOMETHING". A 0.22-0.27 board
@@ -465,8 +475,10 @@ inline void packConfig(const ConfigInputs &in, uint8_t *b) {
   // Bit 2 (0.34.0, B3.6), ITC_REPORTED: bytes 36-37 and byte 28 bits 3-5 mean
   // something. Set by every 0.34 board, so an app reads "itc 0" from a board
   // that said so, never from one that sent nothing.
+  // Bits 3-4 (0.49.0): AUTO_ZERO_ON, and REST_LOAD - at the last known rest the
+  // car drew more than the zero allows, and it was NOT absorbed.
   put_u8 (b, 30, (uint8_t)(0x80 | (in.adcCrcProven ? 0x01 : 0) | (in.adcCrcEnforced ? 0x02 : 0)
-                               | (p ? 0x04 : 0)));
+                               | (p ? 0x04 : 0) | (p && in.autoZeroOn ? 0x08 : 0) | (p && in.restLoad ? 0x10 : 0)));
   put_u8 (b, 31, in.reinits);
   put_u16(b, 32, (uint16_t)(in.crcBad > 0xFFFFu ? 0xFFFFu : in.crcBad));
   // The zero in ADC counts, clamped: the worst-case offset is about +/-2000

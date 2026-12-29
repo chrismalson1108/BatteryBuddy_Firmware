@@ -777,6 +777,7 @@ float AdcSenseClass::amps() const {
 }
 
 int32_t AdcSenseClass::currentZeroCounts() const { return Calib.currentZeroCounts(); }
+float   AdcSenseClass::ampsPerCount() const { return kVoltsPerCount * ampsPerVolt(); }
 
 // The amplifier's offset drifts at 500 nV/degC referred to its input by the
 // datasheet's typical figure, which is 35 ADC counts per degree C whatever

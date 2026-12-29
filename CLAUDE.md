@@ -111,6 +111,7 @@ Record image and static RAM in the table for every version.
 | 0.45.0 (4 MB table, 1.5 MiB slots, 4 MB header; BB_WIFI=0; ADC back at OSR 1024; static RAM 90,100 B) | 1,419,417 B | 90.2 % of 1.5 MiB |
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
 | 0.47.0 (park sleep: ParkSleep.h incl. AdvGate, ParkStore, GAP-event-driven advertiser, Silent failsafes, `park` console; +11,232 B over 0.46.0; firmware.bin 1,439,712 B, 91.5 % of 1.5 MiB; static RAM 90,252 B, +144) | 1,433,133 B | 91.1 % of 1.5 MiB |
+| 0.49.0 (auto zero: AutoZero.h, ZeroStore, Calib's two automatic setters, soc::Tracker::replaceRestCharge, `zero auto` console; +14,944 B over 0.47.0; firmware.bin 1,454,656 B, 92.5 % of 1.5 MiB, 118,208 B left; static RAM 90,796 B, +544. With feat/deep-sleep's +34,160 B as well: about 1,488,800 B, 94.7 %) | 1,448,077 B | 92.1 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -163,6 +164,17 @@ isolation, safe power and verification checklist in
 `docs/DATA_REVIEW_2026-10-07.md` before normal `zero`; never use `zero force`
 to bypass a refusal on the installed car. Zero does not calibrate shunt gain.
 
+**0.49.0 takes the zero from the car's own rest instead** (`src/AutoZero.h`,
+`docs/AUTO_ZERO.md`; Luke, 2026-12-28; on by default). ⚠️ ENGINE-OFF IS STILL NOT
+ZERO CURRENT, AND AN AUTOMATIC ZERO DOES NOT MAKE IT SO: the first one calls
+whatever the car draws at rest "zero", so the rest reading no longer measures the
+standing draw (Config ZERO_AUTO says so), and the count reads high by it until
+`zero auto draw <mA>` gives it a clamp-meter figure. After the first zero the rule
+is one-sided - a rest that reads LOWER than the zero by more than the gate is a
+load and is never absorbed. Do not make that rule symmetric, and do not widen
+ZeroGuard's band for the first zero: those two are all that stop a real drain
+being zeroed away.
+
 ## Known, accepted risk: the BLE GATT server is unauthenticated
 
 As of 0.28.0 the GATT server has no encryption, bonding or authentication. Any
@@ -195,6 +207,10 @@ clear`, `sampler stop`, `wifi psk|token|forget` among them.
 **0.47.0:** the same remote console runs `park ...`, so any central in range can turn park sleep
 off, or set `park silent 1` so a board stops advertising after a day parked (it still wakes on a door,
 key, crank or charge). `park adcduty` is console-only.
+**0.49.0:** it also runs `zero auto ...`: any central in range can switch auto zero off, tell it the
+car's standing draw is anything from 0 to 500 mA (the rest reading and the count then carry that),
+drop its tempco fit, or `zero auto restore` the last zero taken by hand - a forced one included, but
+only one an operator stored on this board before.
 
 The two hardenings that shipped stop a malformed client, not an attacker:
 `ota::begin` refuses `crc32 == 0`, and SetTime is refused outside 2020..2100.
@@ -268,7 +284,9 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           Live CrashReport.h Version FlashLayout I2cRegs TempStuck OcvAnchor
           CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot RestDespike
           WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink) ParkSleep (0.47.0)
+          AutoZero (0.49.0)
           ParkStore (Arduino: park sleep's NVS "bbpark" and the `park` command)
+          ZeroStore (Arduino: auto zero's NVS "bbzero" and the `zero auto` command)
           WifiLink (Arduino; its radio half compiles only with BB_WIFI=1)
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h, CalCmd.h,
           RemoteConsole.h, BulkStage.h (the resumable bulk stager)   Fault
@@ -283,7 +301,7 @@ test/     *_vectors.cpp - the host suites (scripts/run_host_tests.sh)
           littlefs/ - the storage harness (build.sh, shims, store_harness.cpp)
           third_party/littlefs - littlefs v2.9.1, vendored on purpose (the board's)
 docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER PLAN_PARK_SLEEP STORAGE_POLICY
-          RESET_INVESTIGATION_2026-10-01
+          RESET_INVESTIGATION_2026-10-01 AUTO_ZERO (0.49.0: the rules, the app's four bits, checks on a car)
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
           ocv_replay/ - the real-rest replay behind docs/OCV_DESPIKE_2026-10-27.md (bb-read, read-only)
 partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.ini
@@ -320,7 +338,37 @@ partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.i
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.47.0** (2026-12-28, on 0.46.0; NOT FLASHED, NOT MEASURED; docs/PLAN_PARK_SLEEP.md.
+Current version: **0.49.0** (2026-12-28, on 0.47.0; branch `feat/auto-zero`; NOT MERGED, NOT FLASHED, NOT
+MEASURED; docs/AUTO_ZERO.md. 0.48.0 is `feat/deep-sleep`, also unmerged: whichever merges second takes the
+next number. Auto zero, on Luke's request, ⚠️ **ON BY DEFAULT** (`autozero::kEnabledByDefault`), SO A MERGE
+STARTS IT ON EVERY BOARD THAT TAKES THE UPDATE. Why: 733a, never zeroed, reads -468 mA + 11.0 mA/degC x T at
+rest, its count drifted up to 19.6 points between anchors, and below about -3 degC the reading passes 0.5 A,
+so the classifier never says Resting and nothing that waits for it runs (app repo
+docs/DATA_REVIEW_2026-10-20.md 2.3). (1) `src/AutoZero.h` (pure, test/autozero_vectors.cpp) bins the RAW
+current counts - 10 s bins, 10 min windows - and NEVER reads car::State, because a wrong zero is what makes
+the classifier wrong. A window is calm when the engine did not run, V < 13.2 and moved < 0.15 V, and the
+middle 80 % of its bins agree within 150 mA; calm windows that agree (30 mA + 20 mA/degC) make a quiet run;
+36 of them, 6 h, are "known rest". (2) From then each window's median is the zero, stamped with its
+temperature (`Calib::setCurrentZeroAuto`, never unstamped, never ZERO_FORCED, rewritten only for 5 mA).
+First zero: inside ZeroGuard's 4000-count band or refused. With a standing zero: higher is taken; lower by
+up to the gate (60 mA + 20 mA/degC from the stamp, 5 mA/degC once a tempco is known) is drift; LOWER BY MORE
+IS A LOAD AND IS NOT ABSORBED; past the band only by steps inside the gate; never past 2 A. (3) The tempco
+is fitted inside each quiet run, from 2 h in (one slope, an intercept per run, sums in NVS "bbzero", 3 % fade
+per run) and applied (`setCurrentTcAuto`, ITC_AUTO) once n >= 16, Sxx >= 60 degC^2 and its standard error is
+under 20 % or 8 counts/degC. (4) `soc::Tracker::replaceRestCharge`: what the count integrated in known rest
+is taken back - the whole 6 h at the first window - and the standing draw counted instead; reset when the
+count is re-anchored. The park and trip sums are not touched. (5) Console `zero auto [on|off|tempco on|off|
+draw <mA>|restore|forget]`, over the remote console too; a zero by hand is saved before the first automatic
+one replaces it. (6) Wire: four spare Config bits, byte 28 bit 6 ZERO_AUTO and bit 7 ITC_AUTO, byte 30 bit 3
+AUTO_ZERO_ON and bit 4 REST_LOAD; no size change, every existing golden unchanged. THE APP must relabel
+"parked draw" under ZERO_AUTO (it is the draw above the car's usual now) and show REST_LOAD. (7) LIMITS: the
+standing draw is unknown until `zero auto draw <mA>`, and the count reads high by it (1.9 %/day of 50 Ah at
+40 mA); a drain present at the first zero, or under the gate, is invisible; a never-zeroed 733a cannot take
+its first zero below about -6 degC (the band); the quiet run is RAM only. Simulated on 733a's law: rest
+reading -398 mA -> 0, tempco 77.1 fitted against 76.9, 4 unanchored days -23.7 points -> +0.1 with the draw
+typed in, +7.7 without.)
+
+0.47.0 (2026-12-28, on 0.46.0; NOT FLASHED, NOT MEASURED; docs/PLAN_PARK_SLEEP.md.
 Park sleep, on Chris's request. (1) Tiers (src/ParkSleep.h, pure, test/parksleep_vectors.cpp): Awake
 (today's behaviour); Light after 3 days parked with no crank/charge/run (Resting advertises 5.0-6.0 s,
 the steady green LED goes dark); Silent after 7 days, Resting, and nothing to report: **BLE
