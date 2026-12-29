@@ -168,13 +168,14 @@ void check(const char *what, bool ok) {
 }
 
 /** One boot in its own process. Returns its exit status: 0 ok, 1 a check failed, 77 cut. */
-int boot(const char *title, const std::function<void()> &body, uint32_t cutAfter = 0) {
+int boot(const char *title, const std::function<void()> &body, uint32_t cutAfter = 0, bool sleepWake = false) {
   fflush(stdout);
   const pid_t pid = fork();
   if (pid == 0) {
     loadNvs();
     g_fails = 0;
     printf("  boot: %s\n", title);
+    if (sleepWake) socstore::skipBootCount();   // main.cpp, on a sleep cycle's timed wake (0.48.0)
     socstore::begin();
     g_puts = 0;               // count only the writes the body causes
     g_cut_after = cutAfter;
@@ -1122,6 +1123,26 @@ int main(int argc, char **argv) {
   expectOk(boot("reboot after clear(): Absent", [] {
     ocvsnap::Snapshot out;
     check("Absent", socstore::ocvSnapshot(&out) == ocvsnap::Decode::Absent);
+  }));
+
+  printf("\n-- 0.48.0: a sleep cycle is one restart in the count, however many wakes it has --\n");
+  seed033();
+  expectOk(boot("an ordinary boot, then the cycle begins", [] {
+    const uint32_t n = socstore::snapshot().reboots;
+    socstore::countSleep();
+    check("one more, in RAM and in NVS", socstore::snapshot().reboots == n + 1 && get<uint32_t>("bbsoc", "boots", 0) == n + 1);
+    const uint32_t v = n + 1;
+    put("bbtest", "n", &v, sizeof v);
+  }));
+  for (int i = 0; i < 3; ++i)
+    expectOk(boot("a timed wake", [] {
+      const uint32_t n = get<uint32_t>("bbtest", "n", 0);
+      check("the same count, in RAM and in NVS",
+            n && socstore::snapshot().reboots == n && get<uint32_t>("bbsoc", "boots", 0) == n);
+      check("...and the rest of the state still restored", socstore::restored());
+    }, 0, true));
+  expectOk(boot("an ordinary boot after it", [] {
+    check("counted", socstore::snapshot().reboots == get<uint32_t>("bbtest", "n", 0) + 1);
   }));
 
   printf("\n%s (%d failing boots, %d power cuts exercised)\n",

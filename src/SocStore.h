@@ -125,6 +125,16 @@ inline GainsLoad migrateGains(uint8_t storedVersion, const soc::Gains &stored) {
 
 /** Opens NVS and loads whatever is there. Safe to call before the clock is set. */
 void begin();
+/**
+ * A sleep cycle is ONE restart in the count the app reads, however many timed
+ * wakes it has (0.48.0, SleepAuto.h). countSleep(): as it begins, one more.
+ * skipBootCount(): before begin(), on each of its wakes, no more.
+ * ⚠️ ONE, NOT NONE: the counter saw no current while the board slept, and the app
+ * breaks its charge band where this count rises. Not one per wake: that is 1,440
+ * "restarts" and NVS writes a day.
+ */
+void countSleep();
+void skipBootCount();
 
 /** True if a snapshot was found (as opposed to a virgin board). */
 bool restored();

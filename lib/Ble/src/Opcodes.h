@@ -108,6 +108,12 @@ enum : uint8_t {
   // #39's ZeroCurrentBenchOverride). This one
   // has its own queued slot in Ble.cpp.
   CMD_CAL_TEMP             = 0x1C,  // f32 applied degC               (`cal temp <degC>`)
+  // 0.48.0: the automatic sleep cycle (src/SleepCycle.h, docs/
+  // APP_SLEEP_INTEGRATION.md). Send them only to a board that has CHR_SLEEP
+  // (b0a7000f). Queued, run by loopTask; the app re-reads CHR_SLEEP to learn
+  // whether the settings took.
+  CMD_SET_SLEEP_CONFIG     = 0x1D,  // u8 enable, u16 afterH, u16 periodS, u8 windowS, u8 deltaMv
+  CMD_SLEEP_NOW            = 0x1E,  // no arg: start sleeping now, if the car is parked
 };
 
 // ---- CHR_BULK_CTRL request ops (contract.ts BulkOp) -------------------------

@@ -362,6 +362,13 @@ class Tracker {
     return tier_;
   }
 
+  /**
+   * Parked time that passed while the board was in deep sleep (0.48.0,
+   * SleepCycle.h). Added to the clock only, NOT to what NVS is known to hold, so
+   * the hourly save still comes due.
+   */
+  void credit(uint32_t s) { quiet_s_ = quiet_s_ > UINT32_MAX - s ? UINT32_MAX : quiet_s_ + s; }
+
   Tier     tier() const         { return tier_; }
   /** Something to report while parked long: Silent refused, Resting advertises at the medium rate. */
   bool     watch() const        { return watch_; }

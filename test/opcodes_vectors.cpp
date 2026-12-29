@@ -80,6 +80,8 @@ int main() {
   eq("ZeroCurrentNoTemp",     CMD_ZERO_CURRENT_NO_TEMP, 0x1a);
   eq("ZeroCurrentBenchOverride", CMD_ZERO_CURRENT_BENCH_OVERRIDE, 0x1b);
   eq("CalTemp",               CMD_CAL_TEMP, 0x1c);
+  eq("SetSleepConfig (0.48.0)", CMD_SET_SLEEP_CONFIG, 0x1d);
+  eq("SleepNow (0.48.0)",     CMD_SLEEP_NOW, 0x1e);
   // The swap that passed every test on the app side until it pinned all
   // sixteen: finish and abort are adjacent and both end a transfer.
   yes("OtaFinish and OtaAbort are distinct and adjacent",
@@ -135,11 +137,12 @@ int main() {
                              CMD_SET_UPLINK_TOKEN, CMD_WIFI_TEST_NOW, CMD_CAL_VOLTS,
                              CMD_CAL_SHUNT, CMD_CAL_SELF, CMD_CAL_ITC, CMD_CAL_RESET,
                              CMD_RETIRED_ZERO_FORCE, CMD_CONSOLE_LINE, CMD_ZERO_CURRENT_NO_TEMP,
-                             CMD_ZERO_CURRENT_BENCH_OVERRIDE, CMD_CAL_TEMP };
+                             CMD_ZERO_CURRENT_BENCH_OVERRIDE, CMD_CAL_TEMP, CMD_SET_SLEEP_CONFIG,
+                             CMD_SLEEP_NOW };
     const unsigned n = sizeof all / sizeof all[0];
     bool dup = false;
     for (unsigned i = 0; i < n; ++i) for (unsigned j = i + 1; j < n; ++j) if (all[i] == all[j]) dup = true;
-    yes("all 28 command opcodes are distinct", !dup);
+    yes("all 30 command opcodes are distinct", !dup);
     yes("CalTemp is outside the 0x13-0x17 indexed block and is not 0x18 or 0x1B (PR #39)",
         (CMD_CAL_TEMP < CMD_CAL_VOLTS || CMD_CAL_TEMP > CMD_CAL_RESET)
         && CMD_CAL_TEMP != CMD_RETIRED_ZERO_FORCE && CMD_CAL_TEMP != CMD_ZERO_CURRENT_BENCH_OVERRIDE);
@@ -216,7 +219,7 @@ int main() {
     // Whole frames, [op][argLen][arg][crc16 LE], as the app's encodeCommand
     // must emit them - the CRC checked against the canonical cmdSetTime
     // (01 04 0097f162 0b53) first, so a wrong CRC here is not the helper's.
-    struct Frame { const char *what; uint8_t b[9]; size_t n; };
+    struct Frame { const char *what; uint8_t b[11]; size_t n; };
     const Frame frames[] = {
       { "SetTime (canonical)       01040097f162 0b53",
         { 0x01, 0x04, 0x00, 0x97, 0xf1, 0x62, 0x0b, 0x53 }, 8 },
@@ -239,6 +242,11 @@ int main() {
         { 0x1b, 0x00, 0x86, 0xc2 }, 4 },
       { "CalTemp 27.2              1c049a99d941 b729",
         { 0x1c, 0x04, 0x9a, 0x99, 0xd9, 0x41, 0xb7, 0x29 }, 8 },
+      // 0.48.0, docs/APP_SLEEP_INTEGRATION.md: the defaults, on, 48 h, 60 s, 5 s, 10 mV.
+      { "SetSleepConfig            1d070130003c00050a 2e78",
+        { 0x1d, 0x07, 0x01, 0x30, 0x00, 0x3c, 0x00, 0x05, 0x0a, 0x2e, 0x78 }, 11 },
+      { "SleepNow                  1e00 733d",
+        { 0x1e, 0x00, 0x73, 0x3d }, 4 },
     };
     for (const Frame &f : frames) {
       uint16_t want; std::memcpy(&want, f.b + f.n - 2, 2);
@@ -246,6 +254,7 @@ int main() {
       const bool sealed = wire::crc16_ccitt(f.b, f.n - 2) == want;
       const bool parsed = f.b[0] == CMD_SET_TIME || f.b[0] == CMD_CONSOLE_LINE || f.b[0] == CMD_ZERO_CURRENT_NO_TEMP
           || f.b[0] == CMD_ZERO_CURRENT_BENCH_OVERRIDE
+          || f.b[0] == CMD_SET_SLEEP_CONFIG || f.b[0] == CMD_SLEEP_NOW   // sleepcycle::parseConfig, sleepcycle_vectors
           || calcmd::parse(f.b[0], f.b + 2, f.b[1], &fr) == Parse::Ok;
       yes(f.what, sealed && parsed && f.n == (size_t)2 + f.b[1] + 2);
     }

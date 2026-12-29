@@ -29,6 +29,11 @@ class Ble {
 
   bool isConnected() const;
 
+  // SleepMode (deep sleep): ends any link cleanly - the phone sees a disconnect
+  // rather than a supervision timeout - and stops advertising. The wake is a
+  // boot, which advertises as any boot does. Nothing else changes.
+  void dropLinkForSleep();
+
   // Call from loop(). Restarts advertising after a disconnect (never from the
   // BLE callback itself) and notifies TELEMETRY at the configured rate.
   void poll();
@@ -76,6 +81,22 @@ class Ble {
   void clearAdvertiserFault();
   /** Seconds since the last connect or disconnect, or since boot if none. */
   uint32_t secondsSinceLink() const;
+
+  /* --- the sleep cycle (0.48.0, src/SleepAuto.cpp) ------------------------- *
+   * setSleepAdvert(): window = advertise at the fast rate whatever the car
+   * state, because the board is up for only seconds; mfr/n = the manufacturer
+   * data for the scan response, nullptr for none. Call it before begin() too.
+   * advertisingForMs(): time since the controller confirmed a start, which on a
+   * boot is before setup() has finished; 0 while it is not advertising.
+   * linkedThisBoot(): a phone connected at least once since the boot.
+   * lastCall(): stop advertising just before a sleep and wait 60 ms, because a
+   * connection may already be on its way in; true if one landed. Advertising
+   * starts again by itself if the sleep does not happen.
+   * ------------------------------------------------------------------------ */
+  void setSleepAdvert(bool window, const uint8_t *mfr, size_t n);
+  uint32_t advertisingForMs() const;
+  bool linkedThisBoot() const;
+  bool lastCall();
 
   /** A bulk transfer (crank list, waveform, samples) is streaming. */
   bool bulkActive() const;

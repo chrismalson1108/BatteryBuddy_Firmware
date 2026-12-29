@@ -118,7 +118,7 @@ bool TempSenseClass::configOk(uint8_t conf) const {
 // ---------------------------------------------------------------------------
 
 bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
-                               uint8_t i2c_addr, uint32_t i2c_hz) {
+                               uint8_t i2c_addr, uint32_t i2c_hz, bool afterSleepTest) {
   // Built once on the first call; the address is fixed for the sensor's life.
   static P3T1755 device(Wire, i2c_addr);
   dev_  = &device;
@@ -137,10 +137,18 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
   bool bootRestarted = false;
   if (bootSawShutdown) {
     bootRestarted = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
-    LOG.field("temperature", "P3T1755 was SHUT DOWN at boot - Conf", hexByte(conf),
+    // After a sleep test, one retry: the first transfers on a bus whose rail
+    // has just come back are the likeliest to glitch, and a failed write here
+    // trips the latch below.
+    if (!bootRestarted && afterSleepTest) bootRestarted = writeConf(static_cast<uint8_t>(conf & ~(CONF_SD | CONF_OS)));
+    LOG.field("temperature", afterSleepTest ? "P3T1755 still shut down by the sleep test - Conf"
+                                            : "P3T1755 was SHUT DOWN at boot - Conf", hexByte(conf),
               bootRestarted ? "- conversions restarted" : "- restart write FAILED");
     if (bootRestarted) delay(convDelayMs());   // so the read below is a new conversion, not the frozen one
   }
+  // SleepMode wrote that SD = 1 itself, and the part has just been restarted:
+  // not the 2026-10-18 freeze, so no latch (TempSense.h, afterSleepTest).
+  const bool ownShutdown = bootSawShutdown && afterSleepTest && bootRestarted;
 
   // Pick up where the last boot left off: a freeze that outlives an ESP32
   // reset is still a freeze. Before printStatus(), so the boot report says so.
@@ -167,7 +175,7 @@ bool TempSenseClass::configure(uint8_t sda_pin, uint8_t scl_pin,
   // on a part the firmware had positively seen not converting. If the restart
   // failed, the Temp value just read is the frozen one and the latch is held
   // on it (tempstuck::tripConfAtBoot, host-tested).
-  if (bootSawShutdown) {
+  if (bootSawShutdown && !ownShutdown) {
     if (tempstuck::tripConfAtBoot(det_, millis(), bootRestarted, online_, tempstuck::countFromReg(reg)))
       ++confTrips_;
     stuck_ = det_.stuck;

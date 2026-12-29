@@ -607,6 +607,54 @@ inline void packWifiLink(const WifiLinkInputs &in, uint8_t *b) {
 }
 
 // ---------------------------------------------------------------------------
+//  Sleep state, 26 bytes - CHR_SLEEP (b0a7000f), READ. 0.48.0. Its presence is
+//  how the app knows the board can sleep. docs/APP_SLEEP_INTEGRATION.md.
+//
+//   0     version (1)
+//   1     state: 0 awake, 1 sleep window, 2 armed (sleepcycle::State)
+//   2     flags: SLF_*
+//   3     why the last sleep ended (sleepcycle::Wake)
+//   4-5   quiet hours before it sleeps       6-7  wake period, s
+//   8     time on per wake, s                9    wake threshold, mV
+//   10-13 seconds until it sleeps; 0xFFFFFFFF = nothing scheduled
+//   14-17 seconds asleep in the last cycle   18-21 timed wakes in it
+//   22    what it is waiting on (sleepcycle::Hold)
+//   23    reserved, 0
+//   24-25 CRC-16/CCITT-FALSE
+// ---------------------------------------------------------------------------
+constexpr uint16_t SIZE_SLEEP_STATE    = 26;
+constexpr uint8_t  SLEEP_STATE_VERSION = 1;
+constexpr uint8_t  SLF_AUTO_ON = 1 << 0;   // automatic sleep is on
+constexpr uint8_t  SLF_FORCED  = 1 << 1;   // the last cycle was a bench one (`force`)
+
+struct SleepStateInputs {
+  uint8_t  state;
+  bool     autoOn, forced;
+  uint8_t  lastWake;
+  uint16_t afterH, periodS;
+  uint8_t  windowS, deltaMv;
+  uint32_t sleepsInS, sleptS, wakes;
+  uint8_t  hold;
+};
+
+inline void packSleepState(const SleepStateInputs &in, uint8_t *b) {
+  memset(b, 0, SIZE_SLEEP_STATE);
+  put_u8 (b, 0, SLEEP_STATE_VERSION);
+  put_u8 (b, 1, in.state);
+  put_u8 (b, 2, (uint8_t)((in.autoOn ? SLF_AUTO_ON : 0) | (in.forced ? SLF_FORCED : 0)));
+  put_u8 (b, 3, in.lastWake);
+  put_u16(b, 4, in.afterH);
+  put_u16(b, 6, in.periodS);
+  put_u8 (b, 8, in.windowS);
+  put_u8 (b, 9, in.deltaMv);
+  put_u32(b, 10, in.sleepsInS);
+  put_u32(b, 14, in.sleptS);
+  put_u32(b, 18, in.wakes);
+  put_u8 (b, 22, in.hold);
+  seal(b, SIZE_SLEEP_STATE);
+}
+
+// ---------------------------------------------------------------------------
 //  WiFi scan, 184 bytes - CHR_WIFI_SCAN (b0a7000d), READ. 0.35.0, wifi16 only.
 //
 //   0     version (1)

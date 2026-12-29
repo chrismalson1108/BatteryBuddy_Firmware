@@ -60,6 +60,8 @@
 #include "ParkSleep.h"      // park sleep tiers: advertising, LED, opt-in ADC duty (0.47.0)
 #include "ParkStore.h"      // park sleep's NVS half and `park` console command
 #include <Fault.h>
+#include "SleepMode.h"      // one deep sleep with the analog rail off, and its wake (0.48.0)
+#include "SleepAuto.h"      // the automatic sleep cycle: when to sleep, what a wake decides (0.48.0)
 
 // ⚠️ Estimate.h COPIES the crank flag bits that disqualify a crank from SOH,
 // because it must stay free of Sampler.h to run on a host. This is the one
@@ -598,6 +600,14 @@ void setup() {
   clk::begin();
   Store.begin();         // mount LittleFS so a crank survives the brownout after it
 
+  // 0.48.0: is this boot a sleep cycle's timed wake? Before socstore (which would
+  // count it as a restart) and BLE (which advertises differently in the window).
+  SleepAuto.load();
+  if (SleepAuto.inWindow()) {
+    socstore::skipBootCount();
+    StatusLed.setParked(true);   // no green flash once a minute; a fault still shows
+  }
+
   // ⚠️ AFTER Store.begin(), BECAUSE THE AGE CHECK NEEDS THE CLOCK. Store
   // restores the persisted epoch floor; without it epochNow() is 0, every
   // restored snapshot looks ageless, and applyTo refuses a state of charge
@@ -682,10 +692,15 @@ void setup() {
   // MAX40056 is off at reset; TempSense/AdcSense would otherwise probe a dead
   // rail and look offline. The delay is a conservative settling margin, not a
   // datasheet-cited turn-on time (TI's TPS784-Q1 sheet does not state one).
+  // ⚠️ 0.48.0: SleepMode.wake() FIRST. A sleep test's deep sleep holds EN low,
+  // and the hold outlives the wake: until wake() releases it, the HIGH below
+  // does nothing and the rail stays off. It also says whether this boot is
+  // that wake, for TempSense (SleepMode.h).
+  const bool sleepWake = SleepMode.wake(PIN_ANALOG_LDO_EN);
   pinMode(PIN_ANALOG_LDO_EN, OUTPUT);
   digitalWrite(PIN_ANALOG_LDO_EN, HIGH);
   delay(10);
-  TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ);
+  TempSense.configure(PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ, sleepWake);
 
   AdcSense.configure(PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK,
                      PIN_ADC_CS, PIN_ADC_READY, PIN_ADC_CLKIN);
@@ -702,6 +717,15 @@ void setup() {
                 " before trusting an amp reading");
 
   }
+  // 0.48.0: the pins a sleep releases (SleepMode.h). On its wake, times
+  // the boot and takes the probe straight from the ADC - so BEFORE
+  // Sampler.begin(), while nothing else owns the bus. Order is the struct's:
+  // LDO, LED r/g/b, temp sda/scl/addr/hz, ADC mosi/miso/sclk/cs/drdy/clkin.
+  SleepMode.begin(SleepPins{PIN_ANALOG_LDO_EN, PIN_LED_R, PIN_LED_G, PIN_LED_B,
+                            PIN_TEMP_SDA, PIN_TEMP_SCL, TEMP_ADDR, I2C_FREQ_HZ,
+                            PIN_ADC_MOSI, PIN_ADC_MISO, PIN_ADC_SCLK, PIN_ADC_CS,
+                            PIN_ADC_READY, PIN_ADC_CLKIN});
+  SleepAuto.probed();   // a cycle's wake: does the reading say to stay up?
   // Take over the ADC and start consuming EVERY conversion. Until this
   // existed, poll() read one frame a second and binned the other 3905 - and
   // a crank dip bottoms out in 15-20 ms, so the event this product is for
@@ -967,7 +991,7 @@ static void pollPark(car::State st, const Aggregates& a, bool haveReading) {
   // not logged, it opens every 30 minutes.
   const bool advUp = watch || t.beacon();
   BLE.setParkPolicy((uint8_t)tier, advUp);
-  StatusLed.setParked(tier != park::Tier::Awake);
+  StatusLed.setParked(tier != park::Tier::Awake || SleepAuto.inWindow());
   if (tier != g_park_tier || watch != g_park_watch) {
     LOG("Park:", park::tierName(g_park_tier), "->", park::tierName(tier), watch ? "(watch)" : "",
         "after", t.quietSeconds() / 3600u, "h parked; not silent because:", park::holdName(t.hold()));
@@ -1142,7 +1166,10 @@ static void pollEstimators() {
     // nothing to add to the windows and no state to act on this pass
   } else if (st == car::State::Resting) {
     if (g_resting_since_ms == 0) {
-      g_resting_since_ms = now;
+      // A sleep cycle's wake: the car rested through the sleep too. Never 0,
+      // which means "not resting"; the subtraction may wrap, and so does its use.
+      g_resting_since_ms = now - SleepAuto.takeRestCarryMs();
+      if (g_resting_since_ms == 0) g_resting_since_ms = 1;
       g_ocv.reset();
       g_ocv_logged_horizon = 0;
       // Capture the recovery curve at a resolution worth plotting - see the
@@ -1176,7 +1203,11 @@ static void pollEstimators() {
             "mV from", ocvw::kHorizonEndMs[pr.horizon] / 60000u, "min; dips removed", g_ocv.despikedBins());
       }
     }
-    const ocvw::Result ocv = g_ocv.evaluate(Sampler.restVolts(), ocvw::kPublishProjection);
+    // ⚠️ AFTER A CYCLE'S WAKE THE REST IS ALREADY 12 h OLD ON THE FIRST PASS, before
+    // the first temperature. A reading judged then is refused for its missing
+    // temperature and never retried (once per method), so wait up to a minute for one.
+    const bool early = SleepAuto.restCarried() && !isfinite(g_temp_c) && now < 60000u;
+    const ocvw::Result ocv = g_ocv.evaluate(early ? NAN : Sampler.restVolts(), ocvw::kPublishProjection);
     if (ocv.method != ocvw::Method::None && isfinite(ocv.volts)) {
       // ⚠️ THE COMMISSIONED CHEMISTRY AND THE TEMPERATURE OF THIS READING
       // (cross:X-01, B08). The one-argument form was the Flooded BCI table
@@ -1418,7 +1449,9 @@ static void pollEstimators() {
   }
 
   crash::loopPhase(crash::LP_SocStore);      // the ten-minute NVS save lives in here
-  socstore::poll(g_soc, Store.epochNow());
+  // Not in a sleep cycle's window: every wake is a boot, so this would write
+  // ~14 NVS entries a minute and stamp the old state of charge as fresh.
+  if (!SleepAuto.inWindow()) socstore::poll(g_soc, Store.epochNow());
   crash::loopPhase(crash::LP_Estimators);
   pollPark(st, a, haveReading);   // BEFORE the haveReading return - see pollPark()
 
@@ -1509,6 +1542,11 @@ void loop() {
   pollEstimators();      // car state, coulomb counting, sample-rate policy
   crash::loopPhase(crash::LP_Console);
   Console.poll();        // serial command line; non-blocking
+  // 0.48.0: a queued `sleep` runs here, after the reply has had its flush delay,
+  // and a wake's report prints here on the first pass. Does nothing otherwise
+  // (SleepMode.h).
+  SleepMode.poll();
+  SleepAuto.poll();      // the sleep cycle; may not return (the wake is a boot)
   crash::loopPhase(crash::LP_TempSense);
 
   /* ---- the temperature every estimator uses, read WHATEVER `mon` SAYS ----- *
