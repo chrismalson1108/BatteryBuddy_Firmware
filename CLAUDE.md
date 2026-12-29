@@ -144,6 +144,32 @@ the core dump and LittleFS are to prove again on a board. It is a lower bound
 well (the board is only a server); `BLEDevice::init` guards it with `CONFIG_GATTC_ENABLE`, but
 whether the rest of the Arduino BLE library builds without it is not checked.
 
+**The table planned for when WiFi comes back** (Luke, 2026-12-28: "plan to allocate 2MB for
+storage, 8MB for firmware and the rest as needed", "plenty of wiggle room for anything we want to
+add"; and until then, "for now, leave it alone"). ⚠️ NOT BUILT: `partitions_wifi16.csv` is still
+the only table, and nothing below exists in the tree.
+
+| partition | offset | size | |
+|---|---|---|---|
+| nvs | 0x9000 | 0x5000 | where it is now, so calibration, settings and the crank floor survive |
+| otadata | 0xE000 | 0x2000 | where it is now |
+| app0 | 0x10000 | 0x400000 (4 MiB) | 3 MiB today |
+| app1 | 0x410000 | 0x400000 (4 MiB) | 3 MiB today |
+| spiffs | 0x810000 | 0x200000 (2 MiB, 512 blocks) | 0xE0000 (224 blocks) at 0x610000 today |
+| coredump | 0xA10000 | 0x10000 | 0x6F0000 today |
+| not allocated | 0xA20000 | 0x5E0000 (5.9 MiB) | 9 MB today |
+
+What it brings with it: (1) a table reaches a board only by USB, so a board in a car keeps the
+table it has. Today's 3 MiB slots already hold the WiFi image (67 %), so this table is headroom,
+not a condition for WiFi. (2) The store moves, so it starts empty; numbering survives (0.46.0).
+(3) A bigger partition stores nothing more by itself: `flash::kPartitionBlocks`, the ring sizes
+and their static_asserts in `src/FlashLayout.h`, test/flashlayout_vectors.cpp and the storage
+harness's 224 blocks (test/littlefs/shim/HarnessShim.h) change together. 288 more blocks are 32
+more waveforms if they all go there. (4) Also `board_upload.maximum_size` in platformio.ini,
+scripts/test_partitions.py, and the core dump address in CrashReport.cpp's printed command and
+in the one below. (5) `APP_PARTITION_BYTES` in release_publish.py stays the SMALLEST slot any
+board offered the image has: 1.5 MiB for as long as one image also goes to the 4 MB table.
+
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
 `TIERS` in release_publish.py, which refuses a lone channel and inserts both rows in one
