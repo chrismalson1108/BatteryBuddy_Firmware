@@ -391,6 +391,7 @@ docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER PLAN_PARK_SLEEP STORAGE_PO
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
           ocv_replay/ - the real-rest replay behind docs/OCV_DESPIKE_2026-10-27.md (bb-read, read-only)
 partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.ini
+CHANGELOG.md  each version's notes in plain words, from 0.48.0 (see How to work)
 ```
 
 ## How to work
@@ -423,6 +424,14 @@ partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.i
 - Any merge needs a version bump, even a console-only one:
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
+- **The notes a phone shows before an update are the merge commit's message.**
+  firmware-release.yml hands `github.event.head_commit.message` to
+  release_publish.py as `NOTES`, the first 2,000 characters go into the release
+  row, and the app prints them on its Firmware screen. 0.47.0's read "Merge pull
+  request #60 from ... Firmware 0.47.0: park sleep ...". `CHANGELOG.md` (from
+  0.48.0) keeps each version's notes in plain words and a block sized for that
+  message: add the version's entry in the same change as the bump, and paste the
+  block when merging.
 
 Current version: **0.50.0** (2026-12-28, on 0.49.0; branch `feat/diagnostics`, which holds 0.48.0, 0.49.0 and
 this together, ready for one PR to main; NOT MERGED, NOT FLASHED, NOT MEASURED; docs/DIAGNOSTICS.md, and
