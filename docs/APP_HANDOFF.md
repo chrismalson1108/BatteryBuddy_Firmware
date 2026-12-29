@@ -1,0 +1,79 @@
+# App hand-off: what firmware 0.48.0 to 0.50.0 needs from the app
+
+For whoever updates the app (`chrismalson1108/BatteryBuddy`), and for an AI coding
+assistant working in that repository. This page is the index. Each change has its own
+guide with byte layouts, test bytes and finished TypeScript.
+
+**None of this firmware has run on a monitor yet.** The app code in the guides was
+type-checked against app `main` at 0bb5f87 and run against the firmware's own test bytes.
+
+## The three changes
+
+| firmware | what it adds | guide | does an older app break? |
+|---|---|---|---|
+| 0.48.0 | Deep sleep for a parked monitor. It is unreachable for 55 s of every minute while asleep. | `docs/APP_SLEEP_INTEGRATION.md` | **Yes.** It gives up connecting after 12 s and reports sleep wakes as "keeps restarting". |
+| 0.49.0 | The current zero and its temperature drift, taken automatically from 6 hours of rest. | `docs/AUTO_ZERO.md`, section 5 | No. But "parked draw" changes meaning and should be relabelled. |
+| 0.50.0 | Starter, engine and charging diagnostics. | `docs/APP_DIAGNOSTICS_INTEGRATION.md` | No. An older app ignores it. |
+
+**Release order:** the app's sleep changes should reach phones before any monitor takes
+0.48.0 or later, because sleep is on by default. The other two can follow at any time.
+
+## Everything new on the wire, in one place
+
+| what | where | size | guide section |
+|---|---|---|---|
+| Sleep state | new characteristic `b0a7000f`, read | 26 bytes | sleep 4.1 |
+| SetSleepConfig, SleepNow | commands `0x1D`, `0x1E` on the existing command characteristic | 7 bytes, none | sleep 4.2 |
+| "Asleep" mark | manufacturer data in the scan response, during a timed wake only | 8 bytes | sleep 4.3 |
+| ZERO_AUTO, ITC_AUTO | Config byte 28, bits 6 and 7 | spare bits | auto zero 5 |
+| AUTO_ZERO_ON, REST_LOAD | Config byte 30, bits 3 and 4 | spare bits | auto zero 5 |
+| Diagnostics | new characteristic `b0a70010`, read | 110 bytes | diagnostics 3 |
+
+No existing frame changes size, and no existing byte moves. Detect each new characteristic
+by its presence, never by the version number.
+
+## Test bytes
+
+| what | bytes |
+|---|---|
+| Sleep state | `0102010130003c00050a100e0000201c000088000000050074e8` |
+| SetSleepConfig, defaults | `1d070130003c00050a2e78` |
+| SleepNow | `1e00733d` |
+| "Asleep" mark | `ffffb501033c0005` |
+| Diagnostics | section 3.3 of the diagnostics guide (110 bytes) |
+
+## New alert kinds
+
+`parasitic_drain` is retired in `alertKinds.ts` and must stay retired. Use new ids.
+
+| kind | from | severity |
+|---|---|---|
+| `starter_restrike` | a start: the starter circuit opened and closed again | warn |
+| `starter_dropout` | a start: the starter's current dropped out | warn |
+| `compression_uneven` | a start: one compression stroke was weak | warn |
+| `alternator_ripple` | a drive: ripple 250 mV or more | warn |
+| `alternator_sag` | a drive: the battery carried the load with the alternator turning | warn |
+| `parked_draw_rise` (suggested name) | Config REST_LOAD: the car draws more at rest than it used to | warn |
+
+`alternator_low`, `alternator_high` and `alternator_fault` already exist. The diagnostics
+feed them from finished drives; they are not new kinds.
+
+## A prompt to start an AI assistant with
+
+> This app talks to a battery monitor over Bluetooth. The firmware repository has three
+> guides for app changes: `docs/APP_SLEEP_INTEGRATION.md`, `docs/AUTO_ZERO.md` (section 5)
+> and `docs/APP_DIAGNOSTICS_INTEGRATION.md`, indexed by `docs/APP_HANDOFF.md`. Read the
+> index first. Do the sleep guide first, because a monitor with the new firmware is
+> unreachable most of the time until the app handles it. For each guide: copy the code in
+> its appendix to the path it names, add the tests it lists and make them pass against the
+> test bytes it gives, then make the screen changes. Do not change a byte layout, an alert
+> kind's id or the wording of an alert without asking. Ask before any database migration.
+
+## What each guide leaves for a person to decide
+
+- **Sleep:** whether 3 to 4 s of advertising is long enough for iOS in the background. It
+  has to be timed on real phones.
+- **Auto zero:** whether to ask the owner for one clamp-meter reading of the parked draw,
+  which the monitor cannot measure by itself.
+- **Diagnostics:** every limit. They were set from four healthy starts and no faulty one.
+  The first real faulty start or drive should be used to check them.

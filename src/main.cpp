@@ -55,6 +55,7 @@
 #include "Monitor.h"        // the ~1 Hz status block on the console -> Monitor.poll()
 #include "CrashReport.h"    // why the board last reset, over BLE -> crash::bootReport(), the loop() crumbs
 #include "ZeroStore.h"      // auto zero: the current zero and its tempco from rest (0.49.0)
+#include "DiagStore.h"      // starter, engine and charging diagnostics (0.50.0)
 #include "BootLog.h"        // the boot report's title card and closing summary
 #include "WifiLink.h"       // the uplink (0.35.0)
 #include "ParkSleep.h"      // park sleep tiers: advertising, LED, opt-in ADC duty (0.47.0)
@@ -762,6 +763,7 @@ void setup() {
     else LOG.field("SOH", "no crank on flash yet - measured at the next engine start");
     g_last_soh_seq = Store.highestCrankSeq();
   }
+  diagstore::begin();    // the newest start's diagnostics, and the last drive if a reset kept it (0.50.0)
   // ⚠️ NO ota::markHealthy() HERE ANY MORE (W1-097, W2-018). It sat at this
   // line, "last, and only here", and that was the same mistake it was written
   // to avoid, one function later: loop() had not run once and the task
@@ -1037,6 +1039,7 @@ static void pollEstimators() {
   // advance.
   const bool haveReading = isfinite(a.volts);
   car::State st = g_car.state();   // the last classification; Unknown until there is one
+  float diagAmps = NAN;            // this pass's mean current, for the diagnostics below
   if (haveReading) {
     g_last_estimate_ms = now;
     g_estimators_ran = true;
@@ -1125,6 +1128,7 @@ static void pollEstimators() {
       z.integrated = pc.integrate; z.refused = refusedS > 0.0;
       z.active = a.cranking || (car::telemetryFlags(st) & car::kTfEngineRunning) != 0;
       zerostore::poll(z, g_soc);
+      diagAmps = pc.integrate ? pc.amps : a.amps;
     }
 
     // REST_8H's engine clock (C16): ENGINE_RUNNING states or 5 A either way this
@@ -1154,6 +1158,14 @@ static void pollEstimators() {
   // configuration event rather than a measurement. See refreshCapacity().
   refreshCapacity();
   refreshRinCommissioning();
+
+  // 0.50.0: the charging-system diagnostics see EVERY pass, reading or not: a
+  // drive closes on time passing, not on a reading arriving (DiagStore.h).
+  {
+    diagstore::PollInputs d;
+    d.have = haveReading; d.volts = a.volts; d.amps = diagAmps; d.tempC = g_temp_c; d.st = st;
+    diagstore::poll(d);
+  }
 
   /* ---- anchor and learn, on a true rest --------------------------------- *
    * Resting is the only state where terminal voltage is open-circuit voltage,
@@ -1472,6 +1484,7 @@ static void pollEstimators() {
     if (Sampler.takeFinishedCrank(&m) && m.seq > g_last_soh_seq) {
       g_last_soh_seq = m.seq;
       evaluateCrankForSoh(m);
+      diagstore::crankFinished(m);   // 0.50.0: what its waveform says, and a drive begins
       // C16: a crank's end is engine evidence (the sampler also keeps it for a
       // re-crank before this pass sees it). Unsynced: 0, so the reference goes unknown.
       const uint32_t ep = crank::engineEvidenceEpoch(clockTrusted(), Store.epochNow());

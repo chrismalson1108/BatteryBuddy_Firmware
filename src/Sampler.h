@@ -26,6 +26,8 @@
 // The record types, their flash layout and the CFlag bits live in a pure
 // header so the host suites can include them; see CrankRecord.h.
 #include "CrankRecord.h"
+#include "CrankDiag.h"      // crankdiag::Result: what the newest start's waveform says (0.50.0)
+#include "Ripple.h"         // ripple::Stats: peak-to-peak inside 16 ms windows (0.50.0)
 
 // How close to the pre-crank rest voltage counts as recovered. Shared by the
 // state machine's own close condition and by t_recover_ms, so the number the
@@ -138,6 +140,13 @@ class SamplerClass {
   // and then read "the newest" off flash - the count moves before the record
   // is written, so that read returns the PREVIOUS crank.
   bool takeFinishedCrank(CrankMeta *out);
+  // 0.50.0: what the newest finished start's waveform says (CrankDiag.h), with
+  // its bars, and the seq it belongs to. False until a start has finished this
+  // boot. Copied under the sampler's lock.
+  bool lastDiag(crankdiag::Result *out, uint32_t *seq) const;
+  // 0.50.0: the ripple windows closed since the last call (Ripple.h), then
+  // cleared. None are folded during a crank. loopTask, every pass.
+  void rippleTake(ripple::Stats *out);
   // What the sampler noted but may not print from its own task. loopTask only.
   void printDeferredLog();
   // Forgets the RAM ring of summaries. ⚠️ ONLY REQUESTS IT: the sampler task

@@ -112,7 +112,8 @@ Record image and static RAM in the table for every version.
 | 0.46.0 (16 MB table and header; BB_WIFI=0; OSR 1024; seq floor per crank, `crank floor`; firmware.bin 1,428,480 B, the size release_publish.py checks; static RAM 90,108 B) | 1,421,901 B | 90.4 % of 1.5 MiB |
 | 0.47.0 (park sleep: ParkSleep.h incl. AdvGate, ParkStore, GAP-event-driven advertiser, Silent failsafes, `park` console; +11,232 B over 0.46.0; firmware.bin 1,439,712 B, 91.5 % of 1.5 MiB; static RAM 90,252 B, +144) | 1,433,133 B | 91.1 % of 1.5 MiB |
 | 0.48.0 (deep sleep: SleepCycle.h, SleepPolicy.h, SleepAuto, SleepMode, CHR_SLEEP, opcodes 0x1D/0x1E; +34,032 B over 0.47.0; firmware.bin 1,473,872 B, 93.7 % of 1.5 MiB, 98,992 B left; static RAM 91,204 B, +952) | 1,467,165 B | 93.3 % of 1.5 MiB |
-| 0.49.0 (auto zero: AutoZero.h, ZeroStore, Calib's two automatic setters, soc::Tracker::replaceRestCharge, `zero auto` console; +14,944 B over 0.47.0; firmware.bin 1,454,656 B, 92.5 % of 1.5 MiB, 118,208 B left; static RAM 90,796 B, +544. With feat/deep-sleep's +34,160 B as well: about 1,488,800 B, 94.7 %) | 1,448,077 B | 92.1 % of 1.5 MiB |
+| 0.49.0 (auto zero: AutoZero.h, ZeroStore, Calib's two automatic setters, soc::Tracker::replaceRestCharge, `zero auto` console; +14,944 B over 0.47.0; firmware.bin 1,454,656 B, 92.5 % of 1.5 MiB, 118,208 B left; static RAM 90,796 B, +544. Measured with 0.48.0 merged in: firmware.bin 1,488,352 B, 94.6 %, static RAM 91,748 B) | 1,448,077 B | 92.1 % of 1.5 MiB |
+| 0.50.0 (0.48.0 + 0.49.0 + the diagnostics: CrankDiag.h, Ripple.h, ChargeDiag.h, DiagStore, CHR_DIAG, `diag`; +11,728 B over those two merged; firmware.bin 1,500,080 B, 95.4 % of 1.5 MiB, **72,784 B left**; static RAM 93,508 B, +1,760 over the two merged and +3,256 over 0.47.0) | 1,493,381 B | 94.9 % of 1.5 MiB |
 
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
@@ -216,6 +217,8 @@ minute and can miss an engine start.
 car's standing draw is anything from 0 to 500 mA (the rest reading and the count then carry that),
 drop its tempco fit, or `zero auto restore` the last zero taken by hand - a forced one included, but
 only one an operator stored on this board before.
+**0.50.0:** CHR_DIAG (b0a70010) is READ-only and `diag` changes nothing, so they give a central in range
+nothing new to do - but it can read how the starter and the charging system are doing.
 
 The two hardenings that shipped stop a malformed client, not an attacker:
 `ota::begin` refuses `crc32 == 0`, and SetTime is refused outside 2020..2100.
@@ -290,9 +293,10 @@ src/      Arduino-bound: Sampler AdcSense TempSense Calib SocStore Clock Store O
           CalibPolicy ZeroTemp CurrentGuard LogTrigger OcvSnapshot RestDespike
           WifiPolicy UplinkPayload CaRoots (0.35.0, the wifi16 uplink) ParkSleep (0.47.0)
           SleepPolicy SleepCycle (0.48.0)
-          AutoZero (0.49.0)
+          AutoZero (0.49.0) CrankDiag Ripple ChargeDiag (0.50.0)
           ParkStore (Arduino: park sleep's NVS "bbpark" and the `park` command)
           ZeroStore (Arduino: auto zero's NVS "bbzero" and the `zero auto` command)
+          DiagStore (Arduino: the diagnostics' results, the `diag` command, the last drive in RTC memory)
           WifiLink (Arduino; its radio half compiles only with BB_WIFI=1)
 lib/      Ble: Ble.cpp/.h (GATT server), BleWire.h (packers, CRC), Opcodes.h, CalCmd.h,
           RemoteConsole.h, BulkStage.h (the resumable bulk stager)   Fault
@@ -310,6 +314,8 @@ docs/     HARDWARE_FINDINGS PLAN_ESTIMATORS_AND_POWER PLAN_PARK_SLEEP STORAGE_PO
           RESET_INVESTIGATION_2026-10-01 SLEEP_BACKBONE (deep sleep, its bench checks)
           APP_SLEEP_INTEGRATION (deep sleep, what the app must do)
           AUTO_ZERO (0.49.0: the rules, the app's four bits, checks on a car)
+          DIAGNOSTICS (0.50.0: starter, engine and charging) APP_DIAGNOSTICS_INTEGRATION (what the app must do)
+          APP_HANDOFF (the index of the three app guides, for whoever updates the app)
 scripts/  run_host_tests.sh, release_check.py, release_publish.py (+ tests)
           ocv_replay/ - the real-rest replay behind docs/OCV_DESPIKE_2026-10-27.md (bb-read, read-only)
 partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.ini
@@ -346,7 +352,43 @@ partitions_wifi16.csv (the table)   partitions_ota.csv (0.45.0's)   platformio.i
   `scripts/release_check.py` refuses to publish a version that is not newer
   than the live one.
 
-Current version: **0.49.0** (2026-12-28, on 0.48.0; first on branch `feat/auto-zero`; NOT MERGED, NOT FLASHED,
+Current version: **0.50.0** (2026-12-28, on 0.49.0; branch `feat/diagnostics`, which holds 0.48.0, 0.49.0 and
+this together, ready for one PR to main; NOT MERGED, NOT FLASHED, NOT MEASURED; docs/DIAGNOSTICS.md, and
+docs/APP_DIAGNOSTICS_INTEGRATION.md and docs/APP_HANDOFF.md for the app. Starter, engine and charging
+diagnostics, on Luke's request. ⚠️ EVERY LIMIT IS PROVISIONAL: set from the four healthy starts in
+test/fixtures and NO faulty one; the faults in the tests are injected by hand. (1) A START
+(`src/CrankDiag.h`, pure, test/crankdiag_vectors.cpp): the sampler analyses each record in finishCrank,
+BEFORE the save, on a static `crankdiag::Work` (the task's stack is 4 KB), and keeps eight bytes in
+`CrankMeta::reserved` - the record stays 96 bytes, the wire summary 64, and `kCaptureRev` stays 4 because
+nothing the record measures has changed. Levels are fractions of the start's own cranking level (the mean
+100-400 ms after the inrush): closed at 0.6, open under 0.25 for 2 ms. A closure after more than 0.3 s open
+is another turn of the key (7402 #4 really has two); after less it is a RESTRIKE (solenoid). A sample under
+0.6 of its +/-10 ms surroundings and back over 0.8 within 5 ms is a DROPOUT (commutator), flagged at three,
+and NOT LOOKED FOR in a record wider than 256 us a point. Strokes are the peaks of a 5 ms average past an
+8 % hysteresis: their median spacing is the cranking speed in strokes a minute (rpm = that x 2 / cylinders,
+which the board does not know). Compression balance is judged only with 8 strokes, the first and last left
+out - A NORMAL START HAS 2-4 AND IS NOT JUDGED - and flagged at 75 % of the median. (2) A DRIVE
+(`src/Ripple.h`, `src/ChargeDiag.h`, pure, test/chargediag_vectors.cpp) opens at every finished crank (or at
+the first charging voltage) and closes after 120 s with no running engine. The sampler folds every
+conversion outside a crank into 64-conversion windows (16.4 ms) and their peak-to-peak into a histogram
+under g_mux; `Sampler.rippleTake` hands it to loopTask each pass. Per drive: mean and highest charging
+voltage, seconds under 13.4 V and at 14.8 V and 15.0 V or more, MEDIAN ripple in volts and amps (never one
+window: healthy single windows reach 239 mV against a 250 mV line), amps into the battery 10, 60 and 300 s
+after charging began with the Ah in those 300 s (no verdict), and sag: under 13.0 V with over 10 A out for
+10 s or more after it had been charging. ⚠️ THE VERDICTS FOLLOW THE APP'S OWN FIELD RULES AND MUST NOT
+CONTRADICT THEM (app alerts.ts R4, E45): the low line is 13.4 V less 18 mV/degC above 25 and wants ten
+minutes, because 733a charges at 13.3-13.5 V hot; the high line 14.8 V plus 18 mV/degC below 25, one minute
+at a stretch; SAG also wants 40 mV of ripple, because an engine stopped with the key on reads like a dead
+alternator. (3) `src/DiagStore` holds the newest start, the drive in progress and the last finished one
+(kept in RTC memory through a reset); nothing writes flash or NVS. Console `diag`. (4) Wire: CHR_DIAG
+b0a70010, READ, 110 bytes (`wire::packDiag`): a 28-byte start block and two 40-byte drive blocks; 16
+characteristics now, inside the 48 handles. (5) The app guide carries three finished TypeScript files - the
+decoder, the SAME start analysis for waveforms the app holds (marks for its graph, every past start), and
+the alerts, chart spans and report lines - type-checked and run against these golden bytes and the four
+real starts: change CrankDiag.h and that guide together. Simulated: one closure and no dropout on all four
+real starts; 27 injected notches counted; one weak cylinder of four found as every fourth stroke at 50 %.)
+
+0.49.0 (2026-12-28, on 0.48.0; first on branch `feat/auto-zero`; NOT FLASHED,
 NOT MEASURED; docs/AUTO_ZERO.md. Auto zero, on Luke's request, ⚠️ **ON BY DEFAULT** (`autozero::kEnabledByDefault`), SO A MERGE
 STARTS IT ON EVERY BOARD THAT TAKES THE UPDATE. Why: 733a, never zeroed, reads -468 mA + 11.0 mA/degC x T at
 rest, its count drifted up to 19.6 points between anchors, and below about -3 degC the reading passes 0.5 A,

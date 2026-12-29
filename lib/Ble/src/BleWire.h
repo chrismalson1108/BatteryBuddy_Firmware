@@ -37,6 +37,8 @@
 #include "../../../src/Live.h"          // live::RawState
 #include "../../../src/CarState.h"      // car::State, car::telemetryFlags
 #include "../../../src/CalibPolicy.h"   // calpol::itcWire, Config bytes 36-37 (0.34.0)
+#include "../../../src/CrankDiag.h"     // crankdiag::Result - the diagnostics frame (0.50.0)
+#include "../../../src/ChargeDiag.h"    // chargediag::Drive
 
 namespace wire {
 
@@ -604,6 +606,120 @@ inline void packWifiLink(const WifiLinkInputs &in, uint8_t *b) {
   put_u8 (b, 47, n);
   memcpy(b + 48, in.ssid, n);
   seal(b, SIZE_WIFI_LINK);               // CRC at 82..83
+}
+
+// ---------------------------------------------------------------------------
+//  Diagnostics, 110 bytes - CHR_DIAG (b0a70010), READ. 0.50.0. Its presence is
+//  how the app knows the board has them. docs/APP_DIAGNOSTICS_INTEGRATION.md.
+//
+//   0      version (1)
+//   1      flags (DGF_*): bit 0 the start block is valid, bit 1 its bars too,
+//          bit 2 the last finished drive is valid, bit 3 a drive is in progress
+//   2-5    crank seq (u32): the start that bytes 6-27 describe
+//   6      what it found (crankdiag::kFlag*)
+//   7      turns of the key       8  restrikes      9  dropouts     10  strokes
+//   11-12  time between strokes, 0.1 ms (u16; 0: fewer than two)
+//   13     the weakest stroke, % of the median (0: not judged)
+//   14     strokes from one weak one to the next (0: no repeat)
+//   15     bars that follow (0..12)
+//   16-27  each stroke's swing, % of the median (255: that or more)
+//   28-67  the last finished drive      68-107  the drive in progress
+//   108-109 CRC-16/CCITT-FALSE
+//
+//  A DRIVE BLOCK, 40 bytes (offsets from its start):
+//   0-3    crank seq that began it (0: the board did not see the start)
+//   4-5    s charging (13.2 V or more)     6-7  s running without charging
+//   8-9    from the start's record to 13.4 V, 0.1 s (0xFFFF: never, or not seen)
+//   10-11  mean voltage while charging, mV (0: none)      12-13  highest, mV
+//   14-15  s charging under 13.4 V     16-17  s at 14.8 V or more
+//   18-19  s at 15.0 V or more
+//   20     mean board temperature while charging, degC, i8 (-128: none)
+//   21     what it found (chargediag::kFlag*)
+//   22-23  ripple, median peak-to-peak while charging, mV (0xFFFF: too few windows)
+//   24-25  ripple current, the same, 0.1 A (0xFFFF)
+//   26-27  ripple voltage while running without charging, mV (0xFFFF)
+//   28-29  amps into the battery 10 s after charging began, 0.1 A, i16
+//          (0x7FFF: the drive did not get that far)
+//   30-31  ...60 s      32-33  ...300 s
+//   34-35  amp-hours in the first 300 s of charging, 0.01 Ah, i16
+//   36-37  s sagging: under 13.0 V with more than 10 A out, 10 s or more at a time
+//   38-39  the lowest voltage in a sag, mV (0: none)
+// ---------------------------------------------------------------------------
+constexpr uint16_t SIZE_DIAG       = 110;
+constexpr uint16_t SIZE_DIAG_DRIVE = 40;
+constexpr uint8_t  DIAG_VERSION    = 1;
+constexpr uint8_t  DGF_CRANK = 1 << 0, DGF_BARS = 1 << 1, DGF_LAST_DRIVE = 1 << 2, DGF_DRIVE_OPEN = 1 << 3;
+
+struct DiagInputs {
+  bool              crankValid;
+  uint32_t          crankSeq;
+  crankdiag::Result crank;
+  chargediag::Drive last, current;    // .valid says whether each is there
+};
+
+/** A float to an unsigned field: NaN and negatives are `none`, anything past the top saturates. */
+inline uint16_t diagU16(float x, float scale, uint16_t none) {
+  if (!isfinite(x) || x < 0.0f) return none;
+  const float v = x * scale + 0.5f;
+  return v >= 65534.0f ? (uint16_t)65534 : (uint16_t)v;
+}
+inline int16_t diagI16(float x, float scale, int16_t none) {
+  if (!isfinite(x)) return none;
+  const float v = x * scale;
+  if (v >= 32766.0f) return 32766;
+  if (v <= -32767.0f) return -32767;
+  return (int16_t)lroundf(v);
+}
+
+inline void packDiagDrive(const chargediag::Drive &d, uint8_t *b) {
+  memset(b, 0, SIZE_DIAG_DRIVE);
+  if (!d.valid) return;
+  put_u32(b, 0, d.seq);
+  put_u16(b, 4, diagU16(d.chargeS, 1.0f, 0));
+  put_u16(b, 6, diagU16(d.notChargeS, 1.0f, 0));
+  put_u16(b, 8, diagU16(d.toGoodS, 10.0f, 0xFFFF));
+  put_u16(b, 10, diagU16(d.meanV, 1000.0f, 0));
+  put_u16(b, 12, diagU16(d.maxV, 1000.0f, 0));
+  put_u16(b, 14, diagU16(d.underS, 1.0f, 0));
+  put_u16(b, 16, diagU16(d.highS, 1.0f, 0));
+  put_u16(b, 18, diagU16(d.overS, 1.0f, 0));
+  put_u8 (b, 20, (uint8_t)(int8_t)(isfinite(d.tempC) ? lroundf(fmaxf(-127.0f, fminf(127.0f, d.tempC))) : -128));
+  put_u8 (b, 21, d.flags);
+  put_u16(b, 22, diagU16(d.rippleV, 1000.0f, 0xFFFF));
+  put_u16(b, 24, diagU16(d.rippleA, 10.0f, 0xFFFF));
+  put_u16(b, 26, diagU16(d.rippleNotV, 1000.0f, 0xFFFF));
+  put_i16(b, 28, diagI16(d.i10, 10.0f, 0x7FFF));
+  put_i16(b, 30, diagI16(d.i60, 10.0f, 0x7FFF));
+  put_i16(b, 32, diagI16(d.i300, 10.0f, 0x7FFF));
+  put_i16(b, 34, diagI16(d.ah300, 100.0f, 0));
+  put_u16(b, 36, diagU16(d.sagS, 1.0f, 0));
+  put_u16(b, 38, diagU16(d.sagMinV, 1000.0f, 0));
+}
+
+inline void packDiag(const DiagInputs &in, uint8_t *b) {
+  memset(b, 0, SIZE_DIAG);
+  const bool crank = in.crankValid && in.crank.valid;
+  const bool bars = crank && in.crank.barCount > 0;
+  put_u8 (b, 0, DIAG_VERSION);
+  put_u8 (b, 1, (uint8_t)((crank ? DGF_CRANK : 0) | (bars ? DGF_BARS : 0)
+                        | (in.last.valid ? DGF_LAST_DRIVE : 0) | (in.current.valid ? DGF_DRIVE_OPEN : 0)));
+  if (crank) {
+    put_u32(b, 2, in.crankSeq);
+    put_u8 (b, 6, in.crank.flags);
+    put_u8 (b, 7, in.crank.attempts);
+    put_u8 (b, 8, in.crank.restrikes);
+    put_u8 (b, 9, in.crank.dropouts);
+    put_u8 (b, 10, in.crank.strokes);
+    put_u16(b, 11, diagU16(in.crank.strokeMs, 10.0f, 0));
+    put_u8 (b, 13, in.crank.weakestPct);
+    put_u8 (b, 14, in.crank.weakStride);
+    const uint8_t n = in.crank.barCount > crankdiag::kBars ? crankdiag::kBars : in.crank.barCount;
+    put_u8 (b, 15, n);
+    for (uint8_t j = 0; j < n; ++j) put_u8(b, 16 + j, in.crank.bars[j]);
+  }
+  packDiagDrive(in.last, b + 28);
+  packDiagDrive(in.current, b + 68);
+  seal(b, SIZE_DIAG);
 }
 
 // ---------------------------------------------------------------------------

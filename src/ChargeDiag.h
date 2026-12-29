@@ -1,0 +1,287 @@
+// ChargeDiag - what one drive says about the charging system (0.50.0, on Luke's
+// request). docs/DIAGNOSTICS.md.
+//
+// PURE, NO ARDUINO, gnu++11: test/chargediag_vectors.cpp drives it through whole
+// made-up drives with the real car::Classifier.
+//
+// A DRIVE opens at a start that caught (or at the first charging voltage, if the
+// board did not see the start) and closes when the classifier has seen no running
+// engine for kEndQuietS. Over it:
+//   Voltage     the mean while charging, and the time under 13.4 V and over 14.8 V
+//   Ripple      the median peak-to-peak inside 16 ms, volts and amps (Ripple.h)
+//   Acceptance  the current into the battery 10, 60 and 300 s after charging
+//               began, and the amp-hours in those 300 s
+//   Sag         time under 13.0 V with more than 10 A coming OUT of the battery
+//               after it had been charging: the alternator not carrying the load
+//
+// ⚠️ THE APP ALREADY JUDGES THE ALTERNATOR, FROM THIS CAR'S OWN DRIVES, AND THESE
+// VERDICTS MUST NOT CONTRADICT IT (app repo src/domain/alerts.ts, rules R4 and
+// E45). What it found, and what is taken from it here:
+//   - 733a charged at 13.3-13.5 V on hot afternoon drives (board 41-54 degC) and
+//     at 14.0-14.1 V on cool mornings. That is a regulator lowering its voltage
+//     with temperature, not a weak alternator. So the low line drops 18 mV per
+//     degC above 25 (kTempSlope), and LOW wants ten minutes of charging.
+//   - An engine stopped with the key on reads exactly like a dead alternator:
+//     under 13.0 V, 8-17 A out. The app waits five minutes and asks the phone's
+//     GPS. Here SAG also wants ripple, which a stopped alternator does not make.
+// Luke's lines (2026-12-28): 13.4-14.5 V good, 14.8 V and over a fault, 250 mV of
+// ripple a fault. The app's own are 13.6 V and 15.0 V; the seconds at 15.0 V are
+// counted as well so it can keep its rule.
+//
+// ⚠️ PROVISIONAL: NO FAULTY CHARGING SYSTEM HAS BEEN RECORDED. The ripple and sag
+// lines rest on four healthy starts. And a car whose computer lowers the
+// alternator on purpose to save fuel will spend time under 13.4 V with nothing
+// wrong: the verdicts are for the app to show as "worth a look", not as a fault
+// code.
+
+#pragma once
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "CarState.h"
+#include "Ripple.h"
+
+namespace chargediag {
+
+constexpr float kGoodMinV      = 13.4f;    // Luke
+constexpr float kHighV         = 14.8f;    // Luke
+constexpr float kOverV         = 15.0f;    // the app's OVERCHARGE_VOLTAGE: counted, not judged here
+constexpr float kTempSlope     = 0.018f;   // V per degC: the app's alternatorTempAllowanceV
+constexpr float kTempRefC      = 25.0f;
+constexpr float kLowFloorMinV  = 13.0f;    // the low line never drops under the classifier's runningVolts
+constexpr float kHighCeilMaxV  = 15.3f;    // ...nor the high line over this, however cold
+constexpr float kLowMinChargeS = 600.0f;   // the app's SUSTAIN_ALTERNATOR_LOW_S
+constexpr float kHighRunS      = 60.0f;    // the app's SUSTAIN.alternator: one run this long, not a total
+constexpr float kNotChargingS  = 300.0f;   // the app's SUSTAIN_ALTERNATOR_FAULT_S
+constexpr float kNotChargingMaxChargeS = 30.0f;
+constexpr float kRippleV       = 0.250f;   // Luke: the median of a drive's windows
+constexpr uint32_t kRippleMinWindows = 1800;   // 30 s of charging before a median is given
+constexpr float kSagV          = 13.0f;
+constexpr float kSagA          = -10.0f;   // more than 10 A out of the battery
+constexpr float kSagMinS       = 10.0f;    // at a stretch
+// The alternator is turning: on the four real starts the key-on quiet before the
+// starter is about 10 mV in a window, and the charging after it 84-161 mV.
+constexpr float kTurningRippleV = 0.040f;
+constexpr uint32_t kTurningMinWindows = 300;
+constexpr float kEndQuietS     = 120.0f;   // CarState's own engine-off hold
+constexpr float kMinEvidenceS  = 5.0f;     // a drive with less is not kept
+constexpr float kAcceptWindowS = 300.0f;
+
+constexpr uint8_t kFlagVoltLow     = 1 << 0;   // ten minutes charging, and the mean under the low line
+constexpr uint8_t kFlagVoltHigh    = 1 << 1;   // a minute at a stretch at or over the high line
+constexpr uint8_t kFlagRipple      = 1 << 2;   // median ripple 250 mV or more
+constexpr uint8_t kFlagSag         = 1 << 3;   // the alternator turning, and the battery carrying the load
+constexpr uint8_t kFlagNotCharging = 1 << 4;   // five minutes running without charging (or the key left on)
+
+/** Under this mean, ten minutes of charging is "low". No allowance below 25 degC, as the app. */
+inline float lowLineV(float tempC) {
+  const float drop = (isfinite(tempC) && tempC > kTempRefC) ? kTempSlope * (tempC - kTempRefC) : 0.0f;
+  const float v = kGoodMinV - drop;
+  return v < kLowFloorMinV ? kLowFloorMinV : v;
+}
+/** At or over this for a minute is "high". A cold regulator charges higher on purpose. */
+inline float highLineV(float tempC) {
+  const float rise = (isfinite(tempC) && tempC < kTempRefC) ? kTempSlope * (kTempRefC - tempC) : 0.0f;
+  const float v = kHighV + rise;
+  return v > kHighCeilMaxV ? kHighCeilMaxV : v;
+}
+
+struct Drive {
+  bool     valid;
+  uint32_t seq;             // the crank that began it; 0: the board did not see the start
+  float    chargeS;         // classifier Charging (13.2 V or more)
+  float    notChargeS;      // classifier RunningNotCharging
+  float    toGoodS;         // from the start's record to the first 13.4 V; NaN: never, or no start seen
+  float    meanV, maxV;     // while charging; NaN: none
+  float    underS;          // charging, under 13.4 V
+  float    highS, overS;    // at 14.8 V or more; at 15.0 V or more
+  float    highRunS;        // the longest stretch at or over the high line
+  float    tempC;           // the board, mean while charging; NaN: none
+  float    rippleV, rippleA;   // medians while charging; NaN: too few windows
+  float    rippleNotV;         // median while running without charging; NaN
+  float    rippleSagV;         // median in the sags; NaN
+  float    i10, i60, i300;     // amps into the battery that long after charging began; NaN: not reached
+  float    ah300;              // net amp-hours in the first 300 s of charging
+  float    sagS, sagMinV;      // sagMinV NaN: no sag
+  uint8_t  flags;
+};
+inline Drive noDrive() {
+  Drive d;
+  memset(&d, 0, sizeof d);
+  d.toGoodS = d.meanV = d.maxV = d.tempC = d.rippleV = d.rippleA = d.rippleNotV = d.rippleSagV = NAN;
+  d.i10 = d.i60 = d.i300 = d.sagMinV = NAN;
+  return d;
+}
+
+inline uint8_t judge(const Drive& d) {
+  uint8_t f = 0;
+  if (d.chargeS >= kLowMinChargeS && isfinite(d.meanV) && d.meanV < lowLineV(d.tempC)) f |= kFlagVoltLow;
+  if (d.highRunS >= kHighRunS) f |= kFlagVoltHigh;
+  if (isfinite(d.rippleV) && d.rippleV >= kRippleV) f |= kFlagRipple;
+  if (d.sagS >= kSagMinS && isfinite(d.rippleSagV) && d.rippleSagV >= kTurningRippleV) f |= kFlagSag;
+  if (d.notChargeS >= kNotChargingS && d.chargeS < kNotChargingMaxChargeS) f |= kFlagNotCharging;
+  return f;
+}
+
+/** One loop pass. */
+struct Pass {
+  float      dtS;
+  bool       have;     // a finite reading
+  float      volts;    // mean over the pass
+  float      amps;     // + into the battery
+  float      tempC;    // NaN: none usable
+  car::State st;
+  const ripple::Stats* rip;   // the windows closed since the last pass; may be null
+};
+
+class Watch {
+ public:
+  Watch() { reset(); last_ = noDrive(); }
+
+  /** A start that caught: a drive begins with crank `seq`. A drive already open is closed first. */
+  void started(uint32_t seq) {
+    if (open_) finish();
+    reset();
+    open_ = true;
+    seq_ = seq;
+    fromStart_ = true;
+  }
+
+  /** Fold one pass in. Returns true when a drive closed on it and last() changed. */
+  bool pass(const Pass& p) {
+    const float dt = (isfinite(p.dtS) && p.dtS > 0.0f) ? p.dtS : 0.0f;
+    const bool charging = p.have && p.st == car::State::Charging;
+    const bool running  = charging || (p.have && p.st == car::State::RunningNotCharging);
+    if (!open_) {
+      if (!charging) return false;
+      reset();                     // the board did not see this drive's start
+      open_ = true;
+    }
+    t_ += dt;
+    quiet_ = running ? 0.0f : quiet_ + dt;
+    if (quiet_ >= kEndQuietS) return finish();
+    if (!p.have || !isfinite(p.volts)) return false;
+    const float v = p.volts, a = isfinite(p.amps) ? p.amps : 0.0f;
+
+    if (began_) tc_ += dt;
+    if (charging) {
+      began_ = true;
+      chargeS_ += dt;
+      sumV_ += static_cast<double>(v) * dt;
+      if (v > maxV_) maxV_ = v;
+      if (isfinite(p.tempC)) { sumT_ += static_cast<double>(p.tempC) * dt; tempS_ += dt; }
+      if (v < kGoodMinV) underS_ += dt;
+      if (v >= kHighV) highS_ += dt;
+      if (v >= kOverV) overS_ += dt;
+      if (v >= highLineV(p.tempC)) { highRun_ += dt; if (highRun_ > highRunMax_) highRunMax_ = highRun_; }
+      else highRun_ = 0.0f;
+      if (!reached_ && v >= kGoodMinV) { reached_ = true; toGood_ = t_; }
+      if (p.rip) { ripple::add(&hv_, p.rip->v); ripple::add(&ha_, p.rip->a); }
+    } else {
+      highRun_ = 0.0f;
+      if (p.st == car::State::RunningNotCharging) {
+        notS_ += dt;
+        if (p.rip) ripple::add(&hvNot_, p.rip->v);
+      }
+    }
+
+    // Acceptance: the current into the battery at set times after charging began.
+    if (began_) {
+      if (tc_ <= kAcceptWindowS) ah_ += static_cast<double>(a) * dt / 3600.0;
+      around(tc_, 10.0f, 2.0f, a, dt, &s10_, &w10_);
+      around(tc_, 60.0f, 5.0f, a, dt, &s60_, &w60_);
+      around(tc_, 300.0f, 10.0f, a, dt, &s300_, &w300_);
+    }
+
+    // Sag: it had been charging, and now the battery is carrying the car.
+    if (chargeS_ >= kMinEvidenceS && v < kSagV && a < kSagA) {
+      run_ += dt;
+      if (v < runMin_) runMin_ = v;
+      if (p.rip) ripple::add(&hvSag_, p.rip->v);
+    } else {
+      endRun();
+    }
+    return false;
+  }
+
+  bool open() const { return open_; }
+  bool haveLast() const { return last_.valid; }
+  const Drive& last() const { return last_; }
+  void restoreLast(const Drive& d) { last_ = d; }
+  /** The drive in progress, with what can be said so far. */
+  Drive current() const {
+    Drive d = noDrive();
+    if (!open_) return d;
+    d.valid = true;
+    d.seq = seq_;
+    d.chargeS = chargeS_;
+    d.notChargeS = notS_;
+    d.toGoodS = (fromStart_ && reached_) ? toGood_ : NAN;
+    d.meanV = chargeS_ > 0.0f ? static_cast<float>(sumV_ / chargeS_) : NAN;
+    d.maxV = chargeS_ > 0.0f ? maxV_ : NAN;
+    d.underS = underS_;
+    d.highS = highS_;
+    d.overS = overS_;
+    d.highRunS = highRunMax_;
+    d.tempC = tempS_ > 0.0f ? static_cast<float>(sumT_ / tempS_) : NAN;
+    d.rippleV = ripple::median(hv_, ripple::kVoltBin, kRippleMinWindows);
+    d.rippleA = ripple::median(ha_, ripple::kAmpBin, kRippleMinWindows);
+    d.rippleNotV = ripple::median(hvNot_, ripple::kVoltBin, kTurningMinWindows);
+    d.rippleSagV = ripple::median(hvSag_, ripple::kVoltBin, kTurningMinWindows);
+    d.i10 = w10_ > 0.0f ? s10_ / w10_ : NAN;
+    d.i60 = w60_ > 0.0f ? s60_ / w60_ : NAN;
+    d.i300 = w300_ > 0.0f ? s300_ / w300_ : NAN;
+    d.ah300 = static_cast<float>(ah_);
+    const bool runCounts = run_ >= kSagMinS;
+    d.sagS = sagS_ + (runCounts ? run_ : 0.0f);
+    const float m = (runCounts && runMin_ < sagMin_) ? runMin_ : sagMin_;
+    d.sagMinV = m < 1e8f ? m : NAN;
+    d.flags = judge(d);
+    return d;
+  }
+
+ private:
+  static void around(float t, float at, float half, float a, float dt, float* sum, float* w) {
+    if (t >= at - half && t <= at + half) { *sum += a * dt; *w += dt; }
+  }
+  void endRun() {
+    if (run_ >= kSagMinS) {
+      sagS_ += run_;
+      if (runMin_ < sagMin_) sagMin_ = runMin_;
+    }
+    run_ = 0.0f;
+    runMin_ = 1e9f;
+  }
+  bool finish() {
+    endRun();
+    const Drive d = current();
+    open_ = false;
+    if (d.chargeS + d.notChargeS < kMinEvidenceS) return false;   // a start that did not catch: nothing to keep
+    last_ = d;
+    return true;
+  }
+  void reset() {
+    open_ = false; fromStart_ = false; began_ = false; reached_ = false;
+    seq_ = 0;
+    t_ = quiet_ = tc_ = chargeS_ = notS_ = tempS_ = underS_ = highS_ = overS_ = 0.0f;
+    highRun_ = highRunMax_ = toGood_ = 0.0f;
+    sumV_ = sumT_ = ah_ = 0.0;
+    maxV_ = -1e9f;
+    s10_ = w10_ = s60_ = w60_ = s300_ = w300_ = 0.0f;
+    run_ = 0.0f; runMin_ = 1e9f; sagS_ = 0.0f; sagMin_ = 1e9f;
+    ripple::clear(&hv_); ripple::clear(&ha_); ripple::clear(&hvNot_); ripple::clear(&hvSag_);
+  }
+
+  bool     open_, fromStart_, began_, reached_;
+  uint32_t seq_;
+  float    t_, quiet_, tc_, chargeS_, notS_, tempS_, underS_, highS_, overS_, highRun_, highRunMax_, toGood_, maxV_;
+  double   sumV_, sumT_, ah_;
+  float    s10_, w10_, s60_, w60_, s300_, w300_;
+  float    run_, runMin_, sagS_, sagMin_;
+  ripple::Hist hv_, ha_, hvNot_, hvSag_;
+  Drive    last_;
+};
+
+}  // namespace chargediag

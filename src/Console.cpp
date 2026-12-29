@@ -21,6 +21,7 @@
 #include "SleepMode.h"     // `sleep [s]` (0.48.0)
 #include "SleepAuto.h"     // `sleep auto` (0.48.0)
 #include "ZeroStore.h"     // `zero auto` (0.49.0)
+#include "DiagStore.h"     // `diag` (0.50.0)
 
 ConsoleClass Console;
 
@@ -594,6 +595,7 @@ void ConsoleClass::dispatch(char *line) {
   // refuses it before this line sees it - the ADC STANDBY duty is unproven on
   // hardware (CarState.h, 2026-09-25) and is switched only by a cable.
   if (is(line, "park")) { parkstore::console(arg); return; }
+  if (is(line, "diag")) { diagstore::console(arg); return; }
 
   // soc: the counter's anchor as the wire reports it, the snapshot restored at
   // boot, and the learned v1 gains 0.34.0 set aside (NVS gains_v1, amendment
@@ -689,7 +691,7 @@ void ConsoleClass::help() const {
   LOG("zero force     same, but stores an offset outside the normal band, or one with no usable");
   LOG("               board temperature (unstamped, flagged ZERO_FORCED) - bench only");
   LOG("zero measure   print the offset (n frames, default 1024) - stores NOTHING");
-  LOG("zero auto      the zero and its tempco from 6 h of rest");
+  LOG("zero auto      zero+tempco from rest | diag: starter/charging");
   LOG("cal            show calibration; 'cal volts <V>' trims the voltage gain,");
   LOG("               'cal shunt <ohms> [--ref]', 'cal itc <n>', 'cal temp <degC>', 'cal reset',");
   LOG("               'cal self <mA> [--bypass]' (P7; --bypass only after the path test)");

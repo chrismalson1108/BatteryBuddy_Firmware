@@ -33,6 +33,7 @@
 #include "../../../src/Clock.h"   // clk::secondsSinceSync, for TF_TIME_SYNCED
 #include "../../../src/SleepAuto.h"  // CHR_SLEEP and the 0x1D/0x1E opcodes (0.48.0)
 #include "../../../src/ZeroStore.h"   // auto zero's two Config bits (0.49.0)
+#include "../../../src/DiagStore.h"   // CHR_DIAG (0.50.0)
 #include "../../../src/WifiLink.h"   // wifi16 builds: the uplink behind CHR_WIFI and the WiFi opcodes (0.35.0)
 #if BB_WIFI
 #include <esp_bt.h>                  // the BLE-only controller, see Ble::begin
@@ -72,6 +73,7 @@ static constexpr const char *CHR_CONSOLE_OUT  = BB_UUID("000e");   // NOTIFY, 2 
 
 // 0.48.0: the sleep cycle's state and settings (BleWire.h packSleepState).
 static constexpr const char *CHR_SLEEP        = BB_UUID("000f");   // READ, 26 B
+static constexpr const char *CHR_DIAG         = BB_UUID("0010");   // READ, 110 B (0.50.0)
 
 // ⚠️ OTA DATA IS ITS OWN CHARACTERISTIC AND NOT AN OPCODE ON CHR_COMMAND.
 // A command frame is opcode + argLen + arg + crc16, and argLen is ONE BYTE -
@@ -127,6 +129,7 @@ static BLECharacteristic *g_wifi_scan   = nullptr;
 #endif
 static BLECharacteristic *g_console_out = nullptr;
 static BLECharacteristic *g_sleep       = nullptr;
+static BLECharacteristic *g_diag        = nullptr;
 static void notifyOtaStatus();   // defined with the OTA block, below
 
 /* -------------------------------------------------------------------------- *
@@ -1094,6 +1097,14 @@ static void publishStatus() {
   g_status->setValue(b, SIZE_STATUS);
 }
 
+/** loopTask (and begin()): what CHR_DIAG says, refreshed with CHR_SLEEP. */
+static void publishDiag() {
+  if (!g_diag) return;
+  uint8_t b[SIZE_DIAG];
+  diagstore::pack(b);
+  g_diag->setValue(b, SIZE_DIAG);
+}
+
 /** loopTask (and begin()): what CHR_SLEEP says, refreshed about once a second. */
 static void publishSleep() {
   if (!g_sleep) return;
@@ -1502,6 +1513,10 @@ void Ble::begin() {
   // No callback: poll() refreshes the value, so a read runs nothing of ours.
   g_sleep = svc->createCharacteristic(CHR_SLEEP, BLECharacteristic::PROPERTY_READ);
   publishSleep();
+  // 0.50.0: the starter, engine and charging diagnostics. 16 characteristics now:
+  // 32 handles, their descriptors and the service fit the 48 asked for above.
+  g_diag = svc->createCharacteristic(CHR_DIAG, BLECharacteristic::PROPERTY_READ);
+  publishDiag();
 
   // ---- DeviceInfo, static for the life of a boot (codec.ts offsets) --------
   {
@@ -2304,7 +2319,7 @@ void Ble::poll() {
   {
     static uint32_t lastSleepMs = 0;
     const uint32_t t = millis();
-    if (g_sleep_stale || t - lastSleepMs >= 1000u) { g_sleep_stale = false; lastSleepMs = t; publishSleep(); }
+    if (g_sleep_stale || t - lastSleepMs >= 1000u) { g_sleep_stale = false; lastSleepMs = t; publishSleep(); publishDiag(); }
   }
   if (!g_connected) {
     // ⚠️ F3: A DISCONNECT ENDS THE TRANSFER. pumpBulk drops its cursor on

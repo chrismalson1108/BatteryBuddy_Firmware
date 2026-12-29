@@ -195,6 +195,10 @@ struct CrankMeta {
   // health. NAN when the crank did not give enough plateau to compute it; 0.0
   // on a record written before the field existed, which means "not recorded".
   float    r_plateau;
+  // ⚠️ ALL EIGHT ARE IN USE SINCE 0.50.0: crankdiag::store() writes what the
+  // waveform says about the starter and the engine here (CrankDiag.h, kRev 1;
+  // eight zeros = a record from before it). THERE IS NO SPARE ROOM LEFT: the next
+  // field needs a new layout and a migration (CrankLayouts.h), or a place of its own.
   uint8_t  reserved[8];   // i_at_vmin, bucket_us, lost_samples and r_plateau came out of here
 };
 

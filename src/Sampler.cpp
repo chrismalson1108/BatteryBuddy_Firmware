@@ -117,6 +117,19 @@ uint32_t    g_seq = 0;                     // monotonic crank sequence number
 CrankMeta g_crank_mail;
 bool      g_crank_mail_ready = false;
 
+// 0.50.0: what the newest start's waveform says (CrankDiag.h), posted with the
+// mail above and under the same lock; and the analysis' scratch space, static
+// because finishCrank runs on this task's 4 KB stack.
+static crankdiag::Work g_diag_work;
+crankdiag::Result g_diag;
+uint32_t          g_diag_seq = 0;
+bool              g_diag_ready = false;
+
+// 0.50.0: ripple (Ripple.h). The windower is this task's alone; the histogram is
+// shared with loopTask and touched only under g_mux, once per window.
+ripple::Windower g_rip_win;
+ripple::Stats    g_rip;
+
 // Rest voltage: a slow trailing average so a crank has something to be
 // measured against. Time constant of a few seconds - long enough not to follow
 // the dip, short enough to track a real change in the battery.
@@ -463,6 +476,13 @@ void finishCrank() {
     g_last_crank_end = endEp ? endEp + soc::clockAllowanceReadS(sinceSync) : 0u;
   }
 
+  // 0.50.0: what the waveform says about the starter and the engine (CrankDiag.h).
+  // BEFORE the save, so its eight bytes go to flash inside the record; they come
+  // out of CrankMeta's own spare room, so the record's size does not move.
+  const crankdiag::Result diag =
+      crankdiag::analyse(g_live.wave, g_live.points, g_live.pre_points, g_live.bucket_us, &g_diag_work);
+  crankdiag::store(diag, g_live.reserved);
+
   // Flash FIRST, RAM second. A deep crank can brown the board out moments
   // after the event, and the record of it is exactly what must not be lost to
   // the thing it recorded.
@@ -481,6 +501,9 @@ void finishCrank() {
   portENTER_CRITICAL(&g_mux);
   g_crank_mail       = static_cast<const CrankMeta &>(g_live);
   g_crank_mail_ready = true;
+  g_diag             = diag;
+  g_diag_seq         = g_live.seq;
+  g_diag_ready       = true;
   portEXIT_CRITICAL(&g_mux);
 
   g_cranks[g_crank_head] = static_cast<const CrankMeta &>(g_live);
@@ -576,6 +599,19 @@ static void samplerTask(void *) {
     }
     ++g_samples;
     portEXIT_CRITICAL(&g_mux);
+
+    // 0.50.0: ripple, inside 16 ms windows (Ripple.h). Not during a crank: the
+    // starter's dip is not ripple, and a crank must cost nothing extra.
+    if (!g_in_crank) {
+      if (g_rip_win.add(v, a)) {
+        const float ppV = g_rip_win.ppV(), ppA = g_rip_win.ppA(), meanV = g_rip_win.meanV();
+        portENTER_CRITICAL(&g_mux);
+        ripple::fold(&g_rip, ppV, ppA, meanV);
+        portEXIT_CRITICAL(&g_mux);
+      }
+    } else {
+      g_rip_win.reset();
+    }
 
     // ---- conversions that never arrived, on EVERY pass ---------------------
     // ⚠️ BEFORE THE BUCKET BELOW CAN CLOSE, AND NOT ONLY WHILE RECORDING. The
@@ -1013,6 +1049,23 @@ void SamplerClass::printDeferredLog() {
                           (float)((d.miss_rest - d.miss_fast) * 0.7f));
   }
   if (d.trig) LOG("CRANK: triggered at", d.trig_v, "V (rest", d.trig_rest, "V)");
+}
+
+bool SamplerClass::lastDiag(crankdiag::Result *out, uint32_t *seq) const {
+  if (!out || !seq) return false;
+  portENTER_CRITICAL(&g_mux);
+  const bool ready = g_diag_ready;
+  if (ready) { *out = g_diag; *seq = g_diag_seq; }
+  portEXIT_CRITICAL(&g_mux);
+  return ready;
+}
+
+void SamplerClass::rippleTake(ripple::Stats *out) {
+  if (!out) return;
+  portENTER_CRITICAL(&g_mux);
+  *out = g_rip;
+  memset(&g_rip, 0, sizeof g_rip);
+  portEXIT_CRITICAL(&g_mux);
 }
 
 bool SamplerClass::takeFinishedCrank(CrankMeta *out) {

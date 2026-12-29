@@ -93,6 +93,7 @@ for h in src/Estimate.h src/OcvWindows.h src/RestWindow.h src/VoltScale.h \
          src/FlashLayout.h src/RinTrend.h src/I2cRegs.h src/TempStuck.h src/OcvAnchor.h \
          src/CalibPolicy.h src/ZeroTemp.h src/CurrentGuard.h src/LogTrigger.h src/OcvSnapshot.h src/RestDespike.h \
          src/WifiPolicy.h src/UplinkPayload.h src/CaRoots.h src/ParkSleep.h src/SleepPolicy.h src/SleepCycle.h src/AutoZero.h \
+         src/CrankDiag.h src/Ripple.h src/ChargeDiag.h \
          lib/Ble/src/BleWire.h lib/Ble/src/Opcodes.h lib/Ble/src/BulkStage.h lib/Ble/src/CalCmd.h \
          lib/Ble/src/RemoteConsole.h lib/Log/src/LogCapture.h; do
   [ -e "$h" ] || continue
