@@ -69,6 +69,23 @@ feature in a header passes every suite and fails only the ESP32 compile. The
 script's last step compiles each pure header as gnu++11 - add every new pure
 header to its list.
 
+**On a computer that builds other PlatformIO projects too** (Luke's laptop, 2026-12-28): every
+ESP32 project shares `~/.platformio/packages`, each build swaps in the versions its own platform
+pins, and whichever project is building or flashing at that moment breaks (`can't open file
+esptool.py`, a missing header). So `platformio.ini` reads `~/.pio-batterybuddy.ini` when that
+file exists (`extra_configs`). On such a computer it holds only `[platformio]` and
+`packages_dir = ~/.pio-batterybuddy` - a SHORT path, or every Windows compile fails with
+`CreateProcess: No such file or directory` - and this project keeps its own copies. With no
+such file nothing changes, and CI has none. ⚠️ ANYTHING ELSE PUT IN THAT FILE CHANGES THE BUILD ON
+THAT COMPUTER ONLY, UNDER THE SAME VERSION NUMBER. PlatformIO's Python stays shared, and the
+upload uses it: esptool 4.11 runs from this project's own folder and takes only pyserial and
+intelhex from there (checked by importing esptool, its commands and its loader), so a change to
+`bitstring`, which another project's eFuse script tripped over that day, does not reach it.
+The image carries that folder's path 27 times (the Arduino core's own file names, in its error
+strings), so its size moves with the path's length, about 27 B a character: 0.50.0 is
+1,499,936 B built from that 32-character folder and 1,500,080 B from the 37-character one the
+flash table's row was measured in. Static RAM does not move.
+
 ⚠️ **A MERGE TO `main` PUBLISHES TO `stable-wifi16` AND `stable`, AND EVERY PHONE
 CONNECTED TO ANY BOARD IS OFFERED IT** (`.github/workflows/firmware-release.yml`). Merge
 only what Chris has flashed.
