@@ -128,6 +128,22 @@ half Bluedroid's flash and one independent sketch measured 412 KB less, which wo
 WiFi about 110 KB over the small slot, and means porting all of `Ble.cpp` and re-proving every
 BLE path on a board.
 
+**287,781 B of `libbt.a` (19 % of the image) is code this firmware never calls** (counted object
+by object from the same map): 168,056 B in 102 files that serve only Classic Bluetooth (A2DP,
+AVRCP, HFP, SPP, RFCOMM, SDP, the SBC codec) and 119,725 B in 37 files of BLE Mesh. The linker
+keeps them because the Arduino core's prebuilt Bluedroid was compiled with both switched on (its
+`sdkconfig.h`: `CONFIG_BT_CLASSIC_ENABLED 1`, `CONFIG_BLE_MESH 1`) and its profile table in
+`btc_task.c` names their handlers (the map's "included to satisfy" lines: `btc_spp_call_handler`,
+`btc_ble_mesh_prov_call_handler`), so no flag in `platformio.ini` drops them. A Bluedroid built
+with `CONFIG_BT_CLASSIC_ENABLED` and `CONFIG_BLE_MESH` off would - Arduino as an ESP-IDF
+component, or a core rebuilt with esp32-arduino-lib-builder - with `Ble.cpp` unchanged. NOT
+TRIED: every sdkconfig value the prebuilt core chose becomes ours to match, and boot, BLE, OTA,
+the core dump and LittleFS are to prove again on a board. It is a lower bound
+(files shared with BLE shrink too, not measured): 0.50.0 would be about 1,212,000 B, 77 % of
+1.5 MiB, and the WiFi build still about 233 KB over it. The GATT client, 25,608 B, is unused as
+well (the board is only a server); `BLEDevice::init` guards it with `CONFIG_GATTC_ENABLE`, but
+whether the rest of the Arduino BLE library builds without it is not checked.
+
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
 `TIERS` in release_publish.py, which refuses a lone channel and inserts both rows in one
