@@ -452,7 +452,8 @@ A Supabase migration needs Chris's go-ahead, as every live migration does.
 | 13 | `src/domain/exportBuilder.ts` | the two report blocks |
 | 14 | `supabase/migrations/` | the two tables, when approved |
 
-Steps 1 to 3 change nothing a user sees and can merge first.
+Steps 1 to 4 are already done on the app repository's branch `feat/monitor-0.50`, with the
+tests in section 10 for them. They change nothing a user sees.
 
 ## 10. Tests to add
 
@@ -941,6 +942,7 @@ export function startReport(s: StartFacts, cylinders?: number | null): string[] 
  *
  * Pure: no database, no clock, no React.
  */
+import { CHARGING_VOLTS } from '../device/contract';
 import { DriveFlag, type DriveDiag } from '../device/diag';
 import type { Finding } from './startDiagnostics';
 
@@ -1045,7 +1047,7 @@ export function chargingSpans(rows: readonly ChargingRow[], gapS = 30): Charging
     const t = r.temp_c ?? null;
     if (r.volts >= highLineV(t)) return 'high';
     if (r.volts < SAG_V && r.amps != null && r.amps < SAG_A) return 'sag';
-    if (r.volts >= 13.2 && r.volts < lowLineV(t)) return 'low';
+    if (r.volts >= CHARGING_VOLTS && r.volts < lowLineV(t)) return 'low';
     return null;
   };
   const LABEL: Record<ChargingSpanKind, string> = { low: 'Charging voltage low', high: 'Charging voltage high', sag: 'Battery carrying the load' };

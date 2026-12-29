@@ -115,6 +115,19 @@ Record image and static RAM in the table for every version.
 | 0.49.0 (auto zero: AutoZero.h, ZeroStore, Calib's two automatic setters, soc::Tracker::replaceRestCharge, `zero auto` console; +14,944 B over 0.47.0; firmware.bin 1,454,656 B, 92.5 % of 1.5 MiB, 118,208 B left; static RAM 90,796 B, +544. Measured with 0.48.0 merged in: firmware.bin 1,488,352 B, 94.6 %, static RAM 91,748 B) | 1,448,077 B | 92.1 % of 1.5 MiB |
 | 0.50.0 (0.48.0 + 0.49.0 + the diagnostics: CrankDiag.h, Ripple.h, ChargeDiag.h, DiagStore, CHR_DIAG, `diag`; +11,728 B over those two merged; firmware.bin 1,500,080 B, 95.4 % of 1.5 MiB, **72,784 B left**; static RAM 93,508 B, +1,760 over the two merged and +3,256 over 0.47.0) | 1,493,381 B | 94.9 % of 1.5 MiB |
 
+**Where 0.50.0's image goes** (from `firmware.map`, 2026-12-28). Bluetooth is 52 % of it: the
+Bluedroid host `libbt.a` 584,753 B (39.3 %), the controller `libbtdm_app.a` 125,736 B, the Arduino
+BLE library 42,823 B and our `Ble.cpp` 28,246 B. Our own code (`src`, `lib/Ble`, `lib/Log`,
+`lib/Fault`) is 259,562 B (17 %), `libc.a` 95,178 B, and nothing else passes 3 %. **The same tree
+with `BB_WIFI=1`** (a scratch build, not a release; it compiles as it stands): firmware.bin
+2,093,568 B, 133.1 % of the 1.5 MiB slot and 66.6 % of the 3 MiB one; WiFi, TLS and the uplink
+cost 593,488 B; static RAM 117,016 B. ⚠️ SO WiFi CANNOT BE MADE TO FIT 1.5 MiB BY TRIMMING OUR
+CODE: it is 520,704 B over, twice everything we wrote. It needs the 3 MiB slots (boards on the
+16 MB table). The only lever of that size is the BLE stack: NimBLE-Arduino's README claims about
+half Bluedroid's flash and one independent sketch measured 412 KB less, which would still leave
+WiFi about 110 KB over the small slot, and means porting all of `Ble.cpp` and re-proving every
+BLE path on a board.
+
 **Releases go to BOTH channels of a tier** (0.46.0): a push to main publishes the one image to
 `stable-wifi16` and `stable`, a manual run to `beta-wifi16` and `beta` (firmware-release.yml,
 `TIERS` in release_publish.py, which refuses a lone channel and inserts both rows in one

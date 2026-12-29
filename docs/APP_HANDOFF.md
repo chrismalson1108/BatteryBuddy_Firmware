@@ -7,6 +7,11 @@ guide with byte layouts, test bytes and finished TypeScript.
 **None of this firmware has run on a monitor yet.** The app code in the guides was
 type-checked against app `main` at 0bb5f87 and run against the firmware's own test bytes.
 
+**A first part is already on a branch in the app repository:** `feat/monitor-0.50`. It has
+the wire additions, the four finished modules and their tests, and nothing a user can see
+yet. Its `docs/firmware-0.50/README.md` lists what is done and what is left. Start from
+that branch, not from `main`.
+
 ## The three changes
 
 | firmware | what it adds | guide | does an older app break? |
