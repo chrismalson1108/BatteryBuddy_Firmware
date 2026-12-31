@@ -31,7 +31,8 @@ constexpr uint32_t kMinStampEpoch = 1577836800u;   // 2020-01-01T00:00:00Z
  *
  * ⚠️ REFUSED WHILE THE CLOCK IS UNSYNCED, AND REFUSED MEANS 0, NOT "KEEP THE
  * OLD DATE". `syncedThisBoot` is clk::confidence() != Never: synced by the
- * phone since power-on. After a reset the clock is restored from the NVS floor
+ * phone since power-on (or, from 0.50.0, before a deep sleep the RTC counted
+ * through: ClockMath.h, SyncCarry). After a reset the clock is restored from the NVS floor
  * and reads plausibly while missing every second the board was unpowered, so a
  * date taken from it can be days early. And keeping the PREVIOUS date would say
  * this calibration happened when an older one did - a wrong number that looks
@@ -91,11 +92,20 @@ inline void onZeroStored(Provenance &p, zeroguard::Verdict v, uint32_t stamp, bo
  * byte 28 bit 6): the reading at rest was SET, so it says nothing about the
  * car's standing draw. Never ZERO_FORCED: it is always stamped, and it passes
  * the band or was reached by small steps from a zero that did.
+ *
+ * ⚠️ calAt IS NOT TOUCHED, AND THERE IS NO STAMP TO PASS (review, 0.50.0). It is
+ * the date of the last calibration BY HAND, and the app reads it as the latest
+ * moment the voltage gain can have changed: a resting reading older than it is
+ * treated as taken before the voltage was calibrated (app repo, socCharge.ts
+ * chargeCalFromSnapshots). An automatic zero is written several times a day.
+ * Dating it here put every reading "before the calibration"; and on a clock not
+ * synced since the boot - every boot after a deep sleep - it wrote 0 over the
+ * date of a calibration somebody did by hand. ZERO_AUTO, and the zero's own
+ * temperature stamp moving, are what say the zero changed.
  */
-inline void onAutoZero(Provenance &p, uint32_t stamp) {
+inline void onAutoZero(Provenance &p) {
   p.zeroAuto = true;
   p.zeroForced = false;
-  p.calAt = stamp;
 }
 
 /* ---- a zero with no usable board temperature (0.34.0, B5.2; OPEN_WORK E4 hand-off from B4.3) ---- *

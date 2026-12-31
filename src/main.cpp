@@ -272,6 +272,11 @@ static crank::EngineClock g_engine;
  * clock reads plausibly - but it lacks every second the board was unpowered,
  * so an age counted from it would be SHORT, and an anchor age must never be
  * under-reported. Confidence::Never until the app's first SetTime this boot.
+ * (0.50.0) EXCEPT the wake from a deep sleep: nothing was unpowered, the RTC
+ * counted through it, and Clock.cpp takes the last sync back (ClockMath.h,
+ * SyncCarry). The sync is then as old as it really is - Stale after a day, so
+ * clockTrustedToStamp() below still refuses - and every allowance sized on
+ * its age grows with it.
  */
 static bool clockTrusted() { return clk::confidence() != clk::Confidence::Never; }
 
@@ -615,6 +620,32 @@ void setup() {
   // that was perfectly good ten minutes ago.
   socstore::begin();
   socstore::applyTo(g_soc, Store.epochNow());
+  // 0.50.0 (review): a sleep cycle's wake resumes the count the board went down
+  // with (SleepCycle.h, carrySoc). The NVS snapshot above is as old as the
+  // sleep, so past 12 h it is refused, and a wake by a door or the key cannot
+  // take a new rested reading - the board then had no state of charge for the
+  // whole drive. Resumed with restoreSoc: reported as restored, never as an
+  // anchor taken this boot.
+  {
+    sleepcycle::SocNote n = sleepcycle::noSoc();
+    if (SleepAuto.takeCarriedSoc(&n)) {
+      g_soc.restoreSoc(n.soc, static_cast<soc::AnchorKind>(n.kind), n.epoch);
+      g_soc.restoreRefused(n.refusedAs, n.refusedS);
+      LOG.field("SOC", "resumed at", n.soc, "% - the figure the board went to sleep with");
+    } else if (SleepAuto.inWindow() && g_soc.anchored()) {
+      // ⚠️ ON A CYCLE'S WAKE THE CARRY IS THE NEWER WORD. It refused its figure - over
+      // 12 h asleep since that figure's anchor - or it held none. What applyTo() has
+      // just put back from NVS is that same figure or an older one, and its stamp is
+      // fresh only because a full wake re-saved it: kept, every door or phone wake
+      // under 12 h apart would have brought a stale figure back to life for ever.
+      g_soc.dropAnchor();
+      LOG.field("SOC", "not resumed: over 12 h asleep since its anchor - waiting for a rested reading");
+    }
+    // The park's sums too: this boot's first classification would start them from
+    // zero, and a phone reading six days into a park would see "parked 5 s".
+    sleepcycle::ParkNote pk = sleepcycle::noPark();
+    if (SleepAuto.takeCarriedPark(&pk)) g_soc.restorePark(pk.as, pk.restAs, pk.seconds, pk.restSeconds);
+  }
   parkstore::begin();    // park sleep's config and no-drive clock (0.47.0)
   // The last OCV reading (B5.2). Only LOADED here: the clock has not been
   // synced this boot, so whether its epoch is in the future cannot be judged
@@ -663,6 +694,13 @@ void setup() {
    * rating from NVS; a phone cannot connect and read inside that gap.
    * ----------------------------------------------------------------------- */
   refreshCapacity();   // the commissioned rating is in NVS; the tracker needs it before its first window
+  // ⚠️ THE LOG'S FIRST ROW OF A BOOT IS WRITTEN BEFORE pollEstimators() HAS RUN ITS
+  // FIRST REAL PASS (the first only seeds its clock), so it carried "not computed".
+  // A timed wake of a sleep cycle writes only that row: a board asleep for days
+  // logged no state of charge at all, where an awake one logged it in every row
+  // (third review, 0.50.0). The count restored or resumed above is what that row
+  // must carry. The same predicate as pollEstimators: anchored AND a capacity.
+  Store.setSoc(g_soc.soc(), g_soc.anchored() && g_soc.capacityAh() > 0.0f);
   {
     live::RawState& rs = live::raw();
     const soc::Gains& g = g_soc.gains();
@@ -1462,7 +1500,8 @@ static void pollEstimators() {
 
   crash::loopPhase(crash::LP_SocStore);      // the ten-minute NVS save lives in here
   // Not in a sleep cycle's window: every wake is a boot, so this would write
-  // ~14 NVS entries a minute and stamp the old state of charge as fresh.
+  // ~14 NVS entries a minute and stamp the old state of charge as fresh. The
+  // count goes down with the board in RTC memory instead (SleepCycle.h, carrySoc).
   if (!SleepAuto.inWindow()) socstore::poll(g_soc, Store.epochNow());
   crash::loopPhase(crash::LP_Estimators);
   pollPark(st, a, haveReading);   // BEFORE the haveReading return - see pollPark()
@@ -1559,6 +1598,19 @@ void loop() {
   // and a wake's report prints here on the first pass. Does nothing otherwise
   // (SleepMode.h).
   SleepMode.poll();
+  {
+    // What the count is now, for the sleep cycle to take down with it (SleepCycle.h).
+    sleepcycle::SocNote n = sleepcycle::noSoc();
+    n.anchored = g_soc.anchored(); n.restored = g_soc.anchorRestored(); n.soc = g_soc.soc();
+    n.kind = static_cast<uint8_t>(g_soc.anchorKind()); n.epoch = g_soc.anchorEpoch();
+    n.refusedAs = static_cast<float>(g_soc.refusedAs()); n.refusedS = static_cast<float>(g_soc.refusedSeconds());
+    SleepAuto.noteSoc(n);
+    sleepcycle::ParkNote pk = sleepcycle::noPark();
+    pk.open = g_soc.parkOpen();
+    pk.as = static_cast<float>(g_soc.parkAs()); pk.restAs = static_cast<float>(g_soc.parkRestAs());
+    pk.seconds = static_cast<float>(g_soc.parkSeconds()); pk.restSeconds = static_cast<float>(g_soc.parkRestSeconds());
+    SleepAuto.notePark(pk);
+  }
   SleepAuto.poll();      // the sleep cycle; may not return (the wake is a boot)
   crash::loopPhase(crash::LP_TempSense);
 
@@ -1631,6 +1683,7 @@ void loop() {
   crash::loopPhase(crash::LP_FlashHold);
   applyFlashHold();      // may the log touch the flash this pass? Decided BEFORE poll()
   crash::loopPhase(crash::LP_StorePoll);
+  Store.setSleepWindow(SleepAuto.inWindow());   // a timed wake does not save the clock floor per boot
   Store.poll();          // one slow-log row every log interval (RAM while held)
 
   // 0.35.0: the wifi16 uplink's decisions and hand-off (WifiLink.h). The radio

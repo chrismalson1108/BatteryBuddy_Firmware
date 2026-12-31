@@ -330,14 +330,27 @@ times it woke.
 
 ### 7.2 State of charge
 
-The monitor counts no current while it is asleep. After a wake it uses its saved charge if
-that is under 12 hours old. Otherwise the charge reads "not anchored" until it takes a new
-resting reading, normally within a minute of waking once the car has been parked 12 hours.
-**For the first minute, keep showing the last known charge** instead of "unknown".
+The monitor counts no current while it is asleep. It takes its state of charge down with
+it and brings it back at every wake, so a wake normally has a figure from the start:
 
-The time at rest carries on through the sleep. A phone that wakes the monitor after 12
-hours at rest therefore gets a resting-voltage reading taken just then. If a voltage change
-or a load ended the sleep, the 12 hours begin again.
+- **Parked over 12 hours:** each wake takes a new resting-voltage reading in its first
+  second, and that figure is what the next wake starts with. A phone that wakes the monitor
+  sees first the carried figure, marked **restored** (RawState byte 1, kind bit 0), then
+  within a few seconds the new reading, marked as a 12-hour anchor taken this boot.
+- **Woken by a door, the key or a charger:** no new resting reading is possible, because
+  the car is no longer at rest. The monitor starts the drive with the figure from its last
+  quiet wake, a minute earlier, marked restored. Its age code is 63 (unknown) when the
+  monitor's clock had not been synced for over a day when that reading was taken: the
+  monitor does not stamp an anchor on a clock that old.
+- **Not anchored** only when nothing was carried: the monitor never had an anchored figure,
+  or it has slept over 12 hours in all since that figure was anchored with no resting
+  reading since (no temperature, for example). Time awake does not count against it.
+
+**For the first few seconds after connecting, keep showing the last known charge** instead
+of "unknown".
+
+The time at rest carries on through the sleep. If a voltage change or a load ended the
+sleep, the 12 hours of rest begin again.
 
 ### 7.3 Log and clock
 
@@ -346,6 +359,17 @@ or a load ended the sleep, the 12 hours begin again.
   do not offer very short periods.
 - The monitor's clock is less accurate while asleep (not measured on this hardware). Send
   the time on connecting, as today. Rows it already stored keep the times they were given.
+- **The park figures go on through a sleep** (RawState bytes 104-115: amp-seconds since the
+  engine stopped, of them at rest, and the seconds each covers). They cover the time the
+  monitor was awake to measure, not the time asleep, so `parkSeconds` is no longer the
+  length of the park: after six days parked it may read a little over two days.
+- **Every log row carries the state of charge**, including the one row each timed wake
+  writes.
+- **TIME_SYNCED (telemetry flag, bit 6) now survives a sleep.** It used to mean "a phone
+  set the clock since this boot". Every wake is a boot, so it would have been clear after
+  every sleep. The monitor now carries its last sync through deep sleep, because its clock
+  ran the whole time: the flag means "a phone has set this clock and it has run without a
+  break since". After any other restart it is clear until a phone connects, as before.
 
 ### 7.4 Engine starts it slept through
 

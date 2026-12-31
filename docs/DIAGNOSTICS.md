@@ -82,6 +82,11 @@ A drive opens when a start is recorded, or at the first charging voltage if the 
 not see the start. It closes when the car-state classifier has seen no running engine for
 120 s. The board keeps the drive in progress and the last one that finished.
 
+⚠️ **Only a drive that began with a start the board saw is judged.** The classifier calls
+any 13.2 V or more "charging": it cannot tell an alternator from a battery charger on a
+parked car. Without the start, the figures below are still measured and sent, the crank
+number is 0, and no fault is flagged. `diag` prints "no start seen ... NOT JUDGED".
+
 | what | how it is measured | called a fault when |
 |---|---|---|
 | **Voltage** | mean, highest, and seconds under 13.4 V, at 14.8 V or more and at 15.0 V or more, while charging | **low:** 10 minutes of charging with the mean under the low line. **High:** one minute at a stretch at or over the high line. |
@@ -147,6 +152,19 @@ temperature and the seconds at 15.0 V so the app can apply them to the same driv
   one. It needs the state of charge beside it to mean anything.
 - **The last finished drive survives a reset, not a power cut.** The drive in progress
   survives neither.
+- **A charger is kept out only when no start came before it.** One connected within two
+  minutes of stopping the engine, or always connected and holding 13.2 V or more, is
+  counted into that drive: its hours at float voltage pull the mean toward the charger's.
+- **A drive whose start the board missed is not judged** (asleep between timed wakes, or a
+  start the board refused to record, such as a restart with the battery still over 13.0 V
+  from the last drive). The next start is.
+- **A restart in the middle of a drive keeps the drive's start**, in RTC memory, and the
+  drive that shows charging within two minutes of the boot is judged as that start's. What
+  it had measured before the restart is lost. A start saved moments before the board went
+  down (a weak battery browning it out on the crank) is picked up from flash the same way.
+  Not covered: after a restart the board no longer knows the engine was running, so a car
+  that never reaches 13.2 V again opens no drive at all.
+- **A drive closed by the next start is kept**, as one that ends by itself is.
 - **The 40 mV "alternator is turning" line** rests on two things seen in four records:
   about 10 mV of ripple with the key on before the starter, and 84 to 161 mV once charging.
 

@@ -58,7 +58,11 @@ voltage check, Bluetooth and going back down. The other 55 s of the minute are d
    part-way through the restart, every 100-150 ms.
 2. The analog rail comes on and the battery voltage is averaged for 500 ms, exactly as the
    app's live view does it: about 1,950 conversions, each already oversampled 1024 times
-   inside the ADC. The first 4 are dropped while it settles.
+   inside the ADC. The first 4 are dropped while it settles. The current is averaged the
+   same way, then corrected for the board's temperature now: the ADC was set up before this
+   boot had a temperature, so the conversions used the stored zero as it stood. Without the
+   correction a board with a tempco, far from the temperature its zero was taken at, read
+   close to the 0.5 A of step 3 on every wake.
 3. **Stay awake** if that average moved **10 mV** or more since the previous wake, up or
    down, 0.5 A or more is flowing, the voltage is 13.2 V or more, or there is no usable
    reading. The first wake of a sleep has nothing to compare with, so it only records the
@@ -99,18 +103,22 @@ Fixing either needs a board change: a divider from the battery into an unused RT
 
 ### What survives a sleep
 
-RAM is lost. RTC memory keeps the last voltage, the time slept and the clocks for the rest
-and the park; a CRC and a marker say whether to believe it, and it is used once, so a crash
-during a wake leads to an ordinary boot and not to another sleep.
+RAM is lost. RTC memory keeps the last voltage, the time slept, the clocks for the rest and
+the park, and the state of charge; a CRC and a marker say whether to believe it, and it is
+used once, so a crash during a wake leads to an ordinary boot and not to another sleep.
 
 | | across a cycle |
 |---|---|
-| quiet and rested time | carried on, sleep included. After 12 h at rest each full wake takes a new 12-hour resting reading. A voltage change or a load begins the rest again. |
-| state of charge | restored if it was saved under 12 h ago, else unanchored until that reading. Current during the sleep is not counted. |
+| quiet and rested time | carried on, sleep included. After 12 h at rest every wake takes a new 12-hour resting reading in its first second, provided the temperature sensor answers. A voltage change or a load begins the rest again. |
+| state of charge | **goes down with the board and comes back at the next wake.** The first sleep carries the figure as it stood. Each wake that takes a 12-hour resting reading replaces it. So a wake by a door or the key, which cannot take a new resting reading, still starts the drive with the figure from the minute before. It is reported as restored, and refused once the board has slept over 12 h in all since that figure was anchored, across sleep cycles. Current during the sleep is not counted. |
 | restart counter | **+1 per cycle**, not per wake. The app breaks its charge band where it rises, which is right: current was not counted. |
-| clock | kept by the RTC; it drifts more than when awake, until a phone syncs it |
-| log | one row per wake, the same rate as an awake parked board |
-| flash writes per wake | that log row. The quiet and parked hours save hourly. The state of charge is not saved from a timed wake. |
+| clock | kept by the RTC; it drifts more than when awake, until a phone syncs it. **The last sync is carried too**, so the board still knows how old its time is: after a day it says "stale", not "never set". A start after a long park can then be marked as rested 8 hours. Drift is never learned from a sync that was carried through a sleep. |
+| the parked-drain warning (REST_LOAD) | kept. It changes at the next known rest (`docs/AUTO_ZERO.md`). |
+| the park's sums (what flowed since the engine stopped, and for how long) | carried on, so they stay the whole park's. Time asleep adds nothing to them. |
+| the 48 quiet hours | kept in flash hourly. Using the car puts them back to zero, and that zero is kept in RTC memory until flash has it, because the flash is not written during a start. A power-on or a brownout also puts them to zero: after a start that reset the board, it stays awake for 48 hours, not one. |
+| a phone's time correction | kept. If the board's clock ran fast while it slept, the time it saved to flash is ahead of the phone's; that saved time is not used again until real time has passed it. |
+| log | one row per wake, the same rate as an awake parked board. Each carries the state of charge. |
+| flash writes per wake | that log row. The clock's floor saves every 10 minutes, as on an awake board, not once a wake. The quiet and parked hours save hourly. The state of charge is not written to flash from a timed wake. |
 
 ### Commands
 
@@ -173,6 +181,20 @@ app closed unless a step needs it: an open app reconnects and keeps the board aw
    key. Then turn the key on without starting: those words should go, because the next sleep
    is 48 hours away again.
 9. `crash` should report nothing, and stored cranks and settings should be unchanged.
+10. **The state of charge comes back** (in a car parked over 12 hours, asleep): open a door
+    and connect within a few minutes. `soc` should show a figure and "restored", not "not
+    anchored". The boot report of that wake says `resumed at ... % - the figure the board
+    went to sleep with`.
+11. **The clock keeps its age:** after a night asleep with no phone, the boot report of a
+    wake says `the last sync was carried through the sleep - N min old`. Start the car
+    before connecting the phone: that start's record should carry REST_8H (`crank list`).
+12. **A cold wake does not look like a load** (a board with a tempco in use, `cal`): start
+    a forced cycle with the board 20 degC or more from the temperature its zero was taken
+    at. `sleep last` should show a probe current near the real one, and the cycle should go
+    on. Without the correction it shows about 11 mA per degC of difference.
+13. **The phone's time stays:** after several days asleep, connect the phone, note the
+    board's time (`clk` in the boot report, or the newest log row), let it sleep again and
+    read the rows it wrote: they must not be stamped ahead of the phone's time.
 
 ## 3. The bench test: measuring the current
 

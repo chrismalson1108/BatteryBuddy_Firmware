@@ -427,15 +427,16 @@ bool CalibClass::setCurrentZeroAuto(int32_t counts, float tempC, bool beyondBand
   i_zero_   = counts;
   i_zero_c_ = tempC;
   zeroed_   = true;
-  calpol::onAutoZero(prov_, stampNow());
+  calpol::onAutoZero(prov_);   // the calibration date is NOT moved: see CalibPolicy.h
   return save();
 }
 
+// The automatic tempco leaves the calibration date alone for the same reason the
+// automatic zero does (calpol::onAutoZero): no calpol::onTrim here.
 bool CalibClass::setCurrentTcAuto(float c) {
   if (!isfinite(c) || fabsf(c) > 1000.0f) return false;
   i_tc_ = c;
   prov_.itcAuto = true;
-  calpol::onTrim(prov_, stampNow());
   return save();
 }
 

@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #include <Log.h>
 #include <math.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "../lib/Ble/src/BleWire.h"
@@ -27,6 +28,16 @@ uint32_t keepCrc(const Keep &k) {
   return ota::crc32Update(0, reinterpret_cast<const uint8_t *>(&k.drive), sizeof k.drive);
 }
 
+// The start of the drive in progress, the same way: a restart in the middle of a
+// drive must not cost the drive its start (ChargeDiag.h, Watch::resume).
+struct Open { uint32_t magic; uint32_t seq; uint32_t crc; };
+constexpr uint32_t kOpenMagic = 0x44474F31u;   // "DGO1"
+RTC_NOINIT_ATTR Open g_open;
+uint32_t openCrc(const Open &o) {
+  return ota::crc32Update(0, reinterpret_cast<const uint8_t *>(&o), offsetof(Open, crc));
+}
+uint32_t openKept_ = 0;   // what g_open holds, so RTC memory is written only on a change
+
 chargediag::Watch watch_;
 crankdiag::Result crank_ = crankdiag::none();
 uint32_t          crankSeq_ = 0;
@@ -38,6 +49,19 @@ void keep(const chargediag::Drive &d) {
   g_keep.drive = d;
   g_keep.magic = kKeepMagic;
   g_keep.crc = keepCrc(g_keep);
+}
+
+/** RTC memory follows the watch: the open drive's start, or the one waiting to be resumed. */
+void keepOpen() {
+  const uint32_t seq = watch_.resumableSeq();
+  if (seq == openKept_) return;
+  Open o;
+  memset(&o, 0, sizeof o);
+  o.magic = kOpenMagic;
+  o.seq = seq;
+  o.crc = openCrc(o);
+  memcpy(&g_open, &o, sizeof o);
+  openKept_ = seq;
 }
 
 /** "restrike dropouts" - what was flagged, or "nothing flagged". */
@@ -82,8 +106,13 @@ void printDrive(const char *which, const chargediag::Drive &d) {
   if (!d.valid) { LOG(which, "none"); return; }
   char w[72], v[256];
   driveWords(d.flags, w, sizeof w);
-  snprintf(v, sizeof v, "%s after start #%lu: charging %.0f s, running without charging %.0f s - %s", which, (unsigned long)d.seq,
-           d.chargeS, d.notChargeS, w);
+  if (chargediag::judged(d))
+    snprintf(v, sizeof v, "%s after start #%lu: charging %.0f s, running without charging %.0f s - %s", which, (unsigned long)d.seq,
+             d.chargeS, d.notChargeS, w);
+  else
+    // No start seen: a battery charger looks the same from here (ChargeDiag.h).
+    snprintf(v, sizeof v, "%s no start seen (a battery charger, or a start the board missed): %.0f s at charging voltage - NOT JUDGED",
+             which, d.chargeS);
   LOG(v);
   snprintf(v, sizeof v, "  voltage: mean %.2f V, highest %.2f V, board %.0f degC (low line %.2f V); under 13.4 V %.0f s, 14.8 V or more %.0f s",
            d.meanV, d.maxV, d.tempC, chargediag::lowLineV(d.tempC), d.underS, d.highS);
@@ -111,8 +140,18 @@ void begin() {
   memcpy(&k, &g_keep, sizeof k);
   const bool kept = k.magic == kKeepMagic && k.crc == keepCrc(k) && k.drive.valid;
   if (kept) watch_.restoreLast(k.drive);
+  // A drive was open when the board went down, or a start reached flash moments
+  // before it did: the drive that shows in the next two minutes is that start's.
+  Open o;
+  memcpy(&o, &g_open, sizeof o);
+  const uint32_t open = (o.magic == kOpenMagic && o.crc == openCrc(o)) ? o.seq : 0u;
+  const uint32_t resume = chargediag::resumeSeq(open, m.seq, m.epoch_s, Store.epochNow());
+  openKept_ = open;
+  if (resume != 0u) watch_.resume(resume);
+  keepOpen();
   LOG.field("diagnostics", crankValid_ ? "newest start analysed" : "no analysed start on flash", "-",
             kept ? "last drive kept through the reset" : "no drive kept");
+  if (resume != 0u) LOG.field("", "a drive after start", resume, "was open at the restart - resumed if charging shows within 2 min");
 }
 
 void crankFinished(const CrankMeta &m) {
@@ -124,7 +163,12 @@ void crankFinished(const CrankMeta &m) {
   crankSeq_ = m.seq;
   crankValid_ = crank_.valid;
   // Every start opens a drive. One that did not catch leaves nothing, and is not kept.
-  watch_.started(m.seq);
+  // A drive still open is closed by this start: kept and printed as when one ends by itself.
+  if (watch_.started(m.seq)) {
+    keep(watch_.last());
+    printDrive("drive ended,", watch_.last());
+  }
+  keepOpen();
   printCrank();
 }
 
@@ -146,6 +190,7 @@ void poll(const PollInputs &in) {
     keep(watch_.last());
     printDrive("drive ended,", watch_.last());
   }
+  keepOpen();
 }
 
 void pack(uint8_t *b) {

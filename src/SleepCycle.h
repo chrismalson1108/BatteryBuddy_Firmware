@@ -303,6 +303,10 @@ constexpr uint32_t kSaveEveryS = 3600;
 class Idle {
  public:
   void restore(uint32_t s) { idle_ = saved_ = s; frac_ = 0.0f; calm_ = 0.0f; }
+  /** Back to zero without touching what NVS is known to hold, so the zero is still due a save. */
+  void zero() { idle_ = 0; frac_ = 0.0f; }
+  /** The clock went back to zero and NVS still holds the old figure. */
+  bool zeroPending() const { return idle_ < saved_; }
   void credit(uint32_t s)  { idle_ = idle_ > UINT32_MAX - s ? UINT32_MAX : idle_ + s; }
   void arm(bool on) { armed_ = on; }
   void update(car::State st, bool connected, float dtS) {
@@ -332,6 +336,26 @@ class Idle {
   bool     armed_ = false;
 };
 
+/**
+ * The idle clock at boot: what NVS holds, or zero.
+ *
+ * ⚠️ "A RESET LOSES UP TO AN HOUR AND NEVER ADDS ONE" WAS NOT TRUE (fourth review,
+ * 0.50.0). The key or a start puts the clock back to zero, and that zero is
+ * written to NVS only once the flash is no longer held - and it is held from the
+ * first key-on pass through the crank. A weak battery that browns the board out
+ * ON THAT CRANK left NVS saying "72 h with nothing happening": the board came
+ * back, waited its one quiet hour, and went to sleep; the jump start two hours
+ * later fell between two timed wakes and was never recorded.
+ *   `powerLost`    the boot is a power-on, a brownout or the reset pin: the
+ *                  board lost its supply, which is the car's state changing;
+ *   `zeroPending`  RTC memory says the clock was back at zero and NVS had not
+ *                  been told (it survives a crash and a watchdog reset).
+ */
+inline uint32_t idleAtBoot(uint32_t savedS, bool powerLost, bool zeroPending) {
+  return (powerLost || zeroPending) ? 0u : savedS;
+}
+constexpr uint32_t kIdleZeroMark = 0x49445A31u;   // "IDZ1" in RTC memory: the zero is not in NVS yet
+
 // ---- what RTC SRAM carries from sleep to sleep -----------------------------------------
 //
 // Plain data with no initialisers (the wake is a boot: a constructor would wipe
@@ -354,9 +378,21 @@ struct Carry {
   uint32_t decidedMs;  // this wake's time on when it decided to sleep; 0: the cycle's first sleep
   uint32_t downMs;     // goingDownMs of the wake before
   uint32_t onMs;       // the whole time on of the wake before, by the RTC; 0: none yet
+  // 0.50.0 (review): the state of charge the board went down with - carrySoc() below.
+  float    soc;        // percent
+  float    socRefAs;   // the count's refused amp-seconds and seconds since its anchor (Soc.h)
+  float    socRefS;
+  uint32_t socEpoch;   // the anchor's wall clock; 0: the clock was not trusted to stamp it
+  uint32_t socSleptS;  // seconds asleep, in this cycle AND the ones before it, since `soc` was last anchored
+  uint8_t  socKind;    // soc::AnchorKind
+  uint8_t  haveSoc;    // 1: the count was anchored
+  uint8_t  havePark;   // 1: a park was open, and the four sums below are its (carryPark)
+  uint8_t  pad2;
+  float    parkAs, parkRestAs;          // amp-seconds since the engine stopped; of them, at rest
+  float    parkSumS, parkRestSumS;      // ...over this many seconds the board was awake to measure
   uint32_t crc;        // over everything before it
 };
-constexpr uint32_t kCarryMagic = 0x53435931u;   // "SCY1"
+constexpr uint32_t kCarryMagic = 0x53435932u;   // "SCY2": SCY1 had no state of charge
 
 inline void addMs(uint32_t* s, uint32_t* ms, uint32_t add) {
   const uint64_t t = static_cast<uint64_t>(*ms) + add;
@@ -365,7 +401,145 @@ inline void addMs(uint32_t* s, uint32_t* ms, uint32_t add) {
 }
 inline bool carrySane(const Carry& c, uint32_t wantCrc) {
   return c.magic == kCarryMagic && c.crc == wantCrc && c.active == 1 && c.forced <= 1 && c.haveRef <= 1 &&
-         c.elapsedMs < 1000u && c.sleptMs < 1000u;
+         c.elapsedMs < 1000u && c.sleptMs < 1000u && c.haveSoc <= 1 && c.havePark <= 1;
+}
+
+// ---- the park's sums, through the cycle (0.50.0, third review) ---------------------------
+//
+// soc::Tracker's park sums (RawState bytes 104-115: what flowed since the engine
+// stopped, and at rest, with the seconds each covers) live in RAM, and the first
+// classification of every boot starts them from zero. A timed wake is a boot. So
+// a phone that woke a board six days into a park read "parked 5 s", and the mean
+// of those five seconds - taken while the car's modules woke for the owner - as
+// the parked draw. A reboot used to announce itself through the restart count;
+// a cycle's wakes do not (the count rises once per cycle, on purpose).
+// The sums go down with the board and come back at each wake of the cycle, so
+// they stay the whole park's. Time asleep adds nothing to them: nothing was
+// measured in it. A wake by the key or a start ends the park as it always did.
+struct ParkNote {
+  bool  open;
+  float as, restAs;
+  float seconds, restSeconds;
+};
+inline ParkNote noPark() {
+  ParkNote p;
+  p.open = false; p.as = 0.0f; p.restAs = 0.0f; p.seconds = 0.0f; p.restSeconds = 0.0f;
+  return p;
+}
+inline bool parkNoteOk(const ParkNote& p) {
+  return p.open && isfinite(p.as) && isfinite(p.restAs) && isfinite(p.seconds) && isfinite(p.restSeconds) &&
+         p.seconds >= 0.0f && p.restSeconds >= 0.0f && p.restSeconds <= p.seconds;
+}
+/** As the board goes down, every time: the park as it stands now. */
+inline void carryPark(Carry* c, const ParkNote& p) {
+  c->havePark = parkNoteOk(p) ? 1 : 0;
+  c->parkAs = c->havePark ? p.as : 0.0f;
+  c->parkRestAs = c->havePark ? p.restAs : 0.0f;
+  c->parkSumS = c->havePark ? p.seconds : 0.0f;
+  c->parkRestSumS = c->havePark ? p.restSeconds : 0.0f;
+}
+/** At the boot after: the park to go on with, if one was carried and it is sane. */
+inline bool carriedPark(const Carry& c, ParkNote* out) {
+  ParkNote p;
+  p.open = c.havePark == 1; p.as = c.parkAs; p.restAs = c.parkRestAs; p.seconds = c.parkSumS; p.restSeconds = c.parkRestSumS;
+  if (!parkNoteOk(p)) return false;
+  if (out) *out = p;
+  return true;
+}
+
+// ---- the state of charge, through the cycle (0.50.0, review) ----------------------------
+//
+// THE FAULT: a sleep that the car's use ended left the board with no state of
+// charge for the whole drive after it. The NVS snapshot was as old as the sleep
+// (SocStore saves nothing in a timed wake, on purpose: 14 entries a minute), so
+// past 12 h it was refused as stale; the anchor each timed wake takes from the
+// rested voltage lived in RAM and died with the wake; and a wake by a door, the
+// key or a charger drops the carried rest, so no new anchor could be taken
+// until the car had rested again. On 0.47.0 the same car showed a continuous
+// figure. The owner coming back to the car is exactly the case that broke.
+//
+// THE FIX: the count goes down with the board, in the RTC memory the cycle
+// already keeps, and comes back at the next boot of the cycle.
+//   - the cycle's first sleep carries the count as it stood (anchored or not);
+//   - each timed wake that RE-ANCHORED (the rest carried is past 12 h, so the
+//     wake's rested voltage is a 12-hour reading: OcvWindows.h TrueRested)
+//     replaces it. A wake that did not - no temperature in its few seconds -
+//     leaves the older figure, and its age keeps growing;
+//   - at the next boot it is resumed with soc::Tracker::restoreSoc, so the wire
+//     reports it as RESTORED, which it is: this boot did not take the anchor.
+//
+// ⚠️ WHAT AGES IT IS TIME ASLEEP, ADDED UP ACROSS CYCLES (socSleptS). Nothing is
+// counted while the board sleeps, so past kSocMaxAgeS of sleep since its anchor
+// the figure is refused, as SocStore refuses its own snapshot. The time must
+// carry over a full wake: a board woken by a phone every evening that cannot
+// re-anchor (a stuck temperature sensor) would otherwise start each cycle at age
+// 0 and show last week's figure for ever - SocStore saves the resumed figure as
+// fresh at every full wake. Time awake does not age it: the board counts then.
+// (A restart between two cycles loses the tally: the figure then comes from
+// SocStore's snapshot, under SocStore's own 12 h, and starts here at 0.)
+constexpr uint32_t kSocMaxAgeS = 12u * 3600u;   // socstore::kMaxRestoreAgeS (SleepAuto.cpp asserts they agree)
+
+/** The count as main.cpp reports it each pass (soc::Tracker). */
+struct SocNote {
+  bool     anchored;
+  bool     restored;    // resumed at this boot, not anchored in it
+  float    soc;         // percent
+  uint8_t  kind;        // soc::AnchorKind
+  uint32_t epoch;       // the anchor's wall clock, 0: not stamped
+  float    refusedAs, refusedS;
+  uint32_t uncountedS;  // a resumed figure: seconds asleep since its anchor (carriedSoc gives it; SleepAuto keeps it)
+};
+inline SocNote noSoc() {
+  SocNote n;
+  n.anchored = false; n.restored = false; n.soc = NAN; n.kind = 0; n.epoch = 0; n.refusedAs = 0.0f; n.refusedS = 0.0f;
+  n.uncountedS = 0;
+  return n;
+}
+inline bool socNoteOk(const SocNote& n) {
+  return n.anchored && isfinite(n.soc) && n.soc >= 0.0f && n.soc <= 100.0f && n.kind <= 2 &&
+         isfinite(n.refusedAs) && isfinite(n.refusedS) && n.refusedS >= 0.0f;
+}
+
+/**
+ * As the board goes down. `first`: the cycle's first sleep, which carries the count
+ * as it stands. After that only a count anchored in THIS wake replaces what is
+ * carried; a resumed one is the carried figure itself, so it stays as it was,
+ * with the time asleep it had. `n.uncountedS` is that time for a figure resumed
+ * before this cycle began (SleepAuto keeps it across the full wake); a figure
+ * anchored this boot starts at 0.
+ */
+inline void carrySoc(Carry* c, const SocNote& n, bool first) {
+  if (!first && (n.restored || !socNoteOk(n))) return;
+  c->haveSoc = socNoteOk(n) ? 1 : 0;
+  c->soc = c->haveSoc ? n.soc : 0.0f;
+  c->socKind = c->haveSoc ? n.kind : 0;
+  c->socEpoch = c->haveSoc ? n.epoch : 0u;
+  c->socRefAs = c->haveSoc ? n.refusedAs : 0.0f;
+  c->socRefS = c->haveSoc ? n.refusedS : 0.0f;
+  c->socSleptS = (c->haveSoc && n.restored) ? n.uncountedS : 0u;
+}
+
+/** A sleep has ended: `sleptS` more seconds in which nothing was counted. */
+inline void socSlept(Carry* c, uint32_t sleptS) {
+  if (c->haveSoc != 1) return;
+  c->socSleptS = c->socSleptS > UINT32_MAX - sleptS ? UINT32_MAX : c->socSleptS + sleptS;
+}
+
+/**
+ * At the boot after: may the carried count be resumed? `sinceS` is sleep the
+ * caller knows of that socSleptS does not hold yet (the one just ended, at most a
+ * period: socSlept() adds the real figure later in the boot).
+ */
+inline bool carriedSoc(const Carry& c, uint32_t sinceS, SocNote* out) {
+  if (c.haveSoc != 1 || !isfinite(c.soc) || c.soc < 0.0f || c.soc > 100.0f || c.socKind > 2) return false;
+  if (c.socSleptS > kSocMaxAgeS || sinceS > kSocMaxAgeS - c.socSleptS) return false;
+  if (out) {
+    out->anchored = true; out->restored = true; out->soc = c.soc; out->kind = c.socKind; out->epoch = c.socEpoch;
+    out->refusedAs = isfinite(c.socRefAs) ? c.socRefAs : 0.0f;
+    out->refusedS = (isfinite(c.socRefS) && c.socRefS >= 0.0f) ? c.socRefS : 0.0f;
+    out->uncountedS = c.socSleptS + sinceS;
+  }
+  return true;
 }
 
 // ---- the advertisement -------------------------------------------------------------------

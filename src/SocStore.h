@@ -249,6 +249,25 @@ void printStatus(uint32_t nowEpoch);
 
 // Ten minutes: see the wear budget above.
 constexpr uint32_t kSaveIntervalMs = 600000u;
+
+/**
+ * An anchored figure that has NOT moved is still saved again once its stamp is
+ * this old (fourth review, 0.50.0).
+ *
+ * poll() writes only when the figure moves 0.1 %, and applyTo() refuses a
+ * snapshot whose stamp is over kMaxRestoreAgeS (12 h) old. Until 0.49.0 a parked
+ * car's count always moved: the rest reading, offset or real, kept it drifting.
+ * With an automatic zero the rest reads 0 and the count is flat, so the last
+ * save was the 12-hour anchor, and any reset a day into a park - this board
+ * resets at about every app sync on some phones - found "24 h old, too stale"
+ * and threw away a state of charge the board had been keeping, awake, the whole
+ * time. Three hours is well inside the twelve; the write is the stamp alone
+ * (NVS does not rewrite a key whose value has not changed), eight a day.
+ */
+constexpr uint32_t kRestampAfterS = 3u * 3600u;
+inline bool restampDue(bool anchored, uint32_t nowEpoch, uint32_t savedEpoch) {
+  return anchored && nowEpoch != 0u && savedEpoch != 0u && nowEpoch > savedEpoch && nowEpoch - savedEpoch >= kRestampAfterS;
+}
 // The CURRENT_REFUSED edge save above: at most one attempt a minute while it keeps failing.
 constexpr uint32_t kRefusedRetryMs = 60000u;
 

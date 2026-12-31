@@ -37,6 +37,15 @@ volatile bool armed = false;
 // the RUNNING image's count back rather than blessing it with a 0.
 uint32_t boots_before_arm = 0;
 
+// ⚠️ WHAT confirmPending() ANSWERS FROM, SO IT COSTS NO FLASH READ. SleepAuto asks
+// it on every loop pass (0.48.0), and an NVS read is a flash read with the cache
+// off on both cores, beside a sampler that must not miss a 256 us conversion.
+// True while NVS holds a counter that is not 0: read once at boot, and again
+// only where the counter is written (rare, and never during a drive). Read on
+// loopTask, written there and on the BLE task (disarm) - hence volatile.
+volatile bool unconfirmed = false;
+void rereadUnconfirmed() { unconfirmed = nvs_open && nvs.getUInt(kBootsKey, 0) != 0; }
+
 // What beginAndCheckRollback() decided, for bootReport() to print once Serial
 // is up. prev_report is a revert persisted by the PREVIOUS boot.
 BootReport this_report = {BootEvent::None, 0, 0};
@@ -76,6 +85,7 @@ void disarm() {
   armed = false;
   if (nvs.putUInt(kBootsKey, boots_before_arm) == 0)
     LOG("OTA: could not disarm the rollback counter - the running image counts this boot as unconfirmed");
+  rereadUnconfirmed();   // whatever NVS holds now
 }
 
 void fail(const char *why) {
@@ -126,6 +136,7 @@ bool beginAndCheckRollback() {
 
   // 0 means the running image already confirmed itself on an earlier boot -
   // or was flashed over USB, which never arms the counter.
+  unconfirmed = boots != 0;
   if (boots == 0) return false;
 
   if (shouldRevert(boots, kMaxBoots)) {
@@ -155,6 +166,7 @@ bool beginAndCheckRollback() {
       nvs.putUInt(kBootsKey, 0);
       this_report = report(BootEvent::NoAlternate, slotOf(running), boots);
     }
+    rereadUnconfirmed();        // both branches wrote the counter: say what it holds now
     return false;
   }
 
@@ -207,13 +219,14 @@ void markHealthy() {
     LOG("OTA: confirmation deferred - an update is in flight or armed");
     return;
   }
-  if (nvs.getUInt(kBootsKey, 0) == 0) return;      // already confirmed
+  if (nvs.getUInt(kBootsKey, 0) == 0) { unconfirmed = false; return; }   // already confirmed
   if (nvs.putUInt(kBootsKey, 0) == 0) {
     // Not confirmed, and saying so: the next boot will count against an
     // image that is in fact healthy, and the log is the only place that shows.
     LOG("OTA: could not write the confirmation - this image is still counted as unconfirmed");
     return;
   }
+  unconfirmed = false;
   // Best-effort: only meaningful when the bootloader was built with rollback
   // support, and harmless otherwise.
   esp_ota_mark_app_valid_cancel_rollback();
@@ -234,8 +247,9 @@ bool busy() {
 
 bool confirmPending() {
   if (armed) return true;                        // the next boot is the new image's
-  if (!nvs_open) return false;                   // no counter: nothing a boot can count against
-  return nvs.getUInt(kBootsKey, 0) != 0;
+  // From RAM, never NVS: this is asked on every loop pass (see `unconfirmed`).
+  // False with no NVS: no counter, so nothing a boot can count against.
+  return unconfirmed;
 }
 
 const Status &status() { return st; }

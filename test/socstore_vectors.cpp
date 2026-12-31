@@ -59,6 +59,26 @@ int main() {
     yes("gainsReset false", !s.gainsReset);
   }
 
+  std::puts("\n-- an anchored figure that has not moved is still re-stamped (fourth review, 0.50.0) --");
+  {
+    // poll() writes only when the figure moves 0.1 %, and applyTo() refuses a snapshot stamped over 12 h ago.
+    // With an automatic zero a parked car's count is flat, so the stamp stayed at the last anchor and a reset a
+    // day into a park threw the state of charge away.
+    const uint32_t E = 1790000000u;
+    yes("3 h since the last save, anchored: due", socstore::restampDue(true, E + 3u * 3600u, E));
+    yes("2 h 59 min: not yet", !socstore::restampDue(true, E + 3u * 3600u - 60u, E));
+    yes("never while unanchored: there is no figure to keep fresh", !socstore::restampDue(false, E + 86400u, E));
+    yes("no clock, or nothing saved yet, or a clock behind the stamp: no", !socstore::restampDue(true, 0u, E) && !socstore::restampDue(true, E + 86400u, 0u) && !socstore::restampDue(true, E - 60u, E));
+    yes("three hours is well inside the twelve applyTo() allows", socstore::kRestampAfterS * 3u < (uint32_t)socstore::kMaxRestoreAgeS);
+    // A day parked: the stamp is never over 3 h 10 min old (poll looks every 10 minutes), where it was 24 h.
+    uint32_t stamp = E, oldest = 0, writes = 0;
+    for (uint32_t t = E; t <= E + 86400u; t += 600u) {
+      if (socstore::restampDue(true, t, stamp)) { stamp = t; ++writes; }
+      if (t - stamp > oldest) oldest = t - stamp;
+    }
+    yes("a day parked and flat: 8 stamps, and the snapshot is never more than 3 h old", writes == 8 && oldest <= 3u * 3600u);
+  }
+
   std::printf("\n%s  (%d failure%s)\n", fails ? "FAILED" : "all vectors pass", fails, fails == 1 ? "" : "s");
   return fails ? 1 : 0;
 }

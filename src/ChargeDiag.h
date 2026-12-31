@@ -6,7 +6,28 @@
 //
 // A DRIVE opens at a start that caught (or at the first charging voltage, if the
 // board did not see the start) and closes when the classifier has seen no running
-// engine for kEndQuietS. Over it:
+// engine for kEndQuietS.
+//
+// ⚠️ ONLY A DRIVE THAT BEGAN WITH A START THE BOARD SAW IS JUDGED (review, 0.50.0).
+// The classifier calls any 13.2 V or more Charging: it cannot tell an alternator
+// from a battery charger on a parked car. A maintainer floating at 13.3 V for an
+// hour would be "ten minutes of charging under the low line", and the app would
+// tell the owner of a car that was never started that its alternator is weak; a
+// charger's absorption stage reaches 14.8 V on purpose, and a cheap one ripples.
+// So with seq 0 the figures are still measured and sent, and judge() sets no
+// flag. The cost: a drive whose start the board missed (asleep between timed
+// wakes, or a start CrankGate refused) is not judged either. The next start is.
+//
+// ⚠️ A RESTART IN THE MIDDLE OF A DRIVE MUST NOT COST IT ITS START. This board
+// resets - on some phones about once per sync - and a weak battery can brown it
+// out on the very crank it has just saved. DiagStore keeps the open drive's
+// crank number in RTC memory, and Watch::resume() gives it to the drive that
+// opens when charging is next seen, within kEndQuietS of the boot. What the
+// drive had measured before the restart is lost; its start is not.
+// (Not covered: after a restart the classifier no longer knows the engine was
+// running, so a car that never reaches 13.2 V again opens no drive at all.)
+//
+// Over a drive:
 //   Voltage     the mean while charging, and the time under 13.4 V and over 14.8 V
 //   Ripple      the median peak-to-peak inside 16 ms, volts and amps (Ripple.h)
 //   Acceptance  the current into the battery 10, 60 and 300 s after charging
@@ -68,6 +89,23 @@ constexpr uint32_t kTurningMinWindows = 300;
 constexpr float kEndQuietS     = 120.0f;   // CarState's own engine-off hold
 constexpr float kMinEvidenceS  = 5.0f;     // a drive with less is not kept
 constexpr float kAcceptWindowS = 300.0f;
+// A start whose record is this fresh on flash at boot is the start of the drive
+// that follows, whether or not DiagStore had heard of it before the restart.
+constexpr uint32_t kResumeCrankAgeS = 120;
+
+/**
+ * At boot: which start does a drive seen in the next kEndQuietS belong to?
+ * `openSeq` is the drive that was open when the board went down (RTC memory, 0:
+ * none). `newestSeq` and `newestEpoch` are the newest crank on flash, `nowEpoch`
+ * the clock (0: not known). A record saved moments before a brownout never
+ * reached DiagStore: if it is newer than the open drive and at most
+ * kResumeCrankAgeS old, it is the one.
+ */
+inline uint32_t resumeSeq(uint32_t openSeq, uint32_t newestSeq, uint32_t newestEpoch, uint32_t nowEpoch) {
+  const bool fresh = newestSeq != 0u && newestEpoch != 0u && nowEpoch >= newestEpoch &&
+                     nowEpoch - newestEpoch <= kResumeCrankAgeS;
+  return (fresh && newestSeq > openSeq) ? newestSeq : openSeq;
+}
 
 constexpr uint8_t kFlagVoltLow     = 1 << 0;   // ten minutes charging, and the mean under the low line
 constexpr uint8_t kFlagVoltHigh    = 1 << 1;   // a minute at a stretch at or over the high line
@@ -90,7 +128,7 @@ inline float highLineV(float tempC) {
 
 struct Drive {
   bool     valid;
-  uint32_t seq;             // the crank that began it; 0: the board did not see the start
+  uint32_t seq;             // the crank that began it; 0: the board did not see the start - NOT JUDGED (judge())
   float    chargeS;         // classifier Charging (13.2 V or more)
   float    notChargeS;      // classifier RunningNotCharging
   float    toGoodS;         // from the start's record to the first 13.4 V; NaN: never, or no start seen
@@ -115,7 +153,11 @@ inline Drive noDrive() {
   return d;
 }
 
+/** Was this the engine, started where the board could see it? Crank numbers start at 1 (StorePolicy.h). */
+inline bool judged(const Drive& d) { return d.seq != 0u; }
+
 inline uint8_t judge(const Drive& d) {
+  if (!judged(d)) return 0;   // a charger, or a start the board did not see: measured, never judged
   uint8_t f = 0;
   if (d.chargeS >= kLowMinChargeS && isfinite(d.meanV) && d.meanV < lowLineV(d.tempC)) f |= kFlagVoltLow;
   if (d.highRunS >= kHighRunS) f |= kFlagVoltHigh;
@@ -138,16 +180,30 @@ struct Pass {
 
 class Watch {
  public:
-  Watch() { reset(); last_ = noDrive(); }
+  Watch() { reset(); last_ = noDrive(); pendingSeq_ = 0; pendingS_ = 0.0f; }
 
-  /** A start that caught: a drive begins with crank `seq`. A drive already open is closed first. */
-  void started(uint32_t seq) {
-    if (open_) finish();
+  /**
+   * A start that caught: a drive begins with crank `seq`. A drive already open is
+   * closed first; returns true when that one was worth keeping and last() changed,
+   * exactly as pass() does when a drive closes by itself.
+   */
+  bool started(uint32_t seq) {
+    const bool kept = open_ ? finish() : false;
     reset();
     open_ = true;
     seq_ = seq;
     fromStart_ = true;
+    pendingSeq_ = 0;
+    return kept;
   }
+
+  /**
+   * After a restart: the drive that start `seq` began was open when the board went
+   * down. The drive that opens within kEndQuietS takes that start, and is judged.
+   */
+  void resume(uint32_t seq) { pendingSeq_ = seq; pendingS_ = 0.0f; }
+  /** The start a restart must not lose: the open drive's, or one still waiting to be resumed. 0: none. */
+  uint32_t resumableSeq() const { return open_ ? seq_ : pendingSeq_; }
 
   /** Fold one pass in. Returns true when a drive closed on it and last() changed. */
   bool pass(const Pass& p) {
@@ -155,9 +211,16 @@ class Watch {
     const bool charging = p.have && p.st == car::State::Charging;
     const bool running  = charging || (p.have && p.st == car::State::RunningNotCharging);
     if (!open_) {
-      if (!charging) return false;
-      reset();                     // the board did not see this drive's start
+      if (!charging) {
+        // A start waiting to be resumed: the engine has kEndQuietS to show.
+        if (pendingSeq_ != 0u) { pendingS_ += dt; if (pendingS_ >= kEndQuietS) pendingSeq_ = 0u; }
+        return false;
+      }
+      const uint32_t resumed = pendingSeq_;
+      reset();
       open_ = true;
+      seq_ = resumed;              // 0: the board did not see this drive's start
+      pendingSeq_ = 0u;
     }
     t_ += dt;
     quiet_ = running ? 0.0f : quiet_ + dt;
@@ -276,6 +339,8 @@ class Watch {
 
   bool     open_, fromStart_, began_, reached_;
   uint32_t seq_;
+  uint32_t pendingSeq_;   // resume(): not touched by reset()
+  float    pendingS_;
   float    t_, quiet_, tc_, chargeS_, notS_, tempS_, underS_, highS_, overS_, highRun_, highRunMax_, toGood_, maxV_;
   double   sumV_, sumT_, ah_;
   float    s10_, w10_, s60_, w60_, s300_, w300_;

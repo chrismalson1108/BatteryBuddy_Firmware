@@ -311,6 +311,11 @@ constexpr float kEngineEvidenceAmps = 5.0f;
  * stale stamp and called rested (B4.7 review: a 12 h power cut, a 30-min drive before the sync and a
  * restart an hour later came out REST_8H). The app's log rows from the same drive carry the same early
  * stamps, so nothing downstream could contradict the bit.
+ *
+ * (0.50.0) ONE BOOT KEEPS ITS SYNC: the wake from a deep sleep. Nothing was unpowered and the RTC counted
+ * through it, so Clock.cpp takes the last sync back from RTC memory (ClockMath.h, SyncCarry) and
+ * `clockSyncedThisBoot` is true with a sync as old as it really is. The allowances the callers add
+ * (soc::clockAllowanceS, 10 % of that age) grow with it. Every other reset is as described above.
  */
 inline uint32_t engineEvidenceEpoch(bool clockSyncedThisBoot, uint32_t epochNow) {
   return clockSyncedThisBoot ? epochNow : 0u;

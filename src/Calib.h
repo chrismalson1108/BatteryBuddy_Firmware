@@ -90,7 +90,8 @@ class CalibClass {
   // only caller). Always stamped: refused without a usable temperature. Refused
   // outside the offset band unless `beyondBand` says autozero::judge reached it by
   // small steps from a standing zero, and past the 2 A ceiling whatever it says.
-  // Sets ZERO_AUTO, clears ZERO_FORCED.
+  // Sets ZERO_AUTO, clears ZERO_FORCED. Does NOT move the calibration date
+  // (calpol::onAutoZero says why), and neither does setCurrentTcAuto below.
   bool    setCurrentZeroAuto(int32_t counts, float tempC, bool beyondBand);
   bool    zeroAuto() const { return prov_.zeroAuto; }
 

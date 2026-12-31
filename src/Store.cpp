@@ -1272,7 +1272,14 @@ void StoreClass::poll() {
   // is the same SPI flash, and when the NVS page fills it is a page erase,
   // during KeyOn or the crank. "Never write flash while a crank is plausible"
   // has no footnote; the save waits for the hold to lift, which is seconds.
-  if (!flash_hold_ && clk::synced() &&
+  //
+  // ⚠️ AND NOT ON EVERY TIMED WAKE OF A SLEEP CYCLE (0.50.0 review). Each of
+  // those is a boot, once a minute, and "once per boot" was a new NVS entry per
+  // wake: the 1,440 writes a day ruled out above. The RTC carried the time
+  // through the sleep, so on such a boot the first save waits until the floor
+  // is store::kWakeFloorEveryS behind the clock (StorePolicy.h).
+  const bool wakeNotDue = sleep_window_ && !floor_saved_this_boot_ && !store::wakeFloorDue(clk::floorBehindS());
+  if (!flash_hold_ && clk::synced() && !wakeNotDue &&
       (!floor_saved_this_boot_ || (millis() - last_clock_save_ms_) > 600000u)) {
     floor_saved_this_boot_ = true;
     last_clock_save_ms_ = millis();

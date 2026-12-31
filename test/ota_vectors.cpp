@@ -237,6 +237,27 @@ int main() {
           boot.find("revertReportApplies(") != std::string::npos, true);
   }
 
+  std::puts("\n-- confirmPending() costs no flash read: it is asked every loop pass (review, 0.50.0) --");
+  // SleepAuto asks whether a sleep is allowed on every pass, and that reaches
+  // confirmPending(). As first written it read NVS there: a flash read with the
+  // cache off on both cores, ~40 times a second beside the sampler.
+  {
+    const std::string cp = functionBody("src/Ota.cpp", "bool confirmPending() {");
+    boolv("confirmPending() found", !cp.empty(), true);
+    boolv("...and it touches no NVS", cp.find("nvs.") == std::string::npos && cp.find("getUInt") == std::string::npos, true);
+    boolv("...answering from `armed` and the tracked flag", cp.find("if (armed) return true;") != std::string::npos && cp.find("return unconfirmed;") != std::string::npos, true);
+    const std::string boot = functionBody("src/Ota.cpp", "bool beginAndCheckRollback() {");
+    boolv("the flag is set from the counter read at boot, before the early return",
+          boot.find("unconfirmed = boots != 0;") != std::string::npos && boot.find("unconfirmed = boots != 0;") < boot.find("if (boots == 0) return false;"), true);
+    const std::string mark = functionBody("src/Ota.cpp", "void markHealthy() {");
+    const size_t put = mark.find("nvs.putUInt(kBootsKey, 0)"), clr = mark.rfind("unconfirmed = false;");
+    boolv("markHealthy() clears it only after the counter is written", put != std::string::npos && clr != std::string::npos && put < clr, true);
+    const std::string dis = functionBody("src/Ota.cpp", "void disarm() {");
+    boolv("disarm() re-reads what NVS holds", dis.find("rereadUnconfirmed();") != std::string::npos, true);
+    const std::string sm = functionBody("src/SleepAuto.cpp", "EntryInputs SleepAutoClass::entryInputs(car::State st) const {");
+    boolv("(SleepAuto asks SleepMode.ready() every pass: that is the caller)", sm.find("SleepMode.ready(false)") != std::string::npos, true);
+  }
+
   std::puts("\n-- finish() hands the reboot to its caller (source-text pin on src/Ota.cpp) --");
   // ⚠️ finish() CANNOT BE RUN ON A HOST (Update.h, NVS), SO ITS SHAPE IS PINNED
   // AS TEXT. It used to call esp_restart() itself, which made the caller's

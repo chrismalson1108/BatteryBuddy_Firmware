@@ -544,9 +544,14 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   // A new anchor (0.34.0) is a change worth a write even at the same percentage, and so is more refused
   // time (B4.7: refs keeps the amp-seconds and seconds the count is missing; while a rail persists this
   // is at most one write per kSaveIntervalMs, the cadence the budget above already allows).
+  // ⚠️ ...BUT NOT UNTIL ITS STAMP GOES STALE (0.50.0; SocStore.h, restampDue). A figure
+  // that has not moved is still the figure, and applyTo() refuses one stamped over 12 h
+  // ago. With an automatic zero a parked car's count is flat, so without this the stamp
+  // stayed at the last anchor and a reset a day into a park lost the state of charge.
   if (isfinite(last_saved_soc_) && fabsf(t.soc() - last_saved_soc_) < 0.1f
       && t.anchorGeneration() == last_saved_anchor_gen_
-      && t.refusedSeconds() == last_saved_refused_s_) {
+      && t.refusedSeconds() == last_saved_refused_s_
+      && !restampDue(t.anchored(), nowEpoch, last_save_epoch_)) {
     last_save_ms_ = now;      // re-arm, so this is not re-evaluated every loop
     return;
   }

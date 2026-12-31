@@ -207,6 +207,18 @@ void SleepModeClass::recordWake() {
     if (frames) {
       volts = static_cast<float>(sv / frames);
       amps  = static_cast<float>(si / frames);
+      // ⚠️ THOSE CONVERSIONS USED THE STORED ZERO, UNCORRECTED (SleepPolicy.h,
+      // zeroShiftAmps): this boot had no temperature when the ADC was configured.
+      // TempSense publishes one now - two polls, because its median wants two
+      // reads that agree - and the mean moves to the zero that belongs to it.
+      // That zero stays in force, so the window's first classifier passes are
+      // judged on it too. No temperature (a failed or disagreeing read, a stuck
+      // sensor) or no tempco in use: the zero is held as it was and nothing moves.
+      const int32_t zeroUsed = AdcSense.effectiveZeroCounts();
+      TempSense.pollNow();
+      TempSense.pollNow();
+      AdcSense.refreshZeroForTemperature(TempSense.cachedCelsius());
+      amps += sleepmode::zeroShiftAmps(zeroUsed, AdcSense.effectiveZeroCounts(), AdcSense.ampsPerCount());
     }
   }
   last_.volts    = volts;

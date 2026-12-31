@@ -272,6 +272,28 @@ inline uint32_t probeWindowMs(uint32_t streamMs) {
   return streamMs;
 }
 
+// ---- the probe's current, at the board's temperature NOW (0.50.0, review) -------------
+//
+// AdcSense.configure() runs before this boot has a temperature, so the probe's
+// conversions use the STORED zero with no temperature correction. With a tempco
+// in use (733a: 11 mA/degC) and the board 40 degC from the zero's stamp, that
+// is 0.44 A of offset against the 0.5 A that ends a sleep: every wake a full
+// one, and an hour awake for every minute asleep. So after the probe window -
+// the sensor has had all of it to finish a conversion - SleepMode has TempSense
+// publish its value early (TempSense::pollNow, twice: the median needs two reads
+// that agree, which is also what keeps one rubbish transfer out), corrects the
+// zero from that published value as loop() does, and moves the mean by the
+// difference between the two zeros. One reader, one value: no consumer reads
+// the sensor itself (test/mainwiring_vectors.cpp).
+/**
+ * What to ADD to a mean taken with zero `usedZero` to get the mean it would have
+ * been with zero `nowZero`: amps = (raw - zero) x scale, so the difference is
+ * (usedZero - nowZero) x scale. The scale is signed (negative on this board).
+ */
+inline float zeroShiftAmps(int32_t usedZero, int32_t nowZero, float ampsPerCount) {
+  return static_cast<float>(static_cast<double>(usedZero) - static_cast<double>(nowZero)) * ampsPerCount;
+}
+
 /** How many steps failed: the count on the `>>> TEST COMPLETED` line. */
 inline uint8_t failedSteps(const Step* s, size_t n) {
   uint8_t bad = 0;

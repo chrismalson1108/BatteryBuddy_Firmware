@@ -264,9 +264,29 @@ int main() {
   {
     const std::string smp = readAll("src/Sampler.cpp"), sh = readAll("scripts/run_host_tests.sh");
     yes("Sampler.cpp and run_host_tests.sh readable", !smp.empty() && !sh.empty());
-    yes("the sampler analyses the record it has just finished, on its own static scratch, and keeps the eight bytes in it",
-        has(smp, "crankdiag::analyse(g_live.wave, g_live.points, g_live.pre_points, g_live.bucket_us, &g_diag_work)")
-        && has(smp, "static crankdiag::Work g_diag_work;") && has(smp, "crankdiag::store("));
+    // RE-PINNED (fourth review, 0.50.0): this pinned the call that RETURNED the result by value, into a local of
+    // finishCrank() - where it sat on the sampler task's 4 KB stack through Store.saveCrank(), the deepest point
+    // of that stack, on a path 0.30.2 already had to take a buffer off.
+    yes("the sampler analyses the record it has just finished, on its own static scratch, INTO a static result, and keeps the eight bytes in it",
+        has(smp, "crankdiag::analyseInto(g_live.wave, g_live.points, g_live.pre_points, g_live.bucket_us, &g_diag_work, &g_diag_now);")
+        && has(smp, "static crankdiag::Work g_diag_work;") && has(smp, "static crankdiag::Result g_diag_now;")
+        && has(smp, "crankdiag::store(g_diag_now, g_live.reserved);"));
+    const size_t fc = smp.find("void finishCrank() {");
+    const std::string fin = fc == std::string::npos ? std::string() : smp.substr(fc, smp.find("\n}\n", fc) - fc);
+    yes("...and finishCrank() holds no crankdiag::Result of its own", !fin.empty() && !has(fin, "crankdiag::Result ") && !has(fin, "= crankdiag::analyse("));
+    {
+      uint16_t pre = 0;
+      const Wave w = loadWave("crank_733a_1.csv", &pre);
+      crankdiag::Work wk1, wk2;
+      const Result byValue = crankdiag::analyse(w.data(), (uint16_t)w.size(), pre, 256, &wk1);
+      Result into; std::memset(&into, 0xA5, sizeof into);
+      crankdiag::analyseInto(w.data(), (uint16_t)w.size(), pre, 256, &wk2, &into);
+      yes("analyseInto() fills the caller's result exactly as analyse() returns it, on a real start",
+          !w.empty() && byValue.valid && std::memcmp(&byValue, &into, sizeof into) == 0);
+      Result bad; std::memset(&bad, 0xA5, sizeof bad);
+      crankdiag::analyseInto(nullptr, 100, 0, 256, &wk2, &bad);
+      yes("...and leaves a clean 'nothing found' in it when there is nothing to analyse", !bad.valid && bad.flags == 0 && bad.releaseMs == INT32_MIN);
+    }
     yes("CrankDiag.h is in the gnu++11 header check", has(sh, "src/CrankDiag.h"));
   }
 

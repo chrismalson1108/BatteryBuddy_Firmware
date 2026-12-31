@@ -24,6 +24,7 @@
 #pragma once
 #include <stdint.h>
 #include <math.h>
+#include <stddef.h>
 
 namespace clockmath {
 
@@ -133,6 +134,135 @@ inline uint32_t correctedEpoch(int64_t nowUs, int64_t lastSyncUs, float correcti
   const int64_t elapsed = nowUs - lastSyncUs;
   if (elapsed < 0 || elapsed > kMaxCorrectionElapsedUs) return (uint32_t)(nowUs / 1000000LL);
   return (uint32_t)((nowUs + (int64_t)((double)elapsed * (double)correctionPpm / 1e6)) / 1000000LL);
+}
+
+/* ---- the last sync, carried through a deep sleep (0.50.0, review) -------------- *
+ * The sync lived in RAM, and every deep-sleep wake (0.48.0) is a boot. So a
+ * board that had slept read "never synced" until a phone connected, although
+ * its RTC had counted the whole time. The start after a long park - the best
+ * rested start there is - was then stored without REST_8H, the drive after it
+ * left the engine reference unknown, and anchors and OCV readings went
+ * unstamped (crank::rest8h, main.cpp clockTrusted()).
+ *
+ * The sync is kept in RTC memory and taken back on a boot that IS the wake from
+ * a deep sleep, and on no other: that is the one reset through which this clock
+ * demonstrably kept counting with nothing unpowered. Its AGE is real, so
+ * confidence() says Stale after a day, and every allowance sized on the time
+ * since the sync (soc::clockAllowanceS, 10 %) grows with it - which covers the
+ * RTC's RC oscillator, the only thing counting while the board sleeps.
+ *
+ * ⚠️ A CARRIED SYNC IS NOT A BASE TO LEARN DRIFT FROM. The time since it ran
+ * mostly on that RC oscillator, hundreds of times worse than the crystal the
+ * awake clock runs on. Folding its error into correction_ppm would bend every
+ * awake second afterwards. Clock.cpp gives decideSync() no previous sync for
+ * the first sync after a wake (driftBaseEpoch), as on any boot.
+ * ------------------------------------------------------------------------- */
+struct SyncCarry {
+  uint32_t magic;
+  uint32_t epoch;        // the phone's value at the sync
+  int64_t  us;           // our RTC at that moment
+  uint32_t staleFloor;   // the persisted floor this sync set the clock back BELOW; 0: it did not (staleFloorAtSync)
+  uint32_t interrupted;  // 1: a reset that was not a deep sleep came after the sync: its STATUS is over
+  uint32_t crc;          // over everything before it
+};
+constexpr uint32_t kSyncCarryMagic = 0x434C4B31u;   // "CLK1"
+constexpr size_t   kSyncCarryCrcBytes = offsetof(SyncCarry, crc);
+// A sync sets the RTC to the phone's second and reads it straight back, so the
+// two agree to well under this.
+constexpr int64_t  kSyncCarrySlackUs = 2000000LL;
+
+/**
+ * Has this clock counted without a break since the sync in the record? The record
+ * is intact (magic and CRC: RTC memory kept power), plausible in itself, and not
+ * from the future (after the reset pin the RTC starts again at 0, far behind it).
+ * True through a deep sleep AND through a crash or a watchdog reset.
+ */
+inline bool ranSinceSync(bool intact, uint32_t carriedEpoch, int64_t carriedUs, int64_t nowUs) {
+  if (!intact || !acceptPhoneEpoch(carriedEpoch)) return false;
+  const int64_t want = (int64_t)carriedEpoch * 1000000LL;
+  const int64_t off = carriedUs > want ? carriedUs - want : want - carriedUs;
+  return off <= kSyncCarrySlackUs && nowUs >= carriedUs;
+}
+
+/**
+ * May the sync's STATUS be taken back at this boot (confidence, TIME_SYNCED, the
+ * correction's base)? Only on the wake from a deep sleep, with a clock that has
+ * run since it.
+ */
+inline bool syncCarryUsable(bool deepSleepWake, bool intact, uint32_t carriedEpoch, int64_t carriedUs,
+                            int64_t nowUs) {
+  return deepSleepWake && ranSinceSync(intact, carriedEpoch, carriedUs, nowUs);
+}
+
+/* ---- a floor the last sync has overtaken (0.50.0, third review) ----------------- *
+ * The persisted floor never moves backwards (W1-034), and that is right. But a
+ * board that has slept for days kept time on the RTC's RC oscillator, and if
+ * that ran fast, the clock - and the floor saved from it every ten minutes - is
+ * ahead of the truth, by minutes for each percent over each day. The phone's
+ * sync then sets the clock BACK below the floor. At the next boot the floor was
+ * "ahead of the clock", the clock was stepped up to it, and the sync dropped:
+ * every wake after a visit undid the phone's correction, stamped its rows in the
+ * future and called the clock never set.
+ *
+ * A floor that the last sync set the clock back below is OLDER than that sync,
+ * and wrong by its own clock's error. So the sync records which floor that was,
+ * and while that same floor is still the one in NVS - nothing can advance it
+ * until real time passes it - a clock that has run since the sync is not stepped
+ * to it. Once real time has passed it the floor moves again and is a floor
+ * again. This holds after a crash too, not only after a sleep: the record says
+ * the clock ran on, whatever became of the sync's status.
+ * ------------------------------------------------------------------------- */
+/** At a sync: the floor it set the clock back below, to be recorded; 0 when it did not. */
+inline uint32_t staleFloorAtSync(uint32_t phoneEpoch, uint32_t floorSaved) {
+  return floorSaved > phoneEpoch ? floorSaved : 0u;
+}
+/** At boot: is the floor in NVS still the one the last sync overtook, on a clock that has run since? */
+inline bool floorIsStale(bool ranSince, uint32_t recordedStaleFloor, uint32_t floorEpoch) {
+  return ranSince && recordedStaleFloor != 0u && recordedStaleFloor == floorEpoch;
+}
+
+/**
+ * Is the persisted floor ahead of the clock, so that begin() must step the clock up
+ * to it? `nowEpoch` is epochNow(): 0 while the clock has never been set.
+ *
+ * ⚠️ THE FLOOR IS SAVED FROM THE CORRECTED CLOCK, SO IT MUST BE COMPARED WITH THE
+ * CORRECTED CLOCK. Clock.cpp therefore takes a carried sync back BEFORE this test:
+ * with the correction running again the clock reads at least what the floor was
+ * saved from, and nothing is stepped. Comparing with the raw RTC instead stepped a
+ * sleeping board's clock up by the whole correction so far - and the base, still in
+ * RTC memory, then applied that correction a second time at the next wake, and a
+ * third at the one after the next floor save (found in the review of this very fix).
+ * If the floor IS ahead of even the corrected clock - and is not one the last sync
+ * overtook (floorIsStale, above) - the carried sync no longer describes this
+ * clock, and Clock.cpp drops it for good before stepping.
+ */
+inline bool floorAhead(uint32_t nowEpoch, uint32_t floorEpoch) { return floorEpoch != 0u && nowEpoch < floorEpoch; }
+
+/**
+ * Is the drift correction switched off for a sync this old? correctedEpoch() stops
+ * correcting past kMaxCorrectionElapsedUs (30 days: its guard against a torn base).
+ *
+ * A board parked over 30 days since its last sync therefore reads the plain RTC
+ * again, which with a positive correction is BEHIND the floor that was saved from
+ * the corrected clock. begin() steps the clock up to that floor, as on any boot.
+ * But the sync is still the sync: with the correction off there is nothing left to
+ * apply twice, so it is kept (fourth review, 0.50.0 - dropping it there cost the
+ * first start after a month's park its REST_8H). Only a floor ahead of a clock
+ * that IS being corrected means the sync no longer describes the clock.
+ */
+inline bool correctionOff(int64_t nowUs, int64_t lastSyncUs) {
+  return lastSyncUs == 0 || nowUs - lastSyncUs > kMaxCorrectionElapsedUs || nowUs < lastSyncUs;
+}
+
+/** The previous sync decideSync() may measure drift against: none when that sync was carried through a sleep. */
+inline uint32_t driftBaseEpoch(uint32_t lastSyncEpoch, bool carriedThroughSleep) {
+  return carriedThroughSleep ? 0u : lastSyncEpoch;
+}
+
+/** How far the persisted floor is behind the clock, seconds. UINT32_MAX: no clock, or no floor yet. */
+inline uint32_t floorBehindS(uint32_t nowEpoch, uint32_t floorEpoch) {
+  if (nowEpoch == 0u || floorEpoch == 0u) return UINT32_MAX;
+  return nowEpoch > floorEpoch ? nowEpoch - floorEpoch : 0u;
 }
 
 }  // namespace clockmath

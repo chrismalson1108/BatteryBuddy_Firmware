@@ -165,7 +165,10 @@ bool busy();
  * is not 0), or an update is armed and the next boot is the new image's.
  * SleepMode's deep sleep (0.48.0) is a reboot, so it refuses while this holds:
  * two quick sleeps after an OTA would otherwise roll the board back. False on
- * a USB-flashed image, which never arms the counter. Reads NVS: not per pass.
+ * a USB-flashed image, which never arms the counter.
+ * Answered from RAM - the counter is read at boot and tracked where it is
+ * written - so it may be asked on every loop pass, and SleepAuto does. It must
+ * never read NVS: that is a flash read beside the sampler.
  */
 bool confirmPending();
 

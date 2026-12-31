@@ -1585,7 +1585,10 @@ void Ble::notifyTelemetry() {
   // they follow the estimate rather than being set optimistically: NaN is the
   // normal state of a freshly powered board. TIME_SYNCED is "a phone synced
   // THIS boot", not clk::synced(), which is true after an NVS floor restore
-  // with no sync (B04). CONFIG_VALID: the battery has been commissioned
+  // with no sync (B04). From 0.50.0 the wake from a deep sleep keeps the sync
+  // it went to sleep with (ClockMath.h, SyncCarry): the RTC counted through it,
+  // so the bit then means "set by a phone, and running without a break since".
+  // CONFIG_VALID: the battery has been commissioned
   // (FW-13) - the bit existed in the contract and was never set.
   const live::Estimates& est = live::get();
   const uint8_t flags = telemetryFlags(est.carState, mv, a.cranking,

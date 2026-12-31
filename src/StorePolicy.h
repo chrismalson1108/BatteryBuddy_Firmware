@@ -248,6 +248,19 @@ inline uint32_t seqSeed(uint32_t waveformRingSeq, uint32_t summaryRingSeq, uint3
  * whole flash - can restart the count, and `crank floor <n>` is the repair.
  * ------------------------------------------------------------------------- */
 
+/* ---- the clock floor on a sleep cycle's timed wake (0.50.0, review) ---------- *
+ * Store::poll saves the clock floor on the first poll of EVERY boot (W1-035: a
+ * board in a boot loop must still move it). A sleeping board boots once a
+ * minute, so that rule alone was a new NVS entry per wake, 1,440 a day - the
+ * figure Store.cpp's own comment rules out. The RTC carries the time through a
+ * deep sleep, so the floor only matters if the power is cut: on a timed wake it
+ * is saved when it has fallen this far behind the clock, which is the cadence
+ * of a board that never slept.
+ * ------------------------------------------------------------------------- */
+constexpr uint32_t kWakeFloorEveryS = 600;
+/** On a timed wake: is the floor far enough behind to be worth a write? Unknown (UINT32_MAX) is. */
+inline bool wakeFloorDue(uint32_t floorBehindS) { return floorBehindS >= kWakeFloorEveryS; }
+
 /** The seq the next crank takes: one above the counter or the floor, whichever is higher. */
 inline uint32_t nextSeq(uint32_t lastSeq, uint32_t floor) {
   return (floor > lastSeq ? floor : lastSeq) + 1u;

@@ -189,6 +189,7 @@ void clk::begin() {}
 uint32_t clk::epochNow() { return g_epoch; }
 bool clk::synced() { return g_synced; }
 void clk::saveFloor(uint32_t) {}
+uint32_t clk::floorBehindS() { return UINT32_MAX; }   // "not known": a timed wake's save is due
 void clk::syncFromPhone(uint32_t e) { g_epoch = e; g_synced = true; }
 
 // ============================================================================

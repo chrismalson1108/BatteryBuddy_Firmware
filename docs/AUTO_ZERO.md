@@ -1,6 +1,7 @@
 # Auto zero (0.49.0): the current zero and its tempco from the car's own rest
 
-**Status: built and tested on a computer. Not run on a board.**
+**Status: built and tested on a computer. Not run on a board.** Reviewed before merging
+(0.50.0); section 9 lists what the review found and changed.
 
 ⚠️ **It is on by default** (`autozero::kEnabledByDefault`), so a merge starts it on every
 board that takes the update. `zero auto off` stops it. `zero auto restore` puts back the last
@@ -49,9 +50,11 @@ A zero by hand needs the battery cable off the busbar
    another cannot bend it. It is applied once it has at least 16 points over enough
    temperature (60 degC² of spread) and its standard error is under 20 % (or 8 counts per
    degC).
-4. **It corrects the count.** Whatever the count integrated during known rest is taken
-   back, and the standing draw is counted in its place. The first time in each rest, that
-   covers the whole six hours.
+4. **It corrects the count.** The steady baseline the count integrated during known rest
+   is taken back, and the standing draw is counted in its place. The first time in each
+   rest, that covers the whole six hours. The baseline is the median: a real load inside a
+   calm window (a module waking for some seconds) stays counted. What the count's 0-100 %
+   limit had already discarded is not taken back either.
 
 It uses raw ADC counts and never the car-state classifier. A wrong zero is what makes the
 classifier wrong, so it must not be able to hide the rest that would correct it.
@@ -63,7 +66,9 @@ classifier wrong, so it must not be able to hide the rest that would correct it.
 | never zeroed, and within the offset band (572 mA) | stored |
 | never zeroed, and outside the band | refused. Zero once by hand, or wait for a milder day (section 3). |
 | within 5 mA | nothing written |
-| higher (less discharge), any amount inside the band | stored: the old zero had a load in it, or the offset moved |
+| never zeroed, and the battery is at 13.0 V or more | refused: **a charger** (section 3) |
+| higher (less discharge), any amount inside the band, battery under 13.0 V | stored: the old zero had a load in it, or the offset moved |
+| higher by more than the gate, battery at 13.0 V or more | **a charger. Not taken.** The zero stays, and the count keeps counting the charge. |
 | lower by up to the gate | stored: drift |
 | lower by more than the gate | **a load. Not absorbed.** The reading shows it, the count counts it, and the app is told (section 5). |
 | over 2 A | refused |
@@ -96,6 +101,23 @@ widened: it is the only thing that stops a real load being taken for zero the fi
 a board whose own offset happens to cancel part of it). When it goes off, the next rest
 reads higher and the zero follows it up by itself.
 
+**A charger that does not lift the battery to 13.0 V.** A maintainer or a solar panel
+pushes the reading up for as long as it is connected, and the rule "a rest that reads
+higher is taken" assumes nothing does. A battery left alone for six hours does not hold
+13.0 V (the highest quiet voltage in the field data is 12.986 V, 28 seconds after an engine
+stopped), so at 13.0 V or more there is no first zero and no step up past the gate, and such
+a window gives the tempco fit no point. A trickle too weak to hold the battery that high is
+not seen: its current is taken into the zero, and when it is unplugged the rest reads low,
+is called a load, and stays that way until the zero is taken again by hand or with
+`zero auto off` and `on` after a `zero`.
+
+**Which way the counts go.** On every board built so far the two sense leads land on the
+shunt the other way round, and the firmware turns the sign over (`AdcSense.cpp`,
+`kCurrentSign`). So one raw count is about -143 uA: a load raises the raw counts, and the
+tempco in counts per degC is negative where the reading's is positive (733a: about -77
+counts per degC for +11 mA per degC). The rules work in amps and take the sign into
+account; `zero auto` prints both.
+
 **Under about 2 hours of data it knows no tempco**, and a tempco is only fitted from
 temperatures the car has rested at. Its use at 60 degC after a drive is a straight line
 drawn from cooler readings. The review's data was linear from 20 to 59 degC.
@@ -108,18 +130,22 @@ offset. The car, its temperatures and its wake-ups are made up.
 | | result |
 |---|---|
 | first zero | 6 to 9 hours into the first park; the rest reading goes from -398 mA to 0 |
-| tempco after three weeks of one drive a day | 77.1 counts per degC fitted, against 76.9 |
+| tempco after three weeks of one drive a day | 77.1 counts per degC in size fitted, against 76.9 (as -77.1 on a board as built) |
 | reading at 55 degC after a drive, true current -40 mA | -1 mA (with a zero and no tempco: about +456 mA) |
 | zero writes to flash in 21 days | 4 |
 | a 200 mA drain starting on day 12 | called a load at the next known rest, and still shown six days later |
+| a maintainer holding 13.1 V with 150 mA going in, for 12 hours | the zero does not move; unplugged, the rest reads 0 again |
+
+Every scenario runs twice, with the scale negative (the board as built) and positive, and
+gives the same result both ways.
 
 Count error after 4 days with no voltage anchor, in points of state of charge (50 Ah
 battery, true standing draw 40 mA):
 
 | engine bay at rest | no auto zero | auto zero, draw unknown | auto zero, draw typed in |
 |---|---|---|---|
-| about 30 degC | -23.7 | +7.7 | +0.1 |
-| about 10 degC | -73.0 | +8.6 | +0.1 |
+| about 30 degC | -23.7 | +7.5 | 0.0 |
+| about 10 degC | -73.0 | +8.4 | -0.1 |
 
 The -23.7 matches what the review measured on the car (up to -19.6 in 1 to 4 days).
 
@@ -135,7 +161,34 @@ byte 30 bit 2 is set, as bits 3-5 of byte 28 already are. An older app ignores t
 | byte 30, bit 3 (`0x08`) | AUTO_ZERO_ON | auto zero is switched on |
 | byte 30, bit 4 (`0x10`) | REST_LOAD | at the last known rest the car drew more than the zero allows |
 
-What the app should change:
+REST_LOAD is kept through a reset and through deep sleep (RTC memory; a power cut loses
+it). A known rest that reads as a load sets it, and one that reads as the car's usual draw
+clears it; that takes six hours into a park with the board awake. A charger, or a reading
+the rules refuse, leaves it as it was. Switching auto zero off clears it. A drive does not.
+
+**The calibration date (bytes 24-27) does not move with an automatic zero or tempco.** It
+stays the date of the last calibration by hand. Bytes 34-35 (the zero), byte 29 (its
+temperature) and bytes 36-37 (the tempco) do change, several times a week.
+
+⚠️ **The app that is released today takes an automatic zero for one made by hand.** Two of
+its rules must change before a board runs this, in the same app release as the sleep
+changes:
+
+- `src/domain/socCharge.ts`, `chargeCalFromSnapshots`: a change of zero temperature starts
+  a new "zeroed since" run. With ZERO_AUTO that happens every few days at least, so the
+  count is banded as unzeroed up to the newest snapshot and as hand-zeroed after it. Neither
+  is right. With ZERO_AUTO the offset is followed at every rest, and what the count cannot
+  see is the car's standing draw: band it for a draw of unknown size (a healthy car is 20 to
+  80 mA; 40 mA is 1.9 % of a 50 Ah battery a day) from the last voltage anchor, whatever the
+  snapshots' zero temperatures did.
+- `src/domain/diagnosticsView.ts`, `zeroCoversWindow`, and `configZeroed`: the board's date
+  no longer says when the zero last changed. With ZERO_AUTO set, do not use it as proof that
+  the zero covers a window.
+
+The board does not say on the wire whether a standing draw was typed in. Treat it as
+unknown unless the app sent `zero auto draw` itself.
+
+What else the app should change:
 
 - **With ZERO_AUTO set, relabel "parked draw".** The figure from the park accumulators is
   now the draw above the car's usual. A healthy car reads about 0. Do not show "0 mA" as the
@@ -143,7 +196,8 @@ What the app should change:
 - **With REST_LOAD set, say so:** "Something is drawing about N mA more than usual while
   parked", with N from the resting park accumulator. This is the parasitic-drain warning.
 - **Stop warning that the zero was never taken** once ZERO_AUTO or the existing zeroed bit
-  is set. Show "zeroed automatically at rest" and the date in bytes 24-27.
+  is set. Show "zeroed automatically at rest" and the zero's temperature (byte 29). There is
+  no date for it: bytes 24-27 are the last calibration by hand.
 - **Offer the standing draw as a setting** in Developer Mode: one number in mA, sent as the
   console line `zero auto draw <mA>` through the remote console.
 - `contractVectors.test.ts`: the existing Config rows do not change. Add one with all four
@@ -156,7 +210,7 @@ What the app should change:
 | `zero auto` | status: the quiet run, the last known rest, the zero, the fit |
 | `zero auto on` / `off` | saved in flash; on by default |
 | `zero auto tempco on` / `off` | apply the fitted tempco (on by default). Off still fits and reports it. |
-| `zero auto draw <mA>` | the car's measured standing draw, 0 to 500. 0 means not measured. |
+| `zero auto draw <mA>` | the car's measured standing draw, 0 to 500. 0 means not measured. The rest reading takes the new figure at the next known rest, six hours into a park. |
 | `zero auto restore` | put back the last zero taken by hand and its tempco, and switch auto zero off |
 | `zero auto forget` | drop the fit's data. The tempco in use stays (`cal itc 0` clears it). |
 
@@ -172,14 +226,19 @@ Only a board can show these.
 2. Park for 7 hours with the phone away. The log should show `Zero: set at rest`, `cal`
    should say "zero from rest (auto)", and the current at rest should read within a few mA
    of 0.
-3. After about a week, `zero auto` should show a trusted fit. On 733a it should be near 77
-   counts per degC. If it is far off, or never trusted, send the status text.
+3. After about a week, `zero auto` should show a trusted fit. On 733a it should be near
+   -77 counts per degC, which it prints as 11 mA per degC. If it is far off, or never
+   trusted, send the status text.
 4. Measure the parked draw with a clamp meter more than an hour after switching off, and
    type `zero auto draw <mA>`.
 5. With the zero established, leave an interior light on for a night. The log should say
    `a load, NOT absorbed`, and the reading should show the light's current.
 6. Check the state of charge against the 12-hour resting readings over a week. The
    corrections at each anchor should be a few points, not ten or more.
+7. With a battery charger connected overnight, `zero auto` should say the rest was refused
+   ("held above a resting voltage") or that the engine was running or charging, and the
+   zero should be unchanged in the morning.
+8. `cal` before and after a week of automatic zeros: "calibrated at" must not have changed.
 
 ## 8. Where the numbers come from
 
@@ -191,3 +250,21 @@ Only a board can show these.
 - **572 mA band, 2 A ceiling:** `ZeroGuard.h`, unchanged.
 - **60 mA gate, 5 mA minimum move, 5 mA per degC once the tempco is known, and the fit's
   limits:** set here. Nothing measured them.
+- **13.0 V resting ceiling:** above the highest quiet voltage in the field data (12.986 V,
+  `CurrentGuard.h`), and the figure `CrankGate.h` already refuses a "rest" at.
+
+## 9. Found in review before merging (0.50.0)
+
+Each of these was in 0.49.0 as first written. None had run on a board.
+
+| what was wrong | what it would have done | now |
+|---|---|---|
+| The code asked for a positive current scale. On a board it is negative. | No window was ever usable, so no zero was ever taken. The feature did nothing, and said it was on. | Sizes use the scale's magnitude and directions its sign. Every test runs with both signs. |
+| A rest that read higher was always taken. | A maintainer under 13.2 V was taken into the zero. Unplugged, the rest read low and was called a load for good. | No first zero and no step up past the gate at 13.0 V or more. |
+| An automatic zero dated the calibration. | The released app reads that date as the latest the voltage gain can have changed, so every resting reading became "before the voltage was calibrated". On a clock not synced since the boot it wrote 0 over a hand calibration's date. | The date is the last calibration by hand. An automatic zero or tempco does not touch it. |
+| REST_LOAD lived in RAM. | A drain flagged at hour 6 of a park was forgotten at the first sleep wake, and never set again. | Kept in RTC memory through a reset and a sleep. |
+| A rest was judged with today's standing draw, whatever draw the zero was stored with. | Correcting `zero auto draw 440` to `40` read as 400 mA of drain at every rest from then on, never cleared, and counted. | Judged with the draw the zero was stored with (kept in NVS, key `zd`). A change of 5 mA or more is written in at the next known rest. A change that would carry the zero out of the offset band in one step is refused. |
+| `zero auto restore` put the hand zero's temperature stamp back as it was kept. | After a `cal temp` change in between, the drift correction was off by the tempco times that change. | The offset in force is kept with the stamp (key `mzo`) and the stamp is moved by the difference. |
+| At known rest ALL that the count had integrated was taken back. | A real load inside a calm window was erased with the offset: a module drawing 3 A for 20 s every ten minutes is 2.4 Ah a day. | Only the baseline (the median of the window's counted current) is taken back. |
+| ...including what the count's 0-100 % limit had discarded. | Anchored at 100 % with a rest reading of +0.2 A, the count fell to 97.8 % at the first known rest with nothing having left the battery. | The discarded part is tallied (`soc::Tracker::clampLostPts`) and left out. |
+

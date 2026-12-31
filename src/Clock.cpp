@@ -3,8 +3,12 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include <esp_system.h>
 #include <math.h>
+#include <string.h>
 #include <sys/time.h>
+
+#include "Crc32.h"
 
 #include "../lib/Log/src/Log.h"
 
@@ -34,6 +38,18 @@ float    drift_ppm       = NAN;
 float    correction_ppm  = 0.0f;
 uint32_t last_floor_save = 0;   // saveFloor's monotonic guard; seeded by begin()
 
+// The last sync, in RTC memory, so the wake from a deep sleep can take it back
+// (ClockMath.h, SyncCarry). ⚠️ A POD, NEVER INITIALISED: the wake is a boot, and
+// a constructor would wipe it before begin() read it. Random after a power-on,
+// hence the magic and the CRC.
+RTC_NOINIT_ATTR clockmath::SyncCarry g_sync_carry;
+// This boot's sync came from before a deep sleep: not a base for drift (ClockMath.h).
+bool sync_carried = false;
+
+uint32_t carryCrc(const clockmath::SyncCarry &c) {
+  return ota::crc32Update(0, reinterpret_cast<const uint8_t *>(&c), clockmath::kSyncCarryCrcBytes);
+}
+
 int64_t nowUs() {
   timeval tv{};
   gettimeofday(&tv, nullptr);
@@ -47,11 +63,62 @@ void setNowUs(int64_t us) {
   settimeofday(&tv, nullptr);
 }
 
+/**
+ * The sync record at boot, BEFORE begin()'s floor test (clockmath::floorAhead).
+ * Returns true when the sync's STATUS was taken back: only on the wake from a
+ * deep sleep, and only if no other reset came between. After any other reset the
+ * clock is unconfirmed until a phone syncs, as it always was - but the record is
+ * kept, marked, because it still proves the clock has run since that sync, and
+ * the floor test needs that (*ran, *staleFloor: clockmath::floorIsStale).
+ */
+bool resumeSync(bool *ran, uint32_t *staleFloor) {
+  clockmath::SyncCarry c;
+  memcpy(&c, &g_sync_carry, sizeof c);
+  const bool intact = c.magic == clockmath::kSyncCarryMagic && c.crc == carryCrc(c);
+  const bool wake = esp_reset_reason() == ESP_RST_DEEPSLEEP;
+  *ran = clockmath::ranSinceSync(intact, c.epoch, c.us, nowUs());
+  *staleFloor = *ran ? c.staleFloor : 0u;
+  if (!*ran) {
+    g_sync_carry.magic = 0;
+    return false;
+  }
+  if (c.interrupted == 0u && clockmath::syncCarryUsable(wake, intact, c.epoch, c.us, nowUs())) {
+    portENTER_CRITICAL(&g_mux);
+    last_sync_epoch = c.epoch;
+    last_sync_us    = c.us;
+    portEXIT_CRITICAL(&g_mux);
+    sync_carried = true;
+    return true;
+  }
+  if (c.interrupted == 0u) {   // a crash, a watchdog, a restart: the status ends here, the record stays
+    c.interrupted = 1u;
+    c.crc = carryCrc(c);
+    memcpy(&g_sync_carry, &c, sizeof c);
+  }
+  return false;
+}
+
+/** The carried sync no longer describes this clock: forget it, in RAM and in RTC memory. */
+void dropSync() {
+  portENTER_CRITICAL(&g_mux);
+  last_sync_epoch = 0;
+  last_sync_us    = 0;
+  portEXIT_CRITICAL(&g_mux);
+  sync_carried = false;
+  g_sync_carry.magic = 0;
+}
+
 }  // namespace
 
 void begin() {
   nvs_open = nvs.begin("bbclock", false);
-  if (!nvs_open) { LOG.field("clock", "NVS unavailable - time will not survive a reboot"); return; }
+  if (!nvs_open) {
+    LOG.field("clock", "NVS unavailable - time will not survive a reboot");
+    bool ran = false;
+    uint32_t stale = 0;
+    if (resumeSync(&ran, &stale)) LOG.field("", "the last sync was carried through the sleep -", secondsSinceSync() / 60u, "min old");
+    return;
+  }
 
   // ⚠️ A FLOOR, NOT A RESTORE. The persisted value is the newest time we are
   // SURE has already happened, so adopting it can only move the clock forward.
@@ -80,15 +147,40 @@ void begin() {
   // boot could write ANY non-zero value - including one below the floor just
   // restored - and the header's "never moves backwards" was a RAM-only promise.
   last_floor_save = floorS;
-  if (floorS && (uint32_t)(nowUs() / 1000000LL) < floorS) {
+  // ⚠️ THE CARRIED SYNC FIRST, THEN THE FLOOR (0.50.0; ClockMath.h, floorAhead). The
+  // floor was saved from the corrected clock, so it is compared with the corrected
+  // clock: epochNow() with the sync's base back in force. With no carried sync
+  // epochNow() is the RTC itself (0 below 2020), which is what this always compared.
+  bool ran = false;
+  uint32_t staleFloor = 0;
+  const bool resumed = resumeSync(&ran, &staleFloor);
+  // A floor the last sync set the clock back below is older than that sync and wrong
+  // by its own clock's error: a clock that has run since is not stepped up to it
+  // (ClockMath.h, floorIsStale). It stays in NVS until real time passes it.
+  const bool stale = clockmath::floorIsStale(ran, staleFloor, floorS);
+  if (!stale && clockmath::floorAhead(epochNow(), floorS)) {
+    // Ahead of even the corrected clock: whatever the carried sync described, it is
+    // not this clock any more. Dropped for good, so no later wake corrects from it -
+    // unless the sync is over 30 days old, where the correction has switched itself
+    // off and the floor is only the corrected clock's last word (ClockMath.h, correctionOff).
+    portENTER_CRITICAL(&g_mux);
+    const int64_t base = last_sync_us;
+    portEXIT_CRITICAL(&g_mux);
+    if (resumed && !clockmath::correctionOff(nowUs(), base)) dropSync();
     setNowUs((int64_t)floorS * 1000000LL);
     LOG.field("clock", "restored to", Utc(floorS), "- not synced, stamps are approximate");
-  } else if (!floorS) {
+  } else if (!floorS && !resumed) {
     LOG.field("clock", "never set - stamps start when the app first syncs it");
+  } else if (resumed) {
+    LOG.field("clock", "the last sync was carried through the sleep -", secondsSinceSync() / 60u, "min old",
+              stale ? "(the saved floor is older than that sync and ahead of it: not used)" : "");
   } else {
-    LOG.field("clock", "carried through the reset -", Utc(epochNow()), "- unconfirmed until the app syncs");
+    LOG.field("clock", "carried through the reset -", Utc(epochNow()), "- unconfirmed until the app syncs",
+              stale ? "(the saved floor is older than the last sync and ahead of it: not used)" : "");
   }
 }
+
+uint32_t floorBehindS() { return clockmath::floorBehindS(epochNow(), last_floor_save); }
 
 uint32_t epochNow() {
   const int64_t us = nowUs();
@@ -113,11 +205,18 @@ void syncFromPhone(uint32_t phoneEpoch) {
   const float    ppmBefore = correction_ppm;
   portEXIT_CRITICAL(&g_mux);
 
-  const clockmath::SyncDecision d = clockmath::decideSync(phoneEpoch, ours, lastEpoch, ppmBefore);
+  // A sync carried through a deep sleep is no base for drift: the time since it ran
+  // on the RC oscillator (ClockMath.h). This sync is then the boot's first, as on any boot.
+  const clockmath::SyncDecision d =
+      clockmath::decideSync(phoneEpoch, ours, clockmath::driftBaseEpoch(lastEpoch, sync_carried), ppmBefore);
   if (!d.accept) {
     LOG("Clock: refusing implausible time", phoneEpoch, "- outside 2020..2100");
     return;
   }
+  // ⚠️ ONLY AN ACCEPTED SYNC IS THIS BOOT'S OWN. Cleared above the refusal, any
+  // central's SetTime(0) dropped the mark while last_sync_epoch was still the carried
+  // one, and the app's real sync that followed learned a sleep's RC error as drift.
+  sync_carried = false;
   if (d.learnDrift) {
     portENTER_CRITICAL(&g_mux);
     drift_ppm      = d.driftPpm;
@@ -140,6 +239,21 @@ void syncFromPhone(uint32_t phoneEpoch) {
   last_sync_epoch = phoneEpoch;
   last_sync_us    = base;
   portEXIT_CRITICAL(&g_mux);
+  // For the wake from a deep sleep (resumeSync). Built whole and copied, the magic
+  // inside the CRC: a reset part-way through fails the check instead of half-matching.
+  {
+    clockmath::SyncCarry c;
+    memset(&c, 0, sizeof c);
+    c.magic = clockmath::kSyncCarryMagic;
+    c.epoch = phoneEpoch;
+    c.us    = base;
+    // Did this sync set the clock back below the persisted floor? Then that floor is
+    // older than the sync, and no boot may step the clock up to it (floorIsStale).
+    // Read BEFORE saveFloor() below, which moves the floor when the sync is past it.
+    c.staleFloor = clockmath::staleFloorAtSync(phoneEpoch, last_floor_save);
+    c.crc   = carryCrc(c);
+    memcpy(&g_sync_carry, &c, sizeof c);
+  }
   // ⚠️ THROUGH THE GUARD, NOT A DIRECT NVS WRITE OF THE FLOOR KEY (W1-034). The
   // direct write let the floor move BACKWARDS - with the uptime bug feeding it,
   // by the whole uptime on every reconnect - which is the one thing Clock.h

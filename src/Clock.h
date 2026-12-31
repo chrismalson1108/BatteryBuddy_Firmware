@@ -61,6 +61,13 @@ void begin();
  */
 void saveFloor(uint32_t epoch);
 
+/**
+ * How far the persisted floor is behind the clock now, in seconds; UINT32_MAX
+ * with no clock or no floor. Store::poll asks it on a sleep cycle's timed wake
+ * (0.50.0), where the floor is saved by how far behind it is, not once per boot.
+ */
+uint32_t floorBehindS();
+
 /** Seconds since the Unix epoch, or 0 if never synced. */
 uint32_t epochNow();
 
@@ -83,7 +90,13 @@ inline bool synced() { return epochNow() != 0; }
  */
 void syncFromPhone(uint32_t phoneEpoch);
 
-/** Seconds since the last phone sync, or UINT32_MAX if never. */
+/**
+ * Seconds since the last phone sync, or UINT32_MAX if never.
+ * ⚠️ "NEVER" IS PER BOOT, WITH ONE EXCEPTION (0.50.0): the wake from a deep sleep
+ * takes the sync back from RTC memory, because the RTC counted through the sleep
+ * (ClockMath.h, SyncCarry). After any other reset it is UINT32_MAX until a phone
+ * syncs again, as before.
+ */
 uint32_t secondsSinceSync();
 
 /** Measured drift at the last sync, parts per million. NaN before the second sync. */

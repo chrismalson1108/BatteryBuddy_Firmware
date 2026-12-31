@@ -7,6 +7,21 @@ guide with byte layouts, test bytes and finished TypeScript.
 **None of this firmware has run on a monitor yet.** The app code in the guides was
 type-checked against app `main` at 0bb5f87 and run against the firmware's own test bytes.
 
+**The firmware was reviewed before merging (2026-12-30), and the review changed four things
+the app must know.** They are in the guides; in short:
+
+1. **An automatic zero does not move the calibration date** (Config bytes 24-27). The app
+   released today reads that date as the latest the voltage calibration can have changed,
+   and treats a change of zero temperature as a new zero by hand. Both rules need to know
+   ZERO_AUTO: `docs/AUTO_ZERO.md`, section 5.
+2. **Charging with no engine start seen is never judged** (a drive block whose crank seq is
+   0). A battery charger on a parked car looks like an alternator to the monitor:
+   `docs/APP_DIAGNOSTICS_INTEGRATION.md`, section 5.2.
+3. **The state of charge comes back after a sleep** as a restored figure, also when a door
+   or the key ended the sleep: `docs/APP_SLEEP_INTEGRATION.md`, section 7.2.
+4. **TIME_SYNCED and the parked-drain bit REST_LOAD survive a sleep:** sleep guide 7.3,
+   auto zero guide 5.
+
 **A first part is already on a branch in the app repository:** `feat/monitor-0.50`. It has
 the wire additions, the four finished modules and their tests, and nothing a user can see
 yet. Its `docs/firmware-0.50/README.md` lists what is done and what is left. Start from
@@ -17,11 +32,12 @@ that branch, not from `main`.
 | firmware | what it adds | guide | does an older app break? |
 |---|---|---|---|
 | 0.48.0 | Deep sleep for a parked monitor. It is unreachable for 55 s of every minute while asleep. | `docs/APP_SLEEP_INTEGRATION.md` | **Yes.** It gives up connecting after 12 s and reports sleep wakes as "keeps restarting". |
-| 0.49.0 | The current zero and its temperature drift, taken automatically from 6 hours of rest. | `docs/AUTO_ZERO.md`, section 5 | No. But "parked draw" changes meaning and should be relabelled. |
+| 0.49.0 | The current zero and its temperature drift, taken automatically from 6 hours of rest. | `docs/AUTO_ZERO.md`, section 5 | **It misreads it.** It takes an automatic zero for one made by hand, so it trusts the count after it more than it should (by the car's standing draw), and "parked draw" changes meaning. |
 | 0.50.0 | Starter, engine and charging diagnostics. | `docs/APP_DIAGNOSTICS_INTEGRATION.md` | No. An older app ignores it. |
 
-**Release order:** the app's sleep changes should reach phones before any monitor takes
-0.48.0 or later, because sleep is on by default. The other two can follow at any time.
+**Release order:** the app's sleep changes and its handling of ZERO_AUTO (auto zero guide,
+section 5) should reach phones before any monitor takes 0.48.0 or later, because sleep and
+auto zero are both on by default. The diagnostics can follow at any time.
 
 ## Everything new on the wire, in one place
 

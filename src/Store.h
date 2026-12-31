@@ -255,6 +255,10 @@ class StoreClass {
    */
   void setFlashHold(bool held);
   bool flashHeld() const { return flash_hold_; }
+  // 0.50.0: this boot is a sleep cycle's timed wake (main.cpp, every pass). poll()
+  // then saves the clock floor only when it is store::kWakeFloorEveryS behind,
+  // not on the first poll of the boot: StorePolicy.h, wakeFloorDue.
+  void setSleepWindow(bool on) { sleep_window_ = on; }
   /**
    * Write one row on the next poll(), whatever log_interval_s_ says (0.34.0,
    * B5.2): main.cpp calls it at every parked load transition (LogTrigger.h).
@@ -399,6 +403,7 @@ class StoreClass {
   uint32_t last_log_ms_    = 0;
   bool     first_row_written_ = false;   // see the note in Store::poll
   bool     floor_saved_this_boot_ = false;   // the first synced poll advances the floor once
+  bool     sleep_window_ = false;            // ...unless this boot is a timed wake (setSleepWindow)
   bool     flash_hold_ = false;          // see setFlashHold
   bool     row_requested_ = false;       // see requestRow (B5.2)
   store::HeldRows held_{};               // rows sampled while held; reset in begin()

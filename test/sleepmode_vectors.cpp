@@ -370,6 +370,25 @@ int main() {
           ok && near(p.pctOfAlwaysOn, 10.16666667) && near(p.awakePct, 8.33333333));
   }
 
+  std::puts("-- the probe's current at the board's temperature now (review, 0.50.0)");
+  {
+    // amps = (raw - zero) x scale. The probe's conversions used the stored zero; with the zero the
+    // temperature asks for, the same conversions read (usedZero - nowZero) x scale more.
+    auto near = [](double got, double want, double tol) { return std::fabs(got - want) <= tol; };
+    const float apc = -143.05e-6f;                       // the board as built: negative
+    // 733a: the reading rises 11 mA/degC, so on a negative scale the raw offset FALLS 77 counts/degC.
+    // Zero stamped at 20 degC, the board now at -20 degC: the corrected zero is 40 x 77 = 3080 counts higher.
+    const int32_t used = 2790, now = 2790 + 3080;
+    const float shift = zeroShiftAmps(used, now, apc);
+    check("40 degC colder than the zero's stamp: the uncorrected probe reads 441 mA low", near(shift, 0.4406, 0.001));
+    const float rawRead = -0.4406f - 0.040f;             // what the probe averaged: the offset error and a 40 mA draw
+    check("...corrected, the car's 40 mA is what is left", near(rawRead + shift, -0.040, 0.001));
+    check("...and it no longer looks like a load: 0.48 A uncorrected is at the 0.5 A that ends a sleep", std::fabs(rawRead) > 0.47f && std::fabs(rawRead + shift) < 0.05f);
+    check("the same zero: nothing moves", zeroShiftAmps(used, used, apc) == 0.0f);
+    check("a positive scale turns the shift over", near(zeroShiftAmps(used, now, 143.05e-6f), -0.4406, 0.001));
+    check("no overflow at the ends of an int32", std::isfinite(zeroShiftAmps(INT32_MAX, INT32_MIN, apc)));
+  }
+
   std::printf("%d failure(s)\n", fails);
   return fails == 0 ? 0 : 1;
 }

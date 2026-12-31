@@ -364,6 +364,19 @@ class Tracker {
     anchorEpoch_ = epoch;
     restored_ = true;
   }
+  /**
+   * A sleep cycle's wake whose carried figure is too old to resume (SleepCycle.h,
+   * carriedSoc): whatever SocStore put back from NVS is that same figure or an
+   * older one, so the count goes unanchored and waits for a rested reading - as
+   * SocStore::applyTo leaves a snapshot that is too stale. The gains stay.
+   */
+  void dropAnchor() {
+    anchored_ = false;
+    restored_ = false;
+    anchorKind_ = AnchorKind::None;
+    anchorEpoch_ = 0u;
+    anchorMsValid_ = false;
+  }
   bool anchored() const       { return anchored_; }
   /** The kind of reading behind the anchor (the restored one's, after a reboot). */
   AnchorKind anchorKind() const { return anchorKind_; }
@@ -526,25 +539,54 @@ class Tracker {
    * the car sat at its standing draw, and count that draw instead.
    *
    * `countedChgAs` (>= 0) and `countedDsgAs` (<= 0) are the amp-seconds sample()
-   * was given over that time, `restAs` what really flowed (<= 0: the standing
-   * draw, and a bypassing self-current). The same gains as closeWindow(), at
-   * `tempC`. The park and trip sums are NOT touched: they report what the shunt
-   * read, and the app shows them as such.
+   * was given over that time AS A BASELINE (AutoZero.h takes the median, so a
+   * real load on top of it stays counted), `restAs` what really flowed (<= 0:
+   * the standing draw, and a bypassing self-current). The same gains as
+   * closeWindow(), at `tempC`. The park and trip sums are NOT touched: they
+   * report what the shunt read, and the app shows them as such.
+   *
+   * ⚠️ `clampLostPts`: WHAT closeWindow() COMPUTED OVER THAT TIME AND THE 0-100 %
+   * CLAMP THREW AWAY (clampLostPts() then, less its value at the start). The
+   * count never held it, so it must not be taken back: a never-zeroed board
+   * reading +0.2 A at rest with the battery anchored at 100 % stays pinned at
+   * 100 for six hours, and without this term the first known rest took 1.2 Ah
+   * "back" and showed 97.6 % with nothing having left the battery.
    * Returns the points of SOC applied; 0 while unanchored or with no capacity,
    * when closeWindow() counted nothing either.
    */
-  float replaceRestCharge(double countedChgAs, double countedDsgAs, double restAs, float tempC) {
+  float replaceRestCharge(double countedChgAs, double countedDsgAs, double restAs, float tempC,
+                          double clampLostPts = 0.0) {
     if (!anchored_ || !(capacityAh_ > 0.0f)) return 0.0f;
-    if (!isfinite(countedChgAs) || !isfinite(countedDsgAs) || !isfinite(restAs)) return 0.0f;
+    if (!isfinite(countedChgAs) || !isfinite(countedDsgAs) || !isfinite(restAs) || !isfinite(clampLostPts)) return 0.0f;
     const float t = isfinite(tempC) ? tempC : 25.0f;
     const float full = fullChargeAsFromAh(capacityAh_, t);
     if (!(full > 0.0f)) return 0.0f;
     const int b = tempBand(t);
     const double rest = restAs > 0.0 ? restAs * g_.chg[b] : restAs * g_.dsg[b];
-    const float d = (float)((rest - countedChgAs * g_.chg[b] - countedDsgAs * g_.dsg[b]) / full) * 100.0f;
+    const float d = (float)((rest - countedChgAs * g_.chg[b] - countedDsgAs * g_.dsg[b]) / full * 100.0 + clampLostPts);
     const float before = soc_;
     soc_ = clamp(soc_ + d);
     return soc_ - before;
+  }
+  /**
+   * Points of SOC closeWindow() has computed and the clamp at 0 or 100 % has
+   * thrown away, summed since boot: positive at the top, negative at the bottom.
+   * ZeroStore takes the difference over a known rest for replaceRestCharge().
+   */
+  double clampLostPts() const { return clampLost_; }
+
+  /**
+   * A sleep cycle's wake (SleepCycle.h, carryPark): the park the board went to
+   * sleep in is still this park, so its sums go on from where they stood. The
+   * time asleep adds nothing to them: nothing was measured in it.
+   */
+  void restorePark(double as, double restAs, double seconds, double restSeconds) {
+    if (!isfinite(as) || !isfinite(restAs) || !isfinite(seconds) || !isfinite(restSeconds) || seconds < 0.0 ||
+        restSeconds < 0.0)
+      return;
+    parkAs_ = as; parkRestAs_ = restAs;
+    parkSeconds_ = seconds; parkRestSeconds_ = restSeconds;
+    parkOpen_ = true;
   }
 
   /* ---- park window -------------------------------------------------- *
@@ -603,7 +645,11 @@ class Tracker {
     if (!(full > 0.0f)) { w_.reset(); return 0.0f; }
     const int b = tempBand(isfinite(t) ? t : 25.0f);
     const float d = (float)((w_.asChg * g_.chg[b] + w_.asDsg * g_.dsg[b]) / full) * 100.0f;
+    // What the clamp throws away, for replaceRestCharge(). In double: a float sum next
+    // to 100 resolves 8 millionths of a point, and this adds up over hundreds of windows.
+    const double want = (double)soc_ + (double)d;
     soc_ = clamp(soc_ + d);
+    clampLost_ += want - (double)soc_;
     w_.reset();
     return d;
   }
@@ -795,6 +841,7 @@ class Tracker {
   bool   tripOpen_ = false;
   double parkAs_ = 0.0, parkRestAs_ = 0.0;
   double parkSeconds_ = 0.0, parkRestSeconds_ = 0.0;
+  double clampLost_ = 0.0;   // clampLostPts()
   bool   parkOpen_ = false, quiescent_ = false;
   float  socAtTripStart_ = 50.0f;
   // 0.34.0 (B4.7): the guard's refusals since the anchor, and the subtracted self-current.

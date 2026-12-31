@@ -23,6 +23,10 @@
 
 using namespace sleepcycle;
 
+// The carried state of charge is refused at the age SocStore refuses its own snapshot.
+static_assert(sleepcycle::kSocMaxAgeS == static_cast<uint32_t>(socstore::kMaxRestoreAgeS),
+              "SleepCycle.h kSocMaxAgeS must be socstore::kMaxRestoreAgeS");
+
 SleepAutoClass SleepAuto;
 
 namespace {
@@ -38,6 +42,9 @@ Preferences prefs;
 // ⚠️ A POD, NEVER INITIALISED: the wake is a boot, and a constructor would wipe
 // it before load() read it. Random after a power-on, hence the magic and CRC.
 RTC_NOINIT_ATTR Carry g_carry;
+// kIdleZeroMark while the idle clock has gone back to zero and NVS has not been told
+// (SleepCycle.h, idleAtBoot). One word: anything else, power-on noise included, means no.
+RTC_NOINIT_ATTR uint32_t g_idle_zero;
 
 uint32_t carryCrc(const Carry& c) {
   return ota::crc32Update(0, reinterpret_cast<const uint8_t*>(&c), offsetof(Carry, crc));
@@ -66,7 +73,15 @@ void SleepAutoClass::load() {
                       prefs.isKey(kWindow) ? prefs.getUChar(kWindow, 0) : 0,
                       prefs.isKey(kDelta) ? prefs.getUChar(kDelta, 0) : 0);
   }
-  if (nvs_open_ && prefs.isKey(kIdle)) idle_.restore(prefs.getUInt(kIdle, 0));
+  {
+    const uint32_t savedIdle = (nvs_open_ && prefs.isKey(kIdle)) ? prefs.getUInt(kIdle, 0) : 0u;
+    const esp_reset_reason_t why = esp_reset_reason();
+    const bool powerLost = why == ESP_RST_POWERON || why == ESP_RST_BROWNOUT || why == ESP_RST_EXT;
+    idle_.restore(savedIdle);
+    // A start that browned the board out never got its zero into NVS: the flash is held through
+    // the crank. zero() leaves the saved figure, so the zero is written as soon as it may be.
+    if (idleAtBoot(savedIdle, powerLost, g_idle_zero == kIdleZeroMark) == 0u) idle_.zero();
+  }
 
   Carry c;
   memcpy(&c, &g_carry, sizeof c);
@@ -99,6 +114,7 @@ void SleepAutoClass::probed() {
   const uint32_t sleptMs = SleepMode.lastSleptMs();
   addMs(&carry_.elapsedS, &carry_.elapsedMs, sleptMs);
   addMs(&carry_.sleptS, &carry_.sleptMs, sleptMs);
+  socSlept(&carry_, (sleptMs + 500u) / 1000u);   // nothing was counted in it: the carried figure is that much older
   ++carry_.wakes;
   if (carry_.decidedMs) {   // the wake before was a window too: how long it really took
     carry_.onMs   = SleepMode.lastOnMs();
@@ -126,6 +142,23 @@ void SleepAutoClass::probed() {
     carry_.haveRef = 1;
   }
   rest_carry_s_ = carry_.restedS + carry_.elapsedS;
+}
+
+bool SleepAutoClass::takeCarriedSoc(SocNote* out) {
+  // Only on a cycle's wake (load() took the carry), and once. The sleep that has
+  // just ended is not in elapsedS yet - probed() adds it later in setup() - so
+  // it is allowed for as a whole period.
+  if (!in_window_ || soc_taken_ || out == nullptr) return false;
+  soc_taken_ = true;
+  if (!carriedSoc(carry_, cfg_.periodS, out)) return false;
+  soc_uncounted_s_ = out->uncountedS;   // kept across a full wake, for the next cycle's first sleep
+  return true;
+}
+
+bool SleepAutoClass::takeCarriedPark(ParkNote* out) {
+  if (!in_window_ || park_taken_ || out == nullptr) return false;
+  park_taken_ = true;
+  return carriedPark(carry_, out);
 }
 
 uint32_t SleepAutoClass::takeRestCarryMs() {
@@ -176,6 +209,7 @@ void SleepAutoClass::poll() {
   if (nvs_open_ && idle_.saveDue() && !Store.flashHeld()) {
     prefs.putUInt(kIdle, idle_.idleS());
     idle_.markSaved();
+    g_idle_zero = 0;
   }
 
   if (in_window_) {
@@ -205,6 +239,9 @@ void SleepAutoClass::poll() {
   const Aggregates a = Sampler.snapshot();
   measuring_ = park::measuringOf(isfinite(a.volts), a.volts, AdcSense.isOnline(), Sampler.running());
   idle_.update(st, BLE.isConnected(), dt);
+  // Back at zero, and NVS still holds the old figure (the flash is held around a crank):
+  // RTC memory keeps the zero through the reset a weak battery causes on that crank.
+  if (idle_.zeroPending()) g_idle_zero = kIdleZeroMark;
   if (st != car::State::Resting && st != car::State::Unknown) rest_carry_s_ = 0;
 
   if (now_pending_ && static_cast<int32_t>(now - now_due_ms_) >= 0) {
@@ -238,8 +275,13 @@ void SleepAutoClass::startCycle(bool force, bool asked) {
 
 void SleepAutoClass::goSleep() {
   // The cycle's first sleep is a whole period; after that the time on comes off it.
-  const uint32_t on = carry_.decidedMs ? carry_.decidedMs + carry_.downMs : 0u;
+  const bool first = carry_.decidedMs == 0;
+  const uint32_t on = first ? 0u : carry_.decidedMs + carry_.downMs;
   addMs(&carry_.elapsedS, &carry_.elapsedMs, on);
+  // The state of charge goes down with the board (SleepCycle.h): SocStore saves
+  // nothing in a timed wake, so this is the only place a wake's anchor survives.
+  carrySoc(&carry_, soc_, first);
+  carryPark(&carry_, park_);   // the park's sums too: they are the whole park's, not this wake's
   carry_.magic  = kCarryMagic;
   carry_.active = 1;
   carry_.crc    = carryCrc(carry_);

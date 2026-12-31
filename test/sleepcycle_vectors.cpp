@@ -16,6 +16,7 @@
 
 #include "SleepCycle.h"
 #include "ParkSleep.h"
+#include "Soc.h"
 #include "../lib/Ble/src/BleWire.h"
 #include "../lib/Ble/src/Opcodes.h"
 
@@ -315,6 +316,155 @@ int main() {
     Carry r; std::memset(&r, 0xA5, sizeof r); yes("power-on noise is not", !carrySane(r, r.crc));
     std::memset(&r, 0, sizeof r); yes("all zero is not", !carrySane(r, 0));
     c.magic = 0; yes("a spent one is not", !carrySane(c, 42));
+    c.magic = kCarryMagic; c.haveSoc = 2; yes("nor one whose state-of-charge flag is not 0 or 1", !carrySane(c, 42));
+    yes("SCY2: a record written before the state of charge was carried is not read as one", kCarryMagic == 0x53435932u);
+  }
+
+  std::puts("\n-- the state of charge goes down with the board (review, 0.50.0) --------------------------------");
+  {
+    // THE FAULT: a sleep the car's use ended left no state of charge for the whole drive after it. The NVS
+    // snapshot was as old as the sleep (refused past 12 h), a timed wake's own anchor died with the wake,
+    // and a wake by a door or the key cannot take a new rested reading.
+    auto note = [](bool anchored, bool restored, float soc, uint8_t kind = 2, uint32_t epoch = 1790000000u, uint32_t uncountedS = 0) {
+      SocNote n = noSoc();
+      n.anchored = anchored; n.restored = restored; n.soc = soc; n.kind = kind; n.epoch = epoch; n.refusedAs = 12.5f; n.refusedS = 3.0f;
+      n.uncountedS = uncountedS;
+      return n;
+    };
+    Carry c; std::memset(&c, 0, sizeof c);
+    SocNote got = noSoc();
+    yes("nothing carried: nothing to resume", !carriedSoc(c, 60, &got));
+
+    // The cycle's first sleep takes the count as it stands - here anchored at hour 12 of the park, counted since.
+    carrySoc(&c, note(true, false, 81.4f), true);
+    yes("the first sleep carries the count as it stood, with no sleep behind it yet", c.haveSoc == 1 && c.soc == 81.4f && c.socKind == 2 && c.socEpoch == 1790000000u && c.socSleptS == 0);
+    yes("...and the first wake resumes it: 81.4 %, marked restored, with its refusals and the minute it slept", carriedSoc(c, 60, &got) && got.soc == 81.4f && got.anchored && got.restored && got.kind == 2 &&
+        got.epoch == 1790000000u && got.refusedAs == 12.5f && got.refusedS == 3.0f && got.uncountedS == 60);
+    socSlept(&c, 55);
+
+    // A timed wake that re-anchored from the rested voltage (TrueRested) replaces it, and its age starts again.
+    for (int k = 0; k < 3 * 1440; ++k) socSlept(&c, 55);
+    carrySoc(&c, note(true, false, 79.9f, 2, 0u), false);
+    yes("a wake that re-anchored replaces the figure, and the time asleep starts again", c.soc == 79.9f && c.socSleptS == 0 && c.socEpoch == 0);
+    socSlept(&c, 55);
+    yes("...so three days into a sleep, the wake a door causes resumes a figure one minute old", carriedSoc(c, 0, &got) && got.soc == 79.9f && got.uncountedS == 55);
+
+    // A wake that did not re-anchor (no temperature in its few seconds) still holds the RESUMED figure:
+    // it must not be written back as if it were fresh.
+    carrySoc(&c, note(true, true, 79.9f), false);
+    yes("a wake that only resumed leaves the carried figure and its time asleep alone", c.soc == 79.9f && c.socSleptS == 55);
+    carrySoc(&c, note(false, false, NAN), false);
+    yes("...and so does one with no anchored count at all", c.haveSoc == 1 && c.soc == 79.9f && c.socSleptS == 55);
+
+    // Nothing is counted while the board sleeps, so the figure ages by its time asleep: 12 h and no more.
+    Carry o; std::memset(&o, 0, sizeof o);
+    carrySoc(&o, note(true, false, 70.0f), true);
+    socSlept(&o, kSocMaxAgeS);
+    yes("12 h asleep: still resumed", carriedSoc(o, 0, &got));
+    socSlept(&o, 1);
+    yes("12 h and a second: refused, as SocStore refuses its own snapshot", !carriedSoc(o, 0, &got));
+    Carry o2; std::memset(&o2, 0, sizeof o2);
+    carrySoc(&o2, note(true, false, 70.0f), true);
+    socSlept(&o2, kSocMaxAgeS - 30);
+    yes("the sleep just ended counts too: 30 s under 12 h plus a 60 s period is over", !carriedSoc(o2, 60, &got) && carriedSoc(o2, 30, &got));
+    yes("12 h is SocStore's own figure", kSocMaxAgeS == 12u * 3600u);
+    Carry sat; std::memset(&sat, 0, sizeof sat);
+    carrySoc(&sat, note(true, false, 70.0f), true); sat.socSleptS = UINT32_MAX - 5; socSlept(&sat, 60);
+    yes("the tally saturates, it does not wrap back to young", sat.socSleptS == UINT32_MAX && !carriedSoc(sat, 0, &got));
+
+    // ⚠️ THE TIME ASLEEP CARRIES OVER A FULL WAKE (found in the review of this fix). A board that cannot
+    // re-anchor - a stuck temperature sensor - woken by a phone every evening: 11 h asleep, a quiet hour
+    // awake, asleep again. SocStore saves the resumed figure as fresh at each full wake, so a tally that
+    // started again with each cycle would show last week's figure for ever.
+    Carry n1; std::memset(&n1, 0, sizeof n1);
+    carrySoc(&n1, note(true, false, 77.0f), true);                  // night 1: a figure anchored that day
+    socSlept(&n1, 11 * 3600);
+    yes("night 1, 11 h asleep, the phone comes home: resumed", carriedSoc(n1, 0, &got) && got.uncountedS == 11u * 3600u);
+    const uint32_t kept = got.uncountedS;                           // what SleepAuto keeps through the awake hour
+    Carry n2; std::memset(&n2, 0, sizeof n2);
+    carrySoc(&n2, note(true, true, 77.0f, 2, 1790000000u, kept), true);   // night 2: still the resumed figure
+    yes("night 2 starts with night 1's 11 h behind it, not at 0", n2.socSleptS == 11u * 3600u);
+    socSlept(&n2, 3600);
+    yes("...an hour in, 12 h asleep in all: the last wake that still resumes it", carriedSoc(n2, 0, &got));
+    socSlept(&n2, 60);
+    yes("...a minute later: refused, and the board goes unanchored as it did before 0.50.0", !carriedSoc(n2, 0, &got));
+    Carry n3; std::memset(&n3, 0, sizeof n3);
+    carrySoc(&n3, note(true, false, 76.0f, 2, 1790000000u, kept), true);  // but a figure ANCHORED in the awake hour is fresh
+    yes("a figure anchored while awake starts the next cycle at 0, whatever was kept", n3.socSleptS == 0);
+
+    // The cycle's first sleep with no anchored count carries none; a later wake's anchor is then the first.
+    Carry u; std::memset(&u, 0, sizeof u);
+    carrySoc(&u, note(false, false, NAN), true);
+    yes("an unanchored board carries nothing", u.haveSoc == 0 && !carriedSoc(u, 0, &got));
+    socSlept(&u, 13 * 3600);
+    yes("...and time asleep is not tallied against nothing", u.socSleptS == 0);
+    carrySoc(&u, note(true, false, 64.0f), false);
+    yes("...until a timed wake anchors (the rest carried passed 12 h): then that is carried", u.haveSoc == 1 && carriedSoc(u, 60, &got) && got.soc == 64.0f);
+
+    // What is never believed.
+    Carry b; std::memset(&b, 0, sizeof b);
+    carrySoc(&b, note(true, false, 101.0f), true); yes("101 % is not a state of charge: not carried", b.haveSoc == 0);
+    carrySoc(&b, note(true, false, 50.0f, 3), true); yes("an anchor kind that does not exist: not carried", b.haveSoc == 0);
+    carrySoc(&b, note(true, false, 50.0f), true); b.soc = NAN; yes("NaN in RTC memory: not resumed", !carriedSoc(b, 0, &got));
+    b.soc = 50.0f; b.haveSoc = 0; yes("the flag clear: not resumed", !carriedSoc(b, 0, &got));
+    yes("a null out pointer only asks", carriedSoc(c, 0, nullptr));
+  }
+
+  std::puts("\n-- the idle clock after the reset a start is most likely to cause (fourth review, 0.50.0) ---------");
+  {
+    // The key puts the idle clock back to zero, but that zero reaches NVS only once the flash is no longer
+    // held, and it is held through the crank. A weak battery that browns the board out on that crank left
+    // NVS saying "72 h with nothing happening": back up, one quiet hour, asleep - and the jump start missed.
+    const uint32_t h72 = 72u * 3600u;
+    yes("an ordinary restart (a crash, a watchdog, a deep-sleep wake): what NVS holds", idleAtBoot(h72, false, false) == h72);
+    yes("a power-on, a brownout or the reset pin: zero - losing the supply is the car's state changing", idleAtBoot(h72, true, false) == 0);
+    yes("a zero that never reached NVS (RTC memory says so): zero, whatever the reset was", idleAtBoot(h72, false, true) == 0);
+    Idle i; i.restore(h72);
+    yes("(72 h restored: the first sleep's 48 h are long done)", i.idleS() == h72 && !i.zeroPending());
+    i.update(CS::KeyOn, false, 0.02f);
+    yes("the key: back to zero, and NVS has not been told yet", i.idleS() == 0 && i.zeroPending() && i.saveDue());
+    i.markSaved();
+    yes("...saved: nothing pending", !i.zeroPending());
+    Idle b; b.restore(h72); b.zero();
+    yes("zero() at boot leaves the saved figure alone, so the zero is still due a write", b.idleS() == 0 && b.savedS() == h72 && b.saveDue());
+    EntryInputs in; in.st = CS::Resting; in.measuring = true; in.maySleep = true; in.calmS = 3600; in.sinceLinkS = 3600;
+    in.idleS = h72;
+    yes("(with NVS's stale 72 h the board would sleep after one quiet hour)", entry(in, Config()).hold == Hold::None);
+    in.idleS = 3600;
+    yes("with the zero kept, an hour after the failed start it is still 47 hours from sleeping", entry(in, Config()).hold == Hold::Waiting && entry(in, Config()).inS == 47u * 3600u);
+  }
+
+  std::puts("\n-- the park's sums go down with the board too (third review, 0.50.0) ------------------------------");
+  {
+    // They lived in RAM and every boot's first classification starts them from zero: a phone that woke a
+    // board six days into a park read "parked 5 s" and the mean of those five seconds as the parked draw.
+    ParkNote p = noPark();
+    Carry c; std::memset(&c, 0, sizeof c);
+    ParkNote got = noPark();
+    yes("no park carried: nothing to go on with", !carriedPark(c, &got));
+    p.open = true; p.as = -7400.0f; p.restAs = -6900.0f; p.seconds = 172800.0f; p.restSeconds = 171000.0f;   // 48 h parked, 40 mA
+    carryPark(&c, p);
+    yes("48 h of park at about 40 mA goes down with the board", c.havePark == 1 && c.parkAs == -7400.0f && c.parkSumS == 172800.0f);
+    yes("...and comes back whole at the wake", carriedPark(c, &got) && got.open && got.as == -7400.0f && got.restAs == -6900.0f && got.seconds == 172800.0f && got.restSeconds == 171000.0f);
+    // Each wake adds its few seconds and carries the park on; time asleep adds nothing.
+    ParkNote next = got; next.seconds += 4.0f; next.restSeconds += 4.0f; next.as += -0.16f; next.restAs += -0.16f;
+    carryPark(&c, next);
+    yes("a wake's own four seconds are added, not put in its place", carriedPark(c, &got) && got.seconds == 172804.0f && std::fabs(got.as + 7400.16f) < 0.01f);
+    yes("the mean over the whole park is still the car's 40 mA, not five seconds of it", std::fabs(-got.restAs / got.restSeconds - 0.0404f) < 0.001f);
+    ParkNote closed = next; closed.open = false;
+    carryPark(&c, closed);
+    yes("no park open as the board goes down (the engine ran): none carried", c.havePark == 0 && !carriedPark(c, &got));
+    ParkNote bad = next; bad.as = NAN; carryPark(&c, bad); yes("NaN in a sum: not carried", c.havePark == 0);
+    bad = next; bad.restSeconds = bad.seconds + 1.0f; carryPark(&c, bad); yes("more seconds at rest than parked: not carried", c.havePark == 0);
+    carryPark(&c, next); c.parkSumS = -1.0f; yes("a negative time in RTC memory: not resumed", !carriedPark(c, &got));
+    c.parkSumS = 172804.0f; c.havePark = 2; yes("a flag that is not 0 or 1 fails the record's own check", !carrySane(c, c.crc));
+    soc::Tracker t; t.setCapacity(625.0f, 50.0f);
+    t.restorePark(-7400.0, -6900.0, 172800.0, 171000.0);
+    t.startPark();                                                 // what the boot's first parked classification calls
+    yes("soc::Tracker::restorePark: the park is open, so startPark() does not start it from zero", t.parkOpen() && t.parkAs() == -7400.0 && t.parkRestSeconds() == 171000.0);
+    yes("...and the mean it reports is the whole park's", std::fabs(t.parkRestMeanAmps() - 0.04035f) < 0.0002f);
+    soc::Tracker u; u.restorePark(NAN, 0.0, 10.0, 5.0);
+    yes("NaN is not restored", !u.parkOpen());
   }
 
   std::puts("\n-- on the air -----------------------------------------------------------------------------------");
@@ -369,6 +519,48 @@ int main() {
     yes("a cycle is counted as one restart, when it begins", before(start, "socstore::countSleep();", "goSleep();"));
     yes("a phone arriving as advertising stops wakes it instead of being dropped",
         before(poll, "if (BLE.lastCall()) fullWake(Wake::Phone);", "goSleep();") && has(start, "if (!asked && BLE.lastCall()) return;"));
+    {
+      // The state of charge through the cycle (review, 0.50.0).
+      const std::string go = body(a, "void SleepAutoClass::goSleep() {");
+      yes("goSleep() takes the count down with it, after the time on is in elapsedS, before the record is sealed",
+          before(go, "addMs(&carry_.elapsedS, &carry_.elapsedMs, on);", "carrySoc(&carry_, soc_, first);")
+          && before(go, "carrySoc(&carry_, soc_, first);", "carry_.crc    = carryCrc(carry_);"));
+      yes("...the cycle's first sleep being the one with no decision time yet", has(go, "const bool first = carry_.decidedMs == 0;"));
+      const std::string take = body(a, "bool SleepAutoClass::takeCarriedSoc(SocNote* out) {");
+      yes("takeCarriedSoc(): only on a cycle's wake, once, with a whole period allowed for the sleep just ended",
+          has(take, "if (!in_window_ || soc_taken_ || out == nullptr) return false;") && has(take, "if (!carriedSoc(carry_, cfg_.periodS, out)) return false;"));
+      yes("...and it keeps the figure's time asleep for the next cycle's first sleep", has(take, "soc_uncounted_s_ = out->uncountedS;")
+          && has(readAll("src/SleepAuto.h"), "soc_.uncountedS = n.restored ? soc_uncounted_s_ : 0u;"));
+      yes("each timed wake adds the sleep just ended to it", has(body(a, "void SleepAutoClass::probed() {"), "socSlept(&carry_, (sleptMs + 500u) / 1000u);"));
+      yes("setup() resumes it right after socstore::applyTo, with restoreSoc (reported as restored), before BLE.begin()",
+          before(setupB, "socstore::applyTo(g_soc, Store.epochNow());", "if (SleepAuto.takeCarriedSoc(&n)) {")
+          && before(setupB, "if (SleepAuto.takeCarriedSoc(&n)) {", "g_soc.restoreSoc(n.soc, static_cast<soc::AnchorKind>(n.kind), n.epoch);")
+          && before(setupB, "g_soc.restoreSoc(n.soc, static_cast<soc::AnchorKind>(n.kind), n.epoch);", "BLE.begin();"));
+      yes("the log's first row of a boot - a timed wake's only row - carries the resumed figure: Store.setSoc in setup()",
+          before(setupB, "g_soc.restoreSoc(n.soc, static_cast<soc::AnchorKind>(n.kind), n.epoch);", "refreshCapacity();")
+          && before(setupB, "refreshCapacity();", "Store.setSoc(g_soc.soc(), g_soc.anchored() && g_soc.capacityAh() > 0.0f);"));
+      yes("the park's sums: resumed in setup() beside the count, noted every pass, taken down at every sleep",
+          before(setupB, "if (SleepAuto.takeCarriedPark(&pk)) g_soc.restorePark(pk.as, pk.restAs, pk.seconds, pk.restSeconds);", "BLE.begin();")
+          && before(loopB, "SleepAuto.notePark(pk);", "SleepAuto.poll();") && has(go, "carryPark(&carry_, park_);"));
+      yes("loop() tells the cycle what the count is before SleepAuto.poll() can sleep",
+          before(loopB, "n.restored = g_soc.anchorRestored();", "SleepAuto.noteSoc(n);") && before(loopB, "SleepAuto.noteSoc(n);", "SleepAuto.poll();"));
+      yes("on a cycle's wake the carry is the newer word: a figure it refuses is not kept from NVS either",
+          before(setupB, "if (SleepAuto.takeCarriedSoc(&n)) {", "} else if (SleepAuto.inWindow() && g_soc.anchored()) {")
+          && before(setupB, "} else if (SleepAuto.inWindow() && g_soc.anchored()) {", "g_soc.dropAnchor();"));
+      {
+        soc::Tracker t; t.setCapacity(625.0f, 50.0f); t.restoreSoc(71.0f, soc::AnchorKind::Rested12h, 1790000000u);
+        t.dropAnchor();
+        yes("soc::Tracker::dropAnchor: unanchored, not restored, no kind and no stamp", !t.anchored() && !t.anchorRestored() && t.anchorKind() == soc::AnchorKind::None && t.anchorEpoch() == 0 && t.wireKindBit() == 0);
+      }
+      const std::string ld = body(a, "void SleepAutoClass::load() {"), pl = body(a, "void SleepAutoClass::poll() {");
+      yes("load(): the idle clock is zero after a power loss or with a zero RTC memory still holds",
+          has(ld, "why == ESP_RST_POWERON || why == ESP_RST_BROWNOUT || why == ESP_RST_EXT")
+          && has(ld, "if (idleAtBoot(savedIdle, powerLost, g_idle_zero == kIdleZeroMark) == 0u) idle_.zero();"));
+      yes("poll(): the zero is marked in RTC memory until NVS has it", has(pl, "if (idle_.zeroPending()) g_idle_zero = kIdleZeroMark;")
+          && before(pl, "idle_.markSaved();", "g_idle_zero = 0;"));
+      yes("the 12 h is tied to SocStore's by a static_assert", has(a, "sleepcycle::kSocMaxAgeS == static_cast<uint32_t>(socstore::kMaxRestoreAgeS)"));
+      yes("still exactly one g_soc.setSoc( in main.cpp: resuming is never anchoring", [&m] { size_t n = 0, at = 0; while ((at = m.find("g_soc.setSoc(", at)) != std::string::npos) { ++n; ++at; } return n == 1; }());
+    }
     const std::string load = body(a, "void SleepAutoClass::load() {");
     yes("the carried state is spent before it is believed, and only a deep-sleep wake resumes",
         before(load, "g_carry.magic = 0;", "in_window_ = true;") && has(load, "esp_reset_reason() == ESP_RST_DEEPSLEEP"));

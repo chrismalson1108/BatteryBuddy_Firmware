@@ -121,6 +121,9 @@ bool      g_crank_mail_ready = false;
 // mail above and under the same lock; and the analysis' scratch space, static
 // because finishCrank runs on this task's 4 KB stack.
 static crankdiag::Work g_diag_work;
+// ...and its result, static for the same reason and one more: it is alive across
+// Store.saveCrank(), the deepest point of this task's stack (CrankDiag.h, analyseInto).
+static crankdiag::Result g_diag_now;
 crankdiag::Result g_diag;
 uint32_t          g_diag_seq = 0;
 bool              g_diag_ready = false;
@@ -479,9 +482,10 @@ void finishCrank() {
   // 0.50.0: what the waveform says about the starter and the engine (CrankDiag.h).
   // BEFORE the save, so its eight bytes go to flash inside the record; they come
   // out of CrankMeta's own spare room, so the record's size does not move.
-  const crankdiag::Result diag =
-      crankdiag::analyse(g_live.wave, g_live.points, g_live.pre_points, g_live.bucket_us, &g_diag_work);
-  crankdiag::store(diag, g_live.reserved);
+  // ⚠️ INTO A STATIC, NEVER A LOCAL: a Result on this frame would sit on the 4 KB stack
+  // through the save below (fourth review, 0.50.0).
+  crankdiag::analyseInto(g_live.wave, g_live.points, g_live.pre_points, g_live.bucket_us, &g_diag_work, &g_diag_now);
+  crankdiag::store(g_diag_now, g_live.reserved);
 
   // Flash FIRST, RAM second. A deep crank can brown the board out moments
   // after the event, and the record of it is exactly what must not be lost to
@@ -501,7 +505,7 @@ void finishCrank() {
   portENTER_CRITICAL(&g_mux);
   g_crank_mail       = static_cast<const CrankMeta &>(g_live);
   g_crank_mail_ready = true;
-  g_diag             = diag;
+  g_diag             = g_diag_now;
   g_diag_seq         = g_live.seq;
   g_diag_ready       = true;
   portEXIT_CRITICAL(&g_mux);

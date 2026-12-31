@@ -90,6 +90,11 @@ class TempSenseClass {
    * Calib.h.
    */
   float cachedCelsius() const;
+  // One poll() now, whatever its 1 Hz cadence says (0.50.0). For the one consumer
+  // that needs the published value before loop() has run a pass: the wake probe
+  // of a sleep cycle (SleepMode.cpp), which calls it twice - the median is
+  // published from two reads that agree. Everything poll() does, it does.
+  void pollNow();
   /**
    * How long ago poll() published the current cachedCelsius(), in ms.
    * Meaningful only while cachedCelsius() is finite. Read on other tasks: the

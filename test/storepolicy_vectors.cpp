@@ -501,6 +501,24 @@ int main() {
           rl.find("readLogAt(") != std::string::npos && from.find("readLogAt(") != std::string::npos, true);
   }
 
+  std::puts("\n-- the clock floor on a sleep cycle's timed wake (review, 0.50.0) ---");
+  {
+    // Every boot saved the floor on its first poll, and a sleeping board boots once a minute: 1,440 NVS
+    // entries a day, the figure Store.cpp's own comment rules out. On a timed wake it now waits for the lag.
+    eq("the lag that is worth a write: 600 s, the awake cadence", store::kWakeFloorEveryS, 600);
+    boolv("59 s behind (the wake after a save): not due", store::wakeFloorDue(59u), false);
+    boolv("599 s: not due", store::wakeFloorDue(599u), false);
+    boolv("600 s: due", store::wakeFloorDue(600u), true);
+    boolv("unknown (no floor, or no clock): due", store::wakeFloorDue(UINT32_MAX), true);
+    // One wake a minute for a day, the floor saved whenever it is due.
+    uint32_t floorS = 0, saves = 0;
+    for (uint32_t t = 60; t <= 86400u; t += 60) if (store::wakeFloorDue(t - floorS)) { floorS = t; ++saves; }
+    eq("a day asleep at one wake a minute: 144 saves, not 1,440", saves, 144);
+    const std::string mainc = readAll("src/main.cpp");
+    const size_t tell = mainc.find("Store.setSleepWindow(SleepAuto.inWindow());"), pollAt = mainc.find("Store.poll();");
+    boolv("main.cpp tells Store every pass, before Store.poll()", tell != std::string::npos && pollAt != std::string::npos && tell < pollAt, true);
+  }
+
   std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "all vectors pass", fails, fails == 1 ? "" : "s");
   return fails ? 1 : 0;
 }

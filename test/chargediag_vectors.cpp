@@ -209,6 +209,88 @@ int main() {
     yes("an empty drive judges to nothing", judge(q) == 0 && !q.valid);
   }
 
+  std::puts("\n-- a battery charger on a parked car is not a drive to judge (review, 0.50.0) ------------------------------------");
+  {
+    // The classifier calls 13.2 V or more Charging whatever is doing it. Before this rule an hour on a maintainer at
+    // 13.3 V was "ten minutes of charging under the low line", and the app would have blamed the alternator of a car
+    // that was never started.
+    g_rng = 5;
+    Sim m; m.charge(3600, 13.30f, 20.0f, 4.0f, 0.010f);
+    Drive d = m.w.current();
+    yes("an hour on a maintainer at 13.3 V, no start seen: measured - mean 13.30 V, all 3600 s under 13.4 V",
+        d.valid && d.seq == 0 && std::fabs(d.meanV - 13.30f) < 0.005f && std::fabs(d.underS - 3600.0f) < 3.0f);
+    yes("...and NOT judged: no flag", d.flags == 0 && !judged(d));
+    Sim ms; ms.crank(20); ms.charge(3600, 13.30f, 20.0f, 4.0f, 0.010f);
+    yes("the same hour after start 20 IS low: the start the board saw is the only difference", (ms.w.current().flags & kFlagVoltLow) != 0 && judged(ms.w.current()));
+    Sim ab; ab.charge(600, 14.90f, 20.0f, 6.0f, 0.300f);
+    d = ab.w.current();
+    yes("a charger's absorption stage, ten minutes at 14.9 V with 300 mV of ripple, no start seen: no flag",
+        d.flags == 0 && d.highS > 590.0f && d.highRunS > 590.0f && std::fabs(d.rippleV - 0.300f) < 0.02f);
+    m.rest(121);
+    yes("unplugged: it closes and is kept as the last 'drive', still with seq 0 and no flag", m.w.haveLast() && m.w.last().seq == 0 && m.w.last().flags == 0);
+    Drive all = noDrive(); all.valid = true;
+    all.chargeS = 1200.0f; all.meanV = 13.0f; all.tempC = 20.0f; all.highRunS = 100.0f; all.rippleV = 0.400f; all.sagS = 30.0f; all.rippleSagV = 0.100f;
+    yes("judge(): with seq 0 nothing is flagged, whatever the figures", judge(all) == 0);
+    all.seq = 5;
+    yes("...and with a start the same figures flag all four", judge(all) == (kFlagVoltLow | kFlagVoltHigh | kFlagRipple | kFlagSag));
+    Drive nc = noDrive(); nc.valid = true; nc.notChargeS = 400.0f; nc.chargeS = 0.0f;
+    yes("NOT CHARGING the same: only after a start", judge(nc) == 0 && (nc.seq = 6, judge(nc) == kFlagNotCharging));
+    yes("crank numbers start at 1, so seq 0 can only be 'no start seen' (StorePolicy.h nextSeq)", has(readAll("src/StorePolicy.h"), "return (floor > lastSeq ? floor : lastSeq) + 1u;"));
+    const std::string ds = readAll("src/DiagStore.cpp");
+    yes("`diag` says so instead of 'after start #0'", has(ds, "if (chargediag::judged(d))") && has(ds, "NOT JUDGED"));
+  }
+
+  std::puts("\n-- a restart in the middle of a drive does not cost it its start (review, 0.50.0) -----------------------------------");
+  {
+    // This board resets - on some phones about once per sync. Without this, the rest of the drive opened with
+    // seq 0 and, since a drive with no start is never judged, no drive with a phone in the car was judged.
+    g_rng = 5;
+    Sim pre; pre.crank(31); pre.charge(200, 14.1f);
+    yes("(start 31, 200 s of charging: the start a restart must not lose is 31)", pre.w.resumableSeq() == 31);
+    Sim after;                                           // the restart: a new Watch, RAM gone
+    after.w.resume(pre.w.resumableSeq());
+    yes("resumed, nothing open yet, and the start is still the one to keep", !after.w.open() && after.w.resumableSeq() == 31);
+    after.charge(1200, 13.30f, 20.0f);
+    Drive d = after.w.current();
+    yes("charging shows again: the drive is start 31's, and it is judged (20 min at 13.3 V: LOW)", d.valid && d.seq == 31 && judged(d) && (d.flags & kFlagVoltLow) != 0);
+    yes("...its time from the start's record to 13.4 V is not known: the record was before the restart", std::isnan(d.toGoodS));
+    Sim late; late.w.resume(31); late.rest(119); late.charge(60, 14.1f);
+    yes("charging 119 s after the restart: still start 31's drive", late.w.current().seq == 31);
+    Sim gone; gone.w.resume(31); gone.rest(121);
+    yes("no charging within 120 s of the restart: that drive is over, nothing waits", gone.w.resumableSeq() == 0 && !gone.w.open());
+    gone.charge(3600, 13.30f, 20.0f, 4.0f, 0.010f);
+    yes("...so a charger connected later is a charger: seq 0, not judged", gone.w.current().seq == 0 && gone.w.current().flags == 0);
+    Sim two; two.w.resume(31); two.crank(32); two.charge(60, 14.1f);
+    yes("a new start before the engine showed: the new start's drive, and nothing left waiting", two.w.current().seq == 32 && two.w.resumableSeq() == 32);
+    Sim none; none.charge(60, 14.1f);
+    yes("nothing to resume: charging opens a drive with no start, as before", none.w.current().seq == 0 && none.w.resumableSeq() == 0);
+
+    // Which start, at boot: the open drive's, or a record that reached flash moments before the board went down.
+    const uint32_t E = 1790000000u;
+    yes("a drive was open (31), the newest crank on flash is that one: 31", resumeSeq(31, 31, E - 900, E) == 31);
+    yes("no drive open, the newest crank is hours old: nothing", resumeSeq(0, 31, E - 7200, E) == 0);
+    yes("no drive open, a crank saved 20 s before the boot (a brownout on the crank itself): that start", resumeSeq(0, 32, E - 20, E) == 32);
+    yes("a drive open (31) and a newer record 20 s old (32): the newer start", resumeSeq(31, 32, E - 20, E) == 32);
+    yes("...121 s old is not fresh: the open drive stays", resumeSeq(31, 32, E - 121, E) == 31 && resumeSeq(31, 32, E - 120, E) == 32);
+    yes("a record with no time, or no clock, or stamped in the future, proves nothing", resumeSeq(0, 32, 0, E) == 0 && resumeSeq(0, 32, E - 20, 0) == 0 && resumeSeq(0, 32, E + 5, E) == 0);
+    yes("an older record never replaces the open drive", resumeSeq(31, 30, E - 5, E) == 31);
+
+    // A drive that a new start closes is kept, like one that ends by itself.
+    Sim k; k.crank(40); k.charge(2400, 14.1f);
+    for (int i = 0; i < 2; ++i) k.sec(9.8f, -250.0f, 20.0f, 0.5f, 60.0f);
+    const bool keptIt = k.w.started(41);
+    yes("a 40-minute drive closed by the next start: started() says a drive was closed and kept", keptIt && k.w.haveLast() && k.w.last().seq == 40 && std::fabs(k.w.last().chargeS - 2400.0f) < 3.0f);
+    Watch fresh;
+    yes("no drive open: started() closes nothing", !fresh.started(1));
+    Watch brief; brief.started(2);
+    yes("a start that did not catch, then another: nothing worth keeping", !brief.started(3) && !brief.haveLast());
+    const std::string ds = readAll("src/DiagStore.cpp");
+    yes("DiagStore keeps and prints the drive a new start closed", before(ds, "if (watch_.started(m.seq)) {", "keep(watch_.last());"));
+    yes("DiagStore keeps the open drive's start in RTC memory, and writes it only on a change",
+        has(ds, "RTC_NOINIT_ATTR Open g_open;") && has(ds, "const uint32_t seq = watch_.resumableSeq();") && has(ds, "if (seq == openKept_) return;"));
+    yes("...and resumes it at boot through resumeSeq(), with the newest crank on flash", has(ds, "chargediag::resumeSeq(open, m.seq, m.epoch_s, Store.epochNow())") && has(ds, "watch_.resume(resume);"));
+  }
+
   std::puts("\n-- the frame the app reads: CHR_DIAG, 110 bytes ----------------------------------------------------------------");
   {
     wire::DiagInputs in;

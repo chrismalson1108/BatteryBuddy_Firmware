@@ -147,13 +147,29 @@ struct Work {
 };
 
 /**
- * Analyse one record. `w` is the stored waveform, `pre` the points before the
- * trigger, `bucketUs` the width of a point.
+ * Analyse one record into `*out`. `w` is the stored waveform, `pre` the points
+ * before the trigger, `bucketUs` the width of a point.
+ *
+ * ⚠️ INTO THE CALLER'S Result, NOT RETURNED BY VALUE, FOR THE BOARD. finishCrank()
+ * calls this and then Store.saveCrank(), the deepest point of the sampler task's
+ * 4 KB stack. A Result returned by value lives in finishCrank's frame for the whole
+ * of that save: about a hundred bytes less headroom on a path that 0.30.2 already
+ * had to take a buffer off. The sampler hands in a static one.
  */
+inline void analyseInto(const WaveformPoint* w, uint16_t n, uint16_t pre, uint32_t bucketUs, Work* work, Result* out);
+
+/** The same, returned by value: for a host, and anywhere the stack is not short. */
 inline Result analyse(const WaveformPoint* w, uint16_t n, uint16_t pre, uint32_t bucketUs, Work* work) {
+  Result r;
+  analyseInto(w, n, pre, bucketUs, work, &r);
+  return r;
+}
+
+inline void analyseInto(const WaveformPoint* w, uint16_t n, uint16_t pre, uint32_t bucketUs, Work* work, Result* out) {
   using namespace detail;
-  Result r = none();
-  if (w == nullptr || work == nullptr || n < 16 || bucketUs == 0) return r;
+  Result& r = *out;
+  r = none();
+  if (w == nullptr || work == nullptr || n < 16 || bucketUs == 0) return;
   uint16_t* const peakK = work->peakK;
   float* const peakV = work->peakV;
   float* const valleyBefore = work->valleyBefore;
@@ -166,7 +182,7 @@ inline Result analyse(const WaveformPoint* w, uint16_t n, uint16_t pre, uint32_t
     const int32_t m = mag(w[k]);
     if (m > peak) { peak = m; kPeak = k; }
   }
-  if (peak < kMinInrushDa) return r;
+  if (peak < kMinInrushDa) return;
   {
     const uint32_t a = kPeak + samplesIn(kRefFromMs, bucketUs), b = kPeak + samplesIn(kRefToMs, bucketUs);
     int64_t sum = 0;
@@ -178,7 +194,7 @@ inline Result analyse(const WaveformPoint* w, uint16_t n, uint16_t pre, uint32_t
     r.levelA = cnt >= 50u ? static_cast<float>(sum) / cnt / 10.0f : kRefFallback * peak / 10.0f;
   }
   const float level = r.levelA * 10.0f;               // deci-amps
-  if (!(level > 300.0f)) return r;
+  if (!(level > 300.0f)) return;
   r.valid = true;
   r.inrushA = peak / 10.0f;
   r.inrushMs = msOf(kPeak, pre, bucketUs);
@@ -352,7 +368,6 @@ inline Result analyse(const WaveformPoint* w, uint16_t n, uint16_t pre, uint32_t
     }
   }
   if (r.judged == 0) r.flags |= kFlagFewStrokes;
-  return r;
 }
 
 inline Result analyse(const WaveformPoint* w, uint16_t n, uint16_t pre, uint32_t bucketUs) {

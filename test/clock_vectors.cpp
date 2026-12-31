@@ -181,10 +181,148 @@ int main() {
   boolv("0 does not advance an empty floor either", floorShouldAdvance(0, 0), false);
   boolv("the first real time advances an empty floor", floorShouldAdvance(0, E), true);
 
+  std::puts("\n-- the last sync, carried through a deep sleep (review, 0.50.0) ----------");
+  {
+    // Every deep-sleep wake is a boot, and the sync lived in RAM: a board that had slept read "never synced"
+    // until a phone connected, so the start after a long park was stored without REST_8H.
+    const uint32_t syncE = 1790000000u;
+    const int64_t syncUs = (int64_t)syncE * 1000000LL + 137;          // the RTC, read straight back after being set
+    const int64_t nowUs3d = syncUs + 3LL * 86400LL * 1000000LL;
+    boolv("the wake from a deep sleep, an intact record: taken back", syncCarryUsable(true, true, syncE, syncUs, nowUs3d), true);
+    boolv("any other reset (a crash, the reset pin, a power-on): not", syncCarryUsable(false, true, syncE, syncUs, nowUs3d), false);
+    boolv("a record whose magic or CRC failed: not", syncCarryUsable(true, false, syncE, syncUs, nowUs3d), false);
+    boolv("an epoch outside 2020..2100: not", syncCarryUsable(true, true, 1500000000u, 1500000000LL * 1000000LL, nowUs3d), false);
+    boolv("a base that is not the clock that epoch was set on (3 s apart): not", syncCarryUsable(true, true, syncE, syncUs + 3000000LL, nowUs3d), false);
+    boolv("...2 s apart is the limit", syncCarryUsable(true, true, syncE, (int64_t)syncE * 1000000LL + kSyncCarrySlackUs, nowUs3d), true);
+    boolv("a sync from the future (the clock went backwards): not", syncCarryUsable(true, true, syncE, syncUs, syncUs - 1), false);
+    boolv("no upper age: a 40-day-old sync is still a fact, and confidence() calls it Stale", syncCarryUsable(true, true, syncE, syncUs, syncUs + 40LL * 86400LL * 1000000LL), true);
+    // ⚠️ THE FLOOR IS SAVED FROM THE CORRECTED CLOCK, SO IT IS COMPARED WITH THE CORRECTED CLOCK
+    // (floorAhead; Clock.cpp takes the carried sync back first). A sleeping board, two days after its
+    // sync, with +1000 ppm in force - one second of quantisation between two syncs ten minutes apart:
+    // the correction K is 173 s by then. One wake a minute for six hours, the floor saved whenever it
+    // is 600 s behind, exactly as Store::poll does on a timed wake.
+    boolv("no floor: nothing to step to", floorAhead(syncE, 0u), false);
+    boolv("a clock never set (0) is behind any floor", floorAhead(0u, syncE), true);
+    boolv("the clock at the floor, or past it: not stepped", !floorAhead(syncE, syncE) && !floorAhead(syncE + 1u, syncE), true);
+    {
+      const float ppm = 1000.0f;
+      int64_t rtc = syncUs + 48LL * 3600LL * 1000000LL;                           // the RTC, which nothing steps here
+      uint32_t floorS = correctedEpoch(rtc, syncUs, ppm);                         // saved from the corrected clock
+      eq("(48 h at +1000 ppm: the corrected clock is 172 s ahead of the RTC)", (long long)floorS - (long long)(rtc / 1000000LL), 172);
+      bool stepped = false, rawWouldStep = false, monotonic = true;
+      uint32_t last = floorS;
+      for (int wake = 0; wake < 360; ++wake) {
+        rtc += 60LL * 1000000LL;
+        const uint32_t now = correctedEpoch(rtc, syncUs, ppm);                     // the base is back in force at every wake
+        stepped = stepped || floorAhead(now, floorS);
+        rawWouldStep = rawWouldStep || floorAhead((uint32_t)(rtc / 1000000LL), floorS);
+        monotonic = monotonic && now >= last && now - last <= 61u;
+        last = now;
+        if (floorBehindS(now, floorS) >= 600u) floorS = now;
+      }
+      boolv("six hours of wakes: the floor is never ahead of the corrected clock, so nothing is stepped", stepped, false);
+      boolv("...and the clock moves 60 or 61 s a wake, never back and never by the correction again", monotonic, true);
+      boolv("(compared with the RAW clock, as first written, it would have stepped)", rawWouldStep, true);
+      eq("after those six hours the clock is still the RTC plus one correction: 194 s", (long long)last - (long long)(rtc / 1000000LL), 194);
+    }
+    // The time since a carried sync ran on the RC oscillator: never a base for drift.
+    eq("drift base: the last sync of this boot", driftBaseEpoch(syncE, false), syncE);
+    eq("drift base: none when that sync was carried through a sleep", driftBaseEpoch(syncE, true), 0);
+    {
+      // 3 days asleep, the RC 1 % fast: 2592 s of error. Against the carried sync that is inside the 10 % step
+      // boundary and WOULD be learned - 10,000 ppm folded into every awake second after.
+      const uint32_t phone = syncE + 3u * 86400u, ours = phone + 2592u;
+      const SyncDecision learned = decideSync(phone, ours, syncE, 0.0f);
+      boolv("(what would happen without the rule: 1 % of RC error learned as drift)", learned.learnDrift && learned.correctionPpm < -9000.0f, true);
+      const SyncDecision d = decideSync(phone, ours, driftBaseEpoch(syncE, true), 0.0f);
+      boolv("with it: accepted, not learned, the correction untouched", d.accept && !d.learnDrift && !d.step && d.correctionPpm == 0.0f, true);
+    }
+    eq("the record's CRC covers magic, epoch, base, the stale floor and the mark: 24 bytes", (long long)kSyncCarryCrcBytes, 24);
+
+    // ⚠️ A FLOOR THE LAST SYNC OVERTOOK (third review). Four days asleep on an RC oscillator 2 % fast: the
+    // clock, and the floor saved from it every ten minutes, are 6912 s ahead of the truth. The phone's sync
+    // sets the clock back; the floor never moves backwards (W1-034). As first written, the next boot found
+    // the floor "ahead of the clock", stepped the clock up to it and dropped the sync: every wake after a
+    // visit undid the phone's correction and stamped its rows in the future.
+    {
+      const uint32_t truth = syncE + 4u * 86400u;                 // the phone's time at the visit
+      const uint32_t fastFloor = truth + 6912u;                   // where the fast clock had put the floor
+      eq("the sync set the clock back below the floor: that floor is recorded", staleFloorAtSync(truth, fastFloor), fastFloor);
+      eq("a sync at or past the floor records none", staleFloorAtSync(fastFloor, fastFloor) + staleFloorAtSync(fastFloor + 5u, fastFloor), 0);
+      const int64_t recUs = (int64_t)truth * 1000000LL + 90;      // the RTC as the sync set it
+      const int64_t wakeUs = recUs + 3661LL * 1000000LL;          // an hour awake, then the first timed wake
+      const uint32_t nowS = (uint32_t)(wakeUs / 1000000LL);
+      boolv("at the first wake after the visit the old floor IS ahead of the clock", floorAhead(nowS, fastFloor), true);
+      boolv("...the clock has run since the sync", ranSinceSync(true, truth, recUs, wakeUs), true);
+      boolv("...so the floor is known to be stale, and the clock is not stepped to it", floorIsStale(true, fastFloor, fastFloor), true);
+      boolv("...and the sync's status comes back, on a deep-sleep wake", syncCarryUsable(true, true, truth, recUs, wakeUs), true);
+      boolv("after a crash instead: no status, but the same floor is still not adopted",
+            !syncCarryUsable(false, true, truth, recUs, wakeUs) && floorIsStale(ranSinceSync(true, truth, recUs, wakeUs), fastFloor, fastFloor), true);
+      // Two hours on, real time has passed that floor: saves resume, and the floor in NVS is a new one.
+      const uint32_t newFloor = truth + 7300u;
+      boolv("once real time has passed it the floor moves again", floorShouldAdvance(fastFloor, newFloor), true);
+      boolv("...and a floor that is not the recorded one is a floor again", floorIsStale(true, fastFloor, newFloor), false);
+      boolv("no record of a stale floor: the floor is always a floor", floorIsStale(true, 0u, fastFloor), false);
+      boolv("a clock that has NOT run since the sync (the reset pin, a power cut): the floor is a floor",
+            floorIsStale(ranSinceSync(true, truth, recUs, 5000000LL), fastFloor, fastFloor), false);
+      // Past 30 days correctedEpoch() switches the correction off (its guard against a torn base), so the clock
+      // reads behind the floor it saved while corrected. The floor is adopted, as on any boot - but the sync
+      // is kept: with the correction off there is nothing left to apply twice (fourth review).
+      const int64_t d31 = recUs + 31LL * 86400LL * 1000000LL, d29 = recUs + 29LL * 86400LL * 1000000LL;
+      boolv("a sync 31 days old: the correction is off", correctionOff(d31, recUs), true);
+      boolv("29 days old: it is on, and a floor ahead of that clock means the sync no longer describes it", correctionOff(d29, recUs), false);
+      boolv("no base, or a base in the future: off", correctionOff(d31, 0) && correctionOff(recUs - 5, recUs), true);
+      eq("(switching it off at day 30 with +100 ppm takes 259 s off the clock: 258 back, across the second it happens in)",
+         (long long)correctedEpoch(recUs + 30LL * 86400LL * 1000000LL, recUs, 100.0f) - (long long)correctedEpoch(recUs + 30LL * 86400LL * 1000000LL + 1000000LL, recUs, 100.0f), 258);
+      boolv("ranSinceSync: not with a record that failed its CRC, an epoch out of range, or a base that is not that clock",
+            !ranSinceSync(false, truth, recUs, wakeUs) && !ranSinceSync(true, 1500000000u, recUs, wakeUs) && !ranSinceSync(true, truth, recUs + 3000000LL, wakeUs), true);
+    }
+    // How far the floor is behind the clock (Store::poll on a timed wake).
+    eq("floor 600 s behind", floorBehindS(syncE + 600u, syncE), 600);
+    eq("floor ahead of the clock: 0", floorBehindS(syncE, syncE + 5u), 0);
+    eq("no clock: unknown", floorBehindS(0u, syncE), (long long)UINT32_MAX);
+    eq("no floor yet: unknown", floorBehindS(syncE, 0u), (long long)UINT32_MAX);
+  }
+
   std::puts("\n-- Clock.cpp and Store.* are Arduino-bound; pin their shape ----------");
   {
     const std::string clock = wholeFile("src/Clock.cpp");
     boolv("src/Clock.cpp readable (run from the repo root)", !clock.empty(), true);
+    {
+      const std::string resume = functionBody("src/Clock.cpp", "bool resumeSync(bool *ran, uint32_t *staleFloor)");
+      boolv("resumeSync takes the status back through clockmath::syncCarryUsable, on esp_reset_reason() == ESP_RST_DEEPSLEEP",
+            resume.find("syncCarryUsable(") != std::string::npos && resume.find("esp_reset_reason() == ESP_RST_DEEPSLEEP") != std::string::npos, true);
+      boolv("...only from a record no other reset has marked", resume.find("c.interrupted == 0u && clockmath::syncCarryUsable(") != std::string::npos, true);
+      boolv("...drops a record whose clock has not run since the sync", resume.find("*ran = clockmath::ranSinceSync(") != std::string::npos
+            && resume.find("g_sync_carry.magic = 0;") != std::string::npos, true);
+      boolv("...and after any other reset keeps it, marked: the status is over, the proof that the clock ran on is not",
+            resume.find("c.interrupted = 1u;") != std::string::npos, true);
+      const std::string beg = functionBody("src/Clock.cpp", "void begin()");
+      const size_t res = beg.find("const bool resumed = resumeSync(&ran, &staleFloor);"), ahead = beg.find("clockmath::floorAhead(epochNow(), floorS)");
+      boolv("begin() takes the carried sync back BEFORE the floor test, which reads the corrected clock",
+            res != std::string::npos && ahead != std::string::npos && res < ahead, true);
+      boolv("...and a floor ahead of the clock costs the sync only while the correction is on",
+            beg.find("if (resumed && !clockmath::correctionOff(nowUs(), base)) dropSync();") != std::string::npos, true);
+      boolv("...and never steps the clock to a floor the last sync overtook",
+            beg.find("const bool stale = clockmath::floorIsStale(ran, staleFloor, floorS);") != std::string::npos
+            && beg.find("if (!stale && clockmath::floorAhead(epochNow(), floorS)) {") != std::string::npos, true);
+      const size_t drop = beg.find("dropSync();"), step = beg.find("setNowUs((int64_t)floorS * 1000000LL);");
+      boolv("...and a floor ahead of even that drops the sync for good before the clock is stepped",
+            drop != std::string::npos && step != std::string::npos && ahead < drop && drop < step, true);
+      const std::string dropB = functionBody("src/Clock.cpp", "void dropSync()");
+      boolv("dropSync() forgets it in RAM and in RTC memory",
+            dropB.find("last_sync_us    = 0;") != std::string::npos && dropB.find("g_sync_carry.magic = 0;") != std::string::npos, true);
+      const std::string s2 = functionBody("src/Clock.cpp", "void syncFromPhone(uint32_t phoneEpoch)");
+      const size_t base = s2.find("clockmath::driftBaseEpoch(lastEpoch, sync_carried)"), refuse = s2.find("if (!d.accept) {"), clr = s2.find("sync_carried = false;");
+      boolv("syncFromPhone measures drift against driftBaseEpoch(lastEpoch, sync_carried)", base != std::string::npos, true);
+      boolv("...and only an ACCEPTED sync clears the mark: a refused SetTime must not let the next one learn the sleep",
+            refuse != std::string::npos && clr != std::string::npos && base < refuse && refuse < clr, true);
+      boolv("syncFromPhone writes the record for the next wake", s2.find("memcpy(&g_sync_carry, &c, sizeof c);") != std::string::npos, true);
+      const size_t staleAt = s2.find("c.staleFloor = clockmath::staleFloorAtSync(phoneEpoch, last_floor_save);"), saveAt = s2.find("saveFloor(phoneEpoch);");
+      boolv("...with the floor it overtook, read before saveFloor() can move the floor",
+            staleAt != std::string::npos && saveAt != std::string::npos && staleAt < saveAt, true);
+      boolv("the record is RTC memory that no constructor touches", clock.find("RTC_NOINIT_ATTR clockmath::SyncCarry g_sync_carry;") != std::string::npos, true);
+    }
     const std::string sync = functionBody("src/Clock.cpp", "void syncFromPhone(uint32_t phoneEpoch)");
     boolv("syncFromPhone decides through clockmath::decideSync", sync.find("decideSync(") != std::string::npos, true);
     boolv("syncFromPhone's 'step of N s' line is gated on d.step, not on 'not learned'",
@@ -242,6 +380,9 @@ int main() {
     const std::string poll = functionBody("src/Store.cpp", "void StoreClass::poll()");
     boolv("Store::poll saves the floor once on the first synced poll, then every 600 s",
           poll.find("floor_saved_this_boot_") != std::string::npos && poll.find("600000u") != std::string::npos, true);
+    boolv("...except on a sleep cycle's timed wake, where it waits until the floor is behind (store::wakeFloorDue)",
+          poll.find("sleep_window_ && !floor_saved_this_boot_ && !store::wakeFloorDue(clk::floorBehindS())") != std::string::npos
+          && poll.find("!wakeNotDue") != std::string::npos, true);
   }
 
   std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "all vectors pass", fails, fails == 1 ? "" : "s");

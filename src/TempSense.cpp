@@ -435,6 +435,16 @@ void TempSenseClass::printHealth() {
       " expected", hexByte(expectedConf_));
 }
 
+void TempSenseClass::pollNow() {
+  lastPollMs_ = millis() - kPollIntervalMs;   // due, by poll()'s own test
+  // Silent: this runs inside the wake probe, whose time is the board's on-time,
+  // and loop()'s own poll prints the status a second later.
+  const bool wasVerbose = verbose_;
+  verbose_ = false;
+  poll();
+  verbose_ = wasVerbose;
+}
+
 void TempSenseClass::poll() {
   const uint32_t now = millis();
   if (now - lastPollMs_ < kPollIntervalMs)

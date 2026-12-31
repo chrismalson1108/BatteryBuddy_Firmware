@@ -33,6 +33,23 @@ class SleepAutoClass {
   uint32_t takeRestCarryMs();
   bool restCarried() const { return rest_taken_; }
 
+  // 0.50.0 (review): the state of charge goes down with the board and comes back
+  // at the cycle's next boot (SleepCycle.h, carrySoc). noteSoc(): main.cpp, every
+  // pass, what the count is now. takeCarriedSoc(): setup(), after socstore::applyTo
+  // and before anything publishes the count; true once, when this boot is a
+  // cycle's wake and the carried figure may be resumed.
+  void noteSoc(const sleepcycle::SocNote& n) {
+    soc_ = n;
+    // A figure still resumed keeps the time asleep it came back with; one anchored
+    // this boot has none (SleepCycle.h, socSleptS).
+    soc_.uncountedS = n.restored ? soc_uncounted_s_ : 0u;
+  }
+  bool takeCarriedSoc(sleepcycle::SocNote* out);
+  // The park's sums the same way (SleepCycle.h, carryPark): notePark() every pass,
+  // takeCarriedPark() in setup(), true once on a cycle's wake that carried a park.
+  void notePark(const sleepcycle::ParkNote& p) { park_ = p; }
+  bool takeCarriedPark(sleepcycle::ParkNote* out);
+
   // The app, on the BLE task: validated here, applied by poll().
   bool queueConfig(const uint8_t* arg, size_t n);
   void queueNow();
@@ -56,6 +73,11 @@ class SleepAutoClass {
   sleepcycle::Config cfg_;
   sleepcycle::Idle   idle_;
   sleepcycle::Carry  carry_{};
+  sleepcycle::SocNote soc_ = sleepcycle::noSoc();   // the count now (noteSoc)
+  bool     soc_taken_   = false;
+  sleepcycle::ParkNote park_ = sleepcycle::noPark();   // the park now (notePark)
+  bool     park_taken_  = false;
+  uint32_t soc_uncounted_s_ = 0;   // of a figure resumed from the carry: seconds asleep since its anchor
   sleepcycle::Wake   last_wake_ = sleepcycle::Wake::None;
   sleepcycle::Entry  entry_{sleepcycle::Hold::Off, sleepcycle::kNotScheduled};
   sleepcycle::Entry  told_{sleepcycle::Hold::Off, sleepcycle::kNotScheduled};   // entryAfterPhone()

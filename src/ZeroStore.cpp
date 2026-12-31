@@ -28,6 +28,8 @@ constexpr const char* kMz    = "mz";     // i32: the last zero taken by hand
 constexpr const char* kMzT   = "mzt";    // float degC: its stamp (NaN: none)
 constexpr const char* kMzTc  = "mztc";   // float counts/degC: the tempco in use with it
 constexpr const char* kMzF   = "mzf";    // u8: bit 0 saved, bit 1 it was forced
+constexpr const char* kMzO   = "mzo";    // float degC: the temperature offset in force with mzt (rebasedStamp)
+constexpr const char* kZd    = "zd";     // float A: the standing draw the automatic zero was stored with
 
 struct FitBlob { FitState fit; uint32_t crc; };
 uint32_t fitCrc(const FitBlob& b) {
@@ -35,10 +37,31 @@ uint32_t fitCrc(const FitBlob& b) {
 }
 constexpr uint32_t kFitSaveEveryMs = 3600000u;
 
+// The last known rest's verdict, in RTC memory (AutoZero.h, RestKept). ⚠️ A POD,
+// NEVER INITIALISED: a constructor would wipe it at the boot that must read it.
+// Random after a power-on, hence the magic and the CRC.
+RTC_NOINIT_ATTR RestKept g_rest_kept;
+uint32_t restKeptCrc(const RestKept& k) {
+  return ota::crc32Update(0, reinterpret_cast<const uint8_t*>(&k), kRestKeptCrcBytes);
+}
+void keepRest(bool load, float residualA, float gateA, uint32_t epoch) {
+  RestKept k;
+  memset(&k, 0, sizeof k);
+  k.magic = kRestKeptMagic;
+  k.load = load ? 1u : 0u;
+  k.residualA = residualA;
+  k.gateA = gateA;
+  k.epoch = epoch;
+  k.crc = restKeptCrc(k);
+  memcpy(&g_rest_kept, &k, sizeof k);
+}
+
 Preferences prefs;
 bool     open_ = false;
 Config   cfg_;
 Tracker  trk_;
+float    zeroDrawA_ = NAN;   // kZd: NaN until an automatic zero has been stored with a draw on record
+double   lastClampLost_ = 0.0;   // soc::Tracker::clampLostPts() at the last pass
 bool     running_ = false;
 uint32_t lastGen_ = 0;
 uint32_t fitSavedMs_ = 0;
@@ -51,6 +74,9 @@ float    lastTempC_ = NAN;
 uint32_t lastEpoch_ = 0;
 bool     anyEvent_ = false;
 bool     restLoad_ = false;
+bool     restLoadKept_ = false;   // restLoad_ came from before this boot (RTC memory)
+float    keptResidualA_ = 0.0f, keptGateA_ = 0.0f;
+uint32_t keptEpoch_ = 0;
 Verdict  logged_ = Verdict::None;
 uint32_t stores_ = 0;
 
@@ -61,6 +87,7 @@ void saveManual() {
   prefs.putInt  (kMz,   Calib.currentZeroCounts());
   prefs.putFloat(kMzT,  Calib.currentZeroTempC());
   prefs.putFloat(kMzTc, Calib.itcAuto() ? 0.0f : Calib.currentTcCountsPerC());
+  prefs.putFloat(kMzO,  Calib.tempOffsetC());   // the stamp above is on this offset
   prefs.putUChar(kMzF,  static_cast<uint8_t>(1u | (Calib.zeroForced() ? 2u : 0u)));
 }
 bool haveManual() { return open_ && prefs.isKey(kMzF) && (prefs.getUChar(kMzF, 0) & 1u); }
@@ -83,7 +110,15 @@ void act(const Action& a, soc::Tracker& soc, float ampsPerCount) {
   lastTempC_ = a.tempC;
   lastEpoch_ = Store.epochNow();
   anyEvent_ = true;
-  restLoad_ = v == Verdict::Load;
+  // A load sets REST_LOAD, a true rest clears it, and anything else (a charger, a
+  // reading outside the band) leaves it: restLoadAfter(). What decided it goes to
+  // RTC memory, through a reset and a deep sleep - every timed wake is a boot.
+  restLoad_ = restLoadAfter(restLoad_, v);
+  if (v == Verdict::Load || atRest(v)) {
+    restLoadKept_ = false;
+    if (v == Verdict::Load) { keptResidualA_ = a.decision.residualA; keptGateA_ = a.decision.gateA; keptEpoch_ = lastEpoch_; }
+    keepRest(restLoad_, a.decision.residualA, a.decision.gateA, lastEpoch_);
+  }
   const float mA = a.decision.residualA * 1000.0f;
   if (v == Verdict::Store && !Store.flashHeld()) {
     // The zero taken by hand is kept before the first of ours replaces it.
@@ -93,6 +128,8 @@ void act(const Action& a, soc::Tracker& soc, float ampsPerCount) {
     if (Calib.setCurrentZeroAuto(a.decision.zeroCounts, a.tempC, a.decision.beyondBand)) {
       AdcSense.refreshZeroForTemperature(a.tempC);
       ++stores_;
+      // The draw this zero holds, for every later rest to be judged with (AutoZero.h judge).
+      if (!(zeroDrawA_ == cfg_.drawA) && open_ && prefs.putFloat(kZd, cfg_.drawA) > 0) zeroDrawA_ = cfg_.drawA;
       LOG("Zero: set at rest -", a.decision.zeroCounts, "counts at", a.tempC, "degC; the reading was off by", mA, "mA",
           a.decision.beyondBand ? "(past the offset band, by small steps)" : "");
     } else {
@@ -108,8 +145,11 @@ void act(const Action& a, soc::Tracker& soc, float ampsPerCount) {
   logged_ = v;
   // Known rest: what the count integrated there is replaced by the standing draw
   // (and a bypassing self-current, which sample() takes off the same way).
+  // Only the count's BASELINE is taken back (AutoZero.h, Window::chgAs: a real load in a
+  // calm window stays counted), and never what its clamp had already thrown away.
   if (a.retract)
-    soc.replaceRestCharge(a.chgAs, a.dsgAs, -static_cast<double>(cfg_.drawA + soc.selfCurrent()) * a.seconds, a.tempC);
+    soc.replaceRestCharge(a.chgAs, a.dsgAs, -static_cast<double>(cfg_.drawA + soc.selfCurrent()) * a.seconds, a.tempC,
+                          a.clampedPts);
 }
 
 void printStatus() {
@@ -117,6 +157,8 @@ void printStatus() {
   LOG("auto zero", cfg_.enabled ? "ON" : "OFF", "- tempco from rest", cfg_.tempco ? "on" : "off");
   if (cfg_.drawA > 0.0f) LOG("  standing draw:", cfg_.drawA * 1000.0f, "mA (typed in) - the rest reading is set to minus this");
   else LOG("  standing draw: NOT MEASURED - rest reads 0, so the count runs high by what the car really draws");
+  if (Calib.zeroAuto() && drawOk(zeroDrawA_) && fabsf(zeroDrawA_ - cfg_.drawA) >= kMinMoveA)
+    LOG("  the zero in use still holds", zeroDrawA_ * 1000.0f, "mA: the new figure is written in at the next known rest");
   LOG("  quiet for", trk_.windows() * 10u, "min; known rest after", kRestWindows * 10u, "min;",
       anyWindow_ ? "last window:" : "no window yet", anyWindow_ ? calmName(lastCalm_) : "");
   if (anyEvent_)
@@ -124,6 +166,10 @@ void printStatus() {
         last_.gateA * 1000.0f, "mA, at", lastTempC_, "degC,", Utc(lastEpoch_));
   else
     LOG("  last known rest: none since this boot");
+  if (restLoad_)
+    LOG("  REST_LOAD is set: at", Utc(keptEpoch_), "the car drew", -keptResidualA_ * 1000.0f, "mA more than the zero allows (gate",
+        keptGateA_ * 1000.0f, "mA)", restLoadKept_ ? "- kept through a restart or a sleep" : "",
+        "- cleared by the next rest that reads as the car's usual");
   LOG("  zero:", (long)Calib.currentZeroCounts(), "counts at", Calib.currentZeroTempC(), "degC -",
       !Calib.hasZero() ? "NEVER ZEROED" : Calib.zeroAuto() ? "from rest" : "by hand", "; written", stores_, "times this boot");
   LOG("  tempco:", Calib.currentTcCountsPerC(), "counts/degC -",
@@ -173,14 +219,27 @@ void begin() {
                     prefs.isKey(kDraw) ? prefs.getFloat(kDraw, 0.0f) : 0.0f);
   FitBlob b;
   if (prefs.isKey(kFit) && prefs.getBytes(kFit, &b, sizeof b) == sizeof b && b.crc == fitCrc(b)) trk_.restoreFit(b.fit);
+  zeroDrawA_ = prefs.isKey(kZd) ? prefs.getFloat(kZd, NAN) : NAN;
+  // A load found at the last known rest, before this boot (a reset, or a sleep cycle's wake).
+  RestKept k;
+  memcpy(&k, &g_rest_kept, sizeof k);
+  if (cfg_.enabled && restKeptLoad(k, k.crc == restKeptCrc(k))) {
+    restLoad_ = restLoadKept_ = true;
+    keptResidualA_ = k.residualA;
+    keptGateA_ = k.gateA;
+    keptEpoch_ = k.epoch;
+  }
   LOG.field("auto zero", cfg_.enabled ? "on" : "OFF", "- from 6 h of rest; standing draw", cfg_.drawA * 1000.0f,
             "mA; tempco fit", trk_.fit().slope(), "counts/degC,", trk_.fit().trusted() ? "trusted" : "not trusted yet");
+  if (restLoadKept_)
+    LOG.field("", "at the last known rest the car drew", -keptResidualA_ * 1000.0f,
+              "mA more than the zero allows - kept through the restart");
 }
 
 void poll(const PollInputs& in, soc::Tracker& soc) {
   const uint32_t now = millis();
-  if (!cfg_.enabled) { running_ = false; restLoad_ = false; return; }
-  if (!running_) { trk_.restart(now); running_ = true; lastGen_ = soc.anchorGeneration(); }
+  if (!cfg_.enabled) { running_ = false; restLoad_ = restLoadKept_ = false; g_rest_kept.magic = 0; return; }
+  if (!running_) { trk_.restart(now); running_ = true; lastGen_ = soc.anchorGeneration(); lastClampLost_ = soc.clampLostPts(); }
   // The count was set from a voltage reading: what it integrated before is not owed back.
   if (soc.anchorGeneration() != lastGen_) { lastGen_ = soc.anchorGeneration(); trk_.reanchored(); }
 
@@ -188,15 +247,24 @@ void poll(const PollInputs& in, soc::Tracker& soc) {
   Pass p = noPass();
   p.active = in.active;
   p.volts = in.volts;
-  if (in.integrated && !in.refused && in.dtS > 0.0f && isfinite(in.amps) && apc > 0.0f && Sampler.running()) {
+  // ⚠️ scaleOk(), NEVER `apc > 0`: on this board the scale is NEGATIVE (AdcSense.cpp
+  // kCurrentSign), and a test for a positive one made every pass unusable, so no
+  // window ever closed calm and no zero was ever taken (found in review, 0.50.0).
+  if (in.integrated && !in.refused && in.dtS > 0.0f && isfinite(in.amps) && scaleOk(apc) && Sampler.running()) {
     p.usable = true;
     p.dtS = in.dtS;
     // RAW counts: the zero in use goes back on, so a wrong zero cannot hide the rest.
-    p.counts = static_cast<double>(AdcSense.effectiveZeroCounts()) + static_cast<double>(in.amps) / apc;
+    p.counts = rawCounts(AdcSense.effectiveZeroCounts(), in.amps, apc);
     p.tempC = in.tempC;
   }
-  if (in.integrated && soc.anchored() && soc.capacityAh() > 0.0f)
+  if (in.integrated && soc.anchored() && soc.capacityAh() > 0.0f) {
     p.countedAs = static_cast<double>(in.amps - soc.selfCurrent()) * in.dtS;
+    p.countedS = in.dtS;
+  }
+  // What the count's clamp at 0 or 100 % threw away since the last pass: never owed back.
+  const double lost = soc.clampLostPts();
+  p.clampedPts = lost - lastClampLost_;
+  lastClampLost_ = lost;
 
   Standing s;
   s.zeroed = Calib.hasZero();
@@ -204,6 +272,7 @@ void poll(const PollInputs& in, soc::Tracker& soc) {
   s.zeroTempC = Calib.currentZeroTempC();
   s.tcCountsPerC = Calib.currentTcCountsPerC();
   s.tcTrusted = s.tcCountsPerC != 0.0f;
+  s.drawA = Calib.zeroAuto() ? zeroDrawA_ : NAN;   // a zero by hand holds no draw
   const Action a = trk_.pass(p, now, s, cfg_, apc);
   if (a.windowClosed) { lastCalm_ = a.calm; anyWindow_ = true; }
   if (a.event) act(a, soc, apc);
@@ -224,7 +293,12 @@ void console(const char *arg) {
   if (is(buf, "draw") && !none) {
     char* end = nullptr;
     const float mA = strtof(val, &end);
-    if (end != val && *end == '\0' && drawOk(mA / 1000.0f)) { cfg_.drawA = mA / 1000.0f; saveConfig(); return; }
+    if (end != val && *end == '\0' && drawOk(mA / 1000.0f)) {
+      cfg_.drawA = mA / 1000.0f;
+      saveConfig();
+      if (Calib.zeroAuto()) LOG("auto zero: the rest reading takes the new draw at the next known rest (six hours into a park)");
+      return;
+    }
   }
   if (is(buf, "forget") && none) {
     trk_.clearFit();
@@ -236,7 +310,9 @@ void console(const char *arg) {
   if (is(buf, "restore") && none) {
     if (!haveManual()) { LOG("auto zero: no zero taken by hand is kept"); return; }
     const uint8_t f = prefs.getUChar(kMzF, 0);
-    const float   t = prefs.getFloat(kMzT, NAN);
+    // The stamp was kept on the temperature offset of its day: put it on today's (`cal temp` since).
+    const float   t = rebasedStamp(prefs.getFloat(kMzT, NAN), prefs.isKey(kMzO) ? prefs.getFloat(kMzO, NAN) : NAN,
+                                   Calib.tempOffsetC());
     cfg_.enabled = false;
     saveConfig();
     Calib.setCurrentTcCountsPerC(prefs.getFloat(kMzTc, 0.0f));

@@ -120,7 +120,7 @@ waveform instead (section 4).
 
 | bytes | field | notes |
 |---|---|---|
-| 0-3 | crank seq that began the drive | u32. 0: the monitor did not see the start. |
+| 0-3 | crank seq that began the drive | u32. 0: the monitor did not see the start. **Such a block is never judged: byte 21 is 0** (section 5.2). |
 | 4-5 | seconds charging | u16, at 13.2 V or more |
 | 6-7 | seconds running without charging | u16 |
 | 8-9 | time from the start's record to 13.4 V | u16, 0.1 s. `0xFFFF`: never, or the start was not seen. |
@@ -264,6 +264,15 @@ These are suggestions. Nothing has measured them.
 - **A drive's finding** belongs to the last finished drive. Raise it from `lastDrive`,
   never from the drive in progress, whose figures are still moving. Clear it when a later
   finished drive with at least 10 minutes of charging is clean.
+- **Charging with no start seen is not a drive to judge** (`seq` null, `driveJudged()`
+  false). A battery charger on a parked car holds the battery at 13.2 V or more, and the
+  monitor cannot tell it from an alternator: a maintainer floating at 13.3 V for an hour
+  would otherwise be "charging voltage low" on a car that was never started. The firmware
+  sets no flag on such a block, `driveFindings()` returns nothing for one whatever its
+  flags say, and `chargingReport()` opens with a line that says what it is. Do not raise
+  from it, and do not let it clear an open alert: it says nothing about the alternator
+  either way. A start the monitor missed (asleep, or a reset) is not judged for the same
+  reason; the next start is.
 - **`resolveMissingAlerts` closes any evaluated kind the pass did not raise.** So keep the
   last flagged start and the last finished drive in the alert context and raise from them
   on every pass, until a clean one replaces them. Raising only on the pass that first
@@ -337,6 +346,9 @@ one.
 Draw them as ribbons, the way `__tests__/trendChartRibbons.test.tsx` already tests ribbons
 on the trend charts. This needs no new firmware: it works on every drive already in
 `samples`.
+
+⚠️ Give it only the rows of a drive the app knows began with a start. A battery charger on
+a parked car is "charging but under the low line" too, and this function cannot tell.
 
 Ripple cannot be drawn from logged rows. It comes only from the frame, one figure a drive.
 Show it as a number on the drive, with 84-161 mV as the usual range.
@@ -940,6 +952,15 @@ export function startReport(s: StartFacts, cylinders?: number | null): string[] 
  *
  * ⚠️ PROVISIONAL: no faulty charging system has been recorded.
  *
+ * ⚠️ ONLY A DRIVE THAT BEGAN WITH A START THE MONITOR SAW IS JUDGED (`seq` not
+ * null). To the monitor a battery charger on a parked car looks like an
+ * alternator: both hold the battery at 13.2 V or more. A maintainer floating at
+ * 13.3 V would be "charging voltage low" on a car that was never started. The
+ * firmware sets no flag on such a block (ChargeDiag.h, judge); driveFindings()
+ * returns nothing for one whatever its flags say, and chargingReport() says what
+ * it is. chargingSpans() works on logged rows and cannot know: give it only the
+ * rows of a drive the app knows began with a start.
+ *
  * Pure: no database, no clock, no React.
  */
 import { CHARGING_VOLTS } from '../device/contract';
@@ -968,9 +989,15 @@ export function highLineV(tempC: number | null, base: number = HIGH_V): number {
 
 const mins = (s: number) => (s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`);
 
-/** The findings worth an alert. Empty for a healthy drive. */
+/** Did this block begin with a start the monitor saw? Without one it is measured, never judged. */
+export function driveJudged(d: DriveDiag): boolean {
+  return d.seq != null;
+}
+
+/** The findings worth an alert. Empty for a healthy drive, and for charging with no start seen. */
 export function driveFindings(v: string, d: DriveDiag): Finding[] {
   const out: Finding[] = [];
+  if (!driveJudged(d)) return out;
   if (d.flags & DriveFlag.VOLT_HIGH) {
     out.push({
       kind: 'alternator_high', severity: 'critical',
@@ -1011,9 +1038,12 @@ export function driveFindings(v: string, d: DriveDiag): Finding[] {
 /** The lines of a charging report, healthy or not. */
 export function chargingReport(d: DriveDiag): string[] {
   const out: string[] = [];
+  const judged = driveJudged(d);
+  if (!judged) out.push('No engine start was recorded before this: a battery charger, or a start the monitor did not see. The figures are shown, not judged.');
   out.push(`Charging for ${mins(d.chargingS)}${d.notChargingS ? `, and ${mins(d.notChargingS)} running without charging` : ''}.`);
   if (d.meanV != null) {
-    out.push(`Charging voltage: ${d.meanV.toFixed(2)} V on average, ${d.maxV != null ? d.maxV.toFixed(2) : '?'} V at most${d.boardTempC != null ? `, monitor at ${d.boardTempC} °C` : ''}. Expected at least ${lowLineV(d.boardTempC).toFixed(2)} V.`);
+    // "Expected at least" is what an alternator should reach: not said of a charger.
+    out.push(`Charging voltage: ${d.meanV.toFixed(2)} V on average, ${d.maxV != null ? d.maxV.toFixed(2) : '?'} V at most${d.boardTempC != null ? `, monitor at ${d.boardTempC} °C` : ''}.${judged ? ` Expected at least ${lowLineV(d.boardTempC).toFixed(2)} V.` : ''}`);
     out.push(`Time under ${GOOD_MIN_V} V: ${mins(d.underS)}. Time at ${HIGH_V} V or more: ${mins(d.highS)}.`);
   }
   if (d.toGoodS != null) out.push(`The alternator reached ${GOOD_MIN_V} V ${d.toGoodS.toFixed(1)} s after the start was recorded.`);
@@ -1039,6 +1069,8 @@ export interface ChargingRow { epoch_s: number; volts: number | null; amps: numb
  * 13.0 V with more than 10 A out. Rows are 10 s apart while the engine runs, so
  * a span is good to about 10 s; `gapS` is how far apart two rows may be and
  * still join.
+ * ⚠️ Rows of a DRIVE: a battery charger on a parked car is "charging but under
+ * the low line" too. The caller decides what a drive is; this cannot.
  */
 export function chargingSpans(rows: readonly ChargingRow[], gapS = 30): ChargingSpan[] {
   const out: ChargingSpan[] = [];
