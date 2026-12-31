@@ -82,9 +82,10 @@ upload uses it: esptool 4.11 runs from this project's own folder and takes only 
 intelhex from there (checked by importing esptool, its commands and its loader), so a change to
 `bitstring`, which another project's eFuse script tripped over that day, does not reach it.
 The image carries that folder's path 27 times (the Arduino core's own file names, in its error
-strings), so its size moves with the path's length, about 27 B a character: 0.50.0 is
-1,499,936 B built from that 32-character folder and 1,500,080 B from the 37-character one the
-flash table's row was measured in. Static RAM does not move.
+strings), so its size moves with the path's length, about 27 B a character: 0.50.0 before its
+review was 1,499,936 B built from that 32-character folder and 1,500,080 B from the 37-character
+one the flash table's row was measured in. Static RAM does not move. With the review's fixes
+(2026-12-31) it is 1,506,976 B from the 32-character folder.
 
 ⚠️ **A MERGE TO `main` PUBLISHES TO `stable-wifi16` AND `stable`, AND EVERY PHONE
 CONNECTED TO ANY BOARD IS OFFERED IT** (`.github/workflows/firmware-release.yml`). Merge
@@ -131,6 +132,7 @@ Record image and static RAM in the table for every version.
 | 0.48.0 (deep sleep: SleepCycle.h, SleepPolicy.h, SleepAuto, SleepMode, CHR_SLEEP, opcodes 0x1D/0x1E; +34,032 B over 0.47.0; firmware.bin 1,473,872 B, 93.7 % of 1.5 MiB, 98,992 B left; static RAM 91,204 B, +952) | 1,467,165 B | 93.3 % of 1.5 MiB |
 | 0.49.0 (auto zero: AutoZero.h, ZeroStore, Calib's two automatic setters, soc::Tracker::replaceRestCharge, `zero auto` console; +14,944 B over 0.47.0; firmware.bin 1,454,656 B, 92.5 % of 1.5 MiB, 118,208 B left; static RAM 90,796 B, +544. Measured with 0.48.0 merged in: firmware.bin 1,488,352 B, 94.6 %, static RAM 91,748 B) | 1,448,077 B | 92.1 % of 1.5 MiB |
 | 0.50.0 (0.48.0 + 0.49.0 + the diagnostics: CrankDiag.h, Ripple.h, ChargeDiag.h, DiagStore, CHR_DIAG, `diag`; +11,728 B over those two merged; firmware.bin 1,500,080 B, 95.4 % of 1.5 MiB, **72,784 B left**; static RAM 93,508 B, +1,760 over the two merged and +3,256 over 0.47.0) | 1,493,381 B | 94.9 % of 1.5 MiB |
+| 0.50.0 with the 2026-12-30/31 review's fixes (the state of charge, the park's sums and the clock's last sync carried through a sleep, the kept REST_LOAD, the signed scale, the charger rule and the baseline-only retraction in AutoZero.h, a drive's start kept through a restart; +7,032 B; ⚠️ MEASURED FROM THE 32-CHARACTER PACKAGES FOLDER, where the row above is 1,493,237 B and 1,499,936 B: firmware.bin 1,506,976 B, 95.8 % of 1.5 MiB, **65,888 B left**; static RAM 94,004 B, +496) | 1,500,269 B | 95.4 % of 1.5 MiB |
 
 **Where 0.50.0's image goes** (from `firmware.map`, 2026-12-28). Bluetooth is 52 % of it: the
 Bluedroid host `libbt.a` 584,753 B (39.3 %), the controller `libbtdm_app.a` 125,736 B, the Arduino
@@ -247,7 +249,11 @@ standing draw (Config ZERO_AUTO says so), and the count reads high by it until
 is one-sided - a rest that reads LOWER than the zero by more than the gate is a
 load and is never absorbed. Do not make that rule symmetric, and do not widen
 ZeroGuard's band for the first zero: those two are all that stop a real drain
-being zeroed away.
+being zeroed away. The other direction has one guard too, added in review: a
+battery held at `autozero::kRestCeilingV` (13.0 V) or more is on a charger, and
+gives no first zero and no step up past the gate. ⚠️ THE CURRENT SCALE IS
+NEGATIVE ON EVERY BOARD (`kCurrentSign`): see the fault below before touching
+anything that turns amps back into counts.
 
 ## Known, accepted risk: the BLE GATT server is unauthenticated
 
@@ -352,6 +358,32 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
   after the start (FD1). 0.30.0's layout (`src/FlashLayout.h`) copies at most
   one small file per write and guards every write that can need a block. Never
   add a Store write that rewrites a large file, or skips `haveRoom()`.
+- **A PURE HEADER'S TEST IS ONLY AS REAL AS THE NUMBERS FED TO IT, SIGN INCLUDED.**
+  0.49.0's auto zero passed 96 host checks and could not have taken one zero on
+  a board. `AdcSense.ampsPerCount()` is NEGATIVE, about -143 uA, on every board
+  built (`kCurrentSign = -1`: the sense leads are reversed and the sign is
+  turned over in code, so a load RAISES the raw counts). ZeroStore.cpp marked a
+  pass usable only for `apc > 0`, AutoZero.h's judge() refused a non-positive
+  scale, and the suite fed +143.05e-6. Found on 2026-12-30 by reviewing the
+  whole branch against `main` before merging, with twenty-one other faults of
+  the same kind over four passes: right in the pure header, wrong where it meets the board or the app
+  (CHANGELOG.md, "Found in review"). ⚠️ AND SIX OF THE FIXES WERE THEMSELVES
+  WRONG, found only by reviewing the fixes: review a fix as hard as the fault. Feed a pure header the board's own values,
+  run anything that depends on a sign both ways, and read the glue, not only
+  the header. Three more from that review to keep in mind:
+  - **Every timed wake of a sleep cycle is a boot.** Anything "once per boot"
+    happens 1,440 times a day (the clock floor did), anything in RAM is gone
+    every minute (the state of charge, the last clock sync, REST_LOAD were), and
+    anything read "at boot, before the first temperature" is uncorrected on every
+    wake (the probe's current was). RTC memory with a magic and a CRC is what
+    carries a fact through; NVS per wake is never the answer.
+  - **`ota::confirmPending()` is asked every loop pass and must not read NVS.**
+    An NVS read is a flash read with the cache off on both cores.
+  - **The app that is already released reads the wire too.** An automatic zero
+    that re-dated the calibration (Config bytes 24-27) would have made it treat
+    every resting reading as taken before the voltage was calibrated
+    (app `socCharge.ts`, `chargeCalFromSnapshots`). Before changing what an
+    existing byte means or how often it moves, read what the app does with it.
 
 ## Layout
 
@@ -468,6 +500,58 @@ decoder, the SAME start analysis for waveforms the app holds (marks for its grap
 the alerts, chart spans and report lines - type-checked and run against these golden bytes and the four
 real starts: change CrankDiag.h and that guide together. Simulated: one closure and no dropout on all four
 real starts; 27 injected notches counted; one weak cylinder of four found as every fourth stroke at 50 %.)
+
+⚠️ REVIEWED 2026-12-30/31, BEFORE ANY MERGE: twenty-two faults found across 0.48.0-0.50.0 in FOUR passes and
+fixed on the branch, and six faults in earlier passes' own fixes. ⚠️ THE FOURTH PASS STILL FOUND FIVE: THE RATE
+HAD NOT FALLEN TO ZERO WHEN THE REVIEWING STOPPED. Review again after the bench checks, before any merge (CHANGELOG.md has them in plain words; "Hard-won
+faults" above has the lesson). What the code does NOW, where
+it differs from the three paragraphs here and below: (a) AUTO ZERO takes a scale of either sign
+(`autozero::scaleOk`, `rawCounts`; sizes use `fabsf`, directions the sign; every scenario in
+test/autozero_vectors.cpp runs twice). A window whose mean voltage is `kRestCeilingV` 13.0 V or more gives no
+first zero, no step up past the gate (`Verdict::Charging`) and no tempco point. `calpol::onAutoZero` and
+`Calib::setCurrentTcAuto` do NOT move the calibration date. REST_LOAD is kept in RTC memory
+(`autozero::RestKept`): a load sets it, a rest at the car's usual draw clears it, a charger or a refused reading
+leaves it (`restLoadAfter`), and switching auto zero off clears it. A rest is judged with the draw its zero was
+STORED with (`Standing::drawA`, NVS `zd`): a changed `zero auto draw` is written in at the next known rest and
+is never read as current. `zero auto restore` moves the kept stamp by any `cal temp` change since (NVS `mzo`,
+`rebasedStamp`). At known rest only the count's BASELINE is taken back - the median of the window's bins of
+counted current times the seconds counted (`Window::chgAs/dsgAs/countedS`), so a real load inside a calm window
+stays counted - and never what closeWindow()'s clamp discarded (`soc::Tracker::clampLostPts`, passed to
+`replaceRestCharge`). The simulated figures move a little with that: 4 unanchored days read +7.5 with the draw
+unknown and 0.0 with it typed in. (b) A DRIVE with seq 0 - charging voltage with no start seen, which is also what a battery
+charger looks like - is measured and never judged (`chargediag::judged`); the app module's `driveJudged()` is
+the same rule. So a restart mid-drive must not lose the start: DiagStore keeps the open drive's seq in RTC
+memory and `Watch::resume()` gives it to the drive that shows charging within 120 s of the boot
+(`chargediag::resumeSeq` also takes a crank saved to flash under 120 s before the boot). A drive closed by the
+next start is kept (`Watch::started` returns it). (c) SLEEP: the state of charge goes down with the board in
+`sleepcycle::Carry` (magic SCY2; `carrySoc`, `carriedSoc`) and is resumed in setup() with `restoreSoc`, so it is
+REPORTED AS RESTORED; each timed wake past 12 h of rest re-anchors and replaces it. It ages by TIME ASLEEP,
+added up ACROSS cycles (`socSleptS`, `socSlept`; SleepAuto keeps the tally through a full wake), and is refused
+past 12 h of it. The last clock sync is carried in RTC memory (`clockmath::SyncCarry`) and taken back ONLY on
+`ESP_RST_DEEPSLEEP`, BEFORE begin()'s floor test, which therefore compares the floor with the CORRECTED clock
+(`floorAhead`; a floor ahead of even that drops the sync for good). Drift is never learned from a carried sync
+(`driftBaseEpoch`), and only an ACCEPTED SetTime clears that mark. So TIME_SYNCED and `clockTrusted()` now
+survive a sleep and nothing else. A floor the last sync set the clock back BELOW is older than that sync (the
+RC oscillator ran fast while the board slept): the sync records it (`staleFloorAtSync`) and no boot steps the
+clock up to it while it is still the floor in NVS (`floorIsStale`) - after a crash too, which is why the
+record outlives one, marked `interrupted` so that only its status ends. The park's four sums go down with the
+board as well (`carryPark`, `soc::Tracker::restorePark`), and setup() calls `Store.setSoc` so the first log row
+of a boot - a timed wake's only row - carries the state of charge. On a cycle's wake the carry decides ALONE:
+a figure it refuses is not kept from NVS either (`soc::Tracker::dropAnchor`). A sync over 30 days old survives
+a floor step (`clockmath::correctionOff`: the correction is off by then). The idle clock's return to zero is
+kept in RTC memory until NVS has it (`kIdleZeroMark`), and a power-on or brownout boot starts it at zero
+(`sleepcycle::idleAtBoot`): a start that browns the board out restarts the 48 h. `socstore::poll` re-stamps an
+anchored figure that has not moved every 3 h (`restampDue`), because with an automatic zero a parked count is
+flat and applyTo() refuses a stamp over 12 h old. The sampler analyses a start INTO a static
+`crankdiag::Result` (`analyseInto`): nothing new sits on its 4 KB stack through `Store.saveCrank()`. The clock floor
+is saved on a timed wake only when 600 s behind (`store::wakeFloorDue`, `Store.setSleepWindow`).
+`ota::confirmPending()` answers from RAM. The wake probe's current is corrected for temperature:
+`TempSense.pollNow()` twice, then `AdcSense.refreshZeroForTemperature(cachedCelsius)` and
+`sleepmode::zeroShiftAmps` (no consumer reads the sensor itself; mainwiring pins that). (d) THE APP: its
+handling of ZERO_AUTO must be released before this firmware, not only its sleep handling - the released app
+takes an automatic zero for one made by hand (docs/AUTO_ZERO.md section 5, docs/APP_HANDOFF.md). ⚠️ STILL NOT
+FLASHED: the fixes in Clock.cpp, ZeroStore.cpp, SleepMode.cpp, SleepAuto.cpp and Ota.cpp are pinned by tests
+that read their source, which shows the wiring and not that it works on a board.
 
 0.49.0 (2026-12-28, on 0.48.0; first on branch `feat/auto-zero`; NOT FLASHED,
 NOT MEASURED; docs/AUTO_ZERO.md. Auto zero, on Luke's request, ⚠️ **ON BY DEFAULT** (`autozero::kEnabledByDefault`), SO A MERGE

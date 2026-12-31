@@ -7,8 +7,8 @@ guide with byte layouts, test bytes and finished TypeScript.
 **None of this firmware has run on a monitor yet.** The app code in the guides was
 type-checked against app `main` at 0bb5f87 and run against the firmware's own test bytes.
 
-**The firmware was reviewed before merging (2026-12-30), and the review changed four things
-the app must know.** They are in the guides; in short:
+**The firmware was reviewed before merging (2026-12-30 and 31), and the reviews changed five
+things the app must know.** They are in the guides; in short:
 
 1. **An automatic zero does not move the calibration date** (Config bytes 24-27). The app
    released today reads that date as the latest the voltage calibration can have changed,
@@ -21,6 +21,10 @@ the app must know.** They are in the guides; in short:
    or the key ended the sleep: `docs/APP_SLEEP_INTEGRATION.md`, section 7.2.
 4. **TIME_SYNCED and the parked-drain bit REST_LOAD survive a sleep:** sleep guide 7.3,
    auto zero guide 5.
+5. **The park figures go on through a sleep** (RawState bytes 104-115) and cover only the
+   time the monitor was awake, so `parkSeconds` is not the length of the park; and every
+   log row carries the state of charge, the one row each timed wake writes included:
+   sleep guide 7.3.
 
 **A first part is already on a branch in the app repository:** `feat/monitor-0.50`. It has
 the wire additions, the four finished modules and their tests, and nothing a user can see
