@@ -211,6 +211,20 @@ inline uint32_t sleepSeconds(const Config& c, uint32_t upMs) {
 
 // ---- going to sleep ------------------------------------------------------------------
 constexpr uint32_t kCalmS = 3600;   // Resting, and no phone, this long before any automatic sleep
+// ⚠️ THE QUIET HOUR ENDS FIVE MINUTES BEFORE THE 65-MINUTE RESTING READING (sixth review).
+// OcvWindows.h averages the resting voltage over 5-25, 25-45 and 45-65 minutes of a rest,
+// in RAM. A door or a voltage step ends a sleep AND begins the rest again, so one hour
+// later the third window was a quarter short, the board went down, and every wake after
+// it booted with empty windows: that rest never got its 65-minute reading, and the next
+// one was the 12-hour reading, eleven hours on. So while the REST is younger than this,
+// the quiet time asked for is this instead of the hour - at most seven minutes more, and
+// only after a wake that began the rest again. 67 min: the windows' 65, and two for a dip
+// RestDespike.h is still holding and for the loop to publish. A rest clock that is not
+// known asks for nothing (kRestNotKnown), and a rest that never starts cannot hold the
+// board up either: it sleeps once the quiet itself has lasted this long.
+constexpr uint32_t kOcvLandsS = 67u * 60u;
+constexpr uint32_t kRestNotKnown = 0xFFFFFFFFu;
+inline uint32_t calmNeedS(uint32_t restedS) { return restedS < kOcvLandsS ? kOcvLandsS : kCalmS; }
 
 /** Why an automatic sleep is not happening. On the wire (CHR_SLEEP byte 22): append only. */
 enum class Hold : uint8_t {
@@ -223,7 +237,7 @@ inline const char* holdName(Hold h) {
     case Hold::NotParked:    return "the car is not resting";
     case Hold::NotMeasuring: return "the ADC is not measuring";
     case Hold::Phone:        return "a phone is connected";
-    case Hold::Calm:         return "waiting for a quiet hour";
+    case Hold::Calm:         return "waiting for a quiet hour (or a 65-minute resting reading in progress)";
     case Hold::Waiting:      return "not enough hours without a phone or a change in the car";
     case Hold::Advertiser:   return "an advertising start failed since the last drive";
     case Hold::Busy:         return "an update, a transfer or a held log";
@@ -241,6 +255,7 @@ struct EntryInputs {
   uint32_t   idleS      = 0;       // no phone and no change in the car (Idle below)
   uint32_t   calmS      = 0;       // Resting without a break
   uint32_t   sinceLinkS = 0;       // since the last connect, disconnect or boot
+  uint32_t   restedS    = kRestNotKnown;   // the rest clock the OCV windows run on, carried rest included (calmNeedS)
 };
 constexpr uint32_t kNotScheduled = 0xFFFFFFFFu;
 struct Entry {
@@ -255,7 +270,8 @@ inline Entry entry(const EntryInputs& in, const Config& c) {
   if (!in.measuring)                       return { Hold::NotMeasuring, kNotScheduled };
   if (in.advFault)                         return { Hold::Advertiser, kNotScheduled };
   const uint32_t quiet = in.calmS < in.sinceLinkS ? in.calmS : in.sinceLinkS;
-  const uint32_t calmLeft = quiet >= kCalmS ? 0u : kCalmS - quiet;
+  const uint32_t calmNeed = calmNeedS(in.restedS);   // the hour, or a young rest's 65-minute reading
+  const uint32_t calmLeft = quiet >= calmNeed ? 0u : calmNeed - quiet;
   const uint32_t need = c.afterH * 3600u;
   const uint32_t parkLeft = (in.armed || in.idleS >= need) ? 0u : need - in.idleS;
   const uint32_t left = calmLeft > parkLeft ? calmLeft : parkLeft;
@@ -475,8 +491,13 @@ inline bool carriedPark(const Carry& c, ParkNote* out) {
 // re-anchor (a stuck temperature sensor) would otherwise start each cycle at age
 // 0 and show last week's figure for ever - SocStore saves the resumed figure as
 // fresh at every full wake. Time awake does not age it: the board counts then.
-// (A restart between two cycles loses the tally: the figure then comes from
-// SocStore's snapshot, under SocStore's own 12 h, and starts here at 0.)
+// It is the figure's own property, so soc::Tracker holds it while the board is up
+// (uncountedS) and SocStore saves it with the snapshot (key `unc`): an ordinary
+// restart between two cycles keeps it, and a figure refused here is refused there
+// as well (socstore::tooStaleToRestore; fifth review). What is still forgiven:
+// the sleep since SocStore's last save, when the board restarts before it saves
+// again (a crash inside a timed wake, a start that browns it out) - and only
+// when that sleep and the saved tally together are within the 12 h.
 constexpr uint32_t kSocMaxAgeS = 12u * 3600u;   // socstore::kMaxRestoreAgeS (SleepAuto.cpp asserts they agree)
 
 /** The count as main.cpp reports it each pass (soc::Tracker). */
@@ -487,7 +508,7 @@ struct SocNote {
   uint8_t  kind;        // soc::AnchorKind
   uint32_t epoch;       // the anchor's wall clock, 0: not stamped
   float    refusedAs, refusedS;
-  uint32_t uncountedS;  // a resumed figure: seconds asleep since its anchor (carriedSoc gives it; SleepAuto keeps it)
+  uint32_t uncountedS;  // a resumed figure: seconds asleep since its anchor (carriedSoc gives it; soc::Tracker keeps it)
 };
 inline SocNote noSoc() {
   SocNote n;
@@ -505,8 +526,8 @@ inline bool socNoteOk(const SocNote& n) {
  * as it stands. After that only a count anchored in THIS wake replaces what is
  * carried; a resumed one is the carried figure itself, so it stays as it was,
  * with the time asleep it had. `n.uncountedS` is that time for a figure resumed
- * before this cycle began (SleepAuto keeps it across the full wake); a figure
- * anchored this boot starts at 0.
+ * before this cycle began (soc::Tracker keeps it across the full wake, SocStore
+ * through a restart); a figure anchored this boot starts at 0.
  */
 inline void carrySoc(Carry* c, const SocNote& n, bool first) {
   if (!first && (n.restored || !socNoteOk(n))) return;

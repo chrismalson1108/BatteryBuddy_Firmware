@@ -631,6 +631,7 @@ void setup() {
     if (SleepAuto.takeCarriedSoc(&n)) {
       g_soc.restoreSoc(n.soc, static_cast<soc::AnchorKind>(n.kind), n.epoch);
       g_soc.restoreRefused(n.refusedAs, n.refusedS);
+      g_soc.restoreUncounted(n.uncountedS);   // its time asleep since the anchor, with the figure (Soc.h)
       LOG.field("SOC", "resumed at", n.soc, "% - the figure the board went to sleep with");
     } else if (SleepAuto.inWindow() && g_soc.anchored()) {
       // ⚠️ ON A CYCLE'S WAKE THE CARRY IS THE NEWER WORD. It refused its figure - over
@@ -1604,6 +1605,7 @@ void loop() {
     n.anchored = g_soc.anchored(); n.restored = g_soc.anchorRestored(); n.soc = g_soc.soc();
     n.kind = static_cast<uint8_t>(g_soc.anchorKind()); n.epoch = g_soc.anchorEpoch();
     n.refusedAs = static_cast<float>(g_soc.refusedAs()); n.refusedS = static_cast<float>(g_soc.refusedSeconds());
+    n.uncountedS = g_soc.uncountedS();   // a resumed figure's time asleep: the tracker keeps it, SocStore saves it
     SleepAuto.noteSoc(n);
     sleepcycle::ParkNote pk = sleepcycle::noPark();
     pk.open = g_soc.parkOpen();

@@ -89,6 +89,8 @@ struct Snapshot {
   /** 0.34.0 (B4.7), key refs: the current guard's refusals since the anchor (As, non-blanked s). */
   double   refusedAs = 0.0;
   double   refusedS = 0.0;
+  /** 0.50.0, key unc: seconds asleep since the anchor when this was saved (soc::Tracker::uncountedS). Absent = 0. */
+  uint32_t uncountedS = 0;
   /** 0.34.0 (B4.7), key eng_ep: when the engine last ran, as saved (0 = no key, 0xFFFFFFFF = unknown). Not part of the magic. */
   uint32_t engineEpoch = 0;
 };
@@ -278,5 +280,72 @@ constexpr uint32_t kRefusedRetryMs = 60000u;
 // error is no longer negligible and an unanchored estimate that waits for a
 // real rest is more honest than a confident wrong one.
 constexpr int32_t kMaxRestoreAgeS = 12 * 3600;
+
+/**
+ * Has the saved figure gone uncounted for too long to resume (fifth review, 0.50.0)?
+ * `ageS` is restoredAgeSeconds(): the gap since the save. `savedUncountedS` is the
+ * time ASLEEP since its anchor that the figure already had when it was saved (the
+ * snapshot's `unc`; 0 on every board that has never slept, where this is the old
+ * rule exactly). The two together are what kMaxRestoreAgeS bounds.
+ *
+ * Why: a sleep cycle refuses a figure past 12 h asleep since its anchor
+ * (SleepCycle.h, carriedSoc), but SocStore's stamp is fresh from the last full
+ * wake. So after an ordinary restart the same figure came back from here - with
+ * its time asleep forgotten, or after the cycle had already refused it.
+ *
+ * The restored tracker keeps `savedUncountedS`, NOT the sum: the gap of an
+ * ordinary restart is forgiven once it has passed this test, as it always was.
+ * A board that never sleeps must not have its figure aged by every reset.
+ */
+inline bool tooStaleToRestore(int32_t ageS, uint32_t savedUncountedS) {
+  if (ageS < 0 || ageS > kMaxRestoreAgeS) return true;
+  return savedUncountedS > static_cast<uint32_t>(kMaxRestoreAgeS) - static_cast<uint32_t>(ageS);
+}
+
+/**
+ * Is the last save stamped AHEAD of the clock (fifth review, 0.50.0)? Then the
+ * clock has been set back since - and the figure is saved again at once, with
+ * the clock as it is now.
+ *
+ * A board that slept for days kept time on the RTC's RC oscillator. If that ran
+ * fast, the first save of the wake a phone causes is stamped ahead of the truth,
+ * the phone's SetTime then sets the clock back, and no boot steps it up to the
+ * old floor again (ClockMath.h, floorIsStale). A restart in the next minutes -
+ * an update's own restart, or the reset some phones cause at every sync - found
+ * the stamp over kClockFloorSlackS in the future, "no usable age", and threw
+ * the state of charge away. restampDue() above cannot help: it wants the clock
+ * past the stamp. A minute is far outside what a sync's own second-rounding
+ * moves the clock by, and far inside the 900 s a restore tolerates.
+ */
+constexpr uint32_t kStampAheadS = 60u;
+inline bool stampAhead(bool anchored, uint32_t nowEpoch, uint32_t savedEpoch) {
+  return anchored && nowEpoch != 0u && savedEpoch > nowEpoch && savedEpoch - nowEpoch > kStampAheadS;
+}
+
+/**
+ * Did the clock STEP between two polls - either way - or get set for the first
+ * time (sixth review, 0.50.0)? `prevEpoch` and `nowEpoch` are the clock at the
+ * last poll and at this one (0: not set), `elapsedMs` the millis() between them.
+ *
+ * stampAhead() sees only a clock set BACK. A clock that ran SLOW through a sleep
+ * is stepped FORWARD by the phone, and the stamp of the save just before it then
+ * reads hours old: three weeks at 1 % slow is five hours. tooStaleToRestore()
+ * counts that as a gap on top of the figure's time asleep, so a restart seconds
+ * after the sync refused a figure that was in fact current. The step is the
+ * clock's error, not the figure's age: the snapshot is stamped again at once.
+ * And a figure saved while the clock had never been set carries stamp 0, "no
+ * usable age", until this says the clock now exists.
+ *
+ * A minute, as stampAhead(): a sync's own rounding and the drift correction move
+ * the clock by seconds, never by that.
+ */
+inline bool clockStepped(uint32_t prevEpoch, uint32_t nowEpoch, uint32_t elapsedMs) {
+  if (nowEpoch == 0u) return false;      // no clock: nothing to stamp with
+  if (prevEpoch == 0u) return true;      // it has just been set (or this is the boot's first poll)
+  const int64_t moved = static_cast<int64_t>(nowEpoch) - static_cast<int64_t>(prevEpoch);
+  const int64_t want  = static_cast<int64_t>(elapsedMs / 1000u);
+  const int64_t off   = moved > want ? moved - want : want - moved;
+  return off > static_cast<int64_t>(kStampAheadS);
+}
 
 }  // namespace socstore

@@ -634,7 +634,10 @@ inline void packWifiLink(const WifiLinkInputs &in, uint8_t *b) {
 //   14-15  s charging under 13.4 V     16-17  s at 14.8 V or more
 //   18-19  s at 15.0 V or more
 //   20     mean board temperature while charging, degC, i8 (-128: none)
-//   21     what it found (chargediag::kFlag*)
+//   21     what it found (chargediag::kFlag*, bits 0-4). Bit 5 is not a finding: the
+//          board restarted during this drive and the block holds only what came
+//          after. Bytes 28-35 are then "not measured" (0x7FFF, 0x7FFF, 0x7FFF, 0)
+//          and bit 4 is never set.
 //   22-23  ripple, median peak-to-peak while charging, mV (0xFFFF: too few windows)
 //   24-25  ripple current, the same, 0.1 A (0xFFFF)
 //   26-27  ripple voltage while running without charging, mV (0xFFFF)

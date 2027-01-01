@@ -46,6 +46,12 @@ static std::string hex(const uint8_t* b, size_t n) {
 }
 
 static const float N = NAN;
+// A frame whose last finished drive is PARTIAL: resumed after a restart (fifth review).
+static const char* const kPartialFrame =
+    "0104" "0000000000000000000000000000000000000000000000000000"
+    "1f000000b0040000fffff43362344c0400000000142178009600ffffff7fff7fff7f000000000000"
+    "00000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    "5f5d";
 static uint32_t g_rng = 5;
 static float rnd() { g_rng = g_rng * 1664525u + 1013904223u; return (g_rng >> 8) / 16777216.0f; }
 
@@ -254,6 +260,33 @@ int main() {
     Drive d = after.w.current();
     yes("charging shows again: the drive is start 31's, and it is judged (20 min at 13.3 V: LOW)", d.valid && d.seq == 31 && judged(d) && (d.flags & kFlagVoltLow) != 0);
     yes("...its time from the start's record to 13.4 V is not known: the record was before the restart", std::isnan(d.toGoodS));
+    // ⚠️ THAT DRIVE IS PARTIAL, AND SAYS SO (fifth review). It holds only what came after the restart, under
+    // the start's number. "Amps 10 s after charging began" would be 10 s after the RESTART: about 4 A on a
+    // battery that took 40 A twenty minutes earlier, printed by the app as start 31's charge acceptance.
+    yes("...it is marked partial, and the mark is not a finding", d.partial && (d.flags & kFlagPartial) != 0 && (kFlagFindings & kFlagPartial) == 0);
+    yes("...its acceptance is not given: the amps at 10, 60 and 300 s, and the Ah", std::isnan(d.i10) && std::isnan(d.i60) && std::isnan(d.i300) && std::isnan(d.ah300));
+    yes("(the drive seen from its start does give them, and is not partial)",
+        !std::isnan(pre.w.current().i10) && !std::isnan(pre.w.current().i60) && !pre.w.current().partial && (pre.w.current().flags & kFlagPartial) == 0);
+    // NOT CHARGING is "five minutes running without charging, having charged under 30 s". After a restart the
+    // 30 s cannot see the charging before it: 20 minutes of charging, the restart, 20 s more, then the engine
+    // stopped with the key left on for six minutes was "the battery was not being charged".
+    Sim key; key.w.resume(31); key.charge(20, 14.1f);
+    for (int k = 0; k < 360; ++k) key.sec(12.3f, -14.0f, 30.0f, 0.010f, 0.5f);
+    const Drive kd = key.w.current();
+    yes("(a resumed drive: 20 s of charging, then six minutes under 13.0 V with 14 A out)", kd.seq == 31 && kd.chargeS < kNotChargingMaxChargeS && kd.notChargeS >= kNotChargingS);
+    yes("...NOT CHARGING is not flagged on it: how long it charged before the restart is not known", (kd.flags & kFlagNotCharging) == 0 && (kd.flags & kFlagPartial) != 0);
+    Sim whole; whole.crank(33); whole.charge(20, 14.1f);
+    for (int k = 0; k < 360; ++k) whole.sec(12.3f, -14.0f, 30.0f, 0.010f, 0.5f);
+    yes("...the same seen from its start IS flagged, as before", (whole.w.current().flags & kFlagNotCharging) != 0 && !whole.w.current().partial);
+    Drive pj = noDrive(); pj.valid = true; pj.seq = 6; pj.notChargeS = 400.0f; pj.chargeS = 10.0f;
+    yes("judge(): NOT CHARGING for a whole drive; for a partial one only the mark", judge(pj) == kFlagNotCharging && (pj.partial = true, judge(pj) == kFlagPartial));
+    pj.chargeS = 1200.0f; pj.meanV = 13.30f; pj.tempC = 20.0f; pj.highRunS = 90.0f; pj.rippleV = 0.300f; pj.sagS = 20.0f; pj.rippleSagV = 0.060f;
+    yes("...every other finding stands on a partial drive: it describes the stretch it was measured over",
+        judge(pj) == (kFlagVoltLow | kFlagVoltHigh | kFlagRipple | kFlagSag | kFlagPartial));
+    pj.seq = 0;
+    yes("...and a drive with no start is not judged and carries no mark", judge(pj) == 0);
+    Sim again; again.w.resume(31); again.charge(60, 14.1f); again.crank(34); again.charge(60, 14.1f);
+    yes("a new start after a resumed drive begins a whole one", again.w.current().seq == 34 && !again.w.current().partial && again.w.last().seq == 31 && again.w.last().partial);
     Sim late; late.w.resume(31); late.rest(119); late.charge(60, 14.1f);
     yes("charging 119 s after the restart: still start 31's drive", late.w.current().seq == 31);
     Sim gone; gone.w.resume(31); gone.rest(121);
@@ -282,6 +315,30 @@ int main() {
     yes("a 40-minute drive closed by the next start: started() says a drive was closed and kept", keptIt && k.w.haveLast() && k.w.last().seq == 40 && std::fabs(k.w.last().chargeS - 2400.0f) < 3.0f);
     Watch fresh;
     yes("no drive open: started() closes nothing", !fresh.started(1));
+
+    // ⚠️ A DRIVE THE BOARD COULD JUDGE IS NOT DISPLACED BY ONE IT COULD NOT (sixth review). One slot, and the
+    // phone has usually left before a drive closes: it reads that drive at its next visit. A maintainer
+    // overnight finished in between as seq 0 and the verdict was gone before anything had read it.
+    g_rng = 5;
+    Sim m; m.crank(5); m.charge(1200, 13.30f, 20.0f);
+    m.rest(130);
+    yes("(a 20-minute drive at 13.3 V has closed: start 5, LOW)", m.closes == 1 && m.w.last().seq == 5 && (m.w.last().flags & kFlagVoltLow) != 0);
+    m.charge(3600, 13.30f, 20.0f, 4.0f, 0.010f);
+    yes("(an hour on a maintainer: the drive in progress, with no start)", m.w.open() && m.w.current().seq == 0);
+    const int closesBefore = m.closes;
+    m.rest(130);
+    yes("the maintainer's session ends: the judged drive is still the last one, verdict and all", !m.w.open() && m.w.last().seq == 5 && (m.w.last().flags & kFlagVoltLow) != 0);
+    yes("...and pass() did not say the last drive changed (DiagStore keeps its RTC copy as it was)", m.closes == closesBefore);
+    m.crank(6); m.charge(1200, 14.10f, 20.0f); m.rest(130);
+    yes("the next drive the board can judge replaces it", m.w.last().seq == 6 && m.w.last().flags == 0);
+    Sim only; only.charge(3600, 13.30f, 20.0f, 4.0f, 0.010f); only.rest(130);
+    yes("with no judged drive to keep, a charger's session is kept (and not judged)", only.closes == 1 && only.w.last().valid && only.w.last().seq == 0 && only.w.last().flags == 0);
+    only.charge(600, 13.40f, 20.0f, 4.0f, 0.010f); only.rest(130);
+    yes("...and replaced by the next such session", only.closes == 2 && std::fabs(only.w.last().chargeS - 600.0f) < 3.0f);
+    Sim nx; nx.charge(3600, 13.30f, 20.0f, 4.0f, 0.010f); nx.crank(7);
+    yes("a start that closes an unjudged session with nothing judged before it keeps that session", nx.w.last().valid && nx.w.last().seq == 0);
+    Sim jx; jx.crank(8); jx.charge(1200, 14.1f); jx.rest(130); jx.charge(600, 13.3f, 20.0f, 4.0f, 0.010f);
+    yes("...but one that closes an unjudged session after a judged drive does not say a drive was kept", !jx.w.started(9) && jx.w.last().seq == 8);
     Watch brief; brief.started(2);
     yes("a start that did not catch, then another: nothing worth keeping", !brief.started(3) && !brief.haveLast());
     const std::string ds = readAll("src/DiagStore.cpp");
@@ -289,6 +346,8 @@ int main() {
     yes("DiagStore keeps the open drive's start in RTC memory, and writes it only on a change",
         has(ds, "RTC_NOINIT_ATTR Open g_open;") && has(ds, "const uint32_t seq = watch_.resumableSeq();") && has(ds, "if (seq == openKept_) return;"));
     yes("...and resumes it at boot through resumeSeq(), with the newest crank on flash", has(ds, "chargediag::resumeSeq(open, m.seq, m.epoch_s, Store.epochNow())") && has(ds, "watch_.resume(resume);"));
+    yes("`diag` says a drive is partial, and 'nothing flagged' looks at the findings only",
+        has(ds, "if (d.partial) LOG(\"  PARTIAL:") && has(ds, "(f & chargediag::kFlagFindings) ? \"\" : \"nothing flagged\""));
   }
 
   std::puts("\n-- the frame the app reads: CHR_DIAG, 110 bytes ----------------------------------------------------------------");
@@ -341,6 +400,30 @@ int main() {
     yes("out-of-range figures saturate (65534 s, 32766 and -32767 tenths of an amp, 127 degC), and never read as 'none'",
         blk[4] == 0xFE && blk[5] == 0xFF && blk[28] == 0xFE && blk[29] == 0x7F && blk[30] == 0x01 && blk[31] == 0x80 && blk[20] == 127);
     yes("a drive that is not there packs as 40 zero bytes", ([&] { wire::packDiagDrive(noDrive(), blk); for (uint8_t x : blk) if (x) return false; return true; })());
+    // A partial drive (fifth review): byte 21 bit 5, and bytes 28-35 "not measured".
+    Drive part = noDrive();
+    part.valid = true; part.seq = 31; part.chargeS = 1200.0f; part.notChargeS = 0.0f; part.meanV = 13.30f; part.maxV = 13.41f; part.underS = 1100.0f;
+    part.tempC = 20.0f; part.rippleV = 0.120f; part.rippleA = 15.0f; part.partial = true; part.flags = judge(part);
+    wire::packDiagDrive(part, blk);
+    const std::string pgot = hex(blk, wire::SIZE_DIAG_DRIVE);
+    std::printf("    partial block: %s\n", pgot.c_str());
+    yes("a partial drive: byte 21 is VOLT_LOW | PARTIAL (0x21), acceptance 7FFF 7FFF 7FFF and 0 Ah",
+        blk[21] == (kFlagVoltLow | kFlagPartial) && blk[21] == 0x21 && blk[28] == 0xFF && blk[29] == 0x7F && blk[30] == 0xFF && blk[31] == 0x7F
+        && blk[32] == 0xFF && blk[33] == 0x7F && blk[34] == 0 && blk[35] == 0);
+    // The same 40 bytes are in the app's __tests__/diagFrame.test.ts and docs/APP_DIAGNOSTICS_INTEGRATION.md.
+    yes("...the block, byte for byte",
+        pgot == "1f000000" "b004" "0000" "ffff" "f433" "6234" "4c04" "0000" "0000" "14" "21" "7800" "9600" "ffff" "ff7f" "ff7f" "ff7f" "0000" "0000" "0000");
+    yes("the mark is bit 5, clear of the five findings", kFlagPartial == 0x20 && kFlagFindings == 0x1F);
+    // ...and a whole frame holding it as the last finished drive, for the app's decoder test.
+    wire::DiagInputs pin;
+    std::memset(&pin, 0, sizeof pin);
+    pin.crank = crankdiag::none(); pin.last = part; pin.current = noDrive();
+    wire::packDiag(pin, b);
+    const std::string pframe = hex(b, wire::SIZE_DIAG);
+    std::printf("    partial frame: %s\n", pframe.c_str());
+    yes("a frame with only that drive: flags 0x04, the block at byte 28, sealed",
+        b[1] == 0x04 && pframe.substr(56, 80) == pgot && wire::crc16_ccitt(b, 108) == (uint16_t)(b[108] | (b[109] << 8)));
+    yes("...the frame, byte for byte (the same hex is in the app's diagFrame.test.ts)", pframe == std::string(kPartialFrame));
   }
 
   std::puts("\n-- wiring (source text) -----------------------------------------------------------------------------------");

@@ -122,6 +122,8 @@ void act(const Action& a, soc::Tracker& soc, float ampsPerCount) {
   const float mA = a.decision.residualA * 1000.0f;
   if (v == Verdict::Store && !Store.flashHeld()) {
     // The zero taken by hand is kept before the first of ours replaces it.
+    // ...and one with no temperature stamp was not steered from at all (AutoZero.h, judge).
+    const bool unstamped = Calib.hasZero() && !Calib.zeroAuto() && !isfinite(Calib.currentZeroTempC());
     if (Calib.hasZero() && !Calib.zeroAuto()) saveManual();
     if (a.setTc && Calib.setCurrentTcAuto(a.tc))
       LOG("Zero: tempco fitted from rest -", a.tc, "counts/degC (", a.tc * ampsPerCount * 1000.0f, "mA/degC )");
@@ -132,6 +134,8 @@ void act(const Action& a, soc::Tracker& soc, float ampsPerCount) {
       if (!(zeroDrawA_ == cfg_.drawA) && open_ && prefs.putFloat(kZd, cfg_.drawA) > 0) zeroDrawA_ = cfg_.drawA;
       LOG("Zero: set at rest -", a.decision.zeroCounts, "counts at", a.tempC, "degC; the reading was off by", mA, "mA",
           a.decision.beyondBand ? "(past the offset band, by small steps)" : "");
+      if (unstamped)
+        LOG("Zero: the zero by hand had no temperature stamp: REPLACED as if never zeroed, not followed. `zero auto restore` puts it back.");
     } else {
       LOG("Zero: NOT stored - Calib refused", a.decision.zeroCounts, "counts at", a.tempC, "degC");
     }

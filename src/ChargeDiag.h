@@ -6,7 +6,8 @@
 //
 // A DRIVE opens at a start that caught (or at the first charging voltage, if the
 // board did not see the start) and closes when the classifier has seen no running
-// engine for kEndQuietS.
+// engine for kEndQuietS. The last one that closed is kept, for the phone's next visit -
+// the last one the board could JUDGE, while there is one (finish()).
 //
 // ⚠️ ONLY A DRIVE THAT BEGAN WITH A START THE BOARD SAW IS JUDGED (review, 0.50.0).
 // The classifier calls any 13.2 V or more Charging: it cannot tell an alternator
@@ -24,6 +25,14 @@
 // crank number in RTC memory, and Watch::resume() gives it to the drive that
 // opens when charging is next seen, within kEndQuietS of the boot. What the
 // drive had measured before the restart is lost; its start is not.
+// ⚠️ SO THAT DRIVE IS PARTIAL, AND SAYS SO (fifth review, kFlagPartial). It holds
+// only what came after the restart, under the start's number. Two things in it
+// would be wrong and are therefore not given: the acceptance figures, which
+// count from "when charging began" and would count from the restart instead
+// (4 A "after 10 s" on a battery that took 40 A twenty minutes earlier); and
+// NOT CHARGING, whose "charged under 30 s" cannot see the charging before the
+// restart. The rest - the mean, the high run, the ripple, a sag - describe the
+// stretch they were measured over and stand.
 // (Not covered: after a restart the classifier no longer knows the engine was
 // running, so a car that never reaches 13.2 V again opens no drive at all.)
 //
@@ -112,6 +121,9 @@ constexpr uint8_t kFlagVoltHigh    = 1 << 1;   // a minute at a stretch at or ov
 constexpr uint8_t kFlagRipple      = 1 << 2;   // median ripple 250 mV or more
 constexpr uint8_t kFlagSag         = 1 << 3;   // the alternator turning, and the battery carrying the load
 constexpr uint8_t kFlagNotCharging = 1 << 4;   // five minutes running without charging (or the key left on)
+// Not a finding: the board restarted during this drive, and the block holds only what came after.
+constexpr uint8_t kFlagPartial     = 1 << 5;
+constexpr uint8_t kFlagFindings    = kFlagVoltLow | kFlagVoltHigh | kFlagRipple | kFlagSag | kFlagNotCharging;
 
 /** Under this mean, ten minutes of charging is "low". No allowance below 25 degC, as the app. */
 inline float lowLineV(float tempC) {
@@ -144,6 +156,7 @@ struct Drive {
   float    ah300;              // net amp-hours in the first 300 s of charging
   float    sagS, sagMinV;      // sagMinV NaN: no sag
   uint8_t  flags;
+  bool     partial;            // resumed after a restart: only what came after it (kFlagPartial)
 };
 inline Drive noDrive() {
   Drive d;
@@ -163,7 +176,9 @@ inline uint8_t judge(const Drive& d) {
   if (d.highRunS >= kHighRunS) f |= kFlagVoltHigh;
   if (isfinite(d.rippleV) && d.rippleV >= kRippleV) f |= kFlagRipple;
   if (d.sagS >= kSagMinS && isfinite(d.rippleSagV) && d.rippleSagV >= kTurningRippleV) f |= kFlagSag;
-  if (d.notChargeS >= kNotChargingS && d.chargeS < kNotChargingMaxChargeS) f |= kFlagNotCharging;
+  // Not of a partial drive: how long it charged before the restart is not known.
+  if (!d.partial && d.notChargeS >= kNotChargingS && d.chargeS < kNotChargingMaxChargeS) f |= kFlagNotCharging;
+  if (d.partial) f |= kFlagPartial;
   return f;
 }
 
@@ -220,6 +235,7 @@ class Watch {
       reset();
       open_ = true;
       seq_ = resumed;              // 0: the board did not see this drive's start
+      partial_ = resumed != 0u;    // a known start, and only the part after the restart
       pendingSeq_ = 0u;
     }
     t_ += dt;
@@ -293,10 +309,13 @@ class Watch {
     d.rippleA = ripple::median(ha_, ripple::kAmpBin, kRippleMinWindows);
     d.rippleNotV = ripple::median(hvNot_, ripple::kVoltBin, kTurningMinWindows);
     d.rippleSagV = ripple::median(hvSag_, ripple::kVoltBin, kTurningMinWindows);
-    d.i10 = w10_ > 0.0f ? s10_ / w10_ : NAN;
-    d.i60 = w60_ > 0.0f ? s60_ / w60_ : NAN;
-    d.i300 = w300_ > 0.0f ? s300_ / w300_ : NAN;
-    d.ah300 = static_cast<float>(ah_);
+    // Acceptance counts from when charging BEGAN. A partial drive only knows when it
+    // was next seen after the restart, so it gives none (the wire's "did not get that far").
+    d.partial = partial_;
+    d.i10 = (!partial_ && w10_ > 0.0f) ? s10_ / w10_ : NAN;
+    d.i60 = (!partial_ && w60_ > 0.0f) ? s60_ / w60_ : NAN;
+    d.i300 = (!partial_ && w300_ > 0.0f) ? s300_ / w300_ : NAN;
+    d.ah300 = partial_ ? NAN : static_cast<float>(ah_);
     const bool runCounts = run_ >= kSagMinS;
     d.sagS = sagS_ + (runCounts ? run_ : 0.0f);
     const float m = (runCounts && runMin_ < sagMin_) ? runMin_ : sagMin_;
@@ -322,11 +341,19 @@ class Watch {
     const Drive d = current();
     open_ = false;
     if (d.chargeS + d.notChargeS < kMinEvidenceS) return false;   // a start that did not catch: nothing to keep
+    // ⚠️ A DRIVE THE BOARD COULD JUDGE IS NOT DISPLACED BY ONE IT COULD NOT (sixth review).
+    // There is one slot, and the phone has usually left before a drive closes, so it
+    // reads that drive at its NEXT visit. A maintainer overnight, a solar panel each
+    // sunny day, or a start the board slept through all finish in between as seq 0 -
+    // and the drive with the verdict was gone before anything had read it. An unjudged
+    // session is kept only while there is no judged drive to keep; while it runs it is
+    // still the wire's "drive in progress".
+    if (!judged(d) && last_.valid && judged(last_)) return false;
     last_ = d;
     return true;
   }
   void reset() {
-    open_ = false; fromStart_ = false; began_ = false; reached_ = false;
+    open_ = false; fromStart_ = false; began_ = false; reached_ = false; partial_ = false;
     seq_ = 0;
     t_ = quiet_ = tc_ = chargeS_ = notS_ = tempS_ = underS_ = highS_ = overS_ = 0.0f;
     highRun_ = highRunMax_ = toGood_ = 0.0f;
@@ -337,7 +364,7 @@ class Watch {
     ripple::clear(&hv_); ripple::clear(&ha_); ripple::clear(&hvNot_); ripple::clear(&hvSag_);
   }
 
-  bool     open_, fromStart_, began_, reached_;
+  bool     open_, fromStart_, began_, reached_, partial_;
   uint32_t seq_;
   uint32_t pendingSeq_;   // resume(): not touched by reset()
   float    pendingS_;

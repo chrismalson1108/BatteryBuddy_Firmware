@@ -150,8 +150,10 @@ bool SleepAutoClass::takeCarriedSoc(SocNote* out) {
   // it is allowed for as a whole period.
   if (!in_window_ || soc_taken_ || out == nullptr) return false;
   soc_taken_ = true;
+  // out->uncountedS, the figure's time asleep, goes to the tracker with the figure
+  // (main.cpp, restoreUncounted): it comes back in noteSoc() for the next cycle's
+  // first sleep, and SocStore saves it, so a restart in between does not lose it.
   if (!carriedSoc(carry_, cfg_.periodS, out)) return false;
-  soc_uncounted_s_ = out->uncountedS;   // kept across a full wake, for the next cycle's first sleep
   return true;
 }
 
@@ -186,6 +188,9 @@ EntryInputs SleepAutoClass::entryInputs(car::State st) const {
   in.idleS      = idle_.idleS();
   in.calmS      = idle_.calmS();
   in.sinceLinkS = BLE.secondsSinceLink();
+  // The rest the OCV windows are timing (main.cpp's, carried rest included): a young one is
+  // minutes from its 65-minute reading, and the sleep waits for it (SleepCycle.h, calmNeedS).
+  in.restedS    = live::raw().resting ? live::raw().restedS : 0u;
   return in;
 }
 

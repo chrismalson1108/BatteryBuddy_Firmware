@@ -1145,6 +1145,133 @@ int main(int argc, char **argv) {
     check("counted", socstore::snapshot().reboots == get<uint32_t>("bbtest", "n", 0) + 1);
   }));
 
+  printf("\n-- 0.50.0 (fifth review): the figure's time asleep is saved with it --\n");
+  {
+    // A sleep cycle refuses a figure past 12 h asleep since its anchor. SocStore's stamp is fresh from the
+    // last full wake, so an ordinary restart brought the same figure back with that time forgotten.
+    constexpr uint32_t E = kT0 + 20 * kDay;
+    seed033();
+    expectOk(boot("a figure resumed from a sleep cycle, 9 h asleep since its anchor, is saved", [] {
+      g_tracker.setCapacity(kCca, 50.0f);
+      g_tracker.restoreSoc(72.0f, soc::AnchorKind::Rested12h, E - 86400u);
+      g_tracker.restoreUncounted(9u * 3600u);
+      check("saved", socstore::saveNow(g_tracker, E));
+      check("unc = 9 h in NVS", get<uint32_t>("bbsoc", "unc", 0) == 9u * 3600u);
+    }));
+    expectOk(boot("an ordinary restart ten minutes later: resumed, with its 9 h", [] {
+      soc::Tracker t; t.setCapacity(kCca, 50.0f);
+      check("restored", socstore::applyTo(t, E + 600u) && t.anchored() && t.anchorRestored());
+      check("...and the tracker has the 9 h - not 0, and not the 9 h plus the gap", t.uncountedS() == 9u * 3600u);
+    }));
+    expectOk(boot("a restart four hours after the save: 13 h uncounted in all", [] {
+      soc::Tracker t; t.setCapacity(kCca, 50.0f);
+      check("refused, though the stamp is only 4 h old", !socstore::applyTo(t, E + 4u * 3600u) && !t.anchored());
+      g_ms += 700000; socstore::poll(t, E + 4u * 3600u);
+      check("...and the unanchored count is not written over the snapshot", get<uint32_t>("bbsoc", "at", 0) == E && get<uint32_t>("bbsoc", "unc", 0) == 9u * 3600u);
+    }));
+    expectOk(boot("a new anchor clears the time asleep, and is saved without any", [] {
+      g_tracker.setCapacity(kCca, 50.0f);
+      g_tracker.restoreSoc(72.0f, soc::AnchorKind::Rested12h, E - 86400u);
+      g_tracker.restoreUncounted(9u * 3600u);
+      g_tracker.setSoc(70.0f, soc::AnchorKind::Rested12h, g_ms, E);
+      check("uncountedS() is 0 for a figure anchored this boot", g_tracker.uncountedS() == 0u);
+      check("saved with unc 0", socstore::saveNow(g_tracker, E) && get<uint32_t>("bbsoc", "unc", 1) == 0u);
+    }));
+    expectOk(boot("...and 11 h later it is restored, as on every board before 0.50.0", [] {
+      soc::Tracker t; t.setCapacity(kCca, 50.0f);
+      check("restored at 11 h, with no time asleep", socstore::applyTo(t, E + 11u * 3600u) && t.uncountedS() == 0u);
+    }));
+    // A snapshot written before 0.50.0 has no unc key at all.
+    seed033();
+    expectOk(boot("a 0.33 snapshot has no unc: it reads as 0", [] {
+      check("uncountedS 0", socstore::snapshot().uncountedS == 0u);
+    }));
+  }
+
+  printf("\n-- 0.50.0 (fifth review): a stamp ahead of the clock is written again at once --\n");
+  {
+    // Asleep four days on an RC oscillator 2 % fast: the clock is 6,912 s ahead when a phone wakes the board.
+    constexpr uint32_t E = kT0 + 30 * kDay;
+    seed033();
+    expectOk(boot("the wake a phone causes: saved on the fast clock, then SetTime sets the clock back", [] {
+      g_tracker.setCapacity(kCca, 50.0f);
+      g_tracker.restoreSoc(72.0f, soc::AnchorKind::Rested12h, 0u);
+      g_ms += 1000; socstore::poll(g_tracker, E + 6912u);            // the boot's first poll
+      check("(the first save carries the fast clock's stamp)", socstore::lastSaveEpoch() == E + 6912u);
+      g_ms += 50; socstore::poll(g_tracker, E);                      // SetTime has landed: the very next pass
+      check("the stamp is rewritten on that pass, not at the next ten-minute save", socstore::lastSaveEpoch() == E && get<uint32_t>("bbsoc", "at", 0) == E);
+      g_ms += 50; socstore::poll(g_tracker, E + 1u);
+      check("...once: the pass after writes nothing", get<uint32_t>("bbsoc", "at", 0) == E);
+      g_ms += 50; socstore::poll(g_tracker, E - 30u);
+      check("a clock set back by under a minute rewrites nothing", get<uint32_t>("bbsoc", "at", 0) == E);
+    }));
+    expectOk(boot("the restart 30 s after that sync (an update's own, or the reset some phones cause)", [] {
+      soc::Tracker t; t.setCapacity(kCca, 50.0f);
+      check("the figure is 30 s old and is restored", socstore::restoredAgeSeconds(E + 30u) == 30 && socstore::applyTo(t, E + 30u) && t.anchored());
+    }));
+    expectOk(boot("never while a crank is plausible: the rewrite waits for the flash hold", [] {
+      g_tracker.setCapacity(kCca, 50.0f);
+      g_tracker.restoreSoc(72.0f, soc::AnchorKind::Rested12h, 0u);
+      g_ms += 1000; socstore::poll(g_tracker, E + 7200u + 6912u);
+      Store.held = true;
+      g_ms += 50; socstore::poll(g_tracker, E + 7200u);
+      check("held: the stamp stays", socstore::lastSaveEpoch() == E + 7200u + 6912u);
+      Store.held = false;
+      g_ms += 50; socstore::poll(g_tracker, E + 7200u);
+      check("released: rewritten on that pass", socstore::lastSaveEpoch() == E + 7200u);
+    }));
+    expectOk(boot("an unanchored count rewrites nothing: there is no figure to keep", [] {
+      soc::Tracker t; t.setCapacity(kCca, 50.0f);
+      g_ms += 1000; socstore::poll(t, E);
+      check("the snapshot's stamp is untouched", get<uint32_t>("bbsoc", "at", 0) == E + 7200u);
+    }));
+    // A save that fails is tried again a minute later, not on every 50 ms pass.
+    expectOk(boot("a rewrite that NVS refuses is retried once a minute", [] {
+      g_tracker.setCapacity(kCca, 50.0f);
+      g_tracker.restoreSoc(72.0f, soc::AnchorKind::Rested12h, 0u);
+      g_ms += 1000; socstore::poll(g_tracker, E + 20000u);
+      g_refuse_key = "at";
+      harnessLog().clear();
+      g_ms += 50; socstore::poll(g_tracker, E + 10000u);
+      g_ms += 50; socstore::poll(g_tracker, E + 10000u);
+      g_ms += 50; socstore::poll(g_tracker, E + 10000u);
+      size_t n = 0, at = 0;
+      while ((at = harnessLog().find("save FAILED", at)) != std::string::npos) { ++n; ++at; }
+      check("three passes, one attempt", n == 1);
+      g_refuse_key.clear();
+      g_ms += 60000; socstore::poll(g_tracker, E + 10060u);
+      check("a minute later it is tried again, and lands", socstore::lastSaveEpoch() == E + 10060u);
+    }));
+    // Sixth review: the clock ran SLOW through the sleep, and the phone steps it forward.
+    expectOk(boot("three weeks at 1 % slow: the phone steps the clock 5 h forward", [] {
+      g_tracker.setCapacity(kCca, 50.0f);
+      g_tracker.restoreSoc(72.0f, soc::AnchorKind::Rested12h, 0u);
+      g_tracker.restoreUncounted(8u * 3600u);                        // 8 h asleep since its anchor
+      g_ms += 1000; socstore::poll(g_tracker, E + 40000u);           // the boot's first poll, on the slow clock
+      check("(the first save carries the slow clock's stamp)", socstore::lastSaveEpoch() == E + 40000u);
+      g_ms += 50; socstore::poll(g_tracker, E + 40000u + 5u * 3600u);   // SetTime has landed
+      check("the stamp is rewritten on that pass", socstore::lastSaveEpoch() == E + 40000u + 5u * 3600u && get<uint32_t>("bbsoc", "at", 0) == E + 40000u + 5u * 3600u);
+      g_ms += 600000; socstore::poll(g_tracker, E + 40000u + 5u * 3600u + 600u);
+      check("...and ten minutes of an honest clock later nothing is rewritten", get<uint32_t>("bbsoc", "at", 0) == E + 40000u + 5u * 3600u);
+    }));
+    expectOk(boot("the restart 11 s after that sync: 8 h asleep and 11 s old, not 8 h and 5 h", [] {
+      soc::Tracker t; t.setCapacity(kCca, 50.0f);
+      check("restored, with its 8 h", socstore::applyTo(t, E + 40000u + 5u * 3600u + 11u) && t.anchored() && t.uncountedS() == 8u * 3600u);
+    }));
+    expectOk(boot("a figure saved before the clock was ever set is stamped once it is", [] {
+      g_tracker.setCapacity(kCca, 50.0f);
+      g_tracker.restoreSoc(72.0f, soc::AnchorKind::Rested12h, 0u);
+      g_ms += 1000; socstore::poll(g_tracker, 0u);
+      check("(saved with no clock: stamp 0, no usable age)", get<uint32_t>("bbsoc", "at", 1) == 0u);
+      g_ms += 50; socstore::poll(g_tracker, E + 90000u);
+      check("the first sync stamps it", get<uint32_t>("bbsoc", "at", 0) == E + 90000u);
+    }));
+    expectOk(boot("clear() removes unc with the rest of the snapshot", [] {
+      check("clear() succeeds", socstore::clear());
+      check("unc gone from NVS", nvsKey("unc").empty());
+    }));
+  }
+
   printf("\n%s (%d failing boots, %d power cuts exercised)\n",
          failures ? "SOCSTORE RIN HARNESS: FAIL" : "SOCSTORE RIN HARNESS: PASS", failures, cuts);
   return failures ? 1 : 0;

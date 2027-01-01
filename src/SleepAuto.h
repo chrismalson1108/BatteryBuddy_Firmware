@@ -38,12 +38,11 @@ class SleepAutoClass {
   // pass, what the count is now. takeCarriedSoc(): setup(), after socstore::applyTo
   // and before anything publishes the count; true once, when this boot is a
   // cycle's wake and the carried figure may be resumed.
-  void noteSoc(const sleepcycle::SocNote& n) {
-    soc_ = n;
-    // A figure still resumed keeps the time asleep it came back with; one anchored
-    // this boot has none (SleepCycle.h, socSleptS).
-    soc_.uncountedS = n.restored ? soc_uncounted_s_ : 0u;
-  }
+  // n.uncountedS is the tracker's own tally (soc::Tracker::uncountedS): a figure still
+  // resumed keeps the time asleep it came back with, one anchored this boot has none.
+  // ⚠️ NOT KEPT HERE ANY MORE (fifth review): in this object's RAM an ordinary restart
+  // between two cycles lost it, and the figure came back from NVS as if it had never slept.
+  void noteSoc(const sleepcycle::SocNote& n) { soc_ = n; }
   bool takeCarriedSoc(sleepcycle::SocNote* out);
   // The park's sums the same way (SleepCycle.h, carryPark): notePark() every pass,
   // takeCarriedPark() in setup(), true once on a cycle's wake that carried a park.
@@ -77,7 +76,6 @@ class SleepAutoClass {
   bool     soc_taken_   = false;
   sleepcycle::ParkNote park_ = sleepcycle::noPark();   // the park now (notePark)
   bool     park_taken_  = false;
-  uint32_t soc_uncounted_s_ = 0;   // of a figure resumed from the carry: seconds asleep since its anchor
   sleepcycle::Wake   last_wake_ = sleepcycle::Wake::None;
   sleepcycle::Entry  entry_{sleepcycle::Hold::Off, sleepcycle::kNotScheduled};
   sleepcycle::Entry  told_{sleepcycle::Hold::Off, sleepcycle::kNotScheduled};   // entryAfterPhone()

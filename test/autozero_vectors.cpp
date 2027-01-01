@@ -303,6 +303,19 @@ static void scenarios(const char* which) {
     yes("a 40 mA standing draw typed in: the zero is where the rest reads -40 mA", d.v == Verdict::Store && d.zeroCounts == (int32_t)std::lround(K(-3272) + A(0.040)));
     s.zeroed = true; s.zeroCounts = (int32_t)K(-2000); s.zeroTempC = N; s.tcCountsPerC = 0;
     yes("a standing zero with no temperature stamp: the band decides, as if never zeroed", judge(K(-2500), 20.0f, V, s, c, kApc, false).v == Verdict::Store);
+    // Sixth review: that rule is kept, knowing what it costs - the reviewer's case, a hand zero at 1500 counts
+    // and a 300 mA drain at the first known rest, is taken for zero. So the board says it when it happens.
+    {
+      Standing hand = s; hand.zeroCounts = (int32_t)K(1500);
+      const Decision dz = judge(K(1500) + A(-0.300), 20.0f, V, hand, c, kApc, false);
+      yes("...so a 300 mA drain at the first known rest replaces an unstamped hand zero (a stamped one calls it a load)",
+          dz.v == Verdict::Store && (hand.zeroTempC = 20.0f, judge(K(1500) + A(-0.300), 20.0f, V, hand, c, kApc, false).v == Verdict::Load));
+      const std::string zs2 = readAll("src/ZeroStore.cpp");
+      yes("ZeroStore keeps the hand zero first and logs that an unstamped one was replaced, not followed",
+          before(zs2, "if (Calib.hasZero() && !Calib.zeroAuto()) saveManual();", "Calib.setCurrentZeroAuto(a.decision.zeroCounts, a.tempC, a.decision.beyondBand)")
+          && before(zs2, "const bool unstamped = Calib.hasZero() && !Calib.zeroAuto() && !isfinite(Calib.currentZeroTempC());", "if (Calib.hasZero() && !Calib.zeroAuto()) saveManual();")
+          && has(zs2, "REPLACED as if never zeroed, not followed"));
+    }
     yes("only a set or a confirmed zero means the car was at rest",
         atRest(Verdict::Store) && atRest(Verdict::Keep) && !atRest(Verdict::Load) && !atRest(Verdict::Band) && !atRest(Verdict::None) && !atRest(Verdict::Charging));
 

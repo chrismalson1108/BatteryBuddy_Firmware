@@ -528,6 +528,14 @@ inline Decision judge(double restCounts, float tempC, float restVolts, const Sta
 
   // Nothing to steer by: never zeroed, or a zero with no temperature. The band decides -
   // but never from a battery on a charger: its current would be the whole of the zero.
+  // ⚠️ AN UNSTAMPED ZERO BY HAND IS THEREFORE REPLACED, NOT FOLLOWED (sixth review: kept,
+  // and said out loud). Without its temperature neither its drift nor the gate can be
+  // worked out, so a drain inside the band at the first known rest is zeroed away on a
+  // board its operator believes is zeroed. The other choice - dT = 0 and the bare 60 mA
+  // gate - keeps the hand zero and reads that zero's own cold-weather drift (733a:
+  // 11 mA/degC) as a load for good, which is the drift this feature exists to end.
+  // ZeroStore logs the replacement and keeps the hand zero for `zero auto restore`;
+  // docs/AUTO_ZERO.md section 3 says how to make a hand zero steer instead.
   if (!s.zeroed || !isfinite(s.zeroTempC)) {
     d.v = held ? Verdict::Charging : (inBand ? Verdict::Store : Verdict::Band);
     return d;

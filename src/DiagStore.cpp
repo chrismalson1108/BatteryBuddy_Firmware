@@ -73,7 +73,7 @@ void crankWords(uint8_t f, char *out, size_t n) {
 void driveWords(uint8_t f, char *out, size_t n) {
   snprintf(out, n, "%s%s%s%s%s%s", (f & chargediag::kFlagVoltLow) ? "VOLTAGE-LOW " : "", (f & chargediag::kFlagVoltHigh) ? "VOLTAGE-HIGH " : "",
            (f & chargediag::kFlagRipple) ? "RIPPLE " : "", (f & chargediag::kFlagSag) ? "SAG " : "",
-           (f & chargediag::kFlagNotCharging) ? "NOT-CHARGING " : "", f ? "" : "nothing flagged");
+           (f & chargediag::kFlagNotCharging) ? "NOT-CHARGING " : "", (f & chargediag::kFlagFindings) ? "" : "nothing flagged");
 }
 
 void printCrank() {
@@ -114,6 +114,8 @@ void printDrive(const char *which, const chargediag::Drive &d) {
     snprintf(v, sizeof v, "%s no start seen (a battery charger, or a start the board missed): %.0f s at charging voltage - NOT JUDGED",
              which, d.chargeS);
   LOG(v);
+  // Resumed after a restart (ChargeDiag.h, kFlagPartial): say so before the figures.
+  if (d.partial) LOG("  PARTIAL: the board restarted during this drive - only what came after is here; no acceptance, NOT-CHARGING not judged");
   snprintf(v, sizeof v, "  voltage: mean %.2f V, highest %.2f V, board %.0f degC (low line %.2f V); under 13.4 V %.0f s, 14.8 V or more %.0f s",
            d.meanV, d.maxV, d.tempC, chargediag::lowLineV(d.tempC), d.underS, d.highS);
   LOG(v);

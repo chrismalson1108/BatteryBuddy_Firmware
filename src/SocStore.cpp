@@ -64,6 +64,9 @@ constexpr const char *kGainsV1 = "gains_v1";  // blob, 8 floats: the v1 chg[4] t
 // independent of the snapshot's magic, like the Rin keys.
 constexpr const char *kRefs    = "refs";
 constexpr const char *kEngEp   = "eng_ep";
+// 0.50.0 (fifth review): seconds asleep since the anchor when the figure was saved (soc::Tracker::
+// uncountedS), u32, part of the snapshot. Absent on every earlier snapshot = 0.
+constexpr const char *kUnc     = "unc";
 // 0.34.0 (B5.2): the last OCV reading, one blob with its own magic/version/CRC (src/OcvSnapshot.h);
 // independent of the snapshot's magic, like eng_ep.
 constexpr const char *kOcvSnap = "ocvsnap";
@@ -89,6 +92,15 @@ uint32_t last_saved_anchor_gen_ = 0;
 // kept refs out of NVS and a reboot restored "nothing refused" (B4.7 review round 2).
 double   last_saved_refused_s_ = 0.0;
 bool     last_saved_refused_flag_ = false;
+// The last try at re-writing a stamp that is ahead of the clock (SocStore.h, stampAhead): its own
+// clock, because last_save_ms_ is the save that MADE the stamp, seconds before the sync that set the
+// clock back. 0: not tried.
+uint32_t stamp_try_ms_ = 0;
+// The clock at the last poll(), to see it step (SocStore.h, clockStepped), and the step latched until
+// a save has landed: the flash hold or a refused write must not lose it.
+uint32_t poll_epoch_ = 0;
+uint32_t poll_ms_ = 0;
+bool     stamp_due_ = false;
 // May saveNow() write chg/dsg and gver = 2? Only once the gains are KNOWN to be
 // version 2: NVS held gver >= 2 at boot, or there was no snapshot to migrate,
 // or begin() backed the v1 gains up to gains_v1 and put the seeds in. ⚠️ FALSE
@@ -256,6 +268,7 @@ void begin() {
       snap_.refusedAs = isfinite(r[0]) ? r[0] : 0.0;
       snap_.refusedS  = (isfinite(r[1]) && r[1] > 0.0) ? r[1] : 0.0;
     }
+    snap_.uncountedS = prefs.isKey(kUnc) ? prefs.getUInt(kUnc, 0) : 0u;   // 0.50.0
   }
   // Until this boot saves, the last save IS the restored one.
   last_save_epoch_ = snap_.savedAtEpoch;
@@ -391,10 +404,19 @@ bool applyTo(soc::Tracker &t, uint32_t nowEpoch) {
               " waiting for a real rest");
     return false;
   }
+  // ...and the time ASLEEP it already had when it was saved counts with that gap
+  // (SocStore.h, tooStaleToRestore): a figure a sleep cycle refused, or one near
+  // its 12 h, does not start again at 0 because the board restarted.
+  if (tooStaleToRestore(age, snap_.uncountedS)) {
+    LOG.field("SOC", "saved value had", snap_.uncountedS / 3600u, "h asleep behind it and is", age / 3600, "h old -"
+              " too stale to trust, waiting for a real rest");
+    return false;
+  }
 
   // C8: restored, so the wire kind is 0 whatever anc_k says; anc_ep gives the age.
   t.restoreSoc(snap_.soc, (soc::AnchorKind)snap_.anchorKind, snap_.anchorEpoch);
   t.restoreRefused(snap_.refusedAs, snap_.refusedS);   // the holes in the count since that anchor (B4.7)
+  t.restoreUncounted(snap_.uncountedS);                // its time asleep since that anchor (0.50.0)
   // ...which is what NVS holds now, so restoring them is not itself a change worth a write.
   last_saved_refused_s_ = t.refusedSeconds();
   last_saved_refused_flag_ = t.currentRefused();
@@ -428,6 +450,10 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
   }
   ok &= prefs.putDouble(kTripC, t.tripChargeAs()) > 0;
   ok &= prefs.putDouble(kTripD, t.tripDischargeAs()) > 0;
+  // 0.50.0: the figure's time asleep since its anchor. ⚠️ BEFORE THE STAMP: every put commits on
+  // its own, and a cut between the two must leave the new tally under the OLD stamp (older, so more
+  // readily refused), never a fresh stamp over a tally from before the last sleep.
+  ok &= prefs.putUInt(kUnc, t.uncountedS()) > 0;
   ok &= prefs.putUInt(kAt, nowEpoch) > 0;
   // 0.34.0: the anchor's provenance and the gains-blob version, before the magic.
   ok &= prefs.putUChar(kAncK, (uint8_t)t.anchorKind()) > 0;
@@ -443,6 +469,8 @@ bool saveNow(const soc::Tracker &t, uint32_t nowEpoch) {
   // Only a save that landed moves the stamp: a failed write must not advertise
   // itself as a fresh snapshot to the app.
   if (ok) {
+    stamp_due_ = false;   // the snapshot carries this clock now
+    stamp_try_ms_ = 0;    // ...and only a save that FAILED makes the next one wait its minute
     last_save_epoch_ = nowEpoch;
     last_saved_anchor_gen_ = t.anchorGeneration();
     last_saved_refused_s_ = t.refusedSeconds();
@@ -498,6 +526,12 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   if (!open_) return;
   const uint32_t now = millis();
 
+  // The clock stepped since the last pass (a phone's SetTime), either way? Latched here, ahead of
+  // every guard, and acted on below once a save is allowed.
+  if (clockStepped(poll_epoch_, nowEpoch, now - poll_ms_)) stamp_due_ = true;
+  poll_epoch_ = nowEpoch;
+  poll_ms_ = now;
+
   // Ahead of the SOC guards below: the Rin baseline does not depend on the anchor.
   pollRin(now);
   pollEngine(now);
@@ -521,6 +555,20 @@ void poll(const soc::Tracker &t, uint32_t nowEpoch) {
   // pass after the hold releases saves. The explicit saveNow() after learn()
   // is not this path and is not gated.
   if (Store.flashHeld()) return;
+
+  // ⚠️ AFTER A CLOCK STEP THE SNAPSHOT IS STAMPED AGAIN AT ONCE (0.50.0, fifth and sixth review;
+  // SocStore.h, stampAhead and clockStepped). A phone corrects a clock that ran fast or slow through
+  // a sleep, and the save made seconds earlier is then stamped in the future, or hours in the past:
+  // a restart before the next periodic save refused the figure for the one, and counted the other
+  // against its time asleep. Not on the ten-minute cadence: the restarts that matter (an update, the
+  // reset some phones cause at a sync) come within seconds of that sync. A save that fails is
+  // retried at most once a minute, on this path's own clock.
+  if (t.anchored() && (stamp_due_ || stampAhead(true, nowEpoch, last_save_epoch_))
+      && (!stamp_try_ms_ || (now - stamp_try_ms_) >= kRefusedRetryMs)) {
+    stamp_try_ms_ = now ? now : 1u;
+    saveNow(t, nowEpoch);
+    return;
+  }
 
   // ⚠️ THE PASS THAT FIRST SETS CURRENT_REFUSED SAVES AT ONCE (B4.7 review round 2). The bit says "the
   // count has holes since the anchor"; the app reads it clear as "nothing refused". A refusal at rest (a
@@ -599,6 +647,7 @@ bool clear() {
     kRinR, kRinSeq, kRinAt, kRinCca, kRinJump, kRinInst,
     kRinT, kRinN, kRinNew,   // 0.40.0
     kRefs, kEngEp,   // 0.34.0 (B4.7)
+    kUnc,            // 0.50.0
     kOcvSnap,        // 0.34.0 (B5.2)
   };
   bool ok = true;
@@ -625,6 +674,8 @@ bool clear() {
   last_saved_anchor_gen_ = 0;
   last_saved_refused_s_ = 0.0;
   last_saved_refused_flag_ = false;
+  stamp_try_ms_ = 0;
+  stamp_due_ = false;
   return ok;
 }
 
@@ -633,7 +684,7 @@ void printStatus(uint32_t nowEpoch) {
   if (restored_) {
     const int32_t age = restoredAgeSeconds(nowEpoch);
     LOG("  soc", snap_.soc, "% anchored", snap_.anchored,
-        "age", age, "s (max", kMaxRestoreAgeS, ")");
+        "age", age, "s (max", kMaxRestoreAgeS, ") after", snap_.uncountedS, "s asleep since its anchor");
     LOG("  gains chg", snap_.gains.chg[0], snap_.gains.chg[1],
         snap_.gains.chg[2], snap_.gains.chg[3]);
     LOG("  gains dsg", snap_.gains.dsg[0], snap_.gains.dsg[1],

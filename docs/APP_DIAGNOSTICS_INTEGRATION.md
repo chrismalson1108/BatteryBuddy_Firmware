@@ -88,7 +88,7 @@ Do not go by the version number. Add to `GATT` in `src/device/contract.ts`:
 | bytes | field | notes |
 |---|---|---|
 | 0 | version | 1. Refuse any other value. |
-| 1 | flags | bit 0: the start block is valid. Bit 1: its bars are there. Bit 2: the last finished drive is valid. Bit 3: a drive is in progress. |
+| 1 | flags | bit 0: the start block is valid. Bit 1: its bars are there. Bit 2: the last finished drive is valid. Bit 3: a drive is in progress. "Last finished" is the last one the monitor could judge, while it has one: a charger's session that ends afterwards does not replace it (section 5.2). |
 | 2-5 | crank seq | u32. The start that bytes 6-27 describe: `crank_events.seq`. |
 | 6 | start flags | table below |
 | 7 | turns of the key | inside the one recording |
@@ -134,10 +134,10 @@ waveform instead (section 4).
 | 22-23 | ripple while charging | u16, mV: the median peak-to-peak inside 16 ms. `0xFFFF`: under 30 s of charging. |
 | 24-25 | ripple current while charging | u16, 0.1 A. `0xFFFF`: the same. |
 | 26-27 | ripple while running without charging | u16, mV. `0xFFFF`: under 5 s of it. |
-| 28-29 | amps into the battery 10 s after charging began | i16, 0.1 A. `0x7FFF`: the drive did not get that far. |
+| 28-29 | amps into the battery 10 s after charging began | i16, 0.1 A. `0x7FFF`: the drive did not get that far, or it is PARTIAL (below). |
 | 30-31 | ...60 s after | the same |
 | 32-33 | ...300 s after | the same |
-| 34-35 | amp-hours in the first 300 s of charging | i16, 0.01 Ah |
+| 34-35 | amp-hours in the first 300 s of charging | i16, 0.01 Ah. 0 and meaningless on a PARTIAL drive. |
 | 36-37 | seconds sagging | u16: under 13.0 V with more than 10 A out of the battery, in stretches of 10 s or more |
 | 38-39 | lowest voltage in a sag | u16, mV. 0: no sag. |
 
@@ -148,6 +148,15 @@ waveform instead (section 4).
 | 2 (`0x04`) | RIPPLE | median ripple 250 mV or more |
 | 3 (`0x08`) | SAG | a sag of 10 s or more with the alternator still turning |
 | 4 (`0x10`) | NOT_CHARGING | 5 minutes running without charging, and under 30 s of charging |
+| 5 (`0x20`) | PARTIAL | **not a finding.** The monitor restarted during this drive, and the block holds only what came after the restart. |
+
+**A PARTIAL drive** keeps its start (bytes 0-3) and is judged, but two things in it are
+not given, because they would be wrong. Its charge acceptance (bytes 28-35) reads as not
+measured: "10 s after charging began" would count from the restart, and print about 4 A
+for a battery that took 40 A twenty minutes earlier. And NOT_CHARGING is never set with
+it: "under 30 s of charging" cannot see the charging before the restart. VOLT_LOW,
+VOLT_HIGH, RIPPLE and SAG describe the stretch they were measured over and stand. Say so
+where you show one (`drivePartial()` and `chargingReport()` in appendix C do).
 
 The low line is 13.4 V less 18 mV per degC above 25, never under 13.0 V. The high line is
 14.8 V plus 18 mV per degC below 25, never over 15.3 V. `lowLineV()` and `highLineV()` in
@@ -187,6 +196,30 @@ It is one 110-byte frame.) It decodes to:
 ```
 
 Flipping any one bit of the frame must make `decodeDiag` throw.
+
+A second frame, pinned in the same firmware test as `kPartialFrame`: no start, no drive
+in progress, and a last finished drive that is PARTIAL (start 31, twenty minutes at
+13.3 V after a restart).
+
+```
+01040000000000000000000000000000000000000000000000000000
+1f000000b0040000fffff43362344c0400000000142178009600ffffff7fff7fff7f000000000000
+00000000000000000000000000000000000000000000000000000000000000000000000000000000
+5f5d
+```
+
+```json
+{
+  "start": null,
+  "lastDrive": { "seq": 31, "chargingS": 1200, "notChargingS": 0, "toGoodS": null, "meanV": 13.3, "maxV": 13.41,
+                 "underS": 1100, "highS": 0, "overS": 0, "boardTempC": 20, "flags": 33, "rippleMv": 120, "rippleA": 15,
+                 "rippleNotChargingMv": null, "amps10": null, "amps60": null, "amps300": null, "ah300": 0,
+                 "sagS": 0, "sagMinV": null },
+  "drive": null
+}
+```
+
+Flags 33 is VOLT_LOW (1) with PARTIAL (32).
 
 ## 4. Starts: two sources, one arithmetic
 
@@ -273,6 +306,18 @@ These are suggestions. Nothing has measured them.
   from it, and do not let it clear an open alert: it says nothing about the alternator
   either way. A start the monitor missed (asleep, or a reset) is not judged for the same
   reason; the next start is.
+- **The monitor keeps a judged drive until the next judged one.** A phone has usually gone
+  by the time a drive closes, and reads it at its next visit. So a session with no start
+  that ends in between (a maintainer overnight, a solar panel, a start the monitor slept
+  through) does not replace the last drive it could judge. You see such a session as the
+  drive in progress while it runs, and as the last drive only when the monitor has no
+  judged one.
+- **A PARTIAL drive (flags bit 5) is judged, with two exceptions.** The monitor restarted
+  in it, so the block covers only the part after the restart. Raise its VOLT_LOW,
+  VOLT_HIGH, RIPPLE and SAG as for any drive. Never raise "not charging" from one, and
+  never show its charge acceptance. It may clear an open alert only for what it could
+  have shown: with 10 minutes of charging after the restart it can clear "charging voltage
+  low"; it says nothing about "not charging".
 - **`resolveMissingAlerts` closes any evaluated kind the pass did not raise.** So keep the
   last flagged start and the last finished drive in the alert context and raise from them
   on every pass, until a clean one replaces them. Raising only on the pass that first
@@ -517,8 +562,12 @@ const DRIVE_BYTES = 40;
 
 /** Byte 6: what the start's waveform showed. FEW_STROKES and NOT_RESOLVED are "not looked at", not faults. */
 export const StartFlag = { RESTRIKE: 1, DROPOUTS: 2, UNEVEN: 4, FEW_STROKES: 8, NOT_RESOLVED: 16 } as const;
-/** Byte 21 of a drive block. */
-export const DriveFlag = { VOLT_LOW: 1, VOLT_HIGH: 2, RIPPLE: 4, SAG: 8, NOT_CHARGING: 16 } as const;
+/**
+ * Byte 21 of a drive block. PARTIAL is not a finding: the monitor restarted during
+ * the drive, and the block holds only what came after. Its amps10/60/300 are then
+ * null and ah300 is 0 (not measured), and NOT_CHARGING is never set with it.
+ */
+export const DriveFlag = { VOLT_LOW: 1, VOLT_HIGH: 2, RIPPLE: 4, SAG: 8, NOT_CHARGING: 16, PARTIAL: 32 } as const;
 
 export interface StartDiag {
   /** The crank this describes (crank_events.seq). */
@@ -567,11 +616,11 @@ export interface DriveDiag {
   rippleA: number | null;
   /** The same while running without charging: near 10 mV means nothing was turning. */
   rippleNotChargingMv: number | null;
-  /** Amps into the battery 10, 60 and 300 s after charging began. null: the drive did not get that far. */
+  /** Amps into the battery 10, 60 and 300 s after charging began. null: the drive did not get that far, or it is PARTIAL. */
   amps10: number | null;
   amps60: number | null;
   amps300: number | null;
-  /** Net amp-hours in the first 300 s of charging. */
+  /** Net amp-hours in the first 300 s of charging. 0 and meaningless on a PARTIAL drive. */
   ah300: number;
   /** Seconds under 13.0 V with more than 10 A out of the battery, in stretches of 10 s or more. */
   sagS: number;
@@ -961,6 +1010,13 @@ export function startReport(s: StartFacts, cylinders?: number | null): string[] 
  * it is. chargingSpans() works on logged rows and cannot know: give it only the
  * rows of a drive the app knows began with a start.
  *
+ * ⚠️ A DRIVE THE MONITOR RESTARTED IN IS PARTIAL (DriveFlag.PARTIAL). The block has
+ * the start's number but only what came after the restart. Its charge acceptance
+ * is not measured (the monitor no longer knows when charging began) and it is
+ * never called "not charging" (how long it charged before the restart is not
+ * known). Its other findings describe the stretch they were measured over and
+ * stand. chargingReport() says so; do not print amps10 or ah300 for one.
+ *
  * Pure: no database, no clock, no React.
  */
 import { CHARGING_VOLTS } from '../device/contract';
@@ -994,6 +1050,11 @@ export function driveJudged(d: DriveDiag): boolean {
   return d.seq != null;
 }
 
+/** Did the monitor restart during this drive? Then the block holds only what came after the restart. */
+export function drivePartial(d: DriveDiag): boolean {
+  return (d.flags & DriveFlag.PARTIAL) !== 0;
+}
+
 /** The findings worth an alert. Empty for a healthy drive, and for charging with no start seen. */
 export function driveFindings(v: string, d: DriveDiag): Finding[] {
   const out: Finding[] = [];
@@ -1005,7 +1066,8 @@ export function driveFindings(v: string, d: DriveDiag): Finding[] {
       body: `On the last drive the charging voltage stayed at ${highLineV(d.boardTempC).toFixed(1)} V or more for over a minute (highest ${d.maxV != null ? d.maxV.toFixed(2) : '?'} V, ${mins(d.highS)} at ${HIGH_V} V or more). A regulator fault at this level overcharges the battery.`,
     });
   }
-  if (d.flags & DriveFlag.NOT_CHARGING) {
+  // Never of a partial drive: the monitor does not set it on one, and an older block is not trusted to.
+  if (d.flags & DriveFlag.NOT_CHARGING && !drivePartial(d)) {
     out.push({
       kind: 'alternator_fault', severity: 'warn',
       title: `${v}: the battery was not being charged`,
@@ -1039,7 +1101,9 @@ export function driveFindings(v: string, d: DriveDiag): Finding[] {
 export function chargingReport(d: DriveDiag): string[] {
   const out: string[] = [];
   const judged = driveJudged(d);
+  const partial = drivePartial(d);
   if (!judged) out.push('No engine start was recorded before this: a battery charger, or a start the monitor did not see. The figures are shown, not judged.');
+  if (partial) out.push('The monitor restarted during this drive. These figures cover only the part after the restart.');
   out.push(`Charging for ${mins(d.chargingS)}${d.notChargingS ? `, and ${mins(d.notChargingS)} running without charging` : ''}.`);
   if (d.meanV != null) {
     // "Expected at least" is what an alternator should reach: not said of a charger.
@@ -1049,7 +1113,8 @@ export function chargingReport(d: DriveDiag): string[] {
   if (d.toGoodS != null) out.push(`The alternator reached ${GOOD_MIN_V} V ${d.toGoodS.toFixed(1)} s after the start was recorded.`);
   out.push(d.rippleMv != null ? `Ripple: ${d.rippleMv.toFixed(0)} mV and ${d.rippleA != null ? d.rippleA.toFixed(1) : '?'} A, typical within a sixtieth of a second (limit ${RIPPLE_MV} mV).`
     : 'Ripple: not measured (under 30 s of charging).');
-  out.push(d.amps10 != null
+  out.push(partial ? 'Charge acceptance: not measured (the monitor restarted during this drive).'
+    : d.amps10 != null
     ? `Charge acceptance: ${d.amps10.toFixed(1)} A after 10 s${d.amps60 != null ? `, ${d.amps60.toFixed(1)} A after 1 min` : ''}${d.amps300 != null ? `, ${d.amps300.toFixed(1)} A after 5 min` : ''}; ${d.ah300.toFixed(2)} Ah back in the first 5 min.`
     : 'Charge acceptance: not measured (charging lasted under 10 s).');
   out.push(d.sagS ? `Voltage sag under load: ${mins(d.sagS)}, down to ${d.sagMinV != null ? d.sagMinV.toFixed(2) : '?'} V.` : 'Voltage sag under load: none.');

@@ -17,6 +17,8 @@
 #include "SleepCycle.h"
 #include "ParkSleep.h"
 #include "Soc.h"
+#include "SocStore.h"
+#include "OcvWindows.h"
 #include "../lib/Ble/src/BleWire.h"
 #include "../lib/Ble/src/Opcodes.h"
 
@@ -201,6 +203,33 @@ int main() {
     yes("connected, armed: an hour after it leaves", entryAfterPhone(x, c).hold == Hold::Calm && entryAfterPhone(x, c).inS == 3600);
     x.measuring = false; yes("...or never, and why", entryAfterPhone(x, c).hold == Hold::NotMeasuring && entryAfterPhone(x, c).inS == kNotScheduled);
     x = ok; yes("nobody connected: the same as entry()", entryAfterPhone(x, c).hold == Hold::None);
+
+    // ⚠️ THE QUIET HOUR ENDED FIVE MINUTES BEFORE THE 65-MINUTE RESTING READING (sixth review). A door ends a
+    // sleep and begins the rest again; an hour later the third OCV window (45-65 min) was a quarter short, the
+    // board went down, and every wake after it booted with empty windows.
+    yes("the reading lands 65 min into a rest; 67 allows for a held dip and the loop", kOcvLandsS == 67u * 60u && kOcvLandsS > ocvw::kW2EndMs / 1000u && kOcvLandsS - kCalmS == 420u);
+    yes("a rest that old, or older, or not known, asks for the hour and no more", calmNeedS(kOcvLandsS) == kCalmS && calmNeedS(3u * 86400u) == kCalmS && calmNeedS(kRestNotKnown) == kCalmS);
+    yes("a younger rest asks for the reading", calmNeedS(0) == kOcvLandsS && calmNeedS(3600) == kOcvLandsS && calmNeedS(kOcvLandsS - 1) == kOcvLandsS);
+    EntryInputs door = ok; door.armed = true; door.idleS = 0; door.calmS = 3600; door.sinceLinkS = 3600; door.restedS = 3600;
+    yes("a door an hour ago (the rest began again with it): 7 minutes more, for the reading", entry(door, c).hold == Hold::Calm && entry(door, c).inS == 420);
+    door.calmS = door.sinceLinkS = door.restedS = kOcvLandsS - 1;
+    yes("...66:59 into that rest: one second", entry(door, c).hold == Hold::Calm && entry(door, c).inS == 1);
+    door.calmS = door.sinceLinkS = door.restedS = kOcvLandsS;
+    yes("...67:00: asleep", entry(door, c).hold == Hold::None);
+    EntryInputs phone = ok; phone.armed = true; phone.idleS = 0; phone.calmS = 3600; phone.sinceLinkS = 3600; phone.restedS = 3u * 86400u;
+    yes("a phone an hour ago, the car at rest for three days: the hour is enough, as before", entry(phone, c).hold == Hold::None);
+    EntryInputs both = ok; both.armed = true; both.idleS = 0; both.restedS = 95u * 60u; both.calmS = 95u * 60u; both.sinceLinkS = 45u * 60u;
+    yes("a door 95 min ago and a phone that left 45 min ago: the reading has landed, 15 min of the hour left", entry(both, c).hold == Hold::Calm && entry(both, c).inS == 900);
+    EntryInputs stuck = ok; stuck.armed = true; stuck.idleS = 0; stuck.restedS = 0; stuck.calmS = stuck.sinceLinkS = kOcvLandsS;
+    yes("a rest clock that never starts cannot hold the board up: it sleeps at 67 min of quiet", entry(stuck, c).hold == Hold::None);
+    EntryInputs first = ok; first.restedS = 47u * 3600u;
+    yes("the first sleep is unchanged: 48 h, its last hour quiet", entry(first, c).hold == Hold::None);
+    yes("what a connected phone is told allows for the reading too", [&] { EntryInputs p = door; p.connected = true; p.restedS = 600; return entryAfterPhone(p, c).hold == Hold::Calm && entryAfterPhone(p, c).inS == kOcvLandsS; }());
+    {
+      const std::string sa = readAll("src/SleepAuto.cpp");
+      yes("SleepAuto gives entry() the rest the OCV windows run on", has(body(sa, "EntryInputs SleepAutoClass::entryInputs(car::State st) const {"), "in.restedS    = live::raw().resting ? live::raw().restedS : 0u;"));
+      yes("...and main.cpp's restedS is that clock, carried rest included", has(readAll("src/main.cpp"), "rs.restedS      = g_resting_since_ms ? (millis() - g_resting_since_ms) / 1000u : 0u;"));
+    }
   }
 
   std::puts("\n-- the rules, start to finish, with the defaults ------------------------------------------");
@@ -529,8 +558,41 @@ int main() {
       const std::string take = body(a, "bool SleepAutoClass::takeCarriedSoc(SocNote* out) {");
       yes("takeCarriedSoc(): only on a cycle's wake, once, with a whole period allowed for the sleep just ended",
           has(take, "if (!in_window_ || soc_taken_ || out == nullptr) return false;") && has(take, "if (!carriedSoc(carry_, cfg_.periodS, out)) return false;"));
-      yes("...and it keeps the figure's time asleep for the next cycle's first sleep", has(take, "soc_uncounted_s_ = out->uncountedS;")
-          && has(readAll("src/SleepAuto.h"), "soc_.uncountedS = n.restored ? soc_uncounted_s_ : 0u;"));
+      // ⚠️ RE-PINNED IN THE FIFTH REVIEW, THE BEHAVIOUR KEPT AND WIDENED. The tally was SleepAuto's own
+      // (soc_uncounted_s_, in RAM), which kept it through a full wake and lost it at any ordinary restart
+      // between two cycles. It is the tracker's now (soc::Tracker::uncountedS), saved by SocStore with the
+      // figure: main.cpp hands it over at the resume and reads it back every pass.
+      yes("...and the figure's time asleep is kept for the next cycle's first sleep: given to the tracker at the resume",
+          before(setupB, "g_soc.restoreSoc(n.soc, static_cast<soc::AnchorKind>(n.kind), n.epoch);", "g_soc.restoreUncounted(n.uncountedS);")
+          && before(setupB, "g_soc.restoreUncounted(n.uncountedS);", "BLE.begin();"));
+      yes("...read back from it every pass, before the cycle is told", before(loopB, "n.uncountedS = g_soc.uncountedS();", "SleepAuto.noteSoc(n);"));
+      yes("...and SleepAuto has no copy of its own to lose at a restart", !has(a, "soc_uncounted_s_") && !has(readAll("src/SleepAuto.h"), "soc_uncounted_s_")
+          && has(readAll("src/SleepAuto.h"), "void noteSoc(const sleepcycle::SocNote& n) { soc_ = n; }"));
+      {
+        // The same three nights as above, with the tally where it now lives: through the tracker, and
+        // through SocStore's snapshot when the board restarts in the awake hour.
+        Carry n1; std::memset(&n1, 0, sizeof n1);
+        SocNote a1 = noSoc(); a1.anchored = true; a1.restored = false; a1.soc = 77.0f; a1.kind = 2; a1.epoch = 1790000000u;
+        carrySoc(&n1, a1, true);
+        socSlept(&n1, 11 * 3600);
+        SocNote got1 = noSoc();
+        soc::Tracker t; t.setCapacity(625.0f, 50.0f);
+        const bool resumed = carriedSoc(n1, 0, &got1);
+        t.restoreSoc(got1.soc, static_cast<soc::AnchorKind>(got1.kind), got1.epoch); t.restoreUncounted(got1.uncountedS);
+        yes("night 1's 11 h reach the tracker with the figure", resumed && t.uncountedS() == 11u * 3600u);
+        // The restart in the awake hour: SocStore saved the tracker's tally, and gives it to the new tracker.
+        soc::Tracker t2; t2.setCapacity(625.0f, 50.0f);
+        const uint32_t saved = t.uncountedS();
+        yes("(a restart ten minutes after the save is within the 12 h: restored)", !socstore::tooStaleToRestore(600, saved));
+        t2.restoreSoc(77.0f, soc::AnchorKind::Rested12h, 1790000000u); t2.restoreUncounted(saved);
+        SocNote a2 = noSoc(); a2.anchored = t2.anchored(); a2.restored = t2.anchorRestored(); a2.soc = t2.soc(); a2.kind = 2; a2.uncountedS = t2.uncountedS();
+        Carry n2; std::memset(&n2, 0, sizeof n2);
+        carrySoc(&n2, a2, true);
+        yes("night 2 after that restart still starts with night 1's 11 h behind it", n2.socSleptS == 11u * 3600u);
+        socSlept(&n2, 3660);
+        yes("...and is refused an hour and a minute in, as with no restart", !carriedSoc(n2, 0, &got1));
+        yes("a figure the cycle has refused is refused by SocStore too, whatever its stamp says", socstore::tooStaleToRestore(3660, saved));
+      }
       yes("each timed wake adds the sleep just ended to it", has(body(a, "void SleepAutoClass::probed() {"), "socSlept(&carry_, (sleptMs + 500u) / 1000u);"));
       yes("setup() resumes it right after socstore::applyTo, with restoreSoc (reported as restored), before BLE.begin()",
           before(setupB, "socstore::applyTo(g_soc, Store.epochNow());", "if (SleepAuto.takeCarriedSoc(&n)) {")

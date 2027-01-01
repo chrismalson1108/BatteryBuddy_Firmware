@@ -67,6 +67,7 @@ classifier wrong, so it must not be able to hide the rest that would correct it.
 | never zeroed, and outside the band | refused. Zero once by hand, or wait for a milder day (section 3). |
 | within 5 mA | nothing written |
 | never zeroed, and the battery is at 13.0 V or more | refused: **a charger** (section 3) |
+| zeroed by hand with **no temperature stamp** | treated as never zeroed: the three rows above (section 3) |
 | higher (less discharge), any amount inside the band, battery under 13.0 V | stored: the old zero had a load in it, or the offset moved |
 | higher by more than the gate, battery at 13.0 V or more | **a charger. Not taken.** The zero stays, and the count keeps counting the charge. |
 | lower by up to the gate | stored: drift |
@@ -96,6 +97,19 @@ draw are one number at the shunt, so the first zero calls whatever the car draws
 733a the rest reading leaves it below about -6 degC, so the first zero waits for a rest
 warmer than that. After the first zero, cold is followed in small steps. The band was not
 widened: it is the only thing that stops a real load being taken for zero the first time.
+
+**A zero by hand with no temperature stamp is not a starting point.** Every rule after
+the first zero works from the zero's temperature: how far it should have drifted, and how
+wide the gate is. A zero stored by `zero force` or by the app's "zero without temperature"
+with the sensor withheld, or by firmware older than 0.34.0, has no stamp (`cal` shows it).
+The board cannot tell that zero's own drift from a load, so it treats the board as never
+zeroed: the first known rest inside the offset band replaces it, and whatever the car
+draws then, a drain included, becomes zero. The log says so when it happens, and the
+hand zero is kept for `zero auto restore`. To have a zero by hand steer the automatic
+one, take it with a working temperature (`zero`, not `zero force`). ⚠️ This is a choice,
+not a law: the other way round (keep the hand zero, and call anything 60 mA under it a
+load) protects a drain from being zeroed away, and leaves such a board reading its own
+cold-weather drift as a load until someone zeroes it again.
 
 **A load at the first zero that fits inside the band** is taken for zero (a 0.5 A light on
 a board whose own offset happens to cancel part of it). When it goes off, the next rest
@@ -215,8 +229,9 @@ What else the app should change:
 | `zero auto forget` | drop the fit's data. The tempco in use stays (`cal itc 0` clears it). |
 
 They work on USB and through the app's remote console. `zero`, `zero force` and
-`zero measure` are unchanged. A zero by hand is used as the starting point and is saved
-before the first automatic one replaces it.
+`zero measure` are unchanged. A zero by hand that carries a temperature stamp is the
+starting point: the automatic zero follows it by the rules of section 2. One with no stamp
+is not (section 3). Either is saved before the first automatic one replaces it.
 
 ## 7. Checks on a car before merging
 

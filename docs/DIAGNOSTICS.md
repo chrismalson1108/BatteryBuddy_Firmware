@@ -80,7 +80,11 @@ first attempt. It is counted as two turns and not as a restrike.
 
 A drive opens when a start is recorded, or at the first charging voltage if the board did
 not see the start. It closes when the car-state classifier has seen no running engine for
-120 s. The board keeps the drive in progress and the last one that finished.
+120 s. The board keeps the drive in progress and the last one that finished. There is one
+slot for the last, and the phone usually reads a drive at its next visit, so **a drive the
+board could judge is not displaced by one it could not**: a night on a maintainer, a sunny
+day on a solar panel or a start the board slept through ends as a session with no start,
+and is kept only while there is no judged drive to keep.
 
 ⚠️ **Only a drive that began with a start the board saw is judged.** The classifier calls
 any 13.2 V or more "charging": it cannot tell an alternator from a battery charger on a
@@ -160,11 +164,20 @@ temperature and the seconds at 15.0 V so the app can apply them to the same driv
   from the last drive). The next start is.
 - **A restart in the middle of a drive keeps the drive's start**, in RTC memory, and the
   drive that shows charging within two minutes of the boot is judged as that start's. What
-  it had measured before the restart is lost. A start saved moments before the board went
+  it had measured before the restart is lost, so that drive is marked PARTIAL (drive flags
+  bit 5; `diag` prints it). A partial drive gives no charge acceptance, because "10 s
+  after charging began" would count from the restart, and is never called NOT CHARGING,
+  because the charging before the restart is not known. Low, high, ripple and sag are
+  judged over the part that was measured. A start saved moments before the board went
   down (a weak battery browning it out on the crank) is picked up from flash the same way.
   Not covered: after a restart the board no longer knows the engine was running, so a car
   that never reaches 13.2 V again opens no drive at all.
 - **A drive closed by the next start is kept**, as one that ends by itself is.
+- **With no board temperature there is no allowance.** A drive during which the
+  temperature sensor gave nothing is judged on the bare 13.4 V and 14.8 V lines, as the
+  app's own rule does for an unknown temperature (`alternatorTempAllowanceV`). A hot drive
+  at 13.35 V is then called low. The two were kept the same on purpose; changing one
+  means changing both.
 - **The 40 mV "alternator is turning" line** rests on two things seen in four records:
   about 10 mV of ripple with the key on before the starter, and 84 to 161 mV once charging.
 
@@ -191,6 +204,9 @@ Only a board can show these.
    weakest stroke above 85 %.
 6. `crank dump 0` and `crash` should be unchanged from 0.49.0, and the sampler's "stack
    headroom after the save" line should still show a comfortable margin.
+7. A restart in a drive: with the engine running and charging, type `reboot`. Within two
+   minutes `diag` should show "this drive" under the same start number with a PARTIAL
+   line, charging seconds counting from the restart, and no acceptance figures.
 
 ## 5. Where the numbers come from
 

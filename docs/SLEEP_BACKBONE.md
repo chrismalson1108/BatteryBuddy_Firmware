@@ -33,6 +33,12 @@ What the phone app has to do is in `docs/APP_SLEEP_INTEGRATION.md`.
   begins that hour again, not the 48. The hour counts from when the phone disconnects or the
   door light goes out: the board never sleeps with a phone connected or something drawing
   0.5 A or more.
+- **One exception, up to 7 minutes more:** a door or a voltage step also begins the car's
+  *rest* again, and the 65-minute resting-voltage reading is measured over minutes 5 to 65
+  of a rest, in memory. One hour would end five minutes before it, and the reading would
+  never be taken. So while the rest is younger than 67 minutes the board waits for that
+  instead of the hour (`sleepcycle::kOcvLandsS`). A phone visit to a car that has rested
+  for days does not begin the rest again, and gets the plain hour.
 - **Using the car brings the 48 hours back:** the key on, a start, the engine running or a
   charger.
 
@@ -110,7 +116,7 @@ used once, so a crash during a wake leads to an ordinary boot and not to another
 | | across a cycle |
 |---|---|
 | quiet and rested time | carried on, sleep included. After 12 h at rest every wake takes a new 12-hour resting reading in its first second, provided the temperature sensor answers. A voltage change or a load begins the rest again. |
-| state of charge | **goes down with the board and comes back at the next wake.** The first sleep carries the figure as it stood. Each wake that takes a 12-hour resting reading replaces it. So a wake by a door or the key, which cannot take a new resting reading, still starts the drive with the figure from the minute before. It is reported as restored, and refused once the board has slept over 12 h in all since that figure was anchored, across sleep cycles. Current during the sleep is not counted. |
+| state of charge | **goes down with the board and comes back at the next wake.** The first sleep carries the figure as it stood. Each wake that takes a 12-hour resting reading replaces it. So a wake by a door or the key, which cannot take a new resting reading, still starts the drive with the figure from the minute before. It is reported as restored, and refused once the board has slept over 12 h in all since that figure was anchored, across sleep cycles. That time asleep stays with the figure through an ordinary restart too: the charge tracker holds it and SocStore saves it with the figure (NVS `unc`), so a restart between two cycles does not start the 12 h again, and a figure the cycle refused does not come back from flash. Current during the sleep is not counted. |
 | restart counter | **+1 per cycle**, not per wake. The app breaks its charge band where it rises, which is right: current was not counted. |
 | clock | kept by the RTC; it drifts more than when awake, until a phone syncs it. **The last sync is carried too**, so the board still knows how old its time is: after a day it says "stale", not "never set". A start after a long park can then be marked as rested 8 hours. Drift is never learned from a sync that was carried through a sleep. |
 | the parked-drain warning (REST_LOAD) | kept. It changes at the next known rest (`docs/AUTO_ZERO.md`). |
@@ -195,6 +201,13 @@ app closed unless a step needs it: an open app reconnects and keeps the board aw
 13. **The phone's time stays:** after several days asleep, connect the phone, note the
     board's time (`clk` in the boot report, or the newest log row), let it sleep again and
     read the rows it wrote: they must not be stamped ahead of the phone's time.
+14. **A restart after the phone's sync keeps the state of charge:** after several days
+    asleep, connect the phone and, once it has synced, type `reboot`. The boot report must
+    say `resumed at ... %`, not `restored without a usable age`. `soc` then shows the
+    figure's age in seconds and its time asleep.
+15. **The 65-minute reading after a door:** with the board cycling, open and shut a door.
+    `sleep auto` should show it waiting about 67 minutes, not 60, and the log should show
+    the 65-minute resting reading before it sleeps again.
 
 ## 3. The bench test: measuring the current
 

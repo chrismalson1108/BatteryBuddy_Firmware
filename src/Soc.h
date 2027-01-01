@@ -341,6 +341,7 @@ class Tracker {
     // one are behind it (RawState CURRENT_REFUSED is "since the last anchor").
     refusedAs_ = 0.0;
     refusedSeconds_ = 0.0;
+    uncountedS_ = 0u;   // ...and nothing has gone uncounted since it
     ++anchorGen_;
   }
   /**
@@ -363,7 +364,24 @@ class Tracker {
     msAgedOut_ = false;
     anchorEpoch_ = epoch;
     restored_ = true;
+    uncountedS_ = 0u;   // restoreUncounted() says otherwise
   }
+  /**
+   * How long the resumed figure had gone uncounted, asleep, since its anchor
+   * (0.50.0, fifth review). Called right after restoreSoc(), as restoreRefused() is.
+   *
+   * The count stops while the board is in deep sleep. SleepCycle.h adds that time
+   * up (socSleptS) and refuses the figure past 12 h of it. The tally lived in
+   * SleepAuto's RAM, so an ordinary restart between two cycles - this board
+   * resets at about every app sync on some phones - brought the figure back from
+   * NVS with the tally at 0, and a figure the cycle had ALREADY refused came back
+   * to life the same way. It is the figure's own property, so it lives here with
+   * the figure: SocStore saves it with the snapshot (key `unc`) and the sleep
+   * cycle carries it. A new anchor clears it.
+   */
+  void restoreUncounted(uint32_t seconds) { uncountedS_ = seconds; }
+  /** Seconds asleep since the anchor of a resumed figure; 0 for one anchored this boot, and when unanchored. */
+  uint32_t uncountedS() const { return (anchored_ && restored_) ? uncountedS_ : 0u; }
   /**
    * A sleep cycle's wake whose carried figure is too old to resume (SleepCycle.h,
    * carriedSoc): whatever SocStore put back from NVS is that same figure or an
@@ -376,6 +394,7 @@ class Tracker {
     anchorKind_ = AnchorKind::None;
     anchorEpoch_ = 0u;
     anchorMsValid_ = false;
+    uncountedS_ = 0u;
   }
   bool anchored() const       { return anchored_; }
   /** The kind of reading behind the anchor (the restored one's, after a reboot). */
@@ -827,6 +846,7 @@ class Tracker {
   mutable bool msAgedOut_ = false;
   uint32_t anchorEpoch_ = 0;
   bool     restored_ = false;
+  uint32_t uncountedS_ = 0;   // restoreUncounted()
   uint32_t anchorGen_ = 0;
   double tripChg_ = 0.0, tripDsg_ = 0.0;
   // ⚠️ DOUBLE, NOT FLOAT, AND A PARK IS WHY. These are summed at loop rate

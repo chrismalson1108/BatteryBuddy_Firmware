@@ -119,7 +119,7 @@ connecting, after sending a sleep command, and while a sleep screen is open. Byt
 | 2 | something is on: a door light, the key, the engine |
 | 3 | the monitor is not measuring |
 | 4 | a phone is connected (not seen in practice: bytes 10-13 and 22 already assume this phone leaves) |
-| 5 | one quiet hour (after a wake or a restart) |
+| 5 | one quiet hour (after a wake or a restart). Up to 67 minutes when a door or a voltage step began the car's rest again: the monitor waits for its 65-minute resting reading. Bytes 10-13 give the seconds either way. |
 | 6 | the quiet hours in bytes 4-5 |
 | 7 | a Bluetooth start failed since the last drive |
 | 8 | an update, a transfer or a held log |
@@ -344,7 +344,9 @@ it and brings it back at every wake, so a wake normally has a figure from the st
   monitor does not stamp an anchor on a clock that old.
 - **Not anchored** only when nothing was carried: the monitor never had an anchored figure,
   or it has slept over 12 hours in all since that figure was anchored with no resting
-  reading since (no temperature, for example). Time awake does not count against it.
+  reading since (no temperature, for example). Time awake does not count against it. The
+  time asleep stays with the figure through a restart of the monitor as well, so a figure
+  refused for it does not reappear after one.
 
 **For the first few seconds after connecting, keep showing the last known charge** instead
 of "unknown".
