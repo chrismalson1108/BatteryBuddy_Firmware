@@ -7,7 +7,7 @@ guide with byte layouts, test bytes and finished TypeScript.
 **None of this firmware has run on a monitor yet.** The app code in the guides was
 type-checked against app `main` at 0bb5f87 and run against the firmware's own test bytes.
 
-**The firmware was reviewed before merging (2026-12-30 and 31), and the reviews changed five
+**The firmware was reviewed before merging (2026-12-30 and 31), and the reviews changed seven
 things the app must know.** They are in the guides; in short:
 
 1. **An automatic zero does not move the calibration date** (Config bytes 24-27). The app
@@ -25,6 +25,16 @@ things the app must know.** They are in the guides; in short:
    time the monitor was awake, so `parkSeconds` is not the length of the park; and every
    log row carries the state of charge, the one row each timed wake writes included:
    sleep guide 7.3.
+6. **A drive the monitor restarted in is marked PARTIAL** (drive flags bit 5, `0x20`). It
+   keeps its start and is judged, but its charge acceptance reads as not measured and it
+   is never "not charging": diagnostics guide 3.2 and 5.2. The decoder, `drivePartial()`
+   and the report on `feat/monitor-0.50` already handle it.
+7. **"The last finished drive" is the last one the monitor could judge**, while it has one.
+   A battery charger's session that ends afterwards does not replace it, so a verdict
+   waits for the phone's next visit: diagnostics guide 5.2. And after a door or a voltage
+   step the monitor may take up to 67 minutes, not 60, to sleep again, because it waits for
+   its 65-minute resting reading (sleep guide, hold 5); the seconds it reports are right
+   either way.
 
 **A first part is already on a branch in the app repository:** `feat/monitor-0.50`. It has
 the wire additions, the four finished modules and their tests, and nothing a user can see
@@ -65,7 +75,7 @@ by its presence, never by the version number.
 | SetSleepConfig, defaults | `1d070130003c00050a2e78` |
 | SleepNow | `1e00733d` |
 | "Asleep" mark | `ffffb501033c0005` |
-| Diagnostics | section 3.3 of the diagnostics guide (110 bytes) |
+| Diagnostics | section 3.3 of the diagnostics guide (two frames of 110 bytes; the second has a PARTIAL drive) |
 
 ## New alert kinds
 

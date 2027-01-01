@@ -84,8 +84,8 @@ intelhex from there (checked by importing esptool, its commands and its loader),
 The image carries that folder's path 27 times (the Arduino core's own file names, in its error
 strings), so its size moves with the path's length, about 27 B a character: 0.50.0 before its
 review was 1,499,936 B built from that 32-character folder and 1,500,080 B from the 37-character
-one the flash table's row was measured in. Static RAM does not move. With the review's fixes
-(2026-12-31) it is 1,506,976 B from the 32-character folder.
+one the flash table's row was measured in. Static RAM does not move. With the reviews' fixes
+(2026-12-31, six passes) it is 1,508,048 B from the 32-character folder.
 
 ⚠️ **A MERGE TO `main` PUBLISHES TO `stable-wifi16` AND `stable`, AND EVERY PHONE
 CONNECTED TO ANY BOARD IS OFFERED IT** (`.github/workflows/firmware-release.yml`). Merge
@@ -132,7 +132,7 @@ Record image and static RAM in the table for every version.
 | 0.48.0 (deep sleep: SleepCycle.h, SleepPolicy.h, SleepAuto, SleepMode, CHR_SLEEP, opcodes 0x1D/0x1E; +34,032 B over 0.47.0; firmware.bin 1,473,872 B, 93.7 % of 1.5 MiB, 98,992 B left; static RAM 91,204 B, +952) | 1,467,165 B | 93.3 % of 1.5 MiB |
 | 0.49.0 (auto zero: AutoZero.h, ZeroStore, Calib's two automatic setters, soc::Tracker::replaceRestCharge, `zero auto` console; +14,944 B over 0.47.0; firmware.bin 1,454,656 B, 92.5 % of 1.5 MiB, 118,208 B left; static RAM 90,796 B, +544. Measured with 0.48.0 merged in: firmware.bin 1,488,352 B, 94.6 %, static RAM 91,748 B) | 1,448,077 B | 92.1 % of 1.5 MiB |
 | 0.50.0 (0.48.0 + 0.49.0 + the diagnostics: CrankDiag.h, Ripple.h, ChargeDiag.h, DiagStore, CHR_DIAG, `diag`; +11,728 B over those two merged; firmware.bin 1,500,080 B, 95.4 % of 1.5 MiB, **72,784 B left**; static RAM 93,508 B, +1,760 over the two merged and +3,256 over 0.47.0) | 1,493,381 B | 94.9 % of 1.5 MiB |
-| 0.50.0 with the 2026-12-30/31 review's fixes (the state of charge, the park's sums and the clock's last sync carried through a sleep, the kept REST_LOAD, the signed scale, the charger rule and the baseline-only retraction in AutoZero.h, a drive's start kept through a restart; +7,032 B; ⚠️ MEASURED FROM THE 32-CHARACTER PACKAGES FOLDER, where the row above is 1,493,237 B and 1,499,936 B: firmware.bin 1,506,976 B, 95.8 % of 1.5 MiB, **65,888 B left**; static RAM 94,004 B, +496) | 1,500,269 B | 95.4 % of 1.5 MiB |
+| 0.50.0 with the 2026-12-30/31 review's fixes (the state of charge, the park's sums and the clock's last sync carried through a sleep, the kept REST_LOAD, the signed scale, the charger rule and the baseline-only retraction in AutoZero.h, a drive's start kept through a restart; and from the fifth and sixth passes the figure's time asleep kept with it, the snapshot stamped again at a clock step, the partial drive, the 65-minute hold and the kept judged drive; +8,104 B; ⚠️ MEASURED FROM THE 32-CHARACTER PACKAGES FOLDER, where the row above is 1,493,237 B and 1,499,936 B: firmware.bin 1,508,048 B, 95.9 % of 1.5 MiB, **64,816 B left**; static RAM 94,028 B, +520) | 1,501,341 B | 95.5 % of 1.5 MiB |
 
 **Where 0.50.0's image goes** (from `firmware.map`, 2026-12-28). Bluetooth is 52 % of it: the
 Bluedroid host `libbt.a` 584,753 B (39.3 %), the controller `libbtdm_app.a` 125,736 B, the Arduino
@@ -297,6 +297,11 @@ drop its tempco fit, or `zero auto restore` the last zero taken by hand - a forc
 only one an operator stored on this board before.
 **0.50.0:** CHR_DIAG (b0a70010) is READ-only and `diag` changes nothing, so they give a central in range
 nothing new to do - but it can read how the starter and the charging system are doing.
+**0.50.0's review fixes widen SetTime:** the last sync is carried through a deep sleep, and a time set back
+below the saved floor is no longer undone at the next boot (`clockmath::floorIsStale`). So a wrong time from
+any central in range now outlasts the boot it was sent in: every wake resumes it with TIME_SYNCED set, and it
+stamps log rows and cranks and decides REST_8H until a phone syncs again or the board loses power. Before,
+the next boot - on a sleeping board the next wake, a minute later - stepped the clock back up to the floor.
 
 The two hardenings that shipped stop a malformed client, not an attacker:
 `ota::begin` refuses `crc32 == 0`, and SetTime is refused outside 2020..2100.
@@ -365,10 +370,12 @@ implement FactoryReset (0x05, which only LOGs; 0x0D is the live SetAckedSeq) bef
   turned over in code, so a load RAISES the raw counts). ZeroStore.cpp marked a
   pass usable only for `apc > 0`, AutoZero.h's judge() refused a non-positive
   scale, and the suite fed +143.05e-6. Found on 2026-12-30 by reviewing the
-  whole branch against `main` before merging, with twenty-one other faults of
-  the same kind over four passes: right in the pure header, wrong where it meets the board or the app
-  (CHANGELOG.md, "Found in review"). ⚠️ AND SIX OF THE FIXES WERE THEMSELVES
-  WRONG, found only by reviewing the fixes: review a fix as hard as the fault. Feed a pure header the board's own values,
+  whole branch against `main` before merging, with twenty-three other faults of
+  the same kind over six passes: right in the pure header, wrong where it meets the board or the app
+  (CHANGELOG.md, "Found in review"). ⚠️ AND TEN OF THE FIXES WERE THEMSELVES
+  WRONG OR INCOMPLETE, found only by reviewing the fixes: review a fix as hard as the fault.
+  One of those was caught by the reboot harness before any reviewer saw it (a retry gate the boot's
+  own first save had armed): a fix to Arduino-bound code is worth a harness that runs the real file. Feed a pure header the board's own values,
   run anything that depends on a sign both ways, and read the glue, not only
   the header. Three more from that review to keep in mind:
   - **Every timed wake of a sleep cycle is a boot.** Anything "once per boot"
@@ -501,9 +508,10 @@ the alerts, chart spans and report lines - type-checked and run against these go
 real starts: change CrankDiag.h and that guide together. Simulated: one closure and no dropout on all four
 real starts; 27 injected notches counted; one weak cylinder of four found as every fourth stroke at 50 %.)
 
-⚠️ REVIEWED 2026-12-30/31, BEFORE ANY MERGE: twenty-two faults found across 0.48.0-0.50.0 in FOUR passes and
-fixed on the branch, and six faults in earlier passes' own fixes. ⚠️ THE FOURTH PASS STILL FOUND FIVE: THE RATE
-HAD NOT FALLEN TO ZERO WHEN THE REVIEWING STOPPED. Review again after the bench checks, before any merge (CHANGELOG.md has them in plain words; "Hard-won
+⚠️ REVIEWED 2026-12-30/31, BEFORE ANY MERGE: twenty-four faults found across 0.48.0-0.50.0 in SIX passes and
+fixed on the branch, and ten faults in earlier passes' own fixes. ⚠️ THE SIXTH PASS STILL FOUND FIVE (10, 7, 5, 5, 4,
+5): THE RATE HAD NOT FALLEN TO ZERO WHEN THE REVIEWING STOPPED, AND THE SIXTH ROUND'S FIXES ARE UNREVIEWED. Review
+again after the bench checks, before any merge (CHANGELOG.md has them in plain words; "Hard-won
 faults" above has the lesson). What the code does NOW, where
 it differs from the three paragraphs here and below: (a) AUTO ZERO takes a scale of either sign
 (`autozero::scaleOk`, `rawCounts`; sizes use `fabsf`, directions the sign; every scenario in
@@ -549,9 +557,28 @@ is saved on a timed wake only when 600 s behind (`store::wakeFloorDue`, `Store.s
 `TempSense.pollNow()` twice, then `AdcSense.refreshZeroForTemperature(cachedCelsius)` and
 `sleepmode::zeroShiftAmps` (no consumer reads the sensor itself; mainwiring pins that). (d) THE APP: its
 handling of ZERO_AUTO must be released before this firmware, not only its sleep handling - the released app
-takes an automatic zero for one made by hand (docs/AUTO_ZERO.md section 5, docs/APP_HANDOFF.md). ⚠️ STILL NOT
+takes an automatic zero for one made by hand (docs/AUTO_ZERO.md section 5, docs/APP_HANDOFF.md). (e) FROM THE
+FIFTH AND SIXTH PASSES: a resumed figure's TIME ASLEEP is the tracker's (`soc::Tracker::restoreUncounted`,
+`uncountedS`; SleepAuto keeps no copy), SocStore saves it with the snapshot (NVS `unc`, written BEFORE the stamp)
+and `socstore::tooStaleToRestore(age, unc)` refuses on the two together, so an ordinary restart neither forgets
+it nor revives a figure the cycle refused; the restored tracker keeps `unc`, not `unc + age` (a board that never
+sleeps is not aged by its resets). socstore::poll() stamps the snapshot again AT ONCE when the clock steps either
+way or is first set (`clockStepped`, latched in `stamp_due_`; `stampAhead` for a stamp already in the future),
+behind the flash hold, a failed write retried once a minute: a phone correcting a clock that ran fast or slow
+through a sleep otherwise left the figure stamped in the future or hours old, and a restart seconds later threw
+it away. A drive resumed after a restart is PARTIAL (`chargediag::kFlagPartial`, drive flags bit 5 on the wire,
+`Drive::partial`): no acceptance figures (0x7FFF x3, 0 Ah) and never NOT CHARGING; `kFlagFindings` is the five
+verdicts. `Watch::finish()` does not let an unjudged session (seq 0) displace a judged last drive. The armed
+sleep waits `sleepcycle::calmNeedS(restedS)`: the hour, or 67 min (`kOcvLandsS`) while the REST is younger than
+that, so the 65-minute OCV reading lands before the board goes down (`EntryInputs::restedS`, default
+`kRestNotKnown` = the plain hour; Luke's rule was 1 hour, and this adds at most 7 minutes after a door or a
+voltage step - his to reverse). TWO RULES WERE QUESTIONED AND KEPT: a hand zero with NO temperature stamp is
+treated as never zeroed (AutoZero.h judge; ZeroStore logs the replacement; docs/AUTO_ZERO.md section 3 gives both
+sides), and with no board temperature a drive is judged on the bare 13.4 V / 14.8 V lines, as the app's
+`alternatorTempAllowanceV` does. ⚠️ STILL NOT
 FLASHED: the fixes in Clock.cpp, ZeroStore.cpp, SleepMode.cpp, SleepAuto.cpp and Ota.cpp are pinned by tests
-that read their source, which shows the wiring and not that it works on a board.
+that read their source, which shows the wiring and not that it works on a board. SocStore.cpp's run against the
+real file in test/socstore/rin_harness.cpp.
 
 0.49.0 (2026-12-28, on 0.48.0; first on branch `feat/auto-zero`; NOT FLASHED,
 NOT MEASURED; docs/AUTO_ZERO.md. Auto zero, on Luke's request, ⚠️ **ON BY DEFAULT** (`autozero::kEnabledByDefault`), SO A MERGE

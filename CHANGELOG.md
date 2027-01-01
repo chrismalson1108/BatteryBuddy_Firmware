@@ -14,10 +14,11 @@ commit's message.
 On branch `feat/diagnostics`. **Not merged, not flashed, not measured on a board.** The three
 versions were never released separately; they reach a board together as 0.50.0.
 
-Four reviews of the branch against `main` on 2026-12-30 and 31 found twenty-two faults, one
-of which meant automatic zero could not have worked on a board at all. They are fixed, and
-listed under "Found in review" below. ⚠️ The fourth review still found five things, so
-there are very likely more: this is not ready for a car without time on a bench board.
+Six reviews on 2026-12-30 and 31 found twenty-four faults in the branch, one of which
+meant automatic zero could not have worked on a board at all, and ten more in the fixes
+themselves. They are fixed, and listed under "Found in review" below. ⚠️ The sixth review
+still found five things, so there are very likely more: this is not ready for a car
+without time on a bench board.
 
 ### For the merge message
 
@@ -131,9 +132,11 @@ None of these had run on a board. Each has tests now.
 | **A start that browned the board out did not restart the 48 hours.** | The key resets the "nothing has happened" clock, but that reset is written to flash only after the crank. A weak battery that reset the board on the crank left the old 72 hours in place: back up, one quiet hour, asleep, and the jump start missed. | The reset is kept through that restart, and any loss of power counts as the car being used. |
 | **A parked car's saved state of charge went stale.** | With the automatic zero the count stands still at rest, and a figure that has not moved was not saved again. After 12 hours any restart - this board restarts at about every sync on some phones - threw the state of charge away. | An unchanged figure is stamped again every 3 hours. |
 | **A start's analysis sat on the sampler's small stack through the save.** | About 100 bytes less headroom at the deepest point of a 4 KB stack; an overrun there is a crash at every start. Never measured. | The result is static. |
+| **The quiet hour ended five minutes before the 65-minute resting reading.** | A door or a voltage step ends a sleep and begins the car's rest again. The reading is measured over minutes 5 to 65 of a rest, in memory, so it was never taken after such a wake; the next reading was the 12-hour one. | While the rest is younger than 67 minutes the board waits for the reading: at most 7 minutes more. A phone visit still gets the plain hour. |
+| **A charger's session replaced the last drive.** | There is one slot for the last finished drive, and a phone usually reads it at its next visit. A night on a maintainer, a sunny day on a solar panel or a start the board slept through finished in between, and the drive with the verdict was gone unread. | A drive the board could judge is kept until the next one it can judge. |
 
-**The fixes were reviewed too, and six of them were wrong the first time** (the eight rows
-above this were found only on the third and fourth passes):
+**The fixes were reviewed too, and ten of them were wrong or incomplete the first time**
+(the ten rows above this were found only on the third, fourth and sixth passes):
 
 - The carried clock sync could apply the drift correction twice after the clock was stepped
   to its saved floor. The sync is now taken back before that comparison, so nothing is
@@ -151,18 +154,48 @@ above this were found only on the third and fourth passes):
   decides alone.
 - A board parked over 30 days since its last phone sync dropped that sync at the next wake.
   It is kept: at that age the drift correction is off, so nothing can be applied twice.
+- Keeping the phone's time correction meant the saved state of charge could be stamped in
+  the future: saved on a clock that had run fast, seconds before the phone set it back. A
+  restart in the next minutes (an update's own, or the reset some phones cause at a sync)
+  threw the figure away. The figure is now stamped again as soon as the clock steps.
+- The same with a clock that had run slow: the step forward read as hours of age. Found
+  one pass later, in the fix for the line above. A step either way is now seen.
+- A state of charge that a sleep cycle had refused as too old came back after an ordinary
+  restart, because its time asleep was kept in memory only. That time now stays with the
+  figure: the charge tracker holds it and it is saved with the figure.
+- A drive resumed after a restart was reported as the whole drive. Its charge acceptance
+  counted from the restart (4 A "after 10 s" for a battery that took 40 A twenty minutes
+  earlier), and "not charging" could not see the charging before the restart. Such a
+  drive is now marked partial, gives no acceptance figures and is never called "not
+  charging".
 
-**What the app must do changed with them:** `docs/APP_HANDOFF.md` lists the four points. The
-largest: the app released today takes an automatic zero for one made by hand, so it needs
-its automatic-zero handling released before this firmware, not only its sleep handling.
+**Two rules the reviews questioned are kept, and now written down:**
+
+- **A zero by hand with no temperature stamp is replaced, not followed.** The guide said a
+  hand zero is the starting point. That holds only for one stored with a temperature.
+  Without it the board cannot tell that zero's drift from a load, so it treats the board
+  as never zeroed, and a drain inside the offset band at the first known rest becomes
+  zero. The board logs it and keeps the hand zero for `zero auto restore`. ⚠️ This is a
+  choice with a cost either way: `docs/AUTO_ZERO.md`, section 3.
+- **With no board temperature a drive is judged on the bare 13.4 V and 14.8 V lines**, as
+  the app's own rule does. A hot drive at 13.35 V is then called low while the sensor is
+  stuck.
+
+**Also new, as an accepted risk:** a time set by any phone in range now lasts through a
+sleep, where before the next wake undid it. `CLAUDE.md`, "Known, accepted risk".
+
+**What the app must do changed with them:** `docs/APP_HANDOFF.md` lists the seven points.
+The largest: the app released today takes an automatic zero for one made by hand, so it
+needs its automatic-zero handling released before this firmware, not only its sleep
+handling. New on the wire from the reviews: drive flags bit 5, PARTIAL.
 
 ### Also on the branch, with no change to what the firmware does
 
 - **Guides for the app:** `docs/APP_HANDOFF.md` is the index of `APP_SLEEP_INTEGRATION.md`,
   `AUTO_ZERO.md` and `APP_DIAGNOSTICS_INTEGRATION.md`. A first part is on the app repository's
   branch `feat/monitor-0.50`.
-- **Flash measured:** with the review's fixes the image is 1,506,976 B, 95.8 % of the 1.5 MiB
-  slot, with 65,888 B left; static RAM 94,004 B (7,040 B and 496 B more than before them, built
+- **Flash measured:** with the reviews' fixes the image is 1,508,048 B, 95.9 % of the 1.5 MiB
+  slot, with 64,816 B left; static RAM 94,028 B (8,112 B and 520 B more than before them, built
   from the same folder). Bluetooth is 52 % of the image, and 288 KB of that is Classic
   Bluetooth and BLE Mesh code nothing calls. Built with WiFi the image was 2,093,568 B before
   the fixes. `CLAUDE.md`, flash budget.
@@ -174,14 +207,18 @@ its automatic-zero handling released before this firmware, not only its sleep ha
 
 ### Checked, and not checked
 
-- Passed, after all four rounds of fixes: 51 host suites, 48 gnu++11 header checks, 7 script
+- Passed, after all six rounds of fixes: 51 host suites, 48 gnu++11 header checks, 7 script
   tests, the storage harness (2,311 checks), the reboot harness (70 power cuts) and a clean
   ESP32 build with no warnings.
+- ⚠️ The sixth round's fixes have not been reviewed by anyone but their author, and the
+  reviews found 10, 7, 5, 5, 4 and 5 things in turn. The fifth looked only at the fixes.
 - Simulated only: the sleep rules, the zero on board 733a's measured law with the scale of
   either sign, and the diagnostics on four real stored starts with faults injected by hand.
 - The fixes in files that only run on a board (the clock, the zero's store, the sleep probe,
   the OTA counter) are pinned by tests that read their source. That shows they are wired as
-  meant, not that they work.
+  meant, not that they work. The state-of-charge store is the exception: its fixes run
+  against the real `SocStore.cpp` in the reboot harness.
 - Not done: anything on a board or a phone, and CI (it runs when the pull request is
   opened). The bench checks are `docs/SLEEP_BACKBONE.md` section 2, `docs/AUTO_ZERO.md`
-  section 7 and `docs/DIAGNOSTICS.md` section 4; the review added steps 10 to 13, and 7 and 8.
+  section 7 and `docs/DIAGNOSTICS.md` section 4; the reviews added steps 10 to 15 to the
+  first, 7 and 8 to the second and 7 to the third.
