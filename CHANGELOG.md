@@ -11,7 +11,7 @@ commit's message.
 
 ## 0.50.0 (with 0.49.0 and 0.48.0), 2026-12-28, reviewed 2026-12-30
 
-On branch `feat/diagnostics`. **Not merged, not flashed, not measured on a board.** The three
+Pushed to `main` on 2027-01-01 from branch `feat/diagnostics`, on Luke's instruction, with no pull request. **It had not been flashed or measured on a board**: the bench checks in the three guides were not done first, and the app's sleep and automatic-zero handling was not released first. The three
 versions were never released separately; they reach a board together as 0.50.0.
 
 Six reviews on 2026-12-30 and 31 found twenty-four faults in the branch, one of which

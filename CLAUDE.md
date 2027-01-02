@@ -473,7 +473,7 @@ CHANGELOG.md  each version's notes in plain words, from 0.48.0 (see How to work)
   block when merging.
 
 Current version: **0.50.0** (2026-12-28, on 0.49.0; branch `feat/diagnostics`, which holds 0.48.0, 0.49.0 and
-this together, ready for one PR to main; NOT MERGED, NOT FLASHED, NOT MEASURED; docs/DIAGNOSTICS.md, and
+this together. ⚠️ PUSHED TO `main` ON 2027-01-01 ON LUKE'S EXPLICIT INSTRUCTION, WITH NO PULL REQUEST AND BEFORE ANY BOARD HAD RUN IT: THE BENCH CHECKS WERE NOT PERFORMED, AND THE APP'S SLEEP AND ZERO_AUTO HANDLING WAS NOT RELEASED FIRST. NOT FLASHED, NOT MEASURED; docs/DIAGNOSTICS.md, and
 docs/APP_DIAGNOSTICS_INTEGRATION.md and docs/APP_HANDOFF.md for the app. Starter, engine and charging
 diagnostics, on Luke's request. ⚠️ EVERY LIMIT IS PROVISIONAL: set from the four healthy starts in
 test/fixtures and NO faulty one; the faults in the tests are injected by hand. (1) A START
@@ -511,7 +511,7 @@ real starts; 27 injected notches counted; one weak cylinder of four found as eve
 ⚠️ REVIEWED 2026-12-30/31, BEFORE ANY MERGE: twenty-four faults found across 0.48.0-0.50.0 in SIX passes and
 fixed on the branch, and ten faults in earlier passes' own fixes. ⚠️ THE SIXTH PASS STILL FOUND FIVE (10, 7, 5, 5, 4,
 5): THE RATE HAD NOT FALLEN TO ZERO WHEN THE REVIEWING STOPPED, AND THE SIXTH ROUND'S FIXES ARE UNREVIEWED. Review
-again after the bench checks, before any merge (CHANGELOG.md has them in plain words; "Hard-won
+again after the bench checks - IT WAS MERGED ON 2027-01-01 WITHOUT THEM AND WITHOUT THAT REVIEW (CHANGELOG.md has the faults in plain words; "Hard-won
 faults" above has the lesson). What the code does NOW, where
 it differs from the three paragraphs here and below: (a) AUTO ZERO takes a scale of either sign
 (`autozero::scaleOk`, `rawCounts`; sizes use `fabsf`, directions the sign; every scenario in
